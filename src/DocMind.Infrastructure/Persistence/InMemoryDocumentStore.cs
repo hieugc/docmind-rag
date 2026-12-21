@@ -215,15 +215,36 @@ public sealed class InMemoryDocumentStore(ITenantContext tenantContext, InMemory
             Embedding = c.Embedding
         }).ToList();
 
-        ordered.InsertRange(Math.Clamp(insertAt, 0, ordered.Count), inserted);
+        var insertIndex = Math.Clamp(insertAt, 0, ordered.Count);
+        ordered.InsertRange(insertIndex, inserted);
+
+        var reindexed = new List<DocumentChunk>(ordered.Count);
         for (var i = 0; i < ordered.Count; i++)
-            ordered[i].ChunkIndex = i;
+        {
+            var c = ordered[i];
+            reindexed.Add(new DocumentChunk
+            {
+                Id = c.Id,
+                DocumentId = c.DocumentId,
+                ChunkIndex = i,
+                Content = c.Content,
+                SectionTitle = c.SectionTitle,
+                PageNumber = c.PageNumber,
+                TokenEstimate = c.TokenEstimate,
+                IsOcr = c.IsOcr,
+                OcrConfidence = c.OcrConfidence,
+                NeedsReview = c.NeedsReview,
+                Embedding = c.Embedding,
+                Document = c.Document
+            });
+        }
 
         doc.Chunks.Clear();
-        doc.Chunks.AddRange(ordered);
+        doc.Chunks.AddRange(reindexed);
         doc.ChunkCount = doc.Chunks.Count;
 
-        return Task.FromResult<IReadOnlyList<DocumentChunk>?>(inserted);
+        var returnedInserted = reindexed.Skip(insertIndex).Take(inserted.Count).ToList();
+        return Task.FromResult<IReadOnlyList<DocumentChunk>?>(returnedInserted);
     }
 
     Task<OcrCacheEntry?> IOcrCacheStore.GetAsync(string imageHash, string provider, string model, CancellationToken ct)
