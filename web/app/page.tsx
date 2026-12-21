@@ -650,6 +650,12 @@ export default function Home() {
               </Link>
             )}
             <Link
+              href="/notes"
+              className="rounded-lg border border-zinc-700 bg-zinc-800/70 px-2.5 py-1 text-zinc-200 transition hover:bg-zinc-800"
+            >
+              Notes
+            </Link>
+            <Link
               href="/eval"
               className="rounded-lg border border-zinc-700 bg-zinc-800/70 px-2.5 py-1 text-zinc-200 transition hover:bg-zinc-800"
             >
@@ -888,24 +894,36 @@ export default function Home() {
                         </div>
                       )}
 
-                      {msg.role === "assistant" && msg.content && msg.metrics && (
+                      {msg.role === "assistant" && msg.content && (
                         <div className="mt-2 flex items-center justify-between gap-2 text-[11px] text-zinc-500">
-                          <span className="flex items-center gap-1.5">
-                            <span>
-                              {msg.metrics.retrievalMs}ms retrieval · {msg.metrics.candidateCount} chunks ·{" "}
-                              {msg.metrics.provider}
+                          {msg.metrics ? (
+                            <span className="flex items-center gap-1.5">
+                              <span>
+                                {msg.metrics.retrievalMs}ms retrieval · {msg.metrics.candidateCount} chunks ·{" "}
+                                {msg.metrics.provider}
+                              </span>
+                              {msg.metrics.reranked && (
+                                <span className="rounded bg-indigo-500/15 px-1.5 py-0.2 text-[10px] font-medium text-indigo-300">
+                                  Reranked ({msg.metrics.rerankMs ?? 0}ms)
+                                </span>
+                              )}
+                              {msg.metrics.rerankFallback && (
+                                <span className="rounded bg-amber-500/15 px-1.5 py-0.2 text-[10px] font-medium text-amber-300">
+                                  RRF Fallback
+                                </span>
+                              )}
                             </span>
-                            {msg.metrics.reranked && (
-                              <span className="rounded bg-indigo-500/15 px-1.5 py-0.2 text-[10px] font-medium text-indigo-300">
-                                Reranked ({msg.metrics.rerankMs ?? 0}ms)
-                              </span>
-                            )}
-                            {msg.metrics.rerankFallback && (
-                              <span className="rounded bg-amber-500/15 px-1.5 py-0.2 text-[10px] font-medium text-amber-300">
-                                RRF Fallback
-                              </span>
-                            )}
-                          </span>
+                          ) : (
+                            <span />
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => void handleSaveNote(msg.content)}
+                            className="flex items-center gap-1 rounded px-1.5 py-0.5 text-zinc-400 hover:bg-zinc-800 hover:text-indigo-300"
+                          >
+                            <BookmarkPlus className="h-3.5 w-3.5" />
+                            Save to Note
+                          </button>
                         </div>
                       )}
                     </div>
