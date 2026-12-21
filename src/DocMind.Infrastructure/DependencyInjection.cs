@@ -1,0 +1,84 @@
+using System.ClientModel;
+using DocMind.Application.Abstractions;
+using DocMind.Application.Services;
+using DocMind.Infrastructure.AI;
+using DocMind.Infrastructure.Options;
+using DocMind.Infrastructure.Parsing;
+using DocMind.Infrastructure.Persistence;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.AI;
+using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.DependencyInjection;
+using OpenAI;
+
+namespace DocMind.Infrastructure;
+
+public static class DependencyInjection
+{
+    public static IServiceCollection AddDocMindServices(
+        this IServiceCollection services,
+        IConfiguration configuration)
+    {
+        var aiOptions = new AiOptions();
+        configuration.GetSection(AiOptions.SectionName).Bind(aiOptions);
+        services.Configure<AiOptions>(configuration.GetSection(AiOptions.SectionName));
+
+        var useInMemory = configuration.GetValue<bool>("Persistence:UseInMemoryStore");
+        if (useInMemory)
+        {
+            services.AddSingleton<IDocumentStore, InMemoryDocumentStore>();
+        }
+        else
+        {
+            var connStr = configuration.GetConnectionString("DefaultConnection")
+                ?? throw new InvalidOperationException("ConnectionStrings:DefaultConnection is required when UseInMemoryStore is false.");
+
+            services.AddDbContext<DocMindDbContext>(options =>
+                options.UseNpgsql(connStr, npgsql => npgsql.UseVector()));
+            services.AddScoped<IDocumentStore, PostgresDocumentStore>();
+        }
+
+        services.AddSingleton<IDocumentParser, MarkdownAndTextParser>();
+        services.AddSingleton<IDocumentParser, PdfDocumentParser>();
+        services.AddSingleton<ITextChunker, RecursiveTextChunker>();
+        services.AddScoped<DocumentIngestionService>();
+        services.AddScoped<RagChatService>();
+        services.AddScoped<RetrievalEvaluator>();
+
+        RegisterAiClients(services, aiOptions);
+        return services;
+    }
+
+    private static void RegisterAiClients(IServiceCollection services, AiOptions ai)
+    {
+        if (ai.Provider.Equals("Mock", StringComparison.OrdinalIgnoreCase) ||
+            string.IsNullOrWhiteSpace(ai.ApiKey))
+        {
+            services.AddSingleton<IEmbeddingGenerator<string, Embedding<float>>>(
+                new MockEmbeddingGenerator(ai.EmbeddingDimensions));
+            services.AddSingleton<IChatClient>(new MockChatClient());
+            return;
+        }
+
+        var clientOptions = new OpenAIClientOptions();
+        if (!string.IsNullOrWhiteSpace(ai.BaseUrl))
+        {
+            clientOptions.Endpoint = new Uri(ai.BaseUrl);
+        }
+        else if (ai.Provider.Equals("Gemini", StringComparison.OrdinalIgnoreCase))
+        {
+            clientOptions.Endpoint = new Uri("https://generativelanguage.googleapis.com/v1beta/openai/");
+        }
+        else if (ai.Provider.Equals("Ollama", StringComparison.OrdinalIgnoreCase))
+        {
+            clientOptions.Endpoint = new Uri("http://localhost:11434/v1");
+        }
+
+        var openAiClient = new OpenAIClient(new ApiKeyCredential(ai.ApiKey), clientOptions);
+
+        services.AddSingleton<IChatClient>(
+            openAiClient.GetChatClient(ai.ChatModel).AsIChatClient());
+        services.AddSingleton<IEmbeddingGenerator<string, Embedding<float>>>(
+            openAiClient.GetEmbeddingClient(ai.EmbeddingModel).AsIEmbeddingGenerator());
+    }
+}
