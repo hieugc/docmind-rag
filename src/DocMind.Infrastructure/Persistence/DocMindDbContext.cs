@@ -17,6 +17,9 @@ public sealed class DocMindDbContext(
     public DbSet<Note> Notes => Set<Note>();
     public DbSet<IngestionJob> IngestionJobs => Set<IngestionJob>();
     public DbSet<ProvisionedAccount> ProvisionedAccounts => Set<ProvisionedAccount>();
+    public DbSet<ChatSession> ChatSessions => Set<ChatSession>();
+    public DbSet<StoredChatMessage> ChatMessages => Set<StoredChatMessage>();
+    public DbSet<EvalRun> EvalRuns => Set<EvalRun>();
 
     protected override void OnModelCreating(ModelBuilder modelBuilder)
     {
@@ -99,6 +102,37 @@ public sealed class DocMindDbContext(
             entity.Property(x => x.InviteTokenHash).HasMaxLength(128).IsRequired();
             entity.HasIndex(x => x.InviteTokenHash).IsUnique();
             entity.HasIndex(x => x.TenantId).IsUnique();
+        });
+
+        modelBuilder.Entity<ChatSession>(entity =>
+        {
+            entity.ToTable("chat_sessions");
+            entity.HasKey(x => x.Id);
+            entity.Property(x => x.Title).HasMaxLength(256).IsRequired();
+            entity.HasIndex(x => new { x.TenantId, x.NotebookId, x.UpdatedAtUtc });
+            entity.HasQueryFilter(x => x.TenantId == tenantContext.TenantId);
+        });
+
+        modelBuilder.Entity<StoredChatMessage>(entity =>
+        {
+            entity.ToTable("chat_messages");
+            entity.HasKey(x => x.Id);
+            entity.Property(x => x.Role).HasMaxLength(32).IsRequired();
+            entity.Property(x => x.Content).IsRequired();
+            entity.Property(x => x.CitationsJson).HasColumnType("jsonb");
+            entity.Property(x => x.MetricsJson).HasColumnType("jsonb");
+            entity.HasIndex(x => new { x.TenantId, x.SessionId, x.CreatedAtUtc });
+            entity.HasQueryFilter(x => x.TenantId == tenantContext.TenantId);
+        });
+
+        modelBuilder.Entity<EvalRun>(entity =>
+        {
+            entity.ToTable("eval_runs");
+            entity.HasKey(x => x.Id);
+            entity.Property(x => x.Provider).HasMaxLength(64).IsRequired();
+            entity.Property(x => x.ReportJson).HasColumnType("jsonb").IsRequired();
+            entity.HasIndex(x => new { x.TenantId, x.CreatedAtUtc });
+            entity.HasQueryFilter(x => x.TenantId == tenantContext.TenantId);
         });
     }
 }

@@ -14,6 +14,9 @@ public sealed class InMemoryStoreState
     public ConcurrentDictionary<Guid, Note> Notes { get; } = new();
     public ConcurrentDictionary<Guid, IngestionJob> Jobs { get; } = new();
     public ConcurrentDictionary<Guid, ProvisionedAccount> Accounts { get; } = new();
+    public ConcurrentDictionary<Guid, ChatSession> ChatSessions { get; } = new();
+    public ConcurrentDictionary<Guid, StoredChatMessage> ChatMessages { get; } = new();
+    public ConcurrentDictionary<Guid, EvalRun> EvalRuns { get; } = new();
     public object QuotaLock { get; } = new();
 }
 
@@ -243,6 +246,65 @@ public sealed class InMemoryDocumentStore(ITenantContext tenantContext, InMemory
             return Task.FromResult(false);
         return Task.FromResult(_notes.TryRemove(noteId, out _));
     }
+
+    public Task<IReadOnlyList<ChatSession>> ListChatSessionsAsync(Guid notebookId, CancellationToken ct = default)
+        => Task.FromResult<IReadOnlyList<ChatSession>>(
+            state.ChatSessions.Values
+                .Where(s => s.TenantId == CurrentTenantId && s.NotebookId == notebookId)
+                .OrderByDescending(s => s.UpdatedAtUtc)
+                .ToList());
+
+    public Task<ChatSession?> GetChatSessionAsync(Guid sessionId, CancellationToken ct = default)
+        => Task.FromResult(state.ChatSessions.TryGetValue(sessionId, out var s) && s.TenantId == CurrentTenantId ? s : null);
+
+    public Task SaveChatSessionAsync(ChatSession session, CancellationToken ct = default)
+    {
+        if (session.TenantId == Guid.Empty) session.TenantId = CurrentTenantId;
+        state.ChatSessions[session.Id] = session;
+        return Task.CompletedTask;
+    }
+
+    public Task<bool> DeleteChatSessionAsync(Guid sessionId, CancellationToken ct = default)
+    {
+        if (!state.ChatSessions.TryGetValue(sessionId, out var s) || s.TenantId != CurrentTenantId)
+            return Task.FromResult(false);
+        var removed = state.ChatSessions.TryRemove(sessionId, out _);
+        if (removed)
+        {
+            foreach (var msgId in state.ChatMessages.Values.Where(m => m.SessionId == sessionId).Select(m => m.Id).ToList())
+                state.ChatMessages.TryRemove(msgId, out _);
+        }
+        return Task.FromResult(removed);
+    }
+
+    public Task<IReadOnlyList<StoredChatMessage>> ListChatMessagesAsync(Guid sessionId, CancellationToken ct = default)
+        => Task.FromResult<IReadOnlyList<StoredChatMessage>>(
+            state.ChatMessages.Values
+                .Where(m => m.TenantId == CurrentTenantId && m.SessionId == sessionId)
+                .OrderBy(m => m.CreatedAtUtc)
+                .ToList());
+
+    public Task SaveChatMessageAsync(StoredChatMessage message, CancellationToken ct = default)
+    {
+        if (message.TenantId == Guid.Empty) message.TenantId = CurrentTenantId;
+        state.ChatMessages[message.Id] = message;
+        return Task.CompletedTask;
+    }
+
+    public Task SaveEvalRunAsync(EvalRun run, CancellationToken ct = default)
+    {
+        if (run.TenantId == Guid.Empty) run.TenantId = CurrentTenantId;
+        state.EvalRuns[run.Id] = run;
+        return Task.CompletedTask;
+    }
+
+    public Task<IReadOnlyList<EvalRun>> ListEvalRunsAsync(int limit = 20, CancellationToken ct = default)
+        => Task.FromResult<IReadOnlyList<EvalRun>>(
+            state.EvalRuns.Values
+                .Where(e => e.TenantId == CurrentTenantId)
+                .OrderByDescending(e => e.CreatedAtUtc)
+                .Take(limit)
+                .ToList());
 
     public Task<IReadOnlyList<RetrievalResult>> HybridSearchAsync(
         string query,

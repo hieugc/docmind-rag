@@ -58,6 +58,16 @@ interface RetrievalMetrics {
   embeddingMs: number;
   candidateCount: number;
   provider: string;
+  rerankMs?: number;
+  reranked?: boolean;
+  rerankFallback?: boolean;
+}
+
+interface ChatSessionItem {
+  id: string;
+  notebookId: string;
+  title: string;
+  updatedAtUtc: string;
 }
 
 interface Message {
@@ -131,6 +141,8 @@ export default function Home() {
   } | null>(null);
   const [authRequired, setAuthRequired] = useState(false);
   const [messages, setMessages] = useState<Message[]>([]);
+  const [sessions, setSessions] = useState<ChatSessionItem[]>([]);
+  const [activeSessionId, setActiveSessionId] = useState<string>("");
   const [query, setQuery] = useState("");
   const [isStreaming, setIsStreaming] = useState(false);
   const [isUploading, setIsUploading] = useState(false);
@@ -153,10 +165,11 @@ export default function Home() {
 
   const loadNotebookData = useCallback(async (nbId: string) => {
     if (!nbId) return;
-    const [dRes, aRes, nRes] = await Promise.all([
+    const [dRes, aRes, nRes, sRes] = await Promise.all([
       fetch(`${API_URL}/api/documents?notebookId=${nbId}`, { credentials: "include" }),
       fetch(`${API_URL}/api/notebooks/${nbId}/studio`, { credentials: "include" }),
       fetch(`${API_URL}/api/notebooks/${nbId}/notes`, { credentials: "include" }),
+      fetch(`${API_URL}/api/notebooks/${nbId}/sessions`, { credentials: "include" }),
     ]);
     if (dRes.ok) setDocs(await dRes.json());
     if (aRes.ok) {
@@ -165,6 +178,7 @@ export default function Home() {
       if (list.length > 0) setActiveArtifact(list[0]);
     }
     if (nRes.ok) setNotes(await nRes.json());
+    if (sRes.ok) setSessions(await sRes.json());
   }, []);
 
   useEffect(() => {
@@ -212,11 +226,38 @@ export default function Home() {
 
   const handleSelectNotebook = async (nbId: string) => {
     setActiveNotebookId(nbId);
+    setActiveSessionId("");
     setMessages([]);
     setActiveArtifact(null);
     setAudioOverview(null);
     setActiveCitation(null);
     await loadNotebookData(nbId);
+  };
+
+  const handleSelectSession = async (sessionId: string) => {
+    setActiveSessionId(sessionId);
+    const res = await fetch(`${API_URL}/api/sessions/${sessionId}/messages`, { credentials: "include" });
+    if (res.ok) {
+      const list: Message[] = await res.json();
+      setMessages(list);
+    }
+  };
+
+  const handleNewChat = () => {
+    setActiveSessionId("");
+    setMessages([]);
+    setActiveCitation(null);
+  };
+
+  const handleDeleteSession = async (sessionId: string) => {
+    const res = await fetch(`${API_URL}/api/sessions/${sessionId}`, {
+      method: "DELETE",
+      credentials: "include",
+    });
+    if (res.ok) {
+      setSessions((prev) => prev.filter((s) => s.id !== sessionId));
+      if (activeSessionId === sessionId) handleNewChat();
+    }
   };
 
   const handleCreateNotebook = async () => {
@@ -328,12 +369,14 @@ export default function Home() {
       const res = await fetch(`${API_URL}/api/chat/stream`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
+        credentials: "include",
         body: JSON.stringify({
           query: trimmed,
           history,
           topK: 5,
           notebookId: activeNotebookId,
           documentIds: selectedDocIds,
+          sessionId: activeSessionId || undefined,
         }),
       });
 
@@ -356,6 +399,7 @@ export default function Home() {
           const evt = JSON.parse(frame.slice(6));
 
           if (evt.type === "citations") {
+            if (evt.sessionId) setActiveSessionId(evt.sessionId);
             setMessages((prev) =>
               prev.map((m) =>
                 m.id === assistantId
@@ -370,6 +414,10 @@ export default function Home() {
                 m.id === assistantId ? { ...m, content: m.content + evt.delta } : m
               )
             );
+          } else if (evt.type === "done") {
+            if (evt.sessionId) setActiveSessionId(evt.sessionId);
+            const sRes = await fetch(`${API_URL}/api/notebooks/${activeNotebookId}/sessions`, { credentials: "include" });
+            if (sRes.ok) setSessions(await sRes.json());
           } else if (evt.type === "error") {
             setError(evt.error ?? "Chat error");
           }
@@ -563,6 +611,12 @@ export default function Home() {
               </Link>
             )}
             <Link
+              href="/eval"
+              className="rounded-lg border border-zinc-700 bg-zinc-800/70 px-2.5 py-1 text-zinc-200 transition hover:bg-zinc-800"
+            >
+              Eval
+            </Link>
+            <Link
               href="/invite"
               className="rounded-lg border border-zinc-700 px-2.5 py-1 text-zinc-400 transition hover:bg-zinc-800 hover:text-zinc-200"
             >
@@ -687,6 +741,50 @@ export default function Home() {
                 </p>
               )}
             </div>
+
+            {/* Persistent Chat Sessions */}
+            <div className="mt-5 border-t border-zinc-800 pt-3">
+              <div className="mb-2 flex items-center justify-between">
+                <span className="text-[11px] font-medium uppercase tracking-wider text-zinc-500">
+                  Chat Sessions ({sessions.length})
+                </span>
+                <button
+                  type="button"
+                  onClick={handleNewChat}
+                  className="rounded border border-zinc-700 px-2 py-0.5 text-[11px] text-zinc-300 hover:bg-zinc-800"
+                >
+                  + New Chat
+                </button>
+              </div>
+              <div className="space-y-1">
+                {sessions.map((s) => (
+                  <div
+                    key={s.id}
+                    className={`group flex items-center justify-between rounded-lg border px-2.5 py-1.5 text-xs ${
+                      activeSessionId === s.id
+                        ? "border-indigo-500/40 bg-zinc-900 text-zinc-100"
+                        : "border-zinc-800/70 bg-zinc-950/40 text-zinc-400 hover:bg-zinc-900/60"
+                    }`}
+                  >
+                    <button
+                      type="button"
+                      onClick={() => void handleSelectSession(s.id)}
+                      className="min-w-0 flex-1 truncate text-left"
+                    >
+                      {s.title}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void handleDeleteSession(s.id)}
+                      className="ml-1 rounded p-0.5 text-zinc-500 opacity-0 hover:text-rose-400 group-hover:opacity-100"
+                      aria-label={`Delete session ${s.title}`}
+                    >
+                      <Trash2 className="h-3 w-3" />
+                    </button>
+                  </div>
+                ))}
+              </div>
+            </div>
           </div>
         </aside>
 
@@ -756,9 +854,21 @@ export default function Home() {
                       {msg.role === "assistant" && msg.content && (
                         <div className="mt-2 flex items-center justify-between gap-2 text-[11px] text-zinc-500">
                           {msg.metrics ? (
-                            <span>
-                              {msg.metrics.retrievalMs}ms retrieval · {msg.metrics.candidateCount} chunks ·{" "}
-                              {msg.metrics.provider}
+                            <span className="flex items-center gap-1.5">
+                              <span>
+                                {msg.metrics.retrievalMs}ms retrieval · {msg.metrics.candidateCount} chunks ·{" "}
+                                {msg.metrics.provider}
+                              </span>
+                              {msg.metrics.reranked && (
+                                <span className="rounded bg-indigo-500/15 px-1.5 py-0.2 text-[10px] font-medium text-indigo-300">
+                                  Reranked ({msg.metrics.rerankMs ?? 0}ms)
+                                </span>
+                              )}
+                              {msg.metrics.rerankFallback && (
+                                <span className="rounded bg-amber-500/15 px-1.5 py-0.2 text-[10px] font-medium text-amber-300">
+                                  RRF Fallback
+                                </span>
+                              )}
                             </span>
                           ) : (
                             <span />

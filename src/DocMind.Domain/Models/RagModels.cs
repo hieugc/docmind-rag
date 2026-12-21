@@ -32,20 +32,25 @@ public sealed record ChatRequest(
     int TopK = 5,
     Guid? DocumentIdFilter = null,
     Guid? NotebookId = null,
-    IReadOnlyList<Guid>? DocumentIds = null);
+    IReadOnlyList<Guid>? DocumentIds = null,
+    Guid? SessionId = null);
 
 public sealed record RetrievalMetrics(
     long RetrievalMs,
     long EmbeddingMs,
     int CandidateCount,
-    string Provider);
+    string Provider,
+    long RerankMs = 0,
+    bool Reranked = false,
+    bool RerankFallback = false);
 
 public sealed record ChatStreamEvent(
     string Type,
     string? Delta = null,
     IReadOnlyList<Citation>? Citations = null,
     RetrievalMetrics? Metrics = null,
-    string? Error = null);
+    string? Error = null,
+    Guid? SessionId = null);
 
 public sealed record StudioGenerateRequest(
     StudioArtifactType Type,

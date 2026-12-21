@@ -123,7 +123,7 @@ app.Use(async (context, next) =>
 app.MapOpenApi();
 app.MapScalarApiReference();
 
-app.MapGet("/api/health", (IOptions<AiOptions> ai, IOptions<AuthOptions> auth, IConfiguration cfg) =>
+app.MapGet("/api/health", (IOptions<AiOptions> ai, IOptions<AuthOptions> auth, IReranker reranker, IConfiguration cfg) =>
 {
     var effectiveProvider = string.IsNullOrWhiteSpace(ai.Value.ApiKey) ? "Mock" : ai.Value.Provider;
     var storeType = cfg.GetValue<bool>("Persistence:UseInMemoryStore") ? "InMemory" : "PostgreSQL+pgvector";
@@ -134,7 +134,8 @@ app.MapGet("/api/health", (IOptions<AiOptions> ai, IOptions<AuthOptions> auth, I
         chatModel = ai.Value.ChatModel,
         embeddingModel = ai.Value.EmbeddingModel,
         store = storeType,
-        authMode = auth.Value.Mode
+        authMode = auth.Value.Mode,
+        rerankEnabled = reranker.IsEnabled
     });
 });
 
@@ -480,6 +481,51 @@ app.MapPost("/api/chat/stream", async (
     }
 });
 
+// Persistent Chat Sessions
+app.MapGet("/api/notebooks/{notebookId:guid}/sessions", async (
+    Guid notebookId,
+    IDocumentStore store,
+    CancellationToken ct) =>
+{
+    var sessions = await store.ListChatSessionsAsync(notebookId, ct);
+    return Results.Ok(sessions);
+});
+
+app.MapGet("/api/sessions/{sessionId:guid}/messages", async (
+    Guid sessionId,
+    IDocumentStore store,
+    CancellationToken ct) =>
+{
+    var session = await store.GetChatSessionAsync(sessionId, ct);
+    if (session is null) return Results.NotFound();
+
+    var msgs = await store.ListChatMessagesAsync(sessionId, ct);
+    var jsonOpts = new JsonSerializerOptions(JsonSerializerDefaults.Web);
+    return Results.Ok(msgs.Select(m => new
+    {
+        m.Id,
+        m.SessionId,
+        m.Role,
+        m.Content,
+        citations = string.IsNullOrWhiteSpace(m.CitationsJson)
+            ? null
+            : JsonSerializer.Deserialize<IReadOnlyList<Citation>>(m.CitationsJson, jsonOpts),
+        metrics = string.IsNullOrWhiteSpace(m.MetricsJson)
+            ? null
+            : JsonSerializer.Deserialize<RetrievalMetrics>(m.MetricsJson, jsonOpts),
+        m.CreatedAtUtc
+    }));
+});
+
+app.MapDelete("/api/sessions/{sessionId:guid}", async (
+    Guid sessionId,
+    IDocumentStore store,
+    CancellationToken ct) =>
+{
+    var deleted = await store.DeleteChatSessionAsync(sessionId, ct);
+    return deleted ? Results.NoContent() : Results.NotFound();
+});
+
 // Studio Artifacts & Audio Overview
 app.MapGet("/api/notebooks/{notebookId:guid}/studio", async (
     Guid notebookId,
@@ -638,8 +684,29 @@ app.MapPost("/api/demo/seed", async (
     return Results.Ok(new { notebookId = targetNotebookId, seeded });
 });
 
+app.MapGet("/api/eval/runs", async (IDocumentStore store, CancellationToken ct) =>
+{
+    var runs = await store.ListEvalRunsAsync(20, ct);
+    var jsonOpts = new JsonSerializerOptions(JsonSerializerDefaults.Web);
+    return Results.Ok(runs.Select(r => new
+    {
+        r.Id,
+        r.Provider,
+        r.RerankEnabled,
+        r.TopK,
+        r.RecallAtK,
+        r.MeanReciprocalRank,
+        r.AvgRetrievalMs,
+        report = JsonSerializer.Deserialize<EvalReport>(r.ReportJson, jsonOpts),
+        r.CreatedAtUtc
+    }));
+});
+
 app.MapPost("/api/eval/run", async (
     RetrievalEvaluator evaluator,
+    IDocumentStore store,
+    IReranker reranker,
+    IOptions<AiOptions> ai,
     IReadOnlyList<EvalQuery>? queries,
     CancellationToken ct) =>
 {
@@ -652,6 +719,19 @@ app.MapPost("/api/eval/run", async (
         ];
 
     var report = await evaluator.EvaluateAsync(evalSet, topK: 5, ct);
+    var provider = string.IsNullOrWhiteSpace(ai.Value.ApiKey) ? "Mock" : ai.Value.Provider;
+    var jsonOpts = new JsonSerializerOptions(JsonSerializerDefaults.Web);
+    await store.SaveEvalRunAsync(new EvalRun
+    {
+        Provider = provider,
+        RerankEnabled = reranker.IsEnabled,
+        TopK = report.TopK,
+        RecallAtK = report.RecallAtK,
+        MeanReciprocalRank = report.MeanReciprocalRank,
+        AvgRetrievalMs = report.AvgRetrievalMs,
+        ReportJson = JsonSerializer.Serialize(report, jsonOpts)
+    }, ct);
+
     return Results.Ok(report);
 });
 

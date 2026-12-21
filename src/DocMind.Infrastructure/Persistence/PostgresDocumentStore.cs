@@ -239,6 +239,56 @@ public sealed class PostgresDocumentStore(
     public async Task<bool> DeleteNoteAsync(Guid noteId, CancellationToken ct = default)
         => await db.Notes.Where(n => n.Id == noteId).ExecuteDeleteAsync(ct) > 0;
 
+    public async Task<IReadOnlyList<ChatSession>> ListChatSessionsAsync(Guid notebookId, CancellationToken ct = default)
+        => await db.ChatSessions.AsNoTracking()
+            .Where(s => s.NotebookId == notebookId)
+            .OrderByDescending(s => s.UpdatedAtUtc)
+            .ToListAsync(ct);
+
+    public Task<ChatSession?> GetChatSessionAsync(Guid sessionId, CancellationToken ct = default)
+        => db.ChatSessions.AsNoTracking().FirstOrDefaultAsync(s => s.Id == sessionId, ct);
+
+    public async Task SaveChatSessionAsync(ChatSession session, CancellationToken ct = default)
+    {
+        if (session.TenantId == Guid.Empty) session.TenantId = tenantContext.TenantId;
+        var exists = await db.ChatSessions.AnyAsync(s => s.Id == session.Id, ct);
+        if (!exists) db.ChatSessions.Add(session);
+        else db.ChatSessions.Update(session);
+        await db.SaveChangesAsync(ct);
+    }
+
+    public async Task<bool> DeleteChatSessionAsync(Guid sessionId, CancellationToken ct = default)
+    {
+        await db.ChatMessages.Where(m => m.SessionId == sessionId).ExecuteDeleteAsync(ct);
+        return await db.ChatSessions.Where(s => s.Id == sessionId).ExecuteDeleteAsync(ct) > 0;
+    }
+
+    public async Task<IReadOnlyList<StoredChatMessage>> ListChatMessagesAsync(Guid sessionId, CancellationToken ct = default)
+        => await db.ChatMessages.AsNoTracking()
+            .Where(m => m.SessionId == sessionId)
+            .OrderBy(m => m.CreatedAtUtc)
+            .ToListAsync(ct);
+
+    public async Task SaveChatMessageAsync(StoredChatMessage message, CancellationToken ct = default)
+    {
+        if (message.TenantId == Guid.Empty) message.TenantId = tenantContext.TenantId;
+        db.ChatMessages.Add(message);
+        await db.SaveChangesAsync(ct);
+    }
+
+    public async Task SaveEvalRunAsync(EvalRun run, CancellationToken ct = default)
+    {
+        if (run.TenantId == Guid.Empty) run.TenantId = tenantContext.TenantId;
+        db.EvalRuns.Add(run);
+        await db.SaveChangesAsync(ct);
+    }
+
+    public async Task<IReadOnlyList<EvalRun>> ListEvalRunsAsync(int limit = 20, CancellationToken ct = default)
+        => await db.EvalRuns.AsNoTracking()
+            .OrderByDescending(e => e.CreatedAtUtc)
+            .Take(limit)
+            .ToListAsync(ct);
+
     public async Task<IReadOnlyList<RetrievalResult>> HybridSearchAsync(
         string query,
         float[] queryEmbedding,

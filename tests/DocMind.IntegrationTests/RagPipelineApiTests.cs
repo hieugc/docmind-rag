@@ -127,6 +127,55 @@ public sealed class RagPipelineApiTests : IClassFixture<DocMindWebFactory>
         Assert.Equal(3, report.TotalQueries);
         Assert.True(report.RecallAtK >= 0.66);
         Assert.True(report.MeanReciprocalRank > 0);
+
+        var runsResp = await _client.GetAsync("/api/eval/runs");
+        runsResp.EnsureSuccessStatusCode();
+        var runs = await runsResp.Content.ReadFromJsonAsync<JsonElement[]>();
+        Assert.NotNull(runs);
+        Assert.NotEmpty(runs);
+    }
+
+    [Fact]
+    public async Task PersistentChatSession_PreservesHistoryAndCitations_EvenAfterSourceDeleted()
+    {
+        var nbResp = await _client.PostAsJsonAsync("/api/notebooks", new CreateNotebookRequest("Session Test NB"));
+        nbResp.EnsureSuccessStatusCode();
+        var notebook = await nbResp.Content.ReadFromJsonAsync<Notebook>();
+        Assert.NotNull(notebook);
+
+        using var form = CreateFileForm("retention.md", "# Retention\nLogs are retained for 90 days.", "text/markdown");
+        var upload = await _client.PostAsync($"/api/documents?notebookId={notebook.Id}", form);
+        Assert.Equal(HttpStatusCode.Accepted, upload.StatusCode);
+        var uploadJson = await upload.Content.ReadFromJsonAsync<JsonElement>();
+        var docId = uploadJson.GetProperty("id").GetGuid();
+        await WaitForJobReadyAsync(_client, uploadJson.GetProperty("jobId").GetGuid());
+
+        var chatResp = await _client.PostAsJsonAsync("/api/chat/stream",
+            new ChatRequest("How long are logs retained?", NotebookId: notebook.Id));
+        chatResp.EnsureSuccessStatusCode();
+
+        var sessionsResp = await _client.GetAsync($"/api/notebooks/{notebook.Id}/sessions");
+        sessionsResp.EnsureSuccessStatusCode();
+        var sessions = await sessionsResp.Content.ReadFromJsonAsync<JsonElement[]>();
+        Assert.NotNull(sessions);
+        Assert.Single(sessions);
+        var sessionId = sessions[0].GetProperty("id").GetGuid();
+
+        // Delete source document; persisted citation snapshot must remain intact
+        var delDoc = await _client.DeleteAsync($"/api/documents/{docId}");
+        Assert.Equal(HttpStatusCode.NoContent, delDoc.StatusCode);
+
+        var msgsResp = await _client.GetAsync($"/api/sessions/{sessionId}/messages");
+        msgsResp.EnsureSuccessStatusCode();
+        var msgs = await msgsResp.Content.ReadFromJsonAsync<JsonElement[]>();
+        Assert.NotNull(msgs);
+        Assert.Equal(2, msgs.Length);
+        Assert.Equal("user", msgs[0].GetProperty("role").GetString());
+        Assert.Equal("assistant", msgs[1].GetProperty("role").GetString());
+        Assert.True(msgs[1].GetProperty("citations").GetArrayLength() >= 1);
+
+        var delSession = await _client.DeleteAsync($"/api/sessions/{sessionId}");
+        Assert.Equal(HttpStatusCode.NoContent, delSession.StatusCode);
     }
 
     [Fact]

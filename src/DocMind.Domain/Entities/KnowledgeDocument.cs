@@ -114,3 +114,40 @@ public sealed class Note
     public Guid? SourceDocumentId { get; set; }
     public DateTimeOffset CreatedAtUtc { get; init; } = DateTimeOffset.UtcNow;
 }
+
+public sealed class ChatSession
+{
+    public Guid Id { get; init; } = Guid.NewGuid();
+    public Guid TenantId { get; set; }
+    public Guid NotebookId { get; init; }
+    public required string Title { get; set; }
+    public DateTimeOffset CreatedAtUtc { get; init; } = DateTimeOffset.UtcNow;
+    public DateTimeOffset UpdatedAtUtc { get; set; } = DateTimeOffset.UtcNow;
+}
+
+public sealed class StoredChatMessage
+{
+    public Guid Id { get; init; } = Guid.NewGuid();
+    public Guid TenantId { get; set; }
+    public Guid SessionId { get; init; }
+    public required string Role { get; init; }
+    public required string Content { get; init; }
+    public string? CitationsJson { get; set; }
+    public string? MetricsJson { get; set; }
+    public int TokenEstimate { get; init; }
+    public DateTimeOffset CreatedAtUtc { get; init; } = DateTimeOffset.UtcNow;
+}
+
+public sealed class EvalRun
+{
+    public Guid Id { get; init; } = Guid.NewGuid();
+    public Guid TenantId { get; set; }
+    public required string Provider { get; init; }
+    public bool RerankEnabled { get; init; }
+    public int TopK { get; init; }
+    public double RecallAtK { get; init; }
+    public double MeanReciprocalRank { get; init; }
+    public double AvgRetrievalMs { get; init; }
+    public required string ReportJson { get; init; }
+    public DateTimeOffset CreatedAtUtc { get; init; } = DateTimeOffset.UtcNow;
+}

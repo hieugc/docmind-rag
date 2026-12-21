@@ -99,6 +99,16 @@ public interface IDocumentStore
     Task SaveNoteAsync(Note note, CancellationToken ct = default);
     Task<bool> DeleteNoteAsync(Guid noteId, CancellationToken ct = default);
 
+    Task<IReadOnlyList<ChatSession>> ListChatSessionsAsync(Guid notebookId, CancellationToken ct = default);
+    Task<ChatSession?> GetChatSessionAsync(Guid sessionId, CancellationToken ct = default);
+    Task SaveChatSessionAsync(ChatSession session, CancellationToken ct = default);
+    Task<bool> DeleteChatSessionAsync(Guid sessionId, CancellationToken ct = default);
+    Task<IReadOnlyList<StoredChatMessage>> ListChatMessagesAsync(Guid sessionId, CancellationToken ct = default);
+    Task SaveChatMessageAsync(StoredChatMessage message, CancellationToken ct = default);
+
+    Task SaveEvalRunAsync(EvalRun run, CancellationToken ct = default);
+    Task<IReadOnlyList<EvalRun>> ListEvalRunsAsync(int limit = 20, CancellationToken ct = default);
+
     Task<IReadOnlyList<RetrievalResult>> HybridSearchAsync(
         string query,
         float[] queryEmbedding,

@@ -67,6 +67,19 @@ public static class DependencyInjection
         services.AddScoped<StudioService>();
 
         RegisterAiClients(services, aiOptions);
+
+        var rerankEnabled = configuration.GetValue<bool>("Rerank:Enabled");
+        var isMockAi = aiOptions.Provider.Equals("Mock", StringComparison.OrdinalIgnoreCase)
+            || string.IsNullOrWhiteSpace(aiOptions.ApiKey);
+        if (rerankEnabled && !isMockAi)
+        {
+            services.AddSingleton<IReranker, LlmReranker>();
+        }
+        else
+        {
+            services.AddSingleton<IReranker, NoOpReranker>();
+        }
+
         return services;
     }
 

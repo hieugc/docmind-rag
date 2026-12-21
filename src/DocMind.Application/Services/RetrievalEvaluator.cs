@@ -7,7 +7,8 @@ namespace DocMind.Application.Services;
 
 public sealed class RetrievalEvaluator(
     IEmbeddingGenerator<string, Embedding<float>> embeddingGenerator,
-    IDocumentStore store)
+    IDocumentStore store,
+    IReranker reranker)
 {
     public async Task<EvalReport> EvaluateAsync(
         IReadOnlyList<EvalQuery> queries,
@@ -15,14 +16,17 @@ public sealed class RetrievalEvaluator(
         CancellationToken ct = default)
     {
         var cases = new List<EvalCaseResult>(queries.Count);
+        var candidatePool = reranker.IsEnabled ? Math.Max(topK * 4, 20) : topK;
 
         foreach (var item in queries)
         {
             var queryEmbedding = await embeddingGenerator.GenerateVectorAsync(item.Query, cancellationToken: ct);
             var sw = Stopwatch.StartNew();
-            var hits = await store.HybridSearchAsync(item.Query, queryEmbedding.ToArray(), topK, null, null, null, ct);
+            var rawHits = await store.HybridSearchAsync(item.Query, queryEmbedding.ToArray(), candidatePool, null, null, null, ct);
+            var reranked = await reranker.RerankAsync(item.Query, rawHits, topK, ct);
             sw.Stop();
 
+            var hits = reranked.Results;
             var rank = FindFirstMatchingRank(hits, item.ExpectedSourceFile, item.ExpectedKeywords);
             var hitAtK = rank > 0;
             var rr = hitAtK ? 1.0 / rank : 0.0;
