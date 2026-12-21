@@ -45,6 +45,9 @@ public sealed class KnowledgeDocument
     public string? ErrorMessage { get; set; }
     public DateTimeOffset CreatedAtUtc { get; init; } = DateTimeOffset.UtcNow;
     public List<DocumentChunk> Chunks { get; init; } = [];
+    public List<DocumentNode> Nodes { get; init; } = [];
+    public long TreeRevision { get; set; }
+    public bool SummaryPending { get; set; }
 }
 
 public sealed class IngestionJob

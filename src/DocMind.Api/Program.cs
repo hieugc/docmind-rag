@@ -100,6 +100,7 @@ app.MapScalarApiReference();
 app.MapAuthAndAdminEndpoints();
 app.MapOperationalProbes();
 app.MapNotebookAndDocumentEndpoints();
+app.MapDocumentTreeEndpoints();
 app.MapChatAndEvalEndpoints();
 app.MapStudioAndNotesEndpoints();
 

@@ -1,0 +1,40 @@
+using DocMind.Domain.Entities;
+using DocMind.Domain.Models;
+
+namespace DocMind.Application.Abstractions;
+
+public sealed record DocumentBranch(string Key, DocumentNodeType Type, string Title, DocumentSourceMeta? SourceMeta = null);
+
+public sealed record RetrievalScope(
+    Guid? NotebookId,
+    Guid? DocumentId,
+    IReadOnlyList<Guid>? DocumentIds,
+    IReadOnlyList<Guid>? NodeIds)
+{
+    public bool Allows(KnowledgeDocument document)
+        => document.Status == DocumentStatus.Indexed
+            && (!NotebookId.HasValue || document.NotebookId == NotebookId)
+            && (DocumentIds is { Count: > 0 } ? DocumentIds.Contains(document.Id)
+                : DocumentId.HasValue ? document.Id == DocumentId : document.IsSelected);
+}
+
+public sealed record DocumentTreeSnapshot(
+    KnowledgeDocument Document, IReadOnlyList<DocumentNode> Nodes, IReadOnlyList<DocumentChunk> Chunks);
+
+public sealed record PendingDocumentTree(Guid TenantId, Guid DocumentId);
+
+public interface IDocumentTreeStore
+{
+    Task<DocumentTreeSnapshot?> GetTreeAsync(Guid documentId, CancellationToken ct = default);
+    Task<bool> ReplaceTreeAsync(DocumentTreeSnapshot snapshot, CancellationToken ct = default);
+    Task<bool> PublishSummariesAsync(Guid documentId, long revision, IReadOnlyList<DocumentNode> nodes, CancellationToken ct = default);
+    Task<IReadOnlyList<PendingDocumentTree>> ListPendingSummariesAsync(CancellationToken ct = default);
+
+    Task<bool> IsValidSelectionAsync(RetrievalScope scope, CancellationToken ct = default);
+
+    Task<IReadOnlyList<RetrievalResult>> ExpandContextAsync(
+        IReadOnlyList<RetrievalResult> hits, RetrievalScope scope, int evidenceLimit, CancellationToken ct = default);
+
+    Task<IReadOnlyList<RetrievalResult>> SearchSummariesAsync(
+        float[] queryEmbedding, RetrievalScope scope, int topK, CancellationToken ct = default);
+}

@@ -46,6 +46,7 @@ public static class DependencyInjection
             services.AddScoped<IOcrCacheStore>(sp => (InMemoryDocumentStore)sp.GetRequiredService<IDocumentStore>());
             services.AddScoped<IPageChunkStore>(sp => (InMemoryDocumentStore)sp.GetRequiredService<IDocumentStore>());
             services.AddScoped<IOcrUsageStore>(sp => (InMemoryDocumentStore)sp.GetRequiredService<IDocumentStore>());
+            services.AddScoped<IDocumentTreeStore>(sp => (InMemoryDocumentStore)sp.GetRequiredService<IDocumentStore>());
             services.AddSingleton<InMemoryStoreState>();
         }
         else
@@ -59,12 +60,14 @@ public static class DependencyInjection
             services.AddScoped<IOcrCacheStore>(sp => (PostgresDocumentStore)sp.GetRequiredService<IDocumentStore>());
             services.AddScoped<IPageChunkStore>(sp => (PostgresDocumentStore)sp.GetRequiredService<IDocumentStore>());
             services.AddScoped<IOcrUsageStore>(sp => (PostgresDocumentStore)sp.GetRequiredService<IDocumentStore>());
+            services.AddScoped<IDocumentTreeStore>(sp => (PostgresDocumentStore)sp.GetRequiredService<IDocumentStore>());
         }
 
         services.AddSingleton<IOcrPageStorage, FileSystemOcrPageStorage>();
 
         services.AddSingleton(new IngestionQueue(ingestionOptions.ChannelCapacity));
         services.AddHostedService<IngestionBackgroundService>();
+        services.AddHostedService<DocumentTreeSummaryWorker>();
 
         services.AddHttpClient(nameof(LayoutSidecarPdfExtractor));
         services.AddSingleton<LayoutSidecarPdfExtractor>();
@@ -88,6 +91,8 @@ public static class DependencyInjection
 
         var isMockAi = aiOptions.Provider.Equals("Mock", StringComparison.OrdinalIgnoreCase)
             || string.IsNullOrWhiteSpace(aiOptions.ApiKey);
+        services.AddScoped(sp => new DocumentTreeSummaryService(sp.GetRequiredService<IChatClient>(),
+            sp.GetRequiredService<IEmbeddingGenerator<string, Embedding<float>>>(), isMockAi));
         if (isMockAi)
         {
             services.AddSingleton<IOcrService, MockOcrService>();

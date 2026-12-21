@@ -15,7 +15,8 @@ public sealed class DocumentIngestionService(
     IngestionQueue queue,
     IOcrService? ocrService = null,
     IOcrPageStorage? pageStorage = null,
-    IPageChunkStore? pageChunkStore = null)
+    IPageChunkStore? pageChunkStore = null,
+    DocumentTreeSummaryService? summaryService = null)
 {
     public async Task<IngestionOutcome> IngestAsync(
         Stream content,
@@ -186,15 +187,6 @@ public sealed class DocumentIngestionService(
         {
             segments = await parser.ParseAsync(stream, fileName, ct);
         }
-        var drafts = chunker.Chunk(segments);
-
-        if (drafts.Count == 0)
-            throw new InvalidOperationException($"No extractable text found in '{fileName}'.");
-
-        var embeddings = await embeddingGenerator.GenerateAsync(
-            drafts.Select(d => d.Content),
-            cancellationToken: ct);
-
         var doc = new KnowledgeDocument
         {
             Id = documentId,
@@ -206,8 +198,24 @@ public sealed class DocumentIngestionService(
             FileSizeBytes = fileSizeBytes,
             Status = DocumentStatus.Indexed,
             IsSelected = true,
-            ChunkCount = drafts.Count
+            TreeRevision = 1,
+            SummaryPending = true
         };
+        var builder = new DocumentTreeBuilder(doc);
+        var drafts = new List<ChunkDraft>();
+        for (var segmentIndex = 0; segmentIndex < segments.Count; segmentIndex++)
+        {
+            var segment = segments[segmentIndex];
+            var nodeId = builder.Add(segment, segmentIndex);
+            foreach (var draft in chunker.Chunk([segment]))
+                drafts.Add(draft with { NodeId = nodeId, Index = drafts.Count });
+        }
+        if (drafts.Count == 0)
+            throw new InvalidOperationException($"No extractable text found in '{fileName}'.");
+
+        doc.Nodes.AddRange(builder.Build());
+        doc.ChunkCount = drafts.Count;
+        var embeddings = await embeddingGenerator.GenerateAsync(drafts.Select(d => d.Content), cancellationToken: ct);
 
         for (var i = 0; i < drafts.Count; i++)
         {
@@ -216,6 +224,7 @@ public sealed class DocumentIngestionService(
             {
                 DocumentId = doc.Id,
                 ChunkIndex = draft.Index,
+                NodeId = draft.NodeId,
                 Content = draft.Content,
                 SectionTitle = draft.SectionTitle,
                 PageNumber = draft.PageNumber,
@@ -228,7 +237,64 @@ public sealed class DocumentIngestionService(
             });
         }
 
+        if (summaryService is not null)
+        {
+            try
+            {
+                var summarized = await summaryService.SummarizeAsync(doc.Nodes, doc.Chunks, ct);
+                doc.Nodes.Clear();
+                doc.Nodes.AddRange(summarized);
+                doc.SummaryPending = false;
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                System.Diagnostics.Activity.Current?.AddEvent(new("document.summary.deferred"));
+            }
+        }
         return doc;
+    }
+
+    public async Task<DocumentTreeSnapshot?> BuildReconstructedTreeAsync(
+        DocumentTreeSnapshot snapshot, Stream original, CancellationToken ct = default)
+    {
+        var document = snapshot.Document;
+        if (!original.CanSeek) throw new ArgumentException("Tree reconstruction requires seekable original content.", nameof(original));
+        var position = original.Position;
+        var hash = Convert.ToHexStringLower(await SHA256.HashDataAsync(original, ct));
+        if (!hash.Equals(document.ContentHash, StringComparison.OrdinalIgnoreCase)) return null;
+
+        original.Position = position;
+        var parser = ResolveParser(document.FileName, document.ContentType);
+        IReadOnlyList<ParsedSegment> segments;
+        using (OcrIngestionScope.Begin(document.Id, document.TenantId, tenantContext.AccountId))
+            segments = await parser.ParseAsync(original, document.FileName, ct);
+
+        var tree = new DocumentTreeBuilder(document);
+        var assignments = new Dictionary<string, Queue<Guid>>(StringComparer.Ordinal);
+        var byLocation = new Dictionary<(int?, string?), Guid>();
+        for (var index = 0; index < segments.Count; index++)
+        {
+            var segment = segments[index];
+            var node = tree.Add(segment, index);
+            byLocation.TryAdd((segment.PageNumber, segment.SectionTitle), node);
+            foreach (var draft in chunker.Chunk([segment]))
+            {
+                if (!assignments.TryGetValue(draft.Content, out var ids))
+                {
+                    ids = new Queue<Guid>();
+                    assignments.Add(draft.Content, ids);
+                }
+                ids.Enqueue(node);
+            }
+        }
+        foreach (var chunk in snapshot.Chunks)
+        {
+            chunk.NodeId = assignments.TryGetValue(chunk.Content, out var ids) && ids.TryDequeue(out var node)
+                ? node
+                : byLocation.GetValueOrDefault((chunk.PageNumber, chunk.SectionTitle), document.Id);
+        }
+
+        return snapshot with { Nodes = tree.Build() };
     }
 
     public async Task<DocumentChunk?> ReindexChunkAsync(
@@ -274,7 +340,14 @@ public sealed class DocumentIngestionService(
 
         var minConfidence = segments.Min(segment => segment.OcrConfidence ?? 0);
         var needsReview = segments.Any(segment => segment.NeedsReview);
-        var drafts = chunker.Chunk(segments);
+        var tree = new DocumentTreeBuilder(doc);
+        var drafts = new List<ChunkDraft>();
+        for (var index = 0; index < segments.Length; index++)
+        {
+            var nodeId = tree.Add(segments[index], index);
+            foreach (var draft in chunker.Chunk([segments[index]]))
+                drafts.Add(draft with { NodeId = nodeId, Index = drafts.Count });
+        }
         if (drafts.Count == 0)
             throw new InvalidOperationException($"No chunks generated after Re-OCR for page {pageNumber}.");
 
@@ -290,6 +363,7 @@ public sealed class DocumentIngestionService(
             {
                 DocumentId = documentId,
                 ChunkIndex = draft.Index,
+                NodeId = draft.NodeId,
                 Content = draft.Content,
                 SectionTitle = draft.SectionTitle,
                 PageNumber = pageNumber,
@@ -302,7 +376,7 @@ public sealed class DocumentIngestionService(
             });
         }
 
-        var replaced = await pageChunkStore.ReplacePageChunksAsync(documentId, pageNumber, newChunks, ct);
+        var replaced = await pageChunkStore.ReplacePageChunksAsync(documentId, pageNumber, newChunks, ct, tree.Build());
         if (replaced is null) return null;
 
         return new ReOcrPageResult(documentId, pageNumber, minConfidence, needsReview, replaced);

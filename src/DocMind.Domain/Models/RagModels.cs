@@ -15,7 +15,11 @@ public sealed record RetrievalResult(
     double RrfScore,
     bool IsOcr = false,
     double? OcrConfidence = null,
-    bool NeedsReview = false);
+    bool NeedsReview = false,
+    Guid? NodeId = null,
+    DocumentSourceMeta? SourceMeta = null,
+    string? Breadcrumb = null,
+    string? ContextExcerpt = null);
 
 public sealed record Citation(
     int Index,
@@ -28,7 +32,8 @@ public sealed record Citation(
     double Score,
     bool IsOcr = false,
     double? OcrConfidence = null,
-    bool NeedsReview = false);
+    bool NeedsReview = false,
+    DocumentSourceMeta? SourceMeta = null);
 
 public sealed record UpdateChunkRequest(string Content, bool MarkReviewed = true);
 
@@ -41,7 +46,8 @@ public sealed record ChatRequest(
     Guid? DocumentIdFilter = null,
     Guid? NotebookId = null,
     IReadOnlyList<Guid>? DocumentIds = null,
-    Guid? SessionId = null);
+    Guid? SessionId = null,
+    IReadOnlyList<Guid>? SelectedNodeIds = null);
 
 public sealed record RetrievalMetrics(
     long RetrievalMs,

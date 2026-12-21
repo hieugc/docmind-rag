@@ -62,5 +62,6 @@ public interface IPageChunkStore
         Guid documentId,
         int pageNumber,
         IReadOnlyList<DocumentChunk> newPageChunks,
-        CancellationToken ct = default);
+        CancellationToken ct = default,
+        IReadOnlyList<DocumentNode>? proposedNodes = null);
 }

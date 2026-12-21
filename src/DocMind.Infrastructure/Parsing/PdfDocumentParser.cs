@@ -76,7 +76,10 @@ public sealed class PdfDocumentParser(
                 images.Add(new OcrPageImageData(bytes, mimeType,
                     new DocumentSourceMeta(Page: page.Number,
                         Bbox: [corners.Min(c => c.X), corners.Min(c => c.Y), corners.Max(c => c.X), corners.Max(c => c.Y)],
-                        FigureIndex: images.Count + 1)));
+                        FigureIndex: images.Count + 1,
+                        FigureUrl: pageStorage is not null && OcrIngestionScope.CurrentDocumentId is Guid documentId
+                            ? $"/api/documents/{documentId:D}/pages/{page.Number}/images/{images.Count + 1}"
+                            : null)));
             }
 
             var results = await OcrPageProcessor.ExtractAsync(ocrService, images, page.Number, $"{fileName} Page {page.Number}", ct);

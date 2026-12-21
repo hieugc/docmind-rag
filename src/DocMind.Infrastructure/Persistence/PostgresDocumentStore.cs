@@ -8,9 +8,9 @@ using Pgvector.EntityFrameworkCore;
 
 namespace DocMind.Infrastructure.Persistence;
 
-public sealed class PostgresDocumentStore(
+public sealed partial class PostgresDocumentStore(
     DocMindDbContext db,
-    ITenantContext tenantContext) : IDocumentStore, IOcrCacheStore, IPageChunkStore, IOcrUsageStore
+    ITenantContext tenantContext) : IDocumentStore, IOcrCacheStore, IPageChunkStore, IOcrUsageStore, IDocumentTreeStore
 {
     public async Task<bool> TryReservePageAsync(DateOnly utcDay, int pageLimit, CancellationToken ct = default)
     {
@@ -86,8 +86,13 @@ public sealed class PostgresDocumentStore(
             existing.ChunkCount = document.ChunkCount;
             existing.ErrorMessage = document.ErrorMessage;
             existing.IsSelected = document.IsSelected;
+            existing.TreeRevision = document.TreeRevision;
+            existing.SummaryPending = document.SummaryPending;
             await db.Chunks.Where(c => c.DocumentId == document.Id).ExecuteDeleteAsync(ct);
+            await db.Nodes.Where(node => node.DocumentId == document.Id).ExecuteDeleteAsync(ct);
         }
+
+        db.Nodes.AddRange(document.Nodes.Select(DocumentNodeEntity.FromDomain));
 
         foreach (var chunk in document.Chunks)
         {
@@ -96,6 +101,7 @@ public sealed class PostgresDocumentStore(
                 Id = chunk.Id,
                 DocumentId = document.Id,
                 ChunkIndex = chunk.ChunkIndex,
+                NodeId = chunk.NodeId,
                 Content = chunk.Content,
                 SectionTitle = chunk.SectionTitle,
                 PageNumber = chunk.PageNumber,
@@ -153,6 +159,7 @@ public sealed class PostgresDocumentStore(
                 Id = c.Id,
                 DocumentId = c.DocumentId,
                 ChunkIndex = c.ChunkIndex,
+                NodeId = c.NodeId,
                 Content = c.Content,
                 SectionTitle = c.SectionTitle,
                 PageNumber = c.PageNumber,
@@ -176,6 +183,7 @@ public sealed class PostgresDocumentStore(
                 Id = c.Id,
                 DocumentId = c.DocumentId,
                 ChunkIndex = c.ChunkIndex,
+                NodeId = c.NodeId,
                 Content = c.Content,
                 SectionTitle = c.SectionTitle,
                 PageNumber = c.PageNumber,
@@ -204,6 +212,7 @@ public sealed class PostgresDocumentStore(
         entity.Embedding = new Vector(embedding);
         entity.TokenEstimate = tokenEstimate;
         entity.NeedsReview = needsReview;
+        await InvalidateSummariesAsync(entity.Document!, [entity.NodeId], ct);
         await db.SaveChangesAsync(ct);
 
         return new DocumentChunk
@@ -211,6 +220,7 @@ public sealed class PostgresDocumentStore(
             Id = entity.Id,
             DocumentId = entity.DocumentId,
             ChunkIndex = entity.ChunkIndex,
+            NodeId = entity.NodeId,
             Content = entity.Content,
             SectionTitle = entity.SectionTitle,
             PageNumber = entity.PageNumber,
@@ -226,10 +236,20 @@ public sealed class PostgresDocumentStore(
         Guid documentId,
         int pageNumber,
         IReadOnlyList<DocumentChunk> newPageChunks,
-        CancellationToken ct = default)
+        CancellationToken ct = default,
+        IReadOnlyList<DocumentNode>? proposedNodes = null)
     {
         var doc = await db.Documents.FirstOrDefaultAsync(d => d.Id == documentId, ct);
         if (doc is null) return null;
+
+        var existingNodes = await db.Nodes.AsNoTracking().Where(node => node.DocumentId == documentId).ToListAsync(ct);
+        var existingIds = existingNodes.Select(node => node.Id).ToHashSet();
+        if (existingIds.Count > 0 && proposedNodes is not null)
+        {
+            var nextOrder = existingNodes.Max(node => node.OrderIndex) + 1;
+            db.Nodes.AddRange(proposedNodes.Where(node => existingIds.Add(node.Id))
+                .Select(node => DocumentNodeEntity.FromDomain(node with { OrderIndex = nextOrder++ })));
+        }
 
         var existingChunks = await db.Chunks
             .Where(c => c.DocumentId == documentId)
@@ -250,6 +270,7 @@ public sealed class PostgresDocumentStore(
             Id = c.Id,
             DocumentId = documentId,
             ChunkIndex = c.ChunkIndex,
+            NodeId = c.NodeId is Guid id && existingIds.Contains(id) ? id : null,
             Content = c.Content,
             SectionTitle = c.SectionTitle,
             PageNumber = pageNumber,
@@ -269,6 +290,11 @@ public sealed class PostgresDocumentStore(
             db.Chunks.Add(entity);
 
         doc.ChunkCount = remaining.Count;
+        var changedNodes = toRemove.Select(chunk => chunk.NodeId)
+            .Concat(newEntities.Select(chunk => chunk.NodeId)).ToList();
+        if (existingIds.Count > 0 && proposedNodes is not null)
+            changedNodes.AddRange(proposedNodes.Select(node => node.ParentId));
+        await InvalidateSummariesAsync(doc, changedNodes, ct);
         await db.SaveChangesAsync(ct);
 
         return newEntities.Select(e => new DocumentChunk
@@ -276,6 +302,7 @@ public sealed class PostgresDocumentStore(
             Id = e.Id,
             DocumentId = e.DocumentId,
             ChunkIndex = e.ChunkIndex,
+            NodeId = e.NodeId,
             Content = e.Content,
             SectionTitle = e.SectionTitle,
             PageNumber = e.PageNumber,
@@ -472,25 +499,14 @@ public sealed class PostgresDocumentStore(
         Guid? documentIdFilter = null,
         Guid? notebookId = null,
         IReadOnlyList<Guid>? documentIds = null,
-        CancellationToken ct = default)
+        CancellationToken ct = default,
+        IReadOnlyList<Guid>? selectedNodeIds = null)
     {
         var candidateLimit = Math.Max(topK * 3, 15);
         var queryVector = new Vector(queryEmbedding);
 
-        var baseQuery = db.Chunks
-            .AsNoTracking()
-            .Include(c => c.Document)
-            .Where(c => c.Document != null && c.Document.Status == DocumentStatus.Indexed);
-
-        if (notebookId.HasValue)
-            baseQuery = baseQuery.Where(c => c.Document!.NotebookId == notebookId.Value);
-
-        if (documentIds is { Count: > 0 })
-            baseQuery = baseQuery.Where(c => documentIds.Contains(c.DocumentId));
-        else if (documentIdFilter.HasValue)
-            baseQuery = baseQuery.Where(c => c.DocumentId == documentIdFilter.Value);
-        else
-            baseQuery = baseQuery.Where(c => c.Document!.IsSelected);
+        var scope = new RetrievalScope(notebookId, documentIdFilter, documentIds, selectedNodeIds);
+        var baseQuery = ScopedChunks(scope);
 
         var vectorHits = await baseQuery
             .Where(c => c.Embedding != null)
@@ -506,6 +522,8 @@ public sealed class PostgresDocumentStore(
                 c.IsOcr,
                 c.OcrConfidence,
                 c.NeedsReview,
+                c.NodeId,
+                c.SourceMetaJson,
                 Distance = c.Embedding!.CosineDistance(queryVector)
             })
             .OrderBy(x => x.Distance)
@@ -526,7 +544,9 @@ public sealed class PostgresDocumentStore(
                 RrfScore: 0,
                 IsOcr: x.IsOcr,
                 OcrConfidence: x.OcrConfidence,
-                NeedsReview: x.NeedsReview))
+                NeedsReview: x.NeedsReview,
+                NodeId: x.NodeId,
+                SourceMeta: DocumentSourceMeta.Deserialize(x.SourceMetaJson)))
             .ToList();
 
         var lexicalHits = await baseQuery
@@ -544,6 +564,8 @@ public sealed class PostgresDocumentStore(
                 c.IsOcr,
                 c.OcrConfidence,
                 c.NeedsReview,
+                c.NodeId,
+                c.SourceMetaJson,
                 Rank = (double)EF.Functions.ToTsVector("english", c.Content)
                     .Rank(EF.Functions.PlainToTsQuery("english", query))
             })
@@ -565,7 +587,9 @@ public sealed class PostgresDocumentStore(
                 RrfScore: 0,
                 IsOcr: x.IsOcr,
                 OcrConfidence: x.OcrConfidence,
-                NeedsReview: x.NeedsReview))
+                NeedsReview: x.NeedsReview,
+                NodeId: x.NodeId,
+                SourceMeta: DocumentSourceMeta.Deserialize(x.SourceMetaJson)))
             .ToList();
 
         return ReciprocalRankFusion.Fuse(vectorResults, lexicalResults, topK);

@@ -13,6 +13,7 @@ public sealed class DocMindDbContext(
     public DbSet<Notebook> Notebooks => Set<Notebook>();
     public DbSet<KnowledgeDocument> Documents => Set<KnowledgeDocument>();
     public DbSet<DocumentChunkEntity> Chunks => Set<DocumentChunkEntity>();
+    internal DbSet<DocumentNodeEntity> Nodes => Set<DocumentNodeEntity>();
     public DbSet<StudioArtifact> StudioArtifacts => Set<StudioArtifact>();
     public DbSet<Note> Notes => Set<Note>();
     public DbSet<IngestionJob> IngestionJobs => Set<IngestionJob>();
@@ -25,6 +26,7 @@ public sealed class DocMindDbContext(
     protected override void OnModelCreating(ModelBuilder modelBuilder)
     {
         modelBuilder.HasPostgresExtension("vector");
+        modelBuilder.HasPostgresExtension("ltree");
 
         modelBuilder.Entity<OcrDailyUsage>(entity =>
         {
@@ -52,6 +54,31 @@ public sealed class DocMindDbContext(
             entity.Property(x => x.ContentHash).HasMaxLength(128).IsRequired();
             entity.HasIndex(x => new { x.TenantId, x.NotebookId, x.ContentHash }).IsUnique();
             entity.Ignore(x => x.Chunks);
+            entity.Ignore(x => x.Nodes);
+            entity.Property(x => x.TreeRevision).IsConcurrencyToken();
+            entity.HasQueryFilter(x => x.TenantId == tenantContext.TenantId);
+        });
+
+        modelBuilder.Entity<DocumentNodeEntity>(entity =>
+        {
+            entity.ToTable("document_nodes");
+            entity.HasKey(x => x.Id);
+            entity.HasAlternateKey(x => new { x.DocumentId, x.Id });
+            entity.Property(x => x.Path).HasColumnType("ltree");
+            entity.Property(x => x.Title).HasMaxLength(512).IsRequired();
+            entity.Property(x => x.SourceMetaJson).HasColumnType("jsonb");
+            entity.Property(x => x.SummaryEmbedding).HasColumnType("vector(1536)");
+            entity.HasIndex(x => x.Path).HasMethod("gist");
+            entity.HasIndex(x => x.SummaryEmbedding).HasMethod("hnsw").HasOperators("vector_cosine_ops");
+            entity.HasIndex(x => new { x.TenantId, x.NotebookId, x.DocumentId });
+            entity.HasOne(x => x.Document).WithMany()
+                .HasForeignKey(x => new { x.TenantId, x.NotebookId, x.DocumentId })
+                .HasPrincipalKey(x => new { x.TenantId, x.NotebookId, x.Id })
+                .OnDelete(DeleteBehavior.Cascade);
+            entity.HasOne<DocumentNodeEntity>().WithMany()
+                .HasForeignKey(x => new { x.DocumentId, x.ParentId })
+                .HasPrincipalKey(x => new { x.DocumentId, x.Id })
+                .OnDelete(DeleteBehavior.NoAction);
             entity.HasQueryFilter(x => x.TenantId == tenantContext.TenantId);
         });
 
@@ -64,6 +91,10 @@ public sealed class DocMindDbContext(
             entity.Property(x => x.Embedding).HasColumnType("vector(1536)");
             entity.Property(x => x.SourceMetaJson).HasColumnType("jsonb");
             entity.HasIndex(x => x.DocumentId);
+            entity.HasOne(x => x.Node).WithMany()
+                .HasForeignKey(x => new { x.DocumentId, x.NodeId })
+                .HasPrincipalKey(x => new { x.DocumentId, x.Id })
+                .OnDelete(DeleteBehavior.NoAction);
 
             entity.HasOne(x => x.Document)
                 .WithMany()
@@ -170,6 +201,8 @@ public sealed class DocumentChunkEntity
 {
     public Guid Id { get; set; }
     public Guid DocumentId { get; set; }
+    public Guid? NodeId { get; set; }
+    internal DocumentNodeEntity? Node { get; set; }
     public int ChunkIndex { get; set; }
     public required string Content { get; set; }
     public string? SectionTitle { get; set; }

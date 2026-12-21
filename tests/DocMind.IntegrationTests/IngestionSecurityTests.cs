@@ -191,7 +191,7 @@ public sealed class IngestionSecurityTests : IClassFixture<DocMindWebFactory>
         throw new TimeoutException($"Job {jobId} did not finish.");
     }
 
-    private static byte[] CreateHybridPdf()
+    internal static byte[] CreateHybridPdf()
     {
         var rgb = new byte[80 * 80 * 3];
         new Random(42).NextBytes(rgb);

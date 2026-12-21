@@ -1,6 +1,7 @@
 using System.Text;
 using DocMind.Application.Abstractions;
 using DocMind.Infrastructure.Options;
+using DocMind.Domain.Entities;
 using DocumentFormat.OpenXml.Packaging;
 using DocumentFormat.OpenXml.Wordprocessing;
 using Microsoft.Extensions.Options;
@@ -28,10 +29,13 @@ public sealed class DocxDocumentParser(IOptions<IngestionOptions>? options = nul
         var segments = new List<ParsedSegment>();
         var currentTitle = Path.GetFileNameWithoutExtension(fileName);
         var currentText = new StringBuilder();
+        var headings = new List<(int Level, DocumentBranch Branch)>();
+        var elementIndex = 0;
 
         foreach (var element in body.Elements())
         {
             ct.ThrowIfCancellationRequested();
+            elementIndex++;
 
             if (element is Paragraph p)
             {
@@ -44,12 +48,11 @@ public sealed class DocxDocumentParser(IOptions<IngestionOptions>? options = nul
 
                 if (isHeading)
                 {
-                    if (currentText.Length > 0)
-                    {
-                        segments.Add(new ParsedSegment(currentText.ToString().Trim(), PageNumber: null, SectionTitle: currentTitle));
-                        currentText.Clear();
-                    }
-
+                    Flush();
+                    var level = int.TryParse(styleId.AsSpan("Heading".Length), out var parsedLevel) ? parsedLevel : 1;
+                    headings.RemoveAll(heading => heading.Level >= level);
+                    var kind = headings.Count == 0 ? DocumentNodeType.Chapter : DocumentNodeType.Section;
+                    headings.Add((level, new DocumentBranch($"heading-{elementIndex}", kind, text)));
                     currentTitle = text;
                     currentText.AppendLine($"## {text}");
                 }
@@ -63,18 +66,26 @@ public sealed class DocxDocumentParser(IOptions<IngestionOptions>? options = nul
                 var mdTable = FormatWordTable(table);
                 if (!string.IsNullOrWhiteSpace(mdTable))
                 {
-                    currentText.AppendLine();
-                    currentText.AppendLine(mdTable);
+                    Flush();
+                    var tableTitle = $"Table {elementIndex}";
+                    var path = headings.Select(heading => heading.Branch)
+                        .Append(new DocumentBranch($"table-{elementIndex}", DocumentNodeType.Table, tableTitle)).ToArray();
+                    segments.Add(new ParsedSegment(mdTable, null, currentTitle, TreePath: path));
                 }
             }
         }
 
-        if (currentText.Length > 0)
-        {
-            segments.Add(new ParsedSegment(currentText.ToString().Trim(), PageNumber: null, SectionTitle: currentTitle));
-        }
-
+        Flush();
         return segments;
+
+        void Flush()
+        {
+            if (currentText.Length == 0) return;
+            var path = headings.Select(heading => heading.Branch)
+                .Append(new DocumentBranch($"paragraph-{segments.Count}", DocumentNodeType.Paragraph, currentTitle)).ToArray();
+            segments.Add(new ParsedSegment(currentText.ToString().Trim(), null, currentTitle, TreePath: path));
+            currentText.Clear();
+        }
     }
 
     private static string FormatWordTable(Table table)

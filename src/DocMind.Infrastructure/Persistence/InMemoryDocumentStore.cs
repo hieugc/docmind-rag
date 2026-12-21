@@ -19,10 +19,11 @@ public sealed class InMemoryStoreState
     public ConcurrentDictionary<Guid, EvalRun> EvalRuns { get; } = new();
     public ConcurrentDictionary<string, OcrCacheEntry> OcrCache { get; } = new(StringComparer.Ordinal);
     public object QuotaLock { get; } = new();
+    internal object TreeLock { get; } = new();
     public Dictionary<(Guid TenantId, DateOnly Day), int> OcrPagesUsed { get; } = new();
 }
 
-public sealed class InMemoryDocumentStore(ITenantContext tenantContext, InMemoryStoreState state) : IDocumentStore, IOcrCacheStore, IPageChunkStore, IOcrUsageStore
+public sealed partial class InMemoryDocumentStore(ITenantContext tenantContext, InMemoryStoreState state) : IDocumentStore, IOcrCacheStore, IPageChunkStore, IOcrUsageStore, IDocumentTreeStore
 {
     private ConcurrentDictionary<Guid, Notebook> _notebooks => state.Notebooks;
     private ConcurrentDictionary<Guid, KnowledgeDocument> _documents => state.Documents;
@@ -117,9 +118,12 @@ public sealed class InMemoryDocumentStore(ITenantContext tenantContext, InMemory
 
     public Task SaveAsync(KnowledgeDocument document, CancellationToken ct = default)
     {
-        if (document.TenantId == Guid.Empty) document.TenantId = CurrentTenantId;
-        _documents[document.Id] = document;
-        return Task.CompletedTask;
+        lock (state.TreeLock)
+        {
+            if (document.TenantId == Guid.Empty) document.TenantId = CurrentTenantId;
+            _documents[document.Id] = document;
+            return Task.CompletedTask;
+        }
     }
 
     public Task UpdateDocumentStatusAsync(Guid documentId, DocumentStatus status, int chunkCount, string? errorMessage = null, CancellationToken ct = default)
@@ -182,85 +186,105 @@ public sealed class InMemoryDocumentStore(ITenantContext tenantContext, InMemory
         bool needsReview,
         CancellationToken ct = default)
     {
-        foreach (var doc in _documents.Values.Where(d => d.TenantId == CurrentTenantId))
+        lock (state.TreeLock)
         {
-            var chunk = doc.Chunks.FirstOrDefault(c => c.Id == chunkId);
-            if (chunk is not null)
+            foreach (var doc in _documents.Values.Where(d => d.TenantId == CurrentTenantId))
             {
-                chunk.Content = content;
-                chunk.Embedding = embedding;
-                chunk.TokenEstimate = tokenEstimate;
-                chunk.NeedsReview = needsReview;
-                return Task.FromResult<DocumentChunk?>(chunk);
+                var chunk = doc.Chunks.FirstOrDefault(c => c.Id == chunkId);
+                if (chunk is not null)
+                {
+                    chunk.Content = content;
+                    chunk.Embedding = embedding;
+                    chunk.TokenEstimate = tokenEstimate;
+                    chunk.NeedsReview = needsReview;
+                    InvalidateSummaries(doc, [chunk.NodeId]);
+                    return Task.FromResult<DocumentChunk?>(chunk);
+                }
             }
-        }
 
-        return Task.FromResult<DocumentChunk?>(null);
+            return Task.FromResult<DocumentChunk?>(null);
+        }
     }
 
     public Task<IReadOnlyList<DocumentChunk>?> ReplacePageChunksAsync(
         Guid documentId,
         int pageNumber,
         IReadOnlyList<DocumentChunk> newPageChunks,
-        CancellationToken ct = default)
+        CancellationToken ct = default,
+        IReadOnlyList<DocumentNode>? proposedNodes = null)
     {
-        if (!_documents.TryGetValue(documentId, out var doc) || doc.TenantId != CurrentTenantId)
-            return Task.FromResult<IReadOnlyList<DocumentChunk>?>(null);
-
-        var ordered = doc.Chunks.OrderBy(c => c.ChunkIndex).ToList();
-        var firstOldIdx = ordered.FindIndex(c => c.PageNumber == pageNumber && c.IsOcr);
-        var insertAt = firstOldIdx >= 0
-            ? firstOldIdx
-            : ordered.Count(c => (c.PageNumber ?? int.MaxValue) <= pageNumber);
-
-        ordered.RemoveAll(c => c.PageNumber == pageNumber && c.IsOcr);
-        var inserted = newPageChunks.Select(c => new DocumentChunk
+        lock (state.TreeLock)
         {
-            Id = c.Id,
-            DocumentId = documentId,
-            ChunkIndex = c.ChunkIndex,
-            Content = c.Content,
-            SectionTitle = c.SectionTitle,
-            PageNumber = pageNumber,
-            SourceMetaJson = c.SourceMetaJson,
-            TokenEstimate = c.TokenEstimate,
-            IsOcr = c.IsOcr,
-            OcrConfidence = c.OcrConfidence,
-            NeedsReview = c.NeedsReview,
-            Embedding = c.Embedding
-        }).ToList();
+            if (!_documents.TryGetValue(documentId, out var doc) || doc.TenantId != CurrentTenantId)
+                return Task.FromResult<IReadOnlyList<DocumentChunk>?>(null);
 
-        var insertIndex = Math.Clamp(insertAt, 0, ordered.Count);
-        ordered.InsertRange(insertIndex, inserted);
+            if (doc.Nodes.Count > 0 && proposedNodes is not null)
+            {
+                var ids = doc.Nodes.Select(node => node.Id).ToHashSet();
+                var nextOrder = doc.Nodes.Max(node => node.OrderIndex) + 1;
+                doc.Nodes.AddRange(proposedNodes.Where(node => ids.Add(node.Id))
+                    .Select(node => node with { OrderIndex = nextOrder++ }));
+            }
+            var allowedNodes = doc.Nodes.Select(node => node.Id).ToHashSet();
+            var ordered = doc.Chunks.OrderBy(c => c.ChunkIndex).ToList();
+            var firstOldIdx = ordered.FindIndex(c => c.PageNumber == pageNumber && c.IsOcr);
+            var insertAt = firstOldIdx >= 0
+                ? firstOldIdx
+                : ordered.Count(c => (c.PageNumber ?? int.MaxValue) <= pageNumber);
 
-        var reindexed = new List<DocumentChunk>(ordered.Count);
-        for (var i = 0; i < ordered.Count; i++)
-        {
-            var c = ordered[i];
-            reindexed.Add(new DocumentChunk
+            var changedNodes = ordered.Where(c => c.PageNumber == pageNumber && c.IsOcr).Select(c => c.NodeId).ToArray();
+            ordered.RemoveAll(c => c.PageNumber == pageNumber && c.IsOcr);
+            var inserted = newPageChunks.Select(c => new DocumentChunk
             {
                 Id = c.Id,
-                DocumentId = c.DocumentId,
-                ChunkIndex = i,
+                DocumentId = documentId,
+                ChunkIndex = c.ChunkIndex,
+                NodeId = c.NodeId is Guid id && allowedNodes.Contains(id) ? id : null,
                 Content = c.Content,
                 SectionTitle = c.SectionTitle,
-                PageNumber = c.PageNumber,
+                PageNumber = pageNumber,
                 SourceMetaJson = c.SourceMetaJson,
                 TokenEstimate = c.TokenEstimate,
                 IsOcr = c.IsOcr,
                 OcrConfidence = c.OcrConfidence,
                 NeedsReview = c.NeedsReview,
-                Embedding = c.Embedding,
-                Document = c.Document
-            });
+                Embedding = c.Embedding
+            }).ToList();
+
+            var insertIndex = Math.Clamp(insertAt, 0, ordered.Count);
+            ordered.InsertRange(insertIndex, inserted);
+
+            var reindexed = new List<DocumentChunk>(ordered.Count);
+            for (var i = 0; i < ordered.Count; i++)
+            {
+                var c = ordered[i];
+                reindexed.Add(new DocumentChunk
+                {
+                    Id = c.Id,
+                    DocumentId = c.DocumentId,
+                    ChunkIndex = i,
+                    NodeId = c.NodeId,
+                    Content = c.Content,
+                    SectionTitle = c.SectionTitle,
+                    PageNumber = c.PageNumber,
+                    SourceMetaJson = c.SourceMetaJson,
+                    TokenEstimate = c.TokenEstimate,
+                    IsOcr = c.IsOcr,
+                    OcrConfidence = c.OcrConfidence,
+                    NeedsReview = c.NeedsReview,
+                    Embedding = c.Embedding,
+                    Document = c.Document
+                });
+            }
+
+            doc.Chunks.Clear();
+            doc.Chunks.AddRange(reindexed);
+            doc.ChunkCount = doc.Chunks.Count;
+            InvalidateSummaries(doc, changedNodes.Concat(inserted.Select(chunk => chunk.NodeId)));
+
+            var returnedInserted = reindexed.Skip(insertIndex).Take(inserted.Count).ToList();
+            return Task.FromResult<IReadOnlyList<DocumentChunk>?>(returnedInserted);
         }
-
-        doc.Chunks.Clear();
-        doc.Chunks.AddRange(reindexed);
-        doc.ChunkCount = doc.Chunks.Count;
-
-        var returnedInserted = reindexed.Skip(insertIndex).Take(inserted.Count).ToList();
-        return Task.FromResult<IReadOnlyList<DocumentChunk>?>(returnedInserted);
     }
 
     Task<OcrCacheEntry?> IOcrCacheStore.GetAsync(Guid tenantId, string imageHash, string provider, string model, CancellationToken ct)
@@ -440,83 +464,82 @@ public sealed class InMemoryDocumentStore(ITenantContext tenantContext, InMemory
         Guid? documentIdFilter = null,
         Guid? notebookId = null,
         IReadOnlyList<Guid>? documentIds = null,
-        CancellationToken ct = default)
+        CancellationToken ct = default,
+        IReadOnlyList<Guid>? selectedNodeIds = null)
     {
-        var candidateLimit = Math.Max(topK * 3, 15);
-        var docs = _documents.Values
-            .Where(d => d.TenantId == CurrentTenantId && d.Status == DocumentStatus.Indexed)
-            .Where(d => !notebookId.HasValue || d.NotebookId == notebookId.Value);
+        lock (state.TreeLock)
+        {
+            var candidateLimit = Math.Max(topK * 3, 15);
+            var scope = new RetrievalScope(notebookId, documentIdFilter, documentIds, selectedNodeIds);
+            var allChunks = _documents.Values
+                .Where(doc => doc.TenantId == CurrentTenantId && scope.Allows(doc))
+                .SelectMany(doc => ScopedChunks(doc, selectedNodeIds).Select(chunk => (Doc: doc, Chunk: chunk)))
+                .ToList();
 
-        if (documentIds is { Count: > 0 })
-            docs = docs.Where(d => documentIds.Contains(d.Id));
-        else if (documentIdFilter.HasValue)
-            docs = docs.Where(d => d.Id == documentIdFilter.Value);
-        else
-            docs = docs.Where(d => d.IsSelected);
+            var vectorResults = allChunks
+                .Where(x => x.Chunk.Embedding is not null)
+                .Select(x => new
+                {
+                    x.Doc,
+                    x.Chunk,
+                    Score = CosineSimilarity(queryEmbedding, x.Chunk.Embedding!)
+                })
+                .OrderByDescending(x => x.Score)
+                .Take(candidateLimit)
+                .Select(x => new RetrievalResult(
+                    x.Chunk.Id,
+                    x.Doc.Id,
+                    x.Doc.FileName,
+                    x.Chunk.ChunkIndex,
+                    x.Chunk.Content,
+                    x.Chunk.SectionTitle,
+                    x.Chunk.PageNumber,
+                    VectorScore: Math.Max(0, x.Score),
+                    LexicalScore: 0,
+                    RrfScore: 0,
+                    IsOcr: x.Chunk.IsOcr,
+                    OcrConfidence: x.Chunk.OcrConfidence,
+                    NeedsReview: x.Chunk.NeedsReview,
+                    NodeId: x.Chunk.NodeId,
+                    SourceMeta: DocumentSourceMeta.Deserialize(x.Chunk.SourceMetaJson)))
+                .ToList();
 
-        var allChunks = docs
-            .SelectMany(d => d.Chunks.Select(c => (Doc: d, Chunk: c)))
-            .ToList();
+            var queryTerms = query.Split(' ', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+                .Select(t => t.Trim(',', '.', '?', '!', ':', ';').ToLowerInvariant())
+                .Where(t => t.Length >= 2)
+                .Distinct()
+                .ToArray();
 
-        var vectorResults = allChunks
-            .Where(x => x.Chunk.Embedding is not null)
-            .Select(x => new
-            {
-                x.Doc,
-                x.Chunk,
-                Score = CosineSimilarity(queryEmbedding, x.Chunk.Embedding!)
-            })
-            .OrderByDescending(x => x.Score)
-            .Take(candidateLimit)
-            .Select(x => new RetrievalResult(
-                x.Chunk.Id,
-                x.Doc.Id,
-                x.Doc.FileName,
-                x.Chunk.ChunkIndex,
-                x.Chunk.Content,
-                x.Chunk.SectionTitle,
-                x.Chunk.PageNumber,
-                VectorScore: Math.Max(0, x.Score),
-                LexicalScore: 0,
-                RrfScore: 0,
-                IsOcr: x.Chunk.IsOcr,
-                OcrConfidence: x.Chunk.OcrConfidence,
-                NeedsReview: x.Chunk.NeedsReview))
-            .ToList();
+            var lexicalResults = allChunks
+                .Select(x => new
+                {
+                    x.Doc,
+                    x.Chunk,
+                    Score = ComputeLexicalScore(x.Chunk.Content, queryTerms)
+                })
+                .Where(x => x.Score > 0)
+                .OrderByDescending(x => x.Score)
+                .Take(candidateLimit)
+                .Select(x => new RetrievalResult(
+                    x.Chunk.Id,
+                    x.Doc.Id,
+                    x.Doc.FileName,
+                    x.Chunk.ChunkIndex,
+                    x.Chunk.Content,
+                    x.Chunk.SectionTitle,
+                    x.Chunk.PageNumber,
+                    VectorScore: 0,
+                    LexicalScore: x.Score,
+                    RrfScore: 0,
+                    IsOcr: x.Chunk.IsOcr,
+                    OcrConfidence: x.Chunk.OcrConfidence,
+                    NeedsReview: x.Chunk.NeedsReview,
+                    NodeId: x.Chunk.NodeId,
+                    SourceMeta: DocumentSourceMeta.Deserialize(x.Chunk.SourceMetaJson)))
+                .ToList();
 
-        var queryTerms = query.Split(' ', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
-            .Select(t => t.Trim(',', '.', '?', '!', ':', ';').ToLowerInvariant())
-            .Where(t => t.Length >= 2)
-            .Distinct()
-            .ToArray();
-
-        var lexicalResults = allChunks
-            .Select(x => new
-            {
-                x.Doc,
-                x.Chunk,
-                Score = ComputeLexicalScore(x.Chunk.Content, queryTerms)
-            })
-            .Where(x => x.Score > 0)
-            .OrderByDescending(x => x.Score)
-            .Take(candidateLimit)
-            .Select(x => new RetrievalResult(
-                x.Chunk.Id,
-                x.Doc.Id,
-                x.Doc.FileName,
-                x.Chunk.ChunkIndex,
-                x.Chunk.Content,
-                x.Chunk.SectionTitle,
-                x.Chunk.PageNumber,
-                VectorScore: 0,
-                LexicalScore: x.Score,
-                RrfScore: 0,
-                IsOcr: x.Chunk.IsOcr,
-                OcrConfidence: x.Chunk.OcrConfidence,
-                NeedsReview: x.Chunk.NeedsReview))
-            .ToList();
-
-        return Task.FromResult(ReciprocalRankFusion.Fuse(vectorResults, lexicalResults, topK));
+            return Task.FromResult(ReciprocalRankFusion.Fuse(vectorResults, lexicalResults, topK));
+        }
     }
 
     private static double CosineSimilarity(float[] a, float[] b)

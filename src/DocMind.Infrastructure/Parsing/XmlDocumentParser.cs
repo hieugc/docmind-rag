@@ -2,6 +2,7 @@ using System.Xml;
 using System.Xml.Linq;
 using DocMind.Application.Abstractions;
 using DocMind.Domain.Models;
+using DocMind.Domain.Entities;
 using DocMind.Infrastructure.Options;
 using Microsoft.Extensions.Options;
 
@@ -30,16 +31,18 @@ public sealed class XmlDocumentParser(IOptions<IngestionOptions>? options = null
         if (root is null) return [];
 
         var segments = new List<ParsedSegment>();
-        Visit(root, "/" + NodeTest(root.Name), 1, segments, ct);
+        Visit(root, "/" + NodeTest(root.Name), [], segments, ct);
         return segments;
     }
 
-    private static void Visit(XElement element, string path, int depth, List<ParsedSegment> segments, CancellationToken ct)
+    private static void Visit(XElement element, string path, IReadOnlyList<DocumentBranch> ancestors, List<ParsedSegment> segments, CancellationToken ct)
     {
         ct.ThrowIfCancellationRequested();
-        if (depth > MaxElementDepth)
+        if (ancestors.Count >= MaxElementDepth)
             throw new InvalidDataException($"XML element depth exceeds {MaxElementDepth}.");
 
+        var sourceMeta = new DocumentSourceMeta(Xpath: path);
+        DocumentBranch[] branches = [.. ancestors, new DocumentBranch(path, DocumentNodeType.XmlElement, element.Name.LocalName, sourceMeta)];
         var fields = element.Attributes().Where(a => !a.IsNamespaceDeclaration)
             .Select(a => $"@{NodeTest(a.Name)}: {a.Value}").ToList();
         var text = string.Concat(element.Nodes().OfType<XText>().Select(t => t.Value));
@@ -48,7 +51,7 @@ public sealed class XmlDocumentParser(IOptions<IngestionOptions>? options = null
         {
             segments.Add(new ParsedSegment(
                 string.Join('\n', fields), null, element.Name.LocalName,
-                SourceMeta: new DocumentSourceMeta(Xpath: path)));
+                SourceMeta: sourceMeta, TreePath: branches));
         }
 
         var totals = element.Elements().CountBy(child => child.Name).ToDictionary();
@@ -58,7 +61,7 @@ public sealed class XmlDocumentParser(IOptions<IngestionOptions>? options = null
             var position = positions.GetValueOrDefault(child.Name) + 1;
             positions[child.Name] = position;
             var suffix = totals[child.Name] > 1 ? $"[{position}]" : string.Empty;
-            Visit(child, path + "/" + NodeTest(child.Name) + suffix, depth + 1, segments, ct);
+            Visit(child, path + "/" + NodeTest(child.Name) + suffix, branches, segments, ct);
         }
     }
 

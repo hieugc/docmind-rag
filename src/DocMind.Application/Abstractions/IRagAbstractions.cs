@@ -68,7 +68,8 @@ public sealed record ParsedSegment(
     bool IsOcr = false,
     double? OcrConfidence = null,
     bool NeedsReview = false,
-    DocumentSourceMeta? SourceMeta = null);
+    DocumentSourceMeta? SourceMeta = null,
+    IReadOnlyList<DocumentBranch>? TreePath = null);
 
 public interface ITextChunker
 {
@@ -84,7 +85,8 @@ public sealed record ChunkDraft(
     bool IsOcr = false,
     double? OcrConfidence = null,
     bool NeedsReview = false,
-    DocumentSourceMeta? SourceMeta = null);
+    DocumentSourceMeta? SourceMeta = null,
+    Guid? NodeId = null);
 
 public interface IAudioSpeechSynthesizer
 {
@@ -156,5 +158,6 @@ public interface IDocumentStore
         Guid? documentIdFilter = null,
         Guid? notebookId = null,
         IReadOnlyList<Guid>? documentIds = null,
-        CancellationToken ct = default);
+        CancellationToken ct = default,
+        IReadOnlyList<Guid>? selectedNodeIds = null);
 }

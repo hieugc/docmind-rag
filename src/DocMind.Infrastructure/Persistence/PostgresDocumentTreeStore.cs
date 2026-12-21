@@ -1,0 +1,216 @@
+using System.Data;
+using DocMind.Application.Abstractions;
+using DocMind.Application.Services;
+using DocMind.Domain.Entities;
+using DocMind.Domain.Models;
+using Microsoft.EntityFrameworkCore;
+using Pgvector;
+using Pgvector.EntityFrameworkCore;
+
+namespace DocMind.Infrastructure.Persistence;
+
+public sealed partial class PostgresDocumentStore
+{
+    public async Task<DocumentTreeSnapshot?> GetTreeAsync(Guid documentId, CancellationToken ct = default)
+    {
+        await using var tx = await db.Database.BeginTransactionAsync(IsolationLevel.RepeatableRead, ct);
+        var document = await db.Documents.AsNoTracking().FirstOrDefaultAsync(d => d.Id == documentId, ct);
+        if (document is null) return null;
+        var nodes = await db.Nodes.AsNoTracking().Where(node => node.DocumentId == documentId)
+            .OrderBy(node => node.OrderIndex).ToListAsync(ct);
+        var chunks = await LoadTreeChunksAsync(db.Chunks.Where(chunk => chunk.DocumentId == documentId), ct);
+        await tx.CommitAsync(ct);
+        return new DocumentTreeSnapshot(document, nodes.ConvertAll(node => node.ToDomain()), chunks);
+    }
+
+    public async Task<bool> ReplaceTreeAsync(DocumentTreeSnapshot snapshot, CancellationToken ct = default)
+    {
+        var documentId = snapshot.Document.Id;
+        var revision = snapshot.Document.TreeRevision;
+        await using var tx = await db.Database.BeginTransactionAsync(ct);
+        if (await db.Documents.Where(d => d.Id == documentId && d.TreeRevision == revision)
+            .ExecuteUpdateAsync(set => set.SetProperty(d => d.TreeRevision, revision + 1)
+                .SetProperty(d => d.SummaryPending, true), ct) != 1)
+        {
+            return false;
+        }
+
+        await db.Chunks.Where(c => c.DocumentId == documentId)
+            .ExecuteUpdateAsync(set => set.SetProperty(c => c.NodeId, (Guid?)null), ct);
+        await db.Nodes.Where(node => node.DocumentId == documentId).ExecuteDeleteAsync(ct);
+        db.Nodes.AddRange(snapshot.Nodes.Select(DocumentNodeEntity.FromDomain));
+        await db.SaveChangesAsync(ct);
+
+        var assignments = snapshot.Chunks.ToDictionary(chunk => chunk.Id, chunk => chunk.NodeId);
+        var existing = await db.Chunks.Where(chunk => chunk.DocumentId == documentId).ToListAsync(ct);
+        foreach (var chunk in existing)
+            chunk.NodeId = assignments.GetValueOrDefault(chunk.Id);
+        await db.SaveChangesAsync(ct);
+        await tx.CommitAsync(ct);
+        db.ChangeTracker.Clear();
+        return true;
+    }
+
+    public async Task<bool> PublishSummariesAsync(Guid documentId, long revision, IReadOnlyList<DocumentNode> nodes, CancellationToken ct = default)
+    {
+        await using var tx = await db.Database.BeginTransactionAsync(ct);
+        if (await db.Documents.Where(d => d.Id == documentId && d.TreeRevision == revision && d.SummaryPending)
+            .ExecuteUpdateAsync(set => set.SetProperty(d => d.SummaryPending, false), ct) != 1)
+        {
+            return false;
+        }
+        var summaries = nodes.ToDictionary(node => node.Id);
+        var stored = await db.Nodes.Where(node => node.DocumentId == documentId).ToListAsync(ct);
+        foreach (var entity in stored)
+        {
+            var summary = summaries[entity.Id];
+            entity.SummaryText = summary.SummaryText;
+            entity.SummaryEmbedding = summary.SummaryEmbedding is null ? null : new Vector(summary.SummaryEmbedding);
+        }
+        await db.SaveChangesAsync(ct);
+        await tx.CommitAsync(ct);
+        return true;
+    }
+
+    public async Task<IReadOnlyList<PendingDocumentTree>> ListPendingSummariesAsync(CancellationToken ct = default)
+        => await db.Documents.IgnoreQueryFilters().AsNoTracking()
+            .Where(d => d.SummaryPending && d.Status == DocumentStatus.Indexed)
+            .OrderBy(d => d.CreatedAtUtc).Take(32)
+            .Select(d => new PendingDocumentTree(d.TenantId, d.Id)).ToListAsync(ct);
+
+    public async Task<bool> IsValidSelectionAsync(RetrievalScope scope, CancellationToken ct = default)
+    {
+        if (scope.NodeIds is not { Count: > 0 } requested) return true;
+        var ids = requested.Distinct().ToArray();
+        var documents = ScopedDocuments(scope);
+        var nodes = await db.Nodes.CountAsync(node => ids.Contains(node.Id)
+            && documents.Any(doc => doc.Id == node.DocumentId), ct);
+        var legacy = await documents.CountAsync(doc => ids.Contains(doc.Id)
+            && !db.Nodes.Any(node => node.DocumentId == doc.Id), ct);
+        return nodes + legacy == ids.Length;
+    }
+
+    public async Task<IReadOnlyList<RetrievalResult>> ExpandContextAsync(
+        IReadOnlyList<RetrievalResult> hits, RetrievalScope scope, int evidenceLimit, CancellationToken ct = default)
+    {
+        var hitIds = hits.Select(hit => hit.NodeId).OfType<Guid>().Distinct().ToArray();
+        if (hitIds.Length == 0) return hits;
+
+        var scopedDocuments = ScopedDocuments(scope);
+        var nodes = db.Nodes.AsNoTracking().Where(n => scopedDocuments.Any(doc => doc.Id == n.DocumentId));
+        var ancestors = await nodes.Where(n => nodes.Any(hit => hitIds.Contains(hit.Id) && hit.Path.IsDescendantOf(n.Path)))
+            .ToListAsync(ct);
+        var parentIds = ancestors.Where(node => hitIds.Contains(node.Id) && node.ParentId.HasValue)
+            .Select(node => node.ParentId!.Value).Distinct().ToArray();
+        if (parentIds.Length == 0)
+            return DocumentTreeContext.Expand(hits, ancestors.ConvertAll(node => node.ToDomain()), [], evidenceLimit);
+
+        var hitChunks = hits.Select(hit => hit.ChunkId).ToArray();
+        var neighbors = await ScopedChunks(scope)
+            .Where(chunk => chunk.Node != null && !hitChunks.Contains(chunk.Id)
+                && nodes.Any(parent => parentIds.Contains(parent.Id) && chunk.Node.Path.IsDescendantOf(parent.Path)))
+            .OrderBy(chunk => chunk.ChunkIndex).Take(Math.Max(8, hits.Count * 8))
+            .Include(chunk => chunk.Node).Include(chunk => chunk.Document).ToListAsync(ct);
+        var contextNodes = ancestors.Concat(neighbors.Select(chunk => chunk.Node!)).DistinctBy(node => node.Id)
+            .Select(node => node.ToDomain()).ToArray();
+        return DocumentTreeContext.Expand(hits, contextNodes, neighbors.Select(ToEvidence).ToArray(), evidenceLimit);
+    }
+
+    public async Task<IReadOnlyList<RetrievalResult>> SearchSummariesAsync(
+        float[] queryEmbedding, RetrievalScope scope, int topK, CancellationToken ct = default)
+    {
+        var scopedDocuments = ScopedDocuments(scope);
+        var nodes = db.Nodes.AsNoTracking().Where(node => scopedDocuments.Any(doc => doc.Id == node.DocumentId));
+        var candidates = nodes.Where(node => node.SummaryEmbedding != null && node.SummaryText != null
+            && (node.NodeType == DocumentNodeType.Document || node.NodeType == DocumentNodeType.Chapter));
+        if (scope.NodeIds is { } selected)
+            candidates = candidates.Where(node => nodes.Any(root => selected.Contains(root.Id) && node.Path.IsDescendantOf(root.Path)));
+
+        var embedding = new Vector(queryEmbedding);
+        var ranked = await candidates.Select(node => new
+            {
+                node.Id, node.DocumentId, node.Path, node.SummaryText,
+                Distance = node.SummaryEmbedding!.CosineDistance(embedding)
+            })
+            .OrderBy(node => node.Distance).ThenBy(node => node.Id).Take(topK * 4).ToListAsync(ct);
+
+        var results = new List<RetrievalResult>();
+        // Prioritize separate documents, then fill the remaining summary slots by rank.
+        var diversified = ranked.DistinctBy(node => node.DocumentId).Concat(ranked).DistinctBy(node => node.Id);
+        var scopedChunks = ScopedChunks(scope);
+        foreach (var node in diversified.Take(topK))
+        {
+            var proof = await scopedChunks.Where(chunk => chunk.DocumentId == node.DocumentId &&
+                    chunk.Node != null && chunk.Node.Path.IsDescendantOf(node.Path))
+                .Include(chunk => chunk.Document).OrderBy(chunk => chunk.ChunkIndex).FirstOrDefaultAsync(ct);
+            if (proof is not null)
+                results.Add(ToEvidence(proof) with
+                {
+                    VectorScore = Math.Max(0, 1 - node.Distance),
+                    ContextExcerpt = node.SummaryText
+                });
+        }
+        return results.DistinctBy(hit => hit.ChunkId).ToArray();
+    }
+
+    private IQueryable<KnowledgeDocument> ScopedDocuments(RetrievalScope scope)
+    {
+        var query = db.Documents.AsNoTracking().Where(doc => doc.Status == DocumentStatus.Indexed);
+        if (scope.NotebookId is Guid notebookId) query = query.Where(doc => doc.NotebookId == notebookId);
+        if (scope.DocumentIds is { Count: > 0 } documents) return query.Where(doc => documents.Contains(doc.Id));
+        if (scope.DocumentId is Guid documentId) return query.Where(doc => doc.Id == documentId);
+        return query.Where(doc => doc.IsSelected);
+    }
+
+    private IQueryable<DocumentChunkEntity> ScopedChunks(RetrievalScope scope)
+    {
+        var scopedDocuments = ScopedDocuments(scope);
+        var chunks = db.Chunks.AsNoTracking().Where(c => scopedDocuments.Any(doc => doc.Id == c.DocumentId));
+        if (scope.NodeIds is not { } selected) return chunks;
+
+        return chunks.Where(chunk =>
+            (chunk.Node != null && db.Nodes.Any(root => root.DocumentId == chunk.DocumentId && selected.Contains(root.Id)
+                && chunk.Node.Path.IsDescendantOf(root.Path)))
+            || (chunk.NodeId == null && selected.Contains(chunk.DocumentId)
+                && !db.Nodes.Any(node => node.DocumentId == chunk.DocumentId)));
+    }
+
+    private static async Task<IReadOnlyList<DocumentChunk>> LoadTreeChunksAsync(
+        IQueryable<DocumentChunkEntity> query, CancellationToken ct)
+        => (await query.AsNoTracking().OrderBy(chunk => chunk.ChunkIndex).ToListAsync(ct)).Select(ToDomainChunk).ToArray();
+
+    private static DocumentChunk ToDomainChunk(DocumentChunkEntity chunk) => new()
+    {
+        Id = chunk.Id,
+        DocumentId = chunk.DocumentId,
+        ChunkIndex = chunk.ChunkIndex,
+        NodeId = chunk.NodeId,
+        Content = chunk.Content,
+        SectionTitle = chunk.SectionTitle,
+        PageNumber = chunk.PageNumber,
+        SourceMetaJson = chunk.SourceMetaJson,
+        TokenEstimate = chunk.TokenEstimate,
+        IsOcr = chunk.IsOcr,
+        OcrConfidence = chunk.OcrConfidence,
+        NeedsReview = chunk.NeedsReview,
+        Embedding = chunk.Embedding?.ToArray()
+    };
+
+    private static RetrievalResult ToEvidence(DocumentChunkEntity chunk)
+        => DocumentTreeContext.AsEvidence(chunk.Document!, ToDomainChunk(chunk));
+
+    private async Task InvalidateSummariesAsync(KnowledgeDocument doc, IReadOnlyList<Guid?> changedNodes, CancellationToken ct)
+    {
+        if (changedNodes.All(id => id is null)) return;
+        var stored = await db.Nodes.Where(node => node.DocumentId == doc.Id).ToListAsync(ct);
+        var affected = DocumentTreeContext.AncestorIds(stored.Select(node => node.ToDomain()), changedNodes);
+        if (affected.Count == 0) return;
+        foreach (var node in stored.Where(node => affected.Contains(node.Id)))
+        {
+            node.SummaryText = null;
+            node.SummaryEmbedding = null;
+        }
+        doc.TreeRevision++;
+        doc.SummaryPending = true;
+    }
+}

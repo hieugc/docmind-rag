@@ -1,5 +1,6 @@
 using System.Text;
 using DocMind.Application.Abstractions;
+using DocMind.Domain.Models;
 using DocMind.Infrastructure.Options;
 using DocumentFormat.OpenXml.Packaging;
 using DocumentFormat.OpenXml.Spreadsheet;
@@ -49,11 +50,13 @@ public sealed class SpreadsheetDocumentParser(IOptions<IngestionOptions>? option
         var raw = await reader.ReadToEndAsync(ct);
         if (string.IsNullOrWhiteSpace(raw)) return [];
 
-        var rows = new List<IReadOnlyList<string>>();
+        var rows = new List<(int RowNumber, IReadOnlyList<string> Cells)>();
+        var rowNumber = 0;
         foreach (var line in raw.Replace("\r\n", "\n").Split('\n'))
         {
+            rowNumber++;
             if (string.IsNullOrWhiteSpace(line)) continue;
-            rows.Add(ParseCsvLine(line));
+            rows.Add((rowNumber, ParseCsvLine(line)));
         }
 
         return BuildTableSegments(Path.GetFileNameWithoutExtension(fileName), rows);
@@ -83,9 +86,11 @@ public sealed class SpreadsheetDocumentParser(IOptions<IngestionOptions>? option
             var sheetData = wsPart.Worksheet?.Elements<SheetData>().FirstOrDefault();
             if (sheetData is null) continue;
 
-            var rows = new List<IReadOnlyList<string>>();
+            var rows = new List<(int RowNumber, IReadOnlyList<string> Cells)>();
+            var rowNumber = 0;
             foreach (var row in sheetData.Elements<Row>())
             {
+                rowNumber = row.RowIndex is { Value: var index } ? checked((int)index) : rowNumber + 1;
                 var rowValues = new List<string>();
                 foreach (var cell in row.Elements<Cell>())
                 {
@@ -96,7 +101,7 @@ public sealed class SpreadsheetDocumentParser(IOptions<IngestionOptions>? option
 
                 if (rowValues.Any(v => !string.IsNullOrWhiteSpace(v)))
                 {
-                    rows.Add(rowValues);
+                    rows.Add((rowNumber, rowValues));
                 }
             }
 
@@ -108,17 +113,18 @@ public sealed class SpreadsheetDocumentParser(IOptions<IngestionOptions>? option
 
     internal static IReadOnlyList<ParsedSegment> BuildTableSegments(
         string sheetName,
-        IReadOnlyList<IReadOnlyList<string>> rows)
+        IReadOnlyList<(int RowNumber, IReadOnlyList<string> Cells)> rows)
     {
         if (rows.Count == 0) return [];
 
-        var header = rows[0];
-        var colCount = Math.Max(header.Count, rows.Max(r => r.Count));
+        var header = rows[0].Cells;
+        var colCount = Math.Max(header.Count, rows.Max(r => r.Cells.Count));
         var normalizedHeader = NormalizeRow(header, colCount);
 
         if (rows.Count == 1)
         {
-            return [new ParsedSegment(FormatMarkdownTable(normalizedHeader, []), PageNumber: null, SectionTitle: $"Sheet: {sheetName}")];
+            return [new ParsedSegment(FormatMarkdownTable(normalizedHeader, []), PageNumber: null, SectionTitle: $"Sheet: {sheetName}",
+                SourceMeta: new DocumentSourceMeta(Sheet: sheetName, RowStart: rows[0].RowNumber, RowEnd: rows[0].RowNumber))];
         }
 
         var segments = new List<ParsedSegment>();
@@ -127,14 +133,15 @@ public sealed class SpreadsheetDocumentParser(IOptions<IngestionOptions>? option
         for (var offset = 0; offset < dataRows.Count; offset += RowsPerBatch)
         {
             var batch = dataRows.Skip(offset).Take(RowsPerBatch)
-                .Select(r => NormalizeRow(r, colCount))
+                .Select(r => NormalizeRow(r.Cells, colCount))
                 .ToList();
 
-            var startRow = offset + 2;
+            var startRow = dataRows[offset].RowNumber;
             var endRow = offset + batch.Count + 1;
             var section = $"Sheet: {sheetName} (Rows {startRow}-{endRow})";
             var md = $"### {section}\n\n{FormatMarkdownTable(normalizedHeader, batch)}";
-            segments.Add(new ParsedSegment(md, PageNumber: null, SectionTitle: section));
+            segments.Add(new ParsedSegment(md, PageNumber: null, SectionTitle: section,
+                SourceMeta: new DocumentSourceMeta(Sheet: sheetName, RowStart: startRow, RowEnd: endRow)));
         }
 
         return segments;

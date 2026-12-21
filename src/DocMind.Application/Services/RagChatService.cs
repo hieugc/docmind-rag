@@ -14,7 +14,8 @@ public sealed class RagChatService(
     IChatClient chatClient,
     IDocumentStore store,
     IReranker reranker,
-    ITenantContext tenantContext)
+    ITenantContext tenantContext,
+    IDocumentTreeStore? treeStore = null)
 {
     private const int MaxHistoryTokens = 2000;
     private static readonly JsonSerializerOptions JsonOpts = new(JsonSerializerDefaults.Web);
@@ -33,6 +34,12 @@ public sealed class RagChatService(
         using var rootActivity = DocMindTelemetry.ActivitySource.StartActivity("chat.stream");
         DocMindTelemetry.ChatRequests.Add(1);
 
+        var scope = new RetrievalScope(request.NotebookId, request.DocumentIdFilter, request.DocumentIds, request.SelectedNodeIds);
+        if (treeStore is not null && !await treeStore.IsValidSelectionAsync(scope, ct))
+        {
+            yield return new ChatStreamEvent("error", Error: "The source tree selection is unavailable.");
+            yield break;
+        }
         var session = await ResolveOrCreateSessionAsync(request, ct);
 
         IReadOnlyList<ChatTurn> history = request.History ?? [];
@@ -57,19 +64,21 @@ public sealed class RagChatService(
         IReadOnlyList<RetrievalResult> rawHits;
         using (DocMindTelemetry.ActivitySource.StartActivity("retrieval.hybrid_rrf"))
         {
-            rawHits = await store.HybridSearchAsync(
-                request.Query,
-                queryEmbedding.ToArray(),
-                candidatePool,
-                request.DocumentIdFilter,
-                request.NotebookId,
-                request.DocumentIds,
-                ct);
+            rawHits = treeStore is not null && IsBroadQuery(request.Query)
+                ? await treeStore.SearchSummariesAsync(queryEmbedding.ToArray(), scope, topK, ct)
+                : [];
+            if (rawHits.Count == 0)
+            {
+                rawHits = await store.HybridSearchAsync(request.Query, queryEmbedding.ToArray(), candidatePool,
+                    request.DocumentIdFilter, request.NotebookId, request.DocumentIds, ct, request.SelectedNodeIds);
+            }
         }
         retrievalSw.Stop();
 
         var rerankOutcome = await reranker.RerankAsync(request.Query, rawHits, topK, ct);
         var hits = rerankOutcome.Results;
+        if (treeStore is not null)
+            hits = await treeStore.ExpandContextAsync(hits, scope, Math.Min(topK, 4), ct);
 
         DocMindTelemetry.RetrievalDurationMs.Record(retrievalSw.ElapsedMilliseconds + rerankOutcome.RerankMs);
 
@@ -167,7 +176,8 @@ public sealed class RagChatService(
                 Score: h.RrfScore,
                 IsOcr: h.IsOcr,
                 OcrConfidence: h.OcrConfidence,
-                NeedsReview: h.NeedsReview))
+                NeedsReview: h.NeedsReview,
+                SourceMeta: h.SourceMeta))
             .ToList();
     }
 
@@ -189,9 +199,12 @@ public sealed class RagChatService(
                 var meta = new StringBuilder($"[{i + 1}] Source: {hit.FileName}");
                 if (hit.PageNumber.HasValue) meta.Append($" | Page {hit.PageNumber}");
                 if (!string.IsNullOrWhiteSpace(hit.SectionTitle)) meta.Append($" | Section: {hit.SectionTitle}");
+                if (!string.IsNullOrWhiteSpace(hit.Breadcrumb)) meta.Append($" | Location: {hit.Breadcrumb}");
                 if (hit.NeedsReview) meta.Append(" | [Low OCR confidence - verify figures]");
                 contextBuilder.AppendLine(meta.ToString());
                 contextBuilder.AppendLine(hit.Content);
+                if (!string.IsNullOrWhiteSpace(hit.ContextExcerpt))
+                    contextBuilder.AppendLine($"Source overview: {hit.ContextExcerpt}");
                 contextBuilder.AppendLine();
             }
         }
@@ -204,7 +217,7 @@ public sealed class RagChatService(
             If the context does not contain enough information to answer, clearly state what is missing instead of guessing.
 
             <context>
-            {contextBuilder}
+            {System.Net.WebUtility.HtmlEncode(contextBuilder.ToString())}
             </context>
             """;
 
@@ -239,6 +252,12 @@ public sealed class RagChatService(
 
         messages.Add(new ChatMessage(ChatRole.User, query));
         return messages;
+    }
+
+    private static bool IsBroadQuery(string query)
+    {
+        return new[] { "summarize", "summarise", "summary", "overview", "compare", "comparison", "tóm tắt", "so sánh", "tổng quan" }
+            .Any(term => query.Contains(term, StringComparison.OrdinalIgnoreCase));
     }
 
     private static int EstimateTokens(string text)

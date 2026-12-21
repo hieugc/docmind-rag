@@ -21,6 +21,7 @@ namespace DocMind.Infrastructure.Persistence.Migrations
                 .HasAnnotation("ProductVersion", "10.0.15")
                 .HasAnnotation("Relational:MaxIdentifierLength", 63);
 
+            NpgsqlModelBuilderExtensions.HasPostgresExtension(modelBuilder, "ltree");
             NpgsqlModelBuilderExtensions.HasPostgresExtension(modelBuilder, "vector");
             NpgsqlModelBuilderExtensions.UseIdentityByDefaultColumns(modelBuilder);
 
@@ -202,8 +203,15 @@ namespace DocMind.Infrastructure.Persistence.Migrations
                     b.Property<int>("Status")
                         .HasColumnType("integer");
 
+                    b.Property<bool>("SummaryPending")
+                        .HasColumnType("boolean");
+
                     b.Property<Guid>("TenantId")
                         .HasColumnType("uuid");
+
+                    b.Property<long>("TreeRevision")
+                        .IsConcurrencyToken()
+                        .HasColumnType("bigint");
 
                     b.HasKey("Id");
 
@@ -492,6 +500,9 @@ namespace DocMind.Infrastructure.Persistence.Migrations
                     b.Property<bool>("NeedsReview")
                         .HasColumnType("boolean");
 
+                    b.Property<Guid?>("NodeId")
+                        .HasColumnType("uuid");
+
                     b.Property<double?>("OcrConfidence")
                         .HasColumnType("double precision");
 
@@ -512,7 +523,72 @@ namespace DocMind.Infrastructure.Persistence.Migrations
 
                     b.HasIndex("DocumentId");
 
+                    b.HasIndex("DocumentId", "NodeId");
+
                     b.ToTable("document_chunks", (string)null);
+                });
+
+            modelBuilder.Entity("DocMind.Infrastructure.Persistence.DocumentNodeEntity", b =>
+                {
+                    b.Property<Guid>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("uuid");
+
+                    b.Property<int>("Depth")
+                        .HasColumnType("integer");
+
+                    b.Property<Guid>("DocumentId")
+                        .HasColumnType("uuid");
+
+                    b.Property<int>("NodeType")
+                        .HasColumnType("integer");
+
+                    b.Property<Guid>("NotebookId")
+                        .HasColumnType("uuid");
+
+                    b.Property<int>("OrderIndex")
+                        .HasColumnType("integer");
+
+                    b.Property<Guid?>("ParentId")
+                        .HasColumnType("uuid");
+
+                    b.Property<string>("Path")
+                        .IsRequired()
+                        .HasColumnType("ltree");
+
+                    b.Property<string>("SourceMetaJson")
+                        .HasColumnType("jsonb");
+
+                    b.Property<Vector>("SummaryEmbedding")
+                        .HasColumnType("vector(1536)");
+
+                    b.Property<string>("SummaryText")
+                        .HasColumnType("text");
+
+                    b.Property<Guid>("TenantId")
+                        .HasColumnType("uuid");
+
+                    b.Property<string>("Title")
+                        .IsRequired()
+                        .HasMaxLength(512)
+                        .HasColumnType("character varying(512)");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("Path");
+
+                    NpgsqlIndexBuilderExtensions.HasMethod(b.HasIndex("Path"), "gist");
+
+                    b.HasIndex("SummaryEmbedding");
+
+                    NpgsqlIndexBuilderExtensions.HasMethod(b.HasIndex("SummaryEmbedding"), "hnsw");
+                    NpgsqlIndexBuilderExtensions.HasOperators(b.HasIndex("SummaryEmbedding"), new[] { "vector_cosine_ops" });
+
+                    b.HasIndex("DocumentId", "ParentId");
+
+                    b.HasIndex("TenantId", "NotebookId", "DocumentId");
+
+                    b.ToTable("document_nodes", (string)null);
                 });
 
             modelBuilder.Entity("DocMind.Infrastructure.Persistence.OcrDailyUsage", b =>
@@ -536,6 +612,32 @@ namespace DocMind.Infrastructure.Persistence.Migrations
                     b.HasOne("DocMind.Domain.Entities.KnowledgeDocument", "Document")
                         .WithMany()
                         .HasForeignKey("DocumentId")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired();
+
+                    b.HasOne("DocMind.Infrastructure.Persistence.DocumentNodeEntity", "Node")
+                        .WithMany()
+                        .HasForeignKey("DocumentId", "NodeId")
+                        .HasPrincipalKey("DocumentId", "Id")
+                        .OnDelete(DeleteBehavior.NoAction);
+
+                    b.Navigation("Document");
+
+                    b.Navigation("Node");
+                });
+
+            modelBuilder.Entity("DocMind.Infrastructure.Persistence.DocumentNodeEntity", b =>
+                {
+                    b.HasOne("DocMind.Infrastructure.Persistence.DocumentNodeEntity", null)
+                        .WithMany()
+                        .HasForeignKey("DocumentId", "ParentId")
+                        .HasPrincipalKey("DocumentId", "Id")
+                        .OnDelete(DeleteBehavior.NoAction);
+
+                    b.HasOne("DocMind.Domain.Entities.KnowledgeDocument", "Document")
+                        .WithMany()
+                        .HasForeignKey("TenantId", "NotebookId", "DocumentId")
+                        .HasPrincipalKey("TenantId", "NotebookId", "Id")
                         .OnDelete(DeleteBehavior.Cascade)
                         .IsRequired();
 
