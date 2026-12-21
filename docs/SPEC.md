@@ -1,243 +1,221 @@
-# DocMind RAG — Software Specification (v2.0 Baseline + v2.1+ Design)
+# DocMind RAG — Software Specification
 
-> **Document Status:**
-> - **Section 2 (v2.0 Baseline):** Shipped and verified against the current codebase (`main`).
-> - **Section 3 & 4 (v2.1+ Design & Stitch UI Workflow):** Proposed technical specification for upcoming iterations; not yet implemented unless explicitly noted.
+> **Document Scope:**
+> - **Part 1 — Current Shipped Architecture (v2.x Baseline):** Implemented in the repository (`DocMind.Domain`, `DocMind.Application`, `DocMind.Infrastructure`, `DocMind.Api`, `web/`).
+> - **Part 2 — v3.0 Target Design:** Proposed architecture to evolve DocMind RAG into a hierarchical, multi-format, NotebookLM-style knowledge platform across 4 engineering pillars and 3 delivery phases.
 
 ---
 
-## 1. System Overview & Architecture
+## Part 1 — Current Shipped Architecture (v2.x Baseline)
 
-**DocMind RAG** is a NotebookLM-inspired Enterprise Knowledge Base & Document Q&A platform built with **.NET 10 (Clean Architecture)**, **PostgreSQL 17 (`pgvector` + GIN Full-Text Search)**, **`Microsoft.Extensions.AI`**, and **Next.js (TypeScript)**.
+### 1.1 Solution Structure & Layering
+- **`DocMind.Domain`**: Entities (`Notebook`, `KnowledgeDocument`, `DocumentChunk`, `IngestionJob`, `ProvisionedAccount`, `StudioArtifact`, `Note`, `ChatSession`, `StoredChatMessage`, `EvalRun`, `OcrCacheEntry`) and contracts (`RetrievalResult`, `Citation`, `ChatRequest`, `RetrievalMetrics`, `ChatStreamEvent`, `EvalReport`, `OcrPageImageData`, `ReOcrPageResult`).
+- **`DocMind.Application`**: Abstractions (`IDocumentParser`, `ITextChunker`, `IOcrService`, `ICacheableOcrService`, `IOcrCacheStore`, `IOcrPageStorage`, `IPageChunkStore`, `IDocumentStore`, `IReranker`, `ITenantContext`, `IQuotaService`, `IAudioSpeechSynthesizer`) and services (`DocumentIngestionService`, `RecursiveTextChunker`, `ReciprocalRankFusion`, `RagChatService`, `StudioService`, `RetrievalEvaluator`, `OcrIngestionScope`).
+- **`DocMind.Infrastructure`**:
+  - Persistence: `DocMindDbContext` (EF Core `MigrateAsync()`, PostgreSQL 17 + `pgvector` + GIN `tsvector`), `PostgresDocumentStore`, and `InMemoryDocumentStore`.
+  - Parsers: `PdfDocumentParser` (`UglyToad.PdfPig`), `ImageDocumentParser`, `DocxDocumentParser` (`DocumentFormat.OpenXml`), `SpreadsheetDocumentParser`, `MarkdownAndTextParser`.
+  - AI & OCR: `Microsoft.Extensions.AI` (`OpenAI`, `Gemini` via OpenAI-compatible endpoint, `Ollama`, `Mock`), `VisionLlmOcrService` (with SHA-256 `OcrCacheEntry` lookup), `MockOcrService`, `FileSystemOcrPageStorage`, `LlmReranker` / `NoOpReranker`, `OpenAiAudioSynthesizer`.
+  - Background & Auth: `IngestionBackgroundService` (`Channel<Guid>` + staging recovery), `AuthTokenService`, `DbQuotaService`.
+- **`DocMind.Api`**: ASP.NET Core 10 Minimal APIs, `RateLimiter`, tenant/auth middleware, SSE streaming, OpenAPI + Scalar.
+- **`web/`**: Next.js 16 (TypeScript + Tailwind CSS) with Chat (`/`), Management Console (`/manage` with 4 tabs: `Notebooks & OCR`, `Notes`, `Recruiter Accounts`, `Evaluation`), and Invite Gate (`/invite`).
 
 ```mermaid
 flowchart LR
-    UI["Next.js Web UI (web/)"] -->|REST + SSE + Auth| API["ASP.NET Core 10 Minimal API (DocMind.Api)"]
-    API -->|ITenantContext + IQuotaService| APP["DocMind.Application Services"]
-    APP -->|v2.0 Sync / v2.1b Channel + Staging| ING["Ingestion & Chunking Pipeline"]
-    APP -->|RRF k=60 + v2.2 IReranker| RET["Hybrid Retrieval & RAG Chat"]
-    ING -->|Embeddings| AI["Microsoft.Extensions.AI (OpenAI / Gemini / Ollama / Mock)"]
-    RET -->|Streaming + Rerank + TTS| AI
-    ING -->|Chunks + Vectors + IngestionJob| PG[("PostgreSQL 17 + pgvector / InMemory")]
-    RET -->|Cosine + GIN FTS + ChatSession| PG
+    UI["Next.js 16 UI<br/>Chat (/) | Manage (/manage) | Invite (/invite)"] -->|REST + SSE + HttpOnly Cookie| API["DocMind.Api (.NET 10 Minimal APIs)"]
+    API --> AUTH["Auth & Quota Middleware<br/>(DemoBypass | Enforced)"]
+    AUTH --> APP["DocMind.Application<br/>Ingestion | RagChat | Studio | Eval"]
+    APP --> BG["IngestionBackgroundService<br/>(Channel&lt;Guid&gt; + Staging)"]
+    APP --> AI["Microsoft.Extensions.AI<br/>(OpenAI / Gemini / Ollama / Mock)"]
+    BG --> INFRA["DocMind.Infrastructure"]
+    APP --> INFRA
+    INFRA --> DB[("PostgreSQL 17 + pgvector + GIN FTS<br/>(or InMemoryDocumentStore)")]
+    INFRA --> FS["FileSystemOcrPageStorage<br/>(Per-Page Scanned Images)"]
 ```
 
----
-
-## 2. v2.0 Shipped Baseline (Implemented)
-
-### 2.1 Solution & Layering
-- **`DocMind.Domain`**: Entities (`Notebook`, `KnowledgeDocument`, `DocumentChunk`, `StudioArtifact`, `Note`) and contracts (`RetrievalResult`, `Citation`, `ChatTurn`, `ChatRequest`, `RetrievalMetrics`, `ChatStreamEvent`, `EvalQuery`, `EvalCaseResult`, `EvalReport`).
-- **`DocMind.Application`**: Abstractions (`IDocumentParser`, `ITextChunker`, `IAudioSpeechSynthesizer`, `IDocumentStore`) and services (`DocumentIngestionService`, `RecursiveTextChunker`, `ReciprocalRankFusion`, `RagChatService`, `StudioService`, `RetrievalEvaluator`).
-- **`DocMind.Infrastructure`**: EF Core `DocMindDbContext`, `PostgresDocumentStore`, `InMemoryDocumentStore`, parsers (`PdfDocumentParser`, `DocxDocumentParser`, `SpreadsheetDocumentParser`, `MarkdownAndTextParser`), `MockAiProvider`, and `OpenAiAudioSynthesizer`.
-- **`DocMind.Api`**: Minimal API endpoints, SSE streaming, OpenAPI/Scalar.
-
-### 2.2 Supported Document Formats & Chunking
-| Format | Parser | Chunking & Metadata Strategy |
+### 1.2 Shipped Ingestion, OCR Cache & Re-OCR Pipeline
+| Format | Parser | Current Extraction & Chunking Strategy |
 |---|---|---|
-| `.pdf` | `PdfDocumentParser` (`UglyToad.PdfPig`) | Page-by-page extraction preserving `PageNumber` |
-| `.docx` | `DocxDocumentParser` (`DocumentFormat.OpenXml`) | Heading-aware sections (`Heading1`–`Heading3`) + Word tables converted to Markdown |
-| `.xlsx`, `.csv` | `SpreadsheetDocumentParser` (`DocumentFormat.OpenXml` + CSV) | Batched Markdown tables (20 rows/segment) with repeated headers & `Sheet` metadata |
+| `.pdf` | `PdfDocumentParser` | Per-page check: `>= 40` non-whitespace chars extracts `page.Text`; `< 40` chars extracts `page.GetImages()` and calls `IOcrService` |
+| `.png`, `.jpg`, `.jpeg`, `.webp` | `ImageDocumentParser` | Sends image bytes to `IOcrService` (`PageNumber = 1`) |
+| `.docx` | `DocxDocumentParser` | Heading-aware sections (`Heading1`–`Heading3`) + Word tables as Markdown |
+| `.xlsx`, `.csv` | `SpreadsheetDocumentParser` | Batched Markdown tables (20 rows/segment) with repeated headers & `Sheet` metadata |
 | `.md`, `.txt` | `MarkdownAndTextParser` | Heading-aware sections (`SectionTitle`) |
 
-- **Chunker Defaults (`ITextChunker`):** `maxChars = 800`, `overlapChars = 150`.
-- **Deduplication:** SHA-256 `ContentHash` scoped per `NotebookId` (`HasIndex(x => new { x.NotebookId, x.ContentHash }).IsUnique()`).
+- **Chunking & Deduplication:** `RecursiveTextChunker` (`maxChars = 800`, `overlapChars = 150`); document-level SHA-256 `ContentHash` scoped by `(TenantId, NotebookId)`.
+- **Per-Page OCR Cache:** `VisionLlmOcrService` hashes each image (`SHA-256`) and caches results in `ocr_cache_entries` keyed by `(ImageHash, Provider, Model)`.
+- **Per-Page Re-OCR:** Scanned page images are persisted under `OcrStorage:PageStorePath` (`{documentId}/page-{pageNumber}/`). `POST /api/documents/{id}/pages/{pageNumber}/re-ocr` bypasses OCR cache, re-runs Vision OCR, re-chunks and re-embeds only that page via `IPageChunkStore.ReplacePageChunksAsync`, and updates `NeedsReview`.
 
-### 2.3 Persistence & Runtime Modes
-- **PostgreSQL Tables (`DocMindDbContext`):** `notebooks`, `documents`, `document_chunks` (with `vector` column + GIN `tsvector` index `ix_document_chunks_fts`), `studio_artifacts`, `notes`.
-- **AI Configuration (`AiOptions`):** `Ai:Provider` supports `Mock` (default for zero-config local/CI runs), `OpenAI`, `Gemini`, and `Ollama`, with `ChatModel` (`gpt-4o-mini`), `EmbeddingModel` (`text-embedding-3-small`), and `EmbeddingDimensions` (`1536`).
-- **Store Toggle:** `Persistence:UseInMemoryStore=true` selects `InMemoryDocumentStore` instead of `PostgresDocumentStore`.
+### 1.3 Shipped Retrieval, Multi-Tenancy, Chat & Eval
+- **Hybrid Retrieval + Rerank:** `pgvector` cosine similarity + PostgreSQL `tsvector` GIN full-text search fused with RRF (`k = 60`), followed by timeout-bounded `IReranker` (`LlmReranker` / `NoOpReranker`).
+- **Multi-Tenancy & Quotas:** `TenantId` enforced via EF Core Global Query Filters; `ProvisionedAccount` supports invite tokens, TTL, and atomic daily request quotas (`429` / `401`).
+- **Persistent Chat:** `ChatSession` + `StoredChatMessage` with `2000`-token history truncation and immutable `CitationsJson` snapshots.
+- **Observability & Eval:** OpenTelemetry `ActivitySource`/`Meter` (`DocMind.Rag`) and `EvalRun` tracking `Recall@K`, `MeanReciprocalRank`, and `AvgRetrievalMs`.
 
-### 2.4 Shipped HTTP & SSE API Surface
-- **Health:** `GET /api/health`
-- **Notebooks:** `GET /api/notebooks`, `POST /api/notebooks`, `DELETE /api/notebooks/{id:guid}`
-- **Documents:** `GET /api/documents`, `POST /api/documents`, `PATCH /api/documents/{id:guid}/toggle`, `DELETE /api/documents/{id:guid}`
-- **Grounded Chat (SSE):** `POST /api/chat/stream` — emits `citations` + `metrics` (`RetrievalMetrics`), then `token` deltas with `[1]`, `[2]` inline references, or `error`.
-- **Studio & Audio Overview:** `GET /api/notebooks/{notebookId:guid}/studio`, `POST /api/notebooks/{notebookId:guid}/studio` (`Summary`, `Faq`, `StudyGuide`, `Mindmap`), `POST /api/notebooks/{notebookId:guid}/audio-overview`, `GET /api/audio/{id:guid}.mp3` (OpenAI `tts-1` when configured; browser Web Speech fallback in Mock/local mode).
-- **Notes & Pin-to-Source:** `GET /api/notebooks/{notebookId:guid}/notes`, `POST /api/notebooks/{notebookId:guid}/notes`, `POST /api/notes/{noteId:guid}/pin`, `DELETE /api/notes/{noteId:guid}`.
-- **Demo & Eval:** `POST /api/demo/seed`, `POST /api/eval/run` (reports `Recall@K`, `MeanReciprocalRank`, `AvgRetrievalMs`).
-
----
-
-## 3. v2.1+ Proposed Design (Unimplemented)
-
-> **Migration Prerequisite (Critical):** `src/DocMind.Api/Program.cs` currently calls `await db.Database.EnsureCreatedAsync()` on startup without EF Core Migrations. Before adding any v2.1+ schema changes, the platform **must** migrate to `db.Database.MigrateAsync()` with an initial v2.0 baseline migration so existing PostgreSQL volumes upgrade safely.
+### 1.4 Shipped HTTP & SSE API Surface
+- **Auth & Admin:** `POST /api/admin/accounts`, `GET /api/admin/accounts`, `POST /api/admin/accounts/{id}/revoke`, `POST /api/auth/redeem`, `GET /api/auth/me`
+- **Notebooks & Documents:** `GET/POST/DELETE /api/notebooks`, `GET/POST /api/documents`, `GET /api/jobs/{id}`, `PATCH /api/documents/{id}/toggle`, `DELETE /api/documents/{id}`
+- **Chunks & Per-Page Re-OCR:** `GET /api/documents/{id}/chunks`, `PATCH /api/chunks/{chunkId}`, `GET /api/documents/{id}/ocr-pages`, `POST /api/documents/{id}/pages/{pageNumber}/re-ocr`
+- **Chat, Studio, Notes & Eval:** `POST /api/chat/stream`, `GET /api/notebooks/{id}/sessions`, `GET/DELETE /api/sessions/{id}`, `GET/POST /api/notebooks/{id}/studio`, `POST /api/notebooks/{id}/audio-overview`, `GET /api/audio/{id}.mp3`, `GET/POST /api/notebooks/{id}/notes`, `POST /api/notes/{id}/pin`, `DELETE /api/notes/{id}`, `POST /api/demo/seed`, `POST/GET /api/eval/run(s)`
 
 ---
 
-### 3.1 Auth, Multi-Tenancy & Admin-Provisioned Recruiter Accounts (v2.1a)
+## Part 2 — v3.0 Target Design (Hierarchical Multi-Format NotebookLM Platform)
 
-#### Scope & Goal
-Enable an **Admin** to provision time-boxed, quota-capped **Recruiter** accounts for CV/portfolio evaluation without adding public self-registration or breaking zero-config local demos.
+### 2.1 Pillar 1: Hierarchical Knowledge Tree & Bottom-Up Retrieval
 
-#### Data Model
-- **`Auth:Mode` Configuration:** `DemoBypass` (default for local dev/CI) | `Enforced` (required for hosted/recruiter demos).
-- **`ProvisionedAccount` (`provisioned_accounts`):**
-  - `Id` (`Guid`, PK), `Label` (`string`, e.g., `"Acme Corp Recruiter"`), `Role` (`Admin` | `Recruiter`), `TenantId` (`Guid`, unique per recruiter), `InviteTokenHash` (`string?`), `InviteRedeemedAtUtc` (`DateTimeOffset?`), `MaxNotebooks` (`int`), `MaxDocuments` (`int`), `MaxFileSizeBytes` (`long`), `MaxRequestsPerDay` (`int`), `RequestsUsedToday` (`int`), `QuotaResetAtUtc` (`DateTimeOffset`), `ExpiresAtUtc` (`DateTimeOffset`), `IsRevoked` (`bool`), `CreatedAtUtc` (`DateTimeOffset`).
-- **Tenant Isolation:** Add `TenantId` (`Guid`) to `Notebook`, `KnowledgeDocument`, `StudioArtifact`, `Note`, `IngestionJob`, `ChatSession`, and `StudioAudioCache` entries. Enforce via `ITenantContext` + EF Core Global Query Filters and explicit ownership checks on all flat routes (`PATCH /api/documents/{id}/toggle`, `DELETE /api/documents/{id}`, `POST /api/notes/{noteId}/pin`, `GET /api/audio/{id}.mp3`).
+#### Problem
+`RecursiveTextChunker` currently produces flat `800`-char chunks, losing `Notebook → File → Chapter/Section/Sheet/XML-Node → Table/Figure/Paragraph` hierarchy and failing on global/cross-document questions (e.g., *"Summarize Chapter 3"* or *"Compare all files in this notebook"*).
 
-#### API / Event Contracts
-- `POST /api/admin/accounts` *(Admin only)*: Creates a `ProvisionedAccount` with `{ label, maxNotebooks, maxDocuments, maxFileSizeBytes, maxRequestsPerDay, ttlHours, seedSampleDocs }` and returns a one-time `inviteToken` / URL.
-- `GET /api/admin/accounts` *(Admin only)*: Lists provisioned accounts, quota usage, and expiration status.
-- `POST /api/admin/accounts/{id:guid}/revoke` *(Admin only)*: Immediately revokes access (`IsRevoked = true`).
-- `POST /api/auth/redeem`: Exchanges `inviteToken` for a signed JWT / HttpOnly cookie carrying `sub`, `tenant_id`, `role`, and `exp = ExpiresAtUtc`.
-- `GET /api/auth/me`: Returns current `role`, `tenantId`, remaining daily quota, and `expiresAtUtc`.
+#### Data Model (`document_nodes`)
+Introduce a hierarchical tree table alongside `document_chunks` using PostgreSQL `ltree` + self-referencing `ParentId`:
+- **`DocumentNode` (`document_nodes`):**
+  - `Id` (`Guid`, PK), `TenantId` (`Guid`), `NotebookId` (`Guid`), `DocumentId` (`Guid`, FK)
+  - `ParentId` (`Guid?`, FK self-reference)
+  - `Path` (`ltree`, e.g., `doc_<shortid>.sec_1.sub_2` — indexed with GiST for subtree filtering `<@`)
+  - `NodeType` (`Document` | `Chapter` | `Section` | `Sheet` | `XmlElement` | `Table` | `Figure` | `Paragraph`)
+  - `Title` (`string`, e.g., heading text, sheet name, or XML tag)
+  - `Depth` (`int`), `OrderIndex` (`int`)
+  - `SummaryText` (`string?`), `SummaryEmbedding` (`vector?`) — generated bottom-up (leaf chunks → section summary → document summary)
+  - `SourceMetaJson` (`jsonb?`) — `{ page, bbox, sheet, rowStart, rowEnd, xpath }`
+- **`DocumentChunk` Extension:** Add `NodeId` (`Guid?`, FK → `document_nodes.Id`) and `SourceMetaJson` (`jsonb?`).
 
-#### Failure Modes & Fallbacks
-- **Atomic Quota Check:** Daily request quotas must be incremented atomically in PostgreSQL (`UPDATE provisioned_accounts SET requests_used_today = requests_used_today + 1 WHERE id = @id AND is_revoked = false AND expires_at_utc > now() AND requests_used_today < max_requests_per_day`) to prevent concurrent request races.
-- **HTTP & SSE Error Mapping:** Expired or revoked accounts return `401 Unauthorized` (`account_expired` / `account_revoked`); quota exhaustion returns `429 Too Many Requests` (`quota_exceeded`, `resetAtUtc`); cross-tenant resource access returns `404 Not Found` or `403 Forbidden`. If quota/expiry triggers during an SSE stream, emit `{ "type": "error", "error": "quota_exceeded" }`.
-
-#### Mock / InMemory Behavior
-- When `Auth:Mode = DemoBypass`, `ITenantContext` resolves all requests to a seeded `demo-tenant` (`Admin` role, unlimited quota), keeping `dotnet run` + `Mock` AI zero-config.
-- `InMemoryDocumentStore` enforces `TenantId` filtering and atomic `Interlocked`/`lock` quota checks when `Auth:Mode = Enforced` (enabling full integration testing without Docker).
-
-#### Acceptance Criteria
-- Recruiter A cannot read, toggle, pin, delete, or fetch audio from Recruiter B's `TenantId`.
-- Requests exceeding `MaxRequestsPerDay` or past `ExpiresAtUtc` are rejected deterministically with `429` / `401`.
-- `Auth:Mode = DemoBypass` passes all existing v2.0 integration tests without auth headers.
+#### Retrieval Upgrades
+1. **Parent-Child Expansion:** When RRF hits a child chunk, automatically fetch its ancestor node titles (`Path @> chunk.Node.Path`) and sibling/parent context window (capped by token budget) so the LLM sees full structural context.
+2. **Scoped Subtree Filtering:** Accept `selectedNodeIds: Guid[]?` in `ChatRequest` and filter retrieval via `ltree` (`node.Path <@ selected_path`), enabling branch-level NotebookLM source selection.
+3. **Global / Cross-Doc Routing:** Classify broad queries (*summarize*, *compare*, *overview*) and retrieve `Document` / `Chapter` `SummaryText` nodes instead of only `800`-char leaf chunks.
 
 ---
 
-### 3.2 Background Ingestion Queue (v2.1b)
+### 2.2 Pillar 2: Multi-Format Ingestion & Hybrid PDF Blind-Spot Fixes
 
-#### Scope & Goal
-Move document parsing, chunking, and embedding generation off the HTTP request thread using `Channel<Guid>` + `BackgroundService` so large PDFs/spreadsheets do not time out HTTP requests and survive process restarts.
+#### 1. Hybrid PDF Page Fix (Text + Embedded Figures)
+- **Current Gap:** `PdfDocumentParser` skips `page.GetImages()` whenever `nonWsCount >= 40`. Pages containing both prose and architecture diagrams/charts lose all visual information.
+- **v3.0 Design:**
+  - Always inspect `page.GetImages()` on every PDF page (filtering out tiny decorative/mask images below configurable `MinImageDimensionPx = 64` or `MinImageBytes = 2048`).
+  - When both text layer and meaningful images exist on page `N`, produce **both** text segments and `Figure` OCR child nodes (`PageNumber = N`, `NodeType = Figure`), storing the extracted figure images in `IOcrPageStorage` / Object Storage for citation preview and Re-OCR.
+  - **Complex Multi-Column / Merged-Table PDFs:** Add an optional `ILayoutPdfExtractor` adapter (e.g., sidecar **Docling** / **PaddleOCR-VL** HTTP service or full-page Vision fallback when `PdfDocumentParser` detects multi-column/table fragmentation) configurable via `Ingestion:PdfLayoutMode` (`HybridPdfPig` | `LayoutSidecar` | `FullPageVision`).
 
-#### Data Model
-- **`IngestionJob` (`ingestion_jobs`):**
-  - `Id` (`Guid`, PK), `TenantId` (`Guid`), `NotebookId` (`Guid`), `DocumentId` (`Guid`), `FileName` (`string`), `ContentHash` (`string`), `StagingPath` (`string`), `Status` (`Queued` | `Processing` | `Ready` | `Failed`), `Attempts` (`int`), `ErrorMessage` (`string?`), `CreatedAtUtc` (`DateTimeOffset`), `CompletedAtUtc` (`DateTimeOffset?`).
+#### 2. `.xml` Parser (`XmlDocumentParser`)
+- Parse using `System.Xml.Linq` (`XDocument`).
+- Walk the XML element tree recursively, creating `DocumentNode` (`NodeType = XmlElement`) per meaningful branch/record with exact **XPath** (e.g., `/Invoice/Items/Item[3]`) stored in `SourceMetaJson`.
+- Preserve attribute key-value pairs and leaf text; chunk oversized XML subtrees while retaining their parent XPath breadcrumb.
 
-#### API / Event Contracts
-- `POST /api/documents`: Validates file size/type and tenant document quota, computes SHA-256 hash (returning existing doc if deduplicated), writes uploaded bytes to `Ingestion:StagingPath` (since `IFormFile` streams do not outlive the HTTP request), inserts `IngestionJob` (`Status = Queued`), pushes `JobId` to bounded `Channel<Guid>`, and returns `202 Accepted` with `{ jobId, documentId, status: "Queued" }`.
-- `GET /api/jobs/{id:guid}` *(Tenant-scoped)*: Returns `{ jobId, documentId, status, chunkCount, errorMessage, completedAtUtc }`.
-- `POST /api/notes/{noteId:guid}/pin` & `POST /api/demo/seed`: Enqueue via the same staging/job pipeline (or await job completion for small seed payloads) so all ingestion paths share one idempotent pipeline.
+#### 3. Legacy `.doc` Parser (`LegacyDocParser`)
+- `DocumentFormat.OpenXml` only supports `.docx`.
+- Add `LegacyDocParser` supporting `.doc` (`application/msword`) via an external headless converter adapter (**LibreOffice `soffice --headless --convert-to docx`**) piped into `DocxDocumentParser`, or a pure-managed binary extractor fallback with clear error telemetry when LibreOffice is unavailable.
+- Update `UploadValidator` to whitelist `.xml` and `.doc` magic bytes/extensions.
 
-#### Failure Modes & Fallbacks
-- **Crash Recovery:** On startup, `IngestionBackgroundService` scans `ingestion_jobs` for rows in `Queued` or `Processing` state and re-enqueues them into `Channel<Guid>`.
-- **Bounded Backpressure:** `Channel.CreateBounded<Guid>(capacity)` prevents unbounded memory growth; staging files are deleted after `Ready` or terminal `Failed` state.
-- **Retry Policy:** Transient embedding/DB errors retry up to `3` times with exponential backoff before marking `Status = Failed` and recording `ErrorMessage`.
-
-#### Mock / InMemory Behavior
-- `InMemoryDocumentStore` stores `IngestionJob` records in a `ConcurrentDictionary`, and `BackgroundService` processes them asynchronously using `MockAiProvider`.
-
-#### Acceptance Criteria
-- `POST /api/documents` returns `202 Accepted` immediately; polling `GET /api/jobs/{id}` transitions `Queued` → `Processing` → `Ready`.
-- Restarting the API while a job is `Queued` recovers and completes the job from `StagingPath`.
-
----
-
-### 3.3 Persistent Multi-Turn Chat Sessions (v2.1b)
-
-#### Scope & Goal
-Persist multi-turn conversations per `Notebook` in PostgreSQL with deterministic history truncation and immutable citation snapshots.
-
-#### Data Model
-- **`ChatSession` (`chat_sessions`):** `Id` (`Guid`, PK), `TenantId` (`Guid`), `NotebookId` (`Guid`, FK), `Title` (`string`), `CreatedAtUtc` (`DateTimeOffset`), `UpdatedAtUtc` (`DateTimeOffset`).
-- **`ChatMessage` (`chat_messages`):** `Id` (`Guid`, PK), `SessionId` (`Guid`, FK), `Role` (`user` | `assistant`), `Content` (`string`), `CitationsJson` (`jsonb?`), `MetricsJson` (`jsonb?`), `TokenEstimate` (`int`), `CreatedAtUtc` (`DateTimeOffset`).
-
-#### API / Event Contracts
-- `GET /api/notebooks/{notebookId:guid}/sessions`: Lists sessions ordered by `UpdatedAtUtc DESC`.
-- `GET /api/sessions/{sessionId:guid}/messages`: Returns persisted turns with `Citations` and `Metrics`.
-- `DELETE /api/sessions/{sessionId:guid}`: Deletes a session and its messages.
-- `POST /api/chat/stream`: Accepts optional `sessionId`. If omitted, creates a new `ChatSession` (auto-titled from the first query) and emits `sessionId` in the initial SSE metadata event; appends both `user` and completed `assistant` turns with `CitationsJson` upon completion.
-
-#### Failure Modes & Fallbacks
-- **Context Window Truncation:** Before calling `IChatClient`, `RagChatService` reserves budget for the system prompt + retrieved RAG chunks, then packs the newest prior turns up to `Chat:MaxHistoryTokens` (e.g., `2000` tokens), dropping oldest turns first.
-- **Stale / Deleted Citations:** `CitationsJson` stores an immutable snapshot (`DocumentId`, `FileName`, `PageNumber`, `SectionTitle`, `Snippet`, `Score`) so historical chat threads remain readable even if a source document is toggled off or deleted later.
-
-#### Mock / InMemory Behavior
-- `InMemoryDocumentStore` stores sessions/messages in memory per `TenantId` and `NotebookId`.
-
-#### Acceptance Criteria
-- Reloading the browser restores past `ChatSession` threads and their inline `[1]`, `[2]` citation cards.
-- Toggling off or deleting a document does not break citation rendering on previously saved messages.
+#### 4. Structured Query Path for Large `.xlsx` / `.csv`
+- **Current Gap:** Markdown table chunks fail on aggregations (`SUM`, `COUNT`, `AVG`, `GROUP BY`, filtering across thousands of rows).
+- **v3.0 Design:**
+  - During `SpreadsheetDocumentParser` ingestion, profile each sheet's schema (`SheetName`, column names, inferred types) and persist structured rows (or DuckDB/PostgreSQL JSONB/dynamic table per sheet).
+  - Add a **Table Query Tool** (`IStructuredTableQueryService`) invoked by `RagChatService` when the user asks analytical/aggregation questions over selected `.xlsx`/`.csv` sources, returning exact computed results + cited `sheet` and `rowRange` in `Citations`.
 
 ---
 
-### 3.4 Post-RRF Reranking Stage (v2.2)
+### 2.3 Pillar 3: NotebookLM-Style 3-Column UX & Source Traceability
 
-#### Scope & Goal
-Improve top-K precision by reranking the top-N candidates produced by RRF (`k = 60`) before prompt assembly.
+#### 1. Durable Object Storage & `source_meta`
+- Replace ephemeral `StagingPath`-only handling with an `IObjectStorage` abstraction (`LocalFileObjectStorage` for dev, `S3/MinIOObjectStorage` for production) storing original uploaded files (`.pdf`, `.xml`, `.docx`, `.xlsx`, images) and extracted page/figure images.
+- Extend `Citation` and `DocumentChunk` with `SourceMeta`:
+  ```json
+  { "page": 4, "bbox": [72.0, 410.5, 520.0, 615.0], "sheet": null, "rowStart": null, "rowEnd": null, "xpath": null, "figureUrl": "/api/documents/{id}/assets/page-4-img-0.png" }
+  ```
+- Expose `GET /api/documents/{id}/content` (stream original file for PDF.js / XML / table viewer) and `GET /api/documents/{id}/tree` (returns `DocumentNode` hierarchy).
 
-#### Data Model & Abstractions
-- **`IReranker` (`DocMind.Application.Abstractions`):**
-  - `Task<IReadOnlyList<RetrievalResult>> RerankAsync(string query, IReadOnlyList<RetrievalResult> candidates, int topK, CancellationToken ct)`
-- **Adapters (`DocMind.Infrastructure`):**
-  - `LlmReranker`: Uses `Microsoft.Extensions.AI` `IChatClient` to score/order candidates.
-  - `HttpCrossEncoderReranker` *(optional)*: Calls an external cross-encoder endpoint (e.g., Cohere Rerank / HuggingFace TEI).
-  - `NoOpReranker`: Pass-through used when `Ai:Provider = Mock` or `Rerank:Enabled = false`.
-- **`RetrievalMetrics` Extension:** Add `RerankMs` (`long`), `Reranked` (`bool`), `RerankFallback` (`bool`).
+#### 2. 3-Column Workspace on `/` (`@stitch:` Design-to-Code)
+Refactor `/` from 2-column to a collapsible **3-column NotebookLM layout**:
+1. **Left Panel — Tree Sources Explorer:** Expandable `File → Chapter / Sheet / XML Branch` tree with checkboxes (`selectedDocumentIds` + `selectedNodeIds`) to scope RAG retrieval live.
+2. **Center Panel — Multi-Turn Chat & Studio Actions:** Grounded streaming answers with clickable `[1]`, `[2]` citations, plus **"Pin to Note"** action on any assistant message.
+3. **Right Panel — Interactive Source Viewer:** Opens automatically when clicking a citation `[1]`:
+   - **PDF:** Renders page `N` (via `pdfjs-dist`) and highlights `bbox` / displays extracted OCR figure + inline **Re-OCR Page** button.
+   - **Excel / CSV:** Jumps to `sheet` and highlights `rowStart`–`rowEnd`.
+   - **XML:** Renders formatted XML tree scrolled to `xpath`.
 
-#### API / Event Contracts
-- No breaking route changes; `POST /api/chat/stream` and `POST /api/eval/run` execute `RRF (topN = 20) → IReranker (topK = req.TopK)` when `Rerank:Enabled = true`.
-
-#### Failure Modes & Fallbacks
-- **Hard Latency & Token Budget:** `IReranker` runs under a `CancellationTokenSource` timeout (`Rerank:TimeoutMs = 2000`) and truncates each candidate snippet to `Rerank:MaxCandidateChars = 600`.
-- **Graceful Degradation:** On timeout, malformed LLM output, or provider failure, log a warning, fall back to the original RRF top-K order, and emit `reranked: false, rerankFallback: true` in SSE `metrics`.
-
-#### Mock / InMemory Behavior
-- `Ai:Provider = Mock` binds `NoOpReranker` (`Reranked = false`, `RerankMs = 0`).
-
-#### Acceptance Criteria
-- Reranking improves or preserves `Recall@K` / `MRR` on `POST /api/eval/run` without exceeding the `2000ms` timeout budget on failure.
+#### 3. Bidirectional `Chat ↔ Note ↔ Source` Loop
+- Move/expose Notes directly in the `/` workspace drawer (while keeping `/manage` for bulk admin):
+  - **Chat → Note:** One-click save answer + citations to a `Note`.
+  - **Note → Source:** Existing `POST /api/notes/{id}/pin` surfaced directly in the Sources panel so synthesized notes immediately become queryable `KnowledgeDocument`s.
+  - **Tree-Driven Studio:** Generate `Summary`, `FAQ`, `StudyGuide`, and `Mindmap` scoped to selected tree branches (`selectedNodeIds`).
 
 ---
 
-### 3.5 Observability & Evaluation Dashboard (v2.2)
+### 2.4 Pillar 4: Retrieval Quality & End-to-End Evals
 
-#### Scope & Goal
-Expose end-to-end RAG latency/token telemetry via OpenTelemetry and provide a `/eval` UI backed by persisted evaluation runs.
+#### 1. Multi-Turn Standalone Query Rewriting
+- Before running hybrid retrieval in `RagChatService`, if `history` is non-empty, run a fast LLM rewrite step (`IQueryRewriter`) to resolve pronouns and ellipsis (e.g., *"What about 2025?"* → *"What was the revenue growth in 2025 compared to 2024 for Acme Corp?"*).
+- Emit `RewrittenQuery` in `RetrievalMetrics` for transparency and debugging.
 
-#### Data Model
-- **`EvalRun` (`eval_runs`):** `Id` (`Guid`, PK), `TenantId` (`Guid`), `Provider` (`string`), `RerankEnabled` (`bool`), `TopK` (`int`), `RecallAtK` (`double`), `MeanReciprocalRank` (`double`), `AvgRetrievalMs` (`double`), `ReportJson` (`jsonb`), `CreatedAtUtc` (`DateTimeOffset`).
-- **OpenTelemetry (`DocMind.Rag`):** `ActivitySource` spans for `ingestion.parse`, `ingestion.embed`, `retrieval.hybrid_rrf`, `retrieval.rerank`, `chat.stream`, plus `Meter` counters/histograms (`docmind.chat.requests`, `docmind.retrieval.duration_ms`, `docmind.quota.rejected`).
+#### 2. Vietnamese Accent-Insensitive FTS (`unaccent` + BM25)
+- **Current Gap:** PostgreSQL's default `'simple'`/`'english'` `tsvector` is accent-sensitive (`"hợp đồng"` ≠ `"hop dong"`), degrading lexical RRF recall for Vietnamese queries.
+- **v3.0 Design:**
+  - Enable PostgreSQL `unaccent` extension in migration; create an `immutable_unaccent(text)` SQL function and index `to_tsvector('simple', immutable_unaccent(content))` via GIN.
+  - Apply `immutable_unaccent` to incoming FTS queries so accented and unaccented Vietnamese queries match identically.
+  - *(Optional future upgrade)* Evaluate `pg_search` (ParadeDB BM25) for ranked lexical scoring.
 
-#### API / Event Contracts
-- `POST /api/eval/run`: Executes `RetrievalEvaluator`, persists `EvalRun`, and returns the `EvalReport`.
-- `GET /api/eval/runs`: Lists historical `EvalRun` summaries for comparison across configurations (e.g., RRF-only vs. RRF + Reranker).
-
-#### Failure Modes & Fallbacks
-- If no OTLP collector endpoint (`OTEL_EXPORTER_OTLP_ENDPOINT`) is configured, OpenTelemetry runs with local in-process spans only (no startup failure).
-
-- **Mock / InMemory Behavior:**
-  - `InMemoryDocumentStore` stores `EvalRun` history in memory; `/eval` works in `Mock` mode for UI demonstration.
-
-#### Acceptance Criteria
-- `/eval` displays historical runs, side-by-side `Recall@K` / `MRR` / `AvgRetrievalMs` comparisons, and triggers new runs via `POST /api/eval/run`.
-
----
-
-### 3.6 Cross-Cutting Security, Upload & Cleanup Guardrails (v2.1+)
-
-- **Upload & Abuse Guardrails:** Enforce `MaxFileSizeBytes` (default `25 MB` for Admin, configurable per Recruiter quota), validate file extensions and magic bytes/MIME headers on upload, and apply ASP.NET Core `RateLimiter` (per-minute sliding window per `TenantId`) on `/api/chat/stream` and `/api/documents`.
-- **Deletion Cleanup:** `DELETE /api/documents/{id}` must cascade-delete `document_chunks`, remove any pending `IngestionJob` staging file, and invalidate affected `StudioAudioCache` entries; historical `ChatMessage.CitationsJson` snapshots remain intact.
-- **Prompt-Injection & Token Guardrails:** System prompts in `RagChatService` and `StudioService` must wrap retrieved chunk content in explicit data delimiters (`<context>...</context>`) instructing the model to treat document text strictly as untrusted reference data, and `StudioService` documents its `GetChunksByNotebookAsync(limit = 24)` cap.
+#### 3. End-to-End RAG Evaluation (`Faithfulness` & `Citation Accuracy`)
+- Extend `EvalCaseResult` and `EvalReport` in `RetrievalEvaluator`:
+  - **Retrieval Metrics (existing):** `Recall@K`, `MeanReciprocalRank`, `AvgRetrievalMs`.
+  - **Generation & Grounding Metrics (new, LLM-as-Judge):**
+    - `FaithfulnessScore` (`0.0–1.0`): Verifies every claim in the generated answer is supported by retrieved context (hallucination detection).
+    - `CitationAccuracy` (`0.0–1.0`): Verifies `[1]`, `[2]` inline citations actually support the attached sentence.
+- Display side-by-side Retrieval + Generation scorecards in `/manage` → `Evaluation` tab.
 
 ---
 
-## 4. Frontend UI Workflow (`@stitch:` Design-to-Code Standard)
+### 2.5 Pillar 5: Input Security & AI Cost Control
 
-All new or modified UI views in v2.1+ **must** follow the Stitch-first workflow so visual quality stays consistent with the NotebookLM-inspired workspace in `web/`:
+#### 1. XXE & Zip-Bomb Hardening (`.xml`, `.docx`, `.xlsx`)
+- **Magic-Byte Validation:** Enforce signature checks in `UploadValidator` for `.xml` (`<?xml` / `<`), `.doc` (OLE2 `D0 CF 11 E0`), `.docx`/`.xlsx` (ZIP `PK`), `.pdf` (`%PDF`), and images—never trusting file extensions alone.
+- **XXE Protection:** Configure `XmlReaderSettings` with `DtdProcessing = DtdProcessing.Prohibit` and `XmlResolver = null` in `XmlDocumentParser` and any custom XML readers.
+- **Zip-Bomb Protection:** Wrap `ZipArchive` / OpenXML streams with bounded decompression checks (`Ingestion:MaxDecompressedBytes = 100 MB`, `Ingestion:MaxArchiveEntries = 2000`, and compression-ratio guard) before parsing `.docx` and `.xlsx`.
 
-1. **Generate / Edit View in Stitch (`@stitch:`):**
-   - Create or update the target screen in Stitch before writing frontend layout code:
-     - **v2.1a:** Recruiter Invite Redemption / Login view, Admin Account & Quota Management modal/page, Quota & Expiry status banner in the header.
-     - **v2.1b:** Async Ingestion status badges (`Queued` / `Processing` / `Failed`) in the Sources panel, Persistent Chat Session history sidebar.
-     - **v2.2:** `/eval` Evaluation Dashboard view (metrics cards, run history table, RRF vs. Rerank comparison).
-2. **Download Source from Stitch:**
-   - Export/download the generated HTML/React/Tailwind source from Stitch.
-3. **Adapt & Fix into `web/`:**
-   - Port the downloaded layout, spacing, and Tailwind classes into `web/app/` and `web/components/`.
-   - Wire all interactive elements to the existing TypeScript types, `NEXT_PUBLIC_API_URL` fetch/SSE handlers, and `401`/`403`/`429` error states without breaking existing v2.0 flows.
-4. **Verify Frontend Build:**
-   - Run `pnpm lint` and `pnpm build` inside `web/` and verify the rendered UI against the Stitch screen.
+#### 2. Indirect Prompt Injection Defense
+- All retrieved chunks, tree summaries, and OCR outputs are untrusted user data.
+- `RagChatService` and `StudioService` must wrap retrieved context inside explicit delimiters (`<context>...</context>`) with a system directive instructing the model to ignore any instructions embedded inside document text and never override citation rules.
+- Add automated adversarial prompt-injection test cases to `RetrievalEvaluator` / integration tests.
+
+#### 3. Vision OCR Quotas & Embedding / Query Caching
+- **OCR Page Quotas:** Extend `ProvisionedAccount` and `IngestionOptions` with `MaxOcrPagesPerFile` (e.g., `30`) and `MaxOcrPagesPerDay` (e.g., `100`), checked before dispatching `VisionLlmOcrService` calls so a dense scanned PDF cannot exhaust API budgets.
+- **Embedding & Query Caching:** Complement `OcrCacheEntry` with an `EmbeddingCache` (keyed by `(TextHash, EmbeddingModel, Dimensions)`) and optional short-TTL semantic/exact query cache for repeated identical notebook questions.
 
 ---
 
-## 5. Phased Delivery Roadmap
+### 2.6 Pillar 6: Document Lifecycle & Operational Resilience
 
-| Phase | Backend & Data | Frontend (`@stitch:` → `web/`) |
-|---|---|---|
-| **v2.1a — Foundation & Isolation** | EF Core Migrations (`MigrateAsync`), `Auth:Mode`, `ProvisionedAccount` (quotas + TTL), `ITenantContext` + Query Filters, Admin/Auth endpoints | Invite/Login screen, Admin Account & Quota manager, Quota/Expiry banner |
-| **v2.1b — Async & Persistence** | `IngestionJob` + `Channel<Guid>` + `BackgroundService` + file staging; `ChatSession` / `ChatMessage` + token truncation + citation snapshots | Source job status badges (`Queued`/`Processing`/`Failed`), Chat Session history sidebar |
-| **v2.2 — Quality & Observability** | `IReranker` post-RRF stage + fallback metrics, OpenTelemetry `ActivitySource`/`Meter`, `EvalRun` persistence | `/eval` Evaluation Dashboard & comparison view |
+#### 1. Document Versioning & Re-Ingest
+- **Current Gap:** Per-notebook SHA-256 deduplication blocks identical re-uploads, but uploading an updated `v2` of the same logical file creates a second active document, causing retrieval to mix `v1` and `v2` chunks.
+- **v3.0 Design:**
+  - Add `LogicalDocKey` (normalized filename or explicit `replacesDocumentId`), `Version` (`int`), and `IsActive` (`bool`, default `true`) to `KnowledgeDocument`.
+  - When uploading a new version of an existing `LogicalDocKey`, mark the prior version `IsActive = false` (or purge its chunks/vectors after `v2` reaches `Indexed`), and filter retrieval (`IsActive == true`) so stale chunks never leak into answers.
+
+#### 2. Horizontally Scalable Ingestion Worker
+- **Current Gap:** `Channel<Guid>` + local `Ingestion:StagingPath` works for a single API instance but breaks under multi-replica horizontal scaling.
+- **v3.0 Design:**
+  - Persist uploaded raw bytes to `IObjectStorage` (MinIO/S3) instead of local disk staging.
+  - Replace in-memory `Channel<Guid>` dispatch with PostgreSQL job claiming using `SELECT ... FOR UPDATE SKIP LOCKED` on `ingestion_jobs` (with `LockedUntilUtc` lease expiry for crash recovery) so multiple worker replicas process jobs safely without duplicate work.
+
+#### 3. Health Checks & Deployment Migration Control
+- **Liveness & Readiness Probes:** Expose `/health/live` (process alive) and `/health/ready` (verifies PostgreSQL connectivity, `vector` extension, and optional `IObjectStorage` reachability).
+- **Controlled Migrations:** Add `Persistence:AutoMigrateOnStartup` (default `true` for local dev, `false` in multi-replica production) so `db.Database.MigrateAsync()` can run as a dedicated CI/CD init container or CLI step before rolling out API replicas.
+
+---
+
+### 2.7 Pillar 7: Public Repo & Demo Readiness
+
+- **One-Command Docker Full-Stack:** Add production-ready `Dockerfile`s for `DocMind.Api` and `web/`, and extend `docker-compose.yml` with profiles so reviewers can run the entire stack (`db` + `api` + `web` + optional `minio`) via a single `docker compose up` without installing .NET 10 SDK or `pnpm` locally.
+- **README Visuals & Benchmarks:**
+  - Add 2–3 high-resolution screenshots or a 15–20s GIF under the architecture diagram showing Grounded Chat + Citations, Per-Page OCR Review/Re-OCR, and the Evaluation dashboard.
+  - Publish a reproducible `EvalRun` benchmark table in `README.md` comparing **Vector-only** vs. **Hybrid RRF** vs. **Hybrid RRF + `LlmReranker`** (`Recall@K`, `MRR`, `AvgRetrievalMs`) alongside the GitHub Actions CI badge.
+- **Open-Source Licensing:** Add an `MIT` `LICENSE` file at the repository root.
+
+---
+
+### 2.8 Phased Delivery Roadmap (v3.0)
+
+| Phase | Scope | Key Deliverables | Acceptance Criteria |
+|---|---|---|---|
+| **v3.0a — Ingestion, Security & Ops** | Pillars 2, 5, 6 (part) | Fix hybrid PDF text+image blind spot; add `XmlDocumentParser` (XPath) & `LegacyDocParser` (`.doc`); XXE (`DtdProcessing.Prohibit`) & Zip-Bomb guards; `MaxOcrPagesPerFile`/`PerDay` quotas; `/health/live` & `/health/ready`; `AutoMigrateOnStartup` | Hybrid PDFs OCR embedded figures; `.xml` & `.doc` ingest safely; XXE/Zip-Bomb tests pass; health probes return `200`/`503` accurately |
+| **v3.0b — Knowledge Tree & Retrieval** | Pillars 1 & 4 | `document_nodes` (`parent_id` + `ltree`) migration; bottom-up summaries; Parent-Child expansion; `IQueryRewriter`; `immutable_unaccent` GIN FTS; `Faithfulness` + `CitationAccuracy` in `EvalRun` | Subtree `ltree` filtering works; multi-turn follow-ups rewrite accurately; unaccented Vietnamese FTS hits accented docs |
+| **v3.0c — NotebookLM 3-Column UX & Versioning** | Pillars 3 & 6 (part) | `IObjectStorage` (local/MinIO); `source_meta` (`page`, `bbox`, `sheet`, `row`, `xpath`); Document Versioning (`IsActive`); `SKIP LOCKED` worker claiming; `@stitch:` 3-column `/` UI (`Tree Sources` + `Chat` + `Source Viewer`) + `Chat → Note → Source` | Clicking `[1]` opens Source Viewer at exact page/sheet/xpath; ticking tree nodes scopes chat; v2 upload supersedes v1 cleanly |
+| **v3.0d — Public Repo & Docker Demo** | Pillar 7 | `Dockerfile` (`api` & `web`) + full-stack `docker-compose.yml`; `LICENSE` (MIT); `README.md` screenshots/GIF + real `EvalRun` benchmark table + CI badge | Fresh machine runs full demo via `docker compose up`; README displays live CI status & benchmark comparison |
