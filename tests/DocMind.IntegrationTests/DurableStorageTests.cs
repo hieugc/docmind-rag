@@ -1,0 +1,410 @@
+using System.Net;
+using System.Net.Http.Headers;
+using System.Net.Http.Json;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+using Amazon.S3;
+using Amazon.S3.Model;
+using DocMind.Application.Abstractions;
+using DocMind.Application.Services;
+using DocMind.Domain.Entities;
+using DocMind.Infrastructure.Auth;
+using DocMind.Infrastructure.Persistence;
+using Microsoft.AspNetCore.Hosting;
+using Microsoft.AspNetCore.Mvc.Testing;
+using Microsoft.AspNetCore.TestHost;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Infrastructure;
+using Microsoft.EntityFrameworkCore.Migrations;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.DependencyInjection.Extensions;
+using Microsoft.Extensions.Hosting;
+using Npgsql;
+
+namespace DocMind.IntegrationTests;
+
+public sealed class DurableStorageTests
+{
+    [Fact]
+    public async Task LocalStreamsOriginalAndPublishedFiguresWithTenantIsolation()
+    {
+        var folder = Directory.CreateTempSubdirectory("docmind-storage-test-");
+        try
+        {
+            using var factory = Factory(builder => builder.UseSetting("Storage:LocalRoot", folder.FullName));
+            await VerifyContentRoutesAsync(factory);
+        }
+        finally
+        {
+            folder.Delete(recursive: true);
+        }
+    }
+
+    [MinioFact]
+    public async Task MinioStreamsOriginalAndPublishedFiguresWithTenantIsolation()
+    {
+        var endpoint = Environment.GetEnvironmentVariable("DOCMIND_TEST_MINIO")!;
+        var bucket = $"docmind-test-{Guid.NewGuid():N}";
+        using var s3 = new AmazonS3Client(new AmazonS3Config
+        {
+            ServiceURL = endpoint, AuthenticationRegion = "us-east-1", ForcePathStyle = true
+        });
+        await s3.PutBucketAsync(new PutBucketRequest { BucketName = bucket, UseClientRegion = true });
+        try
+        {
+            using var factory = Factory(builder => builder
+                .UseSetting("Storage:Provider", "S3").UseSetting("Storage:Bucket", bucket)
+                .UseSetting("Storage:ServiceUrl", endpoint).UseSetting("Storage:ForcePathStyle", "true"));
+            await VerifyContentRoutesAsync(factory);
+        }
+        finally
+        {
+            var list = await s3.ListObjectsV2Async(new ListObjectsV2Request { BucketName = bucket });
+            if (list.S3Objects is { Count: > 0 })
+            {
+                await s3.DeleteObjectsAsync(new DeleteObjectsRequest
+                {
+                    BucketName = bucket, Objects = list.S3Objects.Select(item => new KeyVersion { Key = item.Key }).ToList()
+                });
+            }
+            await s3.DeleteBucketAsync(bucket);
+        }
+    }
+
+    [Fact]
+    public async Task ReplacementBecomesTheOnlySearchableVersionAndFailedUpdateLeavesItActive()
+    {
+        var folder = Directory.CreateTempSubdirectory("docmind-versions-test-");
+        try
+        {
+            using var factory = Factory(builder => builder.UseSetting("Storage:LocalRoot", folder.FullName));
+            using var api = TenantClient(factory);
+            var first = await UploadAsync(api, "Policy.md", Encoding.UTF8.GetBytes("The annual amount is forty points."), "text/markdown");
+            await WaitForJobAsync(api, first.JobId, "Ready");
+            var second = await UploadAsync(api, "policy.md", Encoding.UTF8.GetBytes("The annual amount is ninety points."), "text/markdown");
+            await WaitForJobAsync(api, second.JobId, "Ready");
+            var versions = await api.GetFromJsonAsync<JsonElement>("/api/documents");
+            var archived = Assert.Single(versions.EnumerateArray(), doc => doc.GetProperty("id").GetGuid() == first.Id);
+            var active = Assert.Single(versions.EnumerateArray(), doc => doc.GetProperty("id").GetGuid() == second.Id);
+            Assert.False(archived.GetProperty("isActive").GetBoolean());
+            Assert.True(active.GetProperty("isActive").GetBoolean());
+            Assert.Equal(2, active.GetProperty("version").GetInt32());
+            Assert.Equal(first.Id, active.GetProperty("replacesDocumentId").GetGuid());
+
+            using var html = await api.GetAsync($"/api/documents/{first.Id}/content");
+            Assert.Contains("forty", await html.Content.ReadAsStringAsync());
+            using var chat = await api.PostAsJsonAsync("/api/chat/stream", new { query = "annual amount", notebookId = first.NotebookId });
+            var answer = await chat.Content.ReadAsStringAsync();
+            Assert.Contains("ninety", answer);
+            Assert.DoesNotContain("forty", answer);
+            using var stale = await api.PostAsJsonAsync("/api/chat/stream",
+                new { query = "annual amount", documentIds = new[] { first.Id }, notebookId = first.NotebookId });
+            var staleAnswer = await stale.Content.ReadAsStringAsync();
+            Assert.DoesNotContain("ninety", staleAnswer);
+            Assert.DoesNotContain("forty", staleAnswer);
+
+            var failed = await UploadAsync(api, "policy.md", Encoding.UTF8.GetBytes("   "), "text/markdown");
+            await WaitForJobAsync(api, failed.JobId, "Failed");
+            var after = await api.GetFromJsonAsync<JsonElement>("/api/documents");
+            Assert.True(Assert.Single(after.EnumerateArray(), doc => doc.GetProperty("id").GetGuid() == second.Id)
+                .GetProperty("isActive").GetBoolean());
+        }
+        finally
+        {
+            folder.Delete(recursive: true);
+        }
+    }
+
+    [Fact]
+    public async Task InMemoryClaimExpiryRecoversAndFencesOldAttempts()
+    {
+        var tenant = SetTenant(Guid.NewGuid());
+        var clock = new ControlledTime(DateTimeOffset.UtcNow);
+        var store = new InMemoryDocumentStore(tenant, new InMemoryStoreState(), clock);
+        var notebook = await store.EnsureDefaultNotebookAsync();
+        var (doc, job) = await ReserveAsync(store, tenant.TenantId, notebook.Id, "hash-v1");
+        Assert.True(await store.PublishUploadAsync(job.Id));
+        var first = Assert.IsType<IngestionLease>(await store.ClaimAsync(TimeSpan.FromSeconds(2)));
+        Assert.Null(await store.ClaimAsync(TimeSpan.FromSeconds(2)));
+        clock.Now = clock.Now.AddSeconds(3);
+        var recovered = Assert.IsType<IngestionLease>(await store.ClaimAsync(TimeSpan.FromSeconds(5)));
+        Assert.NotEqual(first.LeaseId, recovered.LeaseId);
+        Assert.False(await store.FinalizeAsync(first, doc));
+        Assert.False(await store.FailAsync(first, "stale worker"));
+        Assert.True(await store.RenewAsync(recovered, TimeSpan.FromSeconds(5)));
+        Assert.True(await store.FinalizeAsync(recovered, doc));
+        Assert.False(await store.FailAsync(recovered, "late failure"));
+        Assert.True((await store.GetAsync(doc.Id))!.IsActive);
+    }
+
+    [Fact]
+    public async Task ReconciliationQueuesAnAcknowledgedObjectAndAbandonsAMissingOne()
+    {
+        var folder = Directory.CreateTempSubdirectory("docmind-reconcile-test-");
+        try
+        {
+            using var factory = Factory(builder => builder.UseSetting("Storage:LocalRoot", folder.FullName)
+                .ConfigureTestServices(services => services.RemoveAll<IHostedService>()));
+            using var scope = factory.Services.CreateScope();
+            var services = scope.ServiceProvider;
+            var tenant = Guid.NewGuid();
+            services.GetRequiredService<MutableTenantContext>().Set(tenant, null, "System", true);
+            var docs = services.GetRequiredService<IDocumentStore>();
+            var jobs = services.GetRequiredService<IDurableIngestionStore>();
+            var storage = services.GetRequiredService<IObjectStorage>();
+            var ingestion = services.GetRequiredService<DocumentIngestionService>();
+            var notebook = await docs.EnsureDefaultNotebookAsync();
+
+            foreach (var stored in new[] { true, false })
+            {
+                var bytes = Encoding.UTF8.GetBytes(stored ? "Acknowledged upload" : "Missing upload");
+                var hash = Convert.ToHexStringLower(SHA256.HashData(bytes));
+                var doc = new KnowledgeDocument
+                {
+                    TenantId = tenant, NotebookId = notebook.Id, FileName = $"{stored}.txt", ContentType = "text/plain",
+                    ContentHash = hash, FileSizeBytes = bytes.Length, LogicalDocKey = $"{stored}.TXT",
+                    Status = DocumentStatus.Processing, IsActive = false
+                };
+                doc.OriginalObjectKey = DocumentObjectKeys.Original(tenant, doc.Id);
+                var job = new IngestionJob
+                {
+                    TenantId = tenant, NotebookId = notebook.Id, DocumentId = doc.Id, FileName = doc.FileName,
+                    ContentType = doc.ContentType, ContentHash = hash, FileSizeBytes = bytes.Length,
+                    StagingPath = "", Status = IngestionJobStatus.Uploading
+                };
+                await jobs.ReserveUploadAsync(doc, job, null, null);
+                if (stored)
+                {
+                    using var content = new MemoryStream(bytes);
+                    await storage.PutAsync(doc.OriginalObjectKey, content, "text/plain", hash);
+                }
+
+                await ingestion.ReconcileUploadAsync(job, CancellationToken.None);
+                Assert.Equal(stored ? IngestionJobStatus.Queued : IngestionJobStatus.Failed, (await docs.GetJobAsync(job.Id))!.Status);
+                Assert.Equal(!stored, (await jobs.ListObjectDeletionsAsync()).Any(intent => intent.DocumentId == doc.Id));
+            }
+        }
+        finally
+        {
+            folder.Delete(recursive: true);
+        }
+    }
+
+    [PostgresFact]
+    public async Task PostgresReplicasClaimOnceAndOlderVersionCannotReplaceNewerVersion()
+    {
+        var database = $"docmind_durable_{Guid.NewGuid():N}";
+        var settings = new NpgsqlConnectionStringBuilder(Environment.GetEnvironmentVariable("DOCMIND_TEST_POSTGRES")) { Pooling = false };
+        await using var admin = new NpgsqlConnection(settings.ConnectionString);
+        await admin.OpenAsync();
+        await using (var create = new NpgsqlCommand($"CREATE DATABASE {database}", admin))
+            await create.ExecuteNonQueryAsync();
+
+        try
+        {
+            settings.Database = database;
+            var options = new DbContextOptionsBuilder<DocMindDbContext>()
+                .UseNpgsql(settings.ConnectionString, postgres => postgres.UseVector()).Options;
+            var tenant = SetTenant(Guid.NewGuid());
+            await using var db = new DocMindDbContext(options, tenant);
+            const string previous = "20261222000500_AddStructuredSpreadsheetRows";
+            var migrator = db.GetService<IMigrator>();
+            await migrator.MigrateAsync(previous);
+            var notebookId = Guid.NewGuid();
+            var ledgerIds = new[] { Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid() };
+            await db.Database.ExecuteSqlInterpolatedAsync($"""
+                INSERT INTO notebooks ("Id", "TenantId", "Title", "CreatedAtUtc")
+                VALUES ({notebookId}, {tenant.TenantId}, {"Migration fixture"}, {DateTimeOffset.UtcNow})
+                """);
+            for (var i = 0; i < ledgerIds.Length; i++)
+            {
+                var name = i == 0 ? "Ledger.xml" : "ledger.xml";
+                var status = i == 2 ? DocumentStatus.Processing : DocumentStatus.Indexed;
+                await db.Database.ExecuteSqlInterpolatedAsync($"""
+                    INSERT INTO documents ("Id", "TenantId", "NotebookId", "FileName", "ContentType", "ContentHash",
+                        "FileSizeBytes", "Status", "IsSelected", "ChunkCount", "CreatedAtUtc")
+                    VALUES ({ledgerIds[i]}, {tenant.TenantId}, {notebookId}, {name}, {"application/xml"},
+                        {Guid.NewGuid().ToString("N")}, {12L}, {(int)status}, true, 0, {DateTimeOffset.UtcNow.AddSeconds(i)})
+                    """);
+            }
+            await migrator.MigrateAsync();
+            var store = new PostgresDocumentStore(db, tenant);
+            var notebook = Assert.IsType<Notebook>(await store.GetNotebookAsync(notebookId));
+            var existing = await store.ListAsync(notebookId);
+            Assert.Equal(ledgerIds[1], Assert.Single(existing, doc => doc.IsActive).Id);
+            Assert.Equal(new[] { 1, 2, 3 }, existing.OrderBy(doc => doc.Version).Select(doc => doc.Version));
+            Assert.All(existing, doc => Assert.Equal("LEDGER.XML", doc.LogicalDocKey));
+
+            var (first, one) = await ReserveAsync(store, tenant.TenantId, notebook.Id, "hash-v1");
+            Assert.True(await store.PublishUploadAsync(one.Id));
+            AddEvidence(first, "Annual allowance is forty");
+            var contenders = await Task.WhenAll(Enumerable.Range(0, 8).Select(async _ =>
+            {
+                await using var peer = new DocMindDbContext(options, tenant);
+                return await new PostgresDocumentStore(peer, tenant).ClaimAsync(TimeSpan.FromSeconds(30), one.Id);
+            }));
+            var winner = Assert.Single(contenders.OfType<IngestionLease>());
+            Assert.True(await store.FinalizeAsync(winner, first));
+
+            var (second, two) = await ReserveAsync(store, tenant.TenantId, notebook.Id, "hash-v2");
+            AddEvidence(second, "Annual allowance is eighty");
+            Assert.True(await store.PublishUploadAsync(two.Id));
+            var stale = Assert.IsType<IngestionLease>(await store.ClaimAsync(TimeSpan.FromSeconds(30), two.Id));
+            await db.Database.ExecuteSqlInterpolatedAsync($"""
+                UPDATE ingestion_jobs SET "LockedUntilUtc" = clock_timestamp() - interval '1 second' WHERE "Id" = {two.Id}
+                """);
+            var recovered = Assert.IsType<IngestionLease>(await store.ClaimAsync(TimeSpan.FromSeconds(30), two.Id));
+            Assert.False(await store.FinalizeAsync(stale, second));
+            Assert.False(await store.RenewAsync(stale, TimeSpan.FromSeconds(30)));
+            Assert.True((await store.GetAsync(first.Id))!.IsActive);
+
+            var (third, three) = await ReserveAsync(store, tenant.TenantId, notebook.Id, "hash-v3");
+            AddEvidence(third, "Annual allowance is ninety");
+            Assert.True(await store.PublishUploadAsync(three.Id));
+            var release = Assert.IsType<IngestionLease>(await store.ClaimAsync(TimeSpan.FromSeconds(30), three.Id));
+            Assert.True(await store.FinalizeAsync(release, third));
+            Assert.True(await store.FinalizeAsync(recovered, second));
+            Assert.True((await store.GetAsync(third.Id))!.IsActive);
+            Assert.False((await store.GetAsync(second.Id))!.IsActive);
+            Assert.False((await store.GetAsync(first.Id))!.IsActive);
+            Assert.Equal(2, (await store.GetJobAsync(two.Id))!.Attempts);
+            var vector = new float[1536];
+            vector[0] = 1;
+            Assert.Equal(third.Id, Assert.Single(await store.HybridSearchAsync("annual allowance", vector, 5, notebookId: notebookId)).DocumentId);
+            Assert.Empty(await store.HybridSearchAsync("annual allowance", vector, 5, documentIds: [first.Id]));
+            Assert.Equal(third.Id, Assert.Single(await store.GetChunksByNotebookAsync(notebookId)).DocumentId);
+            await migrator.MigrateAsync(previous);
+            await migrator.MigrateAsync();
+            Assert.Equal(6, (await store.ListAsync(notebookId)).Count);
+
+        }
+        finally
+        {
+            await using var drop = new NpgsqlCommand($"DROP DATABASE {database} WITH (FORCE)", admin);
+            await drop.ExecuteNonQueryAsync();
+        }
+    }
+
+    private static void AddEvidence(KnowledgeDocument doc, string content)
+    {
+        doc.Chunks.Add(new DocumentChunk { DocumentId = doc.Id, Content = content, TokenEstimate = 5 });
+        doc.ChunkCount = 1;
+    }
+
+    private static async Task VerifyContentRoutesAsync(WebApplicationFactory<Program> factory)
+    {
+        using var owner = TenantClient(factory);
+        using var outsider = TenantClient(factory);
+        var bytes = IngestionSecurityTests.CreateHybridPdf();
+        var upload = await UploadAsync(owner, "source.pdf", bytes, "application/pdf");
+        await WaitForJobAsync(owner, upload.JobId, "Ready");
+
+        var path = $"/api/documents/{upload.Id}/content";
+        using var original = await owner.GetAsync(path);
+        Assert.Equal(HttpStatusCode.OK, original.StatusCode);
+        Assert.Equal("application/pdf", original.Content.Headers.ContentType?.MediaType);
+        Assert.Equal(bytes, await original.Content.ReadAsByteArrayAsync());
+        using var rangeRequest = new HttpRequestMessage(HttpMethod.Get, path);
+        rangeRequest.Headers.Range = new RangeHeaderValue(0, 7);
+        using var range = await owner.SendAsync(rangeRequest);
+        Assert.Equal(HttpStatusCode.PartialContent, range.StatusCode);
+        Assert.Equal(bytes[..8], await range.Content.ReadAsByteArrayAsync());
+        Assert.Equal(HttpStatusCode.NotFound, (await outsider.GetAsync(path)).StatusCode);
+
+        var chunks = await owner.GetFromJsonAsync<JsonElement>($"/api/documents/{upload.Id}/chunks");
+        var figure = Assert.Single(chunks.EnumerateArray(), chunk => chunk.GetProperty("isOcr").GetBoolean());
+        var assetUrl = figure.GetProperty("sourceMeta").GetProperty("figureUrl").GetString();
+        Assert.Contains("/assets/", assetUrl);
+        using var image = await owner.GetAsync(assetUrl);
+        Assert.Equal(HttpStatusCode.OK, image.StatusCode);
+        Assert.Equal("image/png", image.Content.Headers.ContentType?.MediaType);
+        Assert.Equal(new byte[] { 137, 80, 78, 71 }, (await image.Content.ReadAsByteArrayAsync())[..4]);
+        Assert.Equal(HttpStatusCode.NotFound, (await outsider.GetAsync(assetUrl)).StatusCode);
+        Assert.Equal(HttpStatusCode.NotFound, (await owner.GetAsync($"/api/documents/{upload.Id}/assets/placeholder.png")).StatusCode);
+
+        Assert.Equal(HttpStatusCode.NoContent, (await owner.DeleteAsync($"/api/documents/{upload.Id}")).StatusCode);
+        Assert.Equal(HttpStatusCode.NotFound, (await owner.GetAsync(path)).StatusCode);
+        Assert.Equal(HttpStatusCode.NotFound, (await owner.GetAsync(assetUrl)).StatusCode);
+    }
+
+    private static async Task<(KnowledgeDocument Doc, IngestionJob Job)> ReserveAsync(IDurableIngestionStore store,
+        Guid tenant, Guid notebook, string hash)
+    {
+        var doc = new KnowledgeDocument
+        {
+            TenantId = tenant, NotebookId = notebook, FileName = "policy.md", ContentType = "text/markdown",
+            ContentHash = hash, Status = DocumentStatus.Processing, LogicalDocKey = "POLICY.MD", IsActive = false
+        };
+        var job = new IngestionJob
+        {
+            TenantId = tenant, NotebookId = notebook, DocumentId = doc.Id, FileName = doc.FileName,
+            ContentType = doc.ContentType, ContentHash = hash, StagingPath = "", Status = IngestionJobStatus.Uploading
+        };
+        var result = await store.ReserveUploadAsync(doc, job, null, null);
+        return (result.Document, result.Job!);
+    }
+
+    private static WebApplicationFactory<Program> Factory(Action<IWebHostBuilder> configure)
+        => new EnforcedAuthWebFactory().WithWebHostBuilder(configure);
+
+    private static HttpClient TenantClient(WebApplicationFactory<Program> factory)
+    {
+        var client = factory.CreateClient();
+        var auth = factory.Services.GetRequiredService<AuthTokenService>();
+        var token = auth.CreateSignedToken(new AuthClaimPayload(null, Guid.NewGuid(), "Recruiter", "Fixture", DateTimeOffset.UtcNow.AddHours(1)));
+        client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", token);
+        return client;
+    }
+
+    private static MutableTenantContext SetTenant(Guid tenant)
+    {
+        var context = new MutableTenantContext();
+        context.Set(tenant, null, "Recruiter", true);
+        return context;
+    }
+
+    private static async Task<(Guid Id, Guid JobId, Guid NotebookId)> UploadAsync(
+        HttpClient api, string name, byte[] bytes, string mime)
+    {
+        using var form = new MultipartFormDataContent();
+        using var data = new ByteArrayContent(bytes);
+        data.Headers.ContentType = new MediaTypeHeaderValue(mime);
+        form.Add(data, "file", name);
+        using var upload = await api.PostAsync("/api/documents", form);
+        Assert.Equal(HttpStatusCode.Accepted, upload.StatusCode);
+        var response = await upload.Content.ReadFromJsonAsync<JsonElement>();
+        return (response.GetProperty("id").GetGuid(), response.GetProperty("jobId").GetGuid(), response.GetProperty("notebookId").GetGuid());
+    }
+
+    private static async Task WaitForJobAsync(HttpClient api, Guid id, string expected)
+    {
+        for (var i = 0; i < 40; i++)
+        {
+            var json = await api.GetFromJsonAsync<JsonElement>($"/api/jobs/{id}");
+            var status = json.GetProperty("status").GetString();
+            if (status is "Ready" or "Failed")
+            {
+                Assert.True(status == expected, json.ToString());
+                return;
+            }
+            await Task.Delay(80);
+        }
+        throw new TimeoutException($"Timed out waiting for ingestion job {id}.");
+    }
+
+    private sealed class ControlledTime(DateTimeOffset now) : TimeProvider
+    {
+        public DateTimeOffset Now { get; set; } = now;
+        public override DateTimeOffset GetUtcNow() => Now;
+    }
+}
+
+public sealed class MinioFactAttribute : FactAttribute
+{
+    public MinioFactAttribute()
+    {
+        if (string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("DOCMIND_TEST_MINIO")))
+            Skip = "Set DOCMIND_TEST_MINIO and AWS test credentials for a disposable MinIO server.";
+    }
+}

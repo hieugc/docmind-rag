@@ -10,9 +10,10 @@ public static class SpreadsheetProfiles
 {
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web);
 
-    public static IReadOnlyList<SpreadsheetSheet> Create(KnowledgeDocument document, IReadOnlyList<ParsedSheet> sheets)
+    public static IReadOnlyList<SpreadsheetSheet> Create(KnowledgeDocument document, IReadOnlyList<ParsedSheet> sheets,
+        IReadOnlyList<DocumentChunk>? evidence = null)
     {
-        var chunks = document.Chunks.Where(chunk => chunk.NodeId.HasValue)
+        var chunks = (evidence ?? document.Chunks).Where(chunk => chunk.NodeId.HasValue)
             .DistinctBy(chunk => chunk.NodeId)
             .Select(chunk => (Node: chunk.NodeId!.Value, Source: DocumentSourceMeta.Deserialize(chunk.SourceMetaJson)))
             .Where(info => info.Source?.Sheet is not null)

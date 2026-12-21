@@ -1,0 +1,202 @@
+using DocMind.Application.Abstractions;
+using DocMind.Application.Services;
+using DocMind.Domain.Entities;
+using Microsoft.EntityFrameworkCore;
+
+namespace DocMind.Infrastructure.Persistence;
+
+public sealed partial class PostgresDocumentStore : IDurableIngestionStore
+{
+    public async Task<UploadReservation> ReserveUploadAsync(KnowledgeDocument document, IngestionJob job,
+        Guid? replacesDocumentId, int? maxLogicalDocuments, CancellationToken ct = default)
+    {
+        if (document.TenantId != tenantContext.TenantId || job.TenantId != document.TenantId || job.DocumentId != document.Id)
+            throw new InvalidOperationException("The ingestion reservation does not match the tenant document.");
+
+        await using var transaction = await db.Database.BeginTransactionAsync(ct);
+        await db.Database.ExecuteSqlInterpolatedAsync(
+            $"SELECT pg_advisory_xact_lock(hashtextextended({tenantContext.TenantId.ToString("D")}, 77699))", ct);
+        await LockNotebookAsync(document.NotebookId, ct);
+        if (replacesDocumentId is Guid replace)
+        {
+            var target = await db.Documents.AsNoTracking()
+                .FirstOrDefaultAsync(doc => doc.Id == replace && doc.NotebookId == document.NotebookId, ct)
+                ?? throw new DocumentVersionConflictException("The replacement document is unavailable.");
+            document.LogicalDocKey = target.LogicalDocKey;
+        }
+
+        var family = db.Documents.AsNoTracking().Where(doc => doc.NotebookId == document.NotebookId
+            && doc.LogicalDocKey == document.LogicalDocKey);
+        var duplicate = await family.Where(doc => doc.ContentHash == document.ContentHash
+                && (doc.IsActive || doc.Status == DocumentStatus.Processing))
+            .OrderByDescending(doc => doc.Version).FirstOrDefaultAsync(ct);
+        if (duplicate is not null)
+        {
+            var existingJob = await db.IngestionJobs.AsNoTracking().FirstOrDefaultAsync(item => item.DocumentId == duplicate.Id, ct);
+            return new(duplicate, existingJob, true);
+        }
+
+        var latest = await family.OrderByDescending(doc => doc.Version).FirstOrDefaultAsync(ct);
+        if (latest is null && maxLogicalDocuments is int limit)
+        {
+            var count = await db.Documents.Select(doc => new { doc.NotebookId, doc.LogicalDocKey }).Distinct().CountAsync(ct);
+            if (count >= limit) throw new LogicalDocumentQuotaException(limit);
+        }
+        document.Version = checked((latest?.Version ?? 0) + 1);
+        document.ReplacesDocumentId = latest?.Id;
+        document.IsActive = false;
+        db.Documents.Add(document);
+        db.IngestionJobs.Add(job);
+        await db.SaveChangesAsync(ct);
+        await transaction.CommitAsync(ct);
+        db.ChangeTracker.Clear();
+        return new(document, job, false);
+    }
+
+    public async Task<bool> PublishUploadAsync(Guid jobId, CancellationToken ct = default)
+        => await db.IngestionJobs.Where(job => job.Id == jobId && job.Status == IngestionJobStatus.Uploading)
+            .ExecuteUpdateAsync(set => set.SetProperty(job => job.Status, IngestionJobStatus.Queued), ct) > 0;
+
+    public async Task<IReadOnlyList<IngestionJob>> ListUnfinishedUploadsAsync(DateTimeOffset before, CancellationToken ct = default)
+        => await db.IngestionJobs.IgnoreQueryFilters().AsNoTracking().Where(job =>
+                job.Status == IngestionJobStatus.Uploading && job.CreatedAtUtc < before).OrderBy(job => job.CreatedAtUtc)
+            .Take(32).ToListAsync(ct);
+
+    public async Task AbandonUploadAsync(Guid jobId, string error, CancellationToken ct = default)
+    {
+        await using var transaction = await db.Database.BeginTransactionAsync(ct);
+        var job = await db.IngestionJobs.FirstOrDefaultAsync(item => item.Id == jobId && item.Status == IngestionJobStatus.Uploading, ct);
+        if (job is null) return;
+
+        var changed = await db.IngestionJobs.Where(item => item.Id == jobId && item.Status == IngestionJobStatus.Uploading)
+            .ExecuteUpdateAsync(set => set.SetProperty(item => item.Status, IngestionJobStatus.Failed)
+                .SetProperty(item => item.ErrorMessage, error).SetProperty(item => item.CompletedAtUtc, DateTimeOffset.UtcNow), ct);
+        if (changed == 0) return;
+        await UpdateDocumentStatusAsync(job.DocumentId, DocumentStatus.Failed, 0, error, ct);
+        await AddObjectDeletionAsync(job.DocumentId, ct);
+        await transaction.CommitAsync(ct);
+        db.ChangeTracker.Clear();
+    }
+
+    public async Task<IngestionLease?> ClaimAsync(TimeSpan duration, Guid? jobId = null, CancellationToken ct = default)
+    {
+        var leaseId = Guid.NewGuid();
+        var jobs = await db.Database.SqlQuery<IngestionLease>($"""
+            WITH candidate AS (
+                SELECT "Id" FROM ingestion_jobs
+                WHERE ({jobId}::uuid IS NULL OR "Id" = {jobId}::uuid)
+                  AND (({jobId}::uuid IS NULL) OR "TenantId" = {tenantContext.TenantId})
+                  AND ("Status" = {(int)IngestionJobStatus.Queued} OR
+                       ("Status" = {(int)IngestionJobStatus.Processing}
+                        AND ("LockedUntilUtc" IS NULL OR "LockedUntilUtc" <= clock_timestamp())))
+                ORDER BY "CreatedAtUtc", "Id"
+                LIMIT 1
+                FOR UPDATE SKIP LOCKED
+            )
+            UPDATE ingestion_jobs job
+            SET "Status" = {(int)IngestionJobStatus.Processing},
+                "Attempts" = job."Attempts" + 1,
+                "LockedUntilUtc" = clock_timestamp() + {duration},
+                "LeaseId" = {leaseId}
+            FROM candidate
+            WHERE job."Id" = candidate."Id"
+            RETURNING job."Id" AS "JobId", job."TenantId", job."LeaseId"
+            """).ToListAsync(ct);
+        return jobs.SingleOrDefault();
+    }
+
+    public async Task<bool> RenewAsync(IngestionLease lease, TimeSpan duration, CancellationToken ct = default)
+        => await db.Database.ExecuteSqlInterpolatedAsync($"""
+            UPDATE ingestion_jobs SET "LockedUntilUtc" = clock_timestamp() + {duration}
+            WHERE "Id" = {lease.JobId} AND "TenantId" = {tenantContext.TenantId}
+                AND "LeaseId" = {lease.LeaseId} AND "Status" = {(int)IngestionJobStatus.Processing}
+                AND "LockedUntilUtc" > clock_timestamp()
+            """, ct) == 1;
+
+    public async Task<bool> FinalizeAsync(IngestionLease lease, KnowledgeDocument document, CancellationToken ct = default)
+    {
+        await using var transaction = await db.Database.BeginTransactionAsync(ct);
+        await LockNotebookAsync(document.NotebookId, ct);
+        var job = await LockOwnedJobAsync(lease, ct);
+        if (job is null || document.Id != job.DocumentId) return false;
+
+        var reserved = await db.Documents.FirstOrDefaultAsync(doc => doc.Id == job.DocumentId, ct);
+        if (reserved is null) return false;
+        var active = await db.Documents.AsNoTracking().FirstOrDefaultAsync(doc => doc.NotebookId == reserved.NotebookId
+            && doc.LogicalDocKey == reserved.LogicalDocKey && doc.IsActive, ct);
+        var activate = active is null || active.Id == reserved.Id || active.Version < reserved.Version;
+        if (activate && active is not null && active.Id != reserved.Id)
+        {
+            await db.Documents.Where(doc => doc.Id == active.Id)
+                .ExecuteUpdateAsync(set => set.SetProperty(doc => doc.IsActive, false), ct);
+        }
+
+        document.Status = DocumentStatus.Indexed;
+        document.Version = reserved.Version;
+        document.LogicalDocKey = reserved.LogicalDocKey;
+        document.ReplacesDocumentId = reserved.ReplacesDocumentId;
+        document.IsActive = activate;
+        document.IsSelected = active?.IsSelected ?? reserved.IsSelected;
+        document.AssetAttemptId = lease.LeaseId;
+        await SaveDocumentCoreAsync(document, ct);
+        EndJob(job, IngestionJobStatus.Ready, null);
+        await db.SaveChangesAsync(ct);
+        await transaction.CommitAsync(ct);
+        db.ChangeTracker.Clear();
+        return true;
+    }
+
+    public async Task<bool> FailAsync(IngestionLease lease, string error, CancellationToken ct = default)
+    {
+        await using var transaction = await db.Database.BeginTransactionAsync(ct);
+        var job = await LockOwnedJobAsync(lease, ct);
+        if (job is null) return false;
+
+        EndJob(job, IngestionJobStatus.Failed, error);
+        await UpdateDocumentStatusAsync(job.DocumentId, DocumentStatus.Failed, 0, error, ct);
+        await db.SaveChangesAsync(ct);
+        await transaction.CommitAsync(ct);
+        db.ChangeTracker.Clear();
+        return true;
+    }
+
+    public async Task<IReadOnlyList<ObjectDeletionIntent>> ListObjectDeletionsAsync(CancellationToken ct = default)
+        => await db.Set<ObjectDeletionIntent>().IgnoreQueryFilters().AsNoTracking().OrderBy(item => item.CreatedAtUtc)
+            .Take(32).ToListAsync(ct);
+
+    public async Task MarkObjectDeletionCompleteAsync(Guid documentId, CancellationToken ct = default)
+        => await db.Set<ObjectDeletionIntent>().Where(item => item.DocumentId == documentId).ExecuteDeleteAsync(ct);
+
+    private Task<int> AddObjectDeletionAsync(Guid documentId, CancellationToken ct)
+        => db.Database.ExecuteSqlInterpolatedAsync($"""
+            INSERT INTO object_deletion_intents ("TenantId", "DocumentId", "CreatedAtUtc")
+            VALUES ({tenantContext.TenantId}, {documentId}, clock_timestamp())
+            ON CONFLICT ("TenantId", "DocumentId") DO NOTHING
+            """, ct);
+
+    private async Task LockNotebookAsync(Guid notebookId, CancellationToken ct)
+    {
+        var notebook = await db.Notebooks.FromSqlInterpolated($"""
+            SELECT * FROM notebooks WHERE "Id" = {notebookId} AND "TenantId" = {tenantContext.TenantId} FOR UPDATE
+            """).AsNoTracking().SingleOrDefaultAsync(ct);
+        if (notebook is null) throw new DocumentVersionConflictException("The notebook is unavailable.");
+    }
+
+    private Task<IngestionJob?> LockOwnedJobAsync(IngestionLease lease, CancellationToken ct)
+        => db.IngestionJobs.FromSqlInterpolated($"""
+            SELECT * FROM ingestion_jobs
+            WHERE "Id" = {lease.JobId} AND "TenantId" = {tenantContext.TenantId}
+                AND "LeaseId" = {lease.LeaseId} AND "Status" = {(int)IngestionJobStatus.Processing}
+                AND "LockedUntilUtc" > clock_timestamp()
+            FOR UPDATE
+            """).SingleOrDefaultAsync(ct);
+
+    private static void EndJob(IngestionJob job, IngestionJobStatus status, string? error)
+    {
+        job.Status = status;
+        job.ErrorMessage = error;
+        job.CompletedAtUtc = DateTimeOffset.UtcNow;
+        job.LockedUntilUtc = null;
+        job.LeaseId = null;
+    }
+}

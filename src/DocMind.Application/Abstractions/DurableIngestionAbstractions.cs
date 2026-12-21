@@ -1,0 +1,30 @@
+using DocMind.Domain.Entities;
+
+namespace DocMind.Application.Abstractions;
+
+public sealed record IngestionLease(Guid JobId, Guid TenantId, Guid LeaseId);
+public sealed record UploadReservation(KnowledgeDocument Document, IngestionJob? Job, bool Deduplicated);
+
+public interface IIngestionLeaseRunner
+{
+    Task RunAsync(IngestionLease lease, CancellationToken ct);
+}
+
+public interface IDurableIngestionStore
+{
+    Task<UploadReservation> ReserveUploadAsync(KnowledgeDocument document, IngestionJob job, Guid? replacesDocumentId,
+        int? maxLogicalDocuments, CancellationToken ct = default);
+    Task<bool> PublishUploadAsync(Guid jobId, CancellationToken ct = default);
+    Task<IReadOnlyList<IngestionJob>> ListUnfinishedUploadsAsync(DateTimeOffset before, CancellationToken ct = default);
+    Task AbandonUploadAsync(Guid jobId, string error, CancellationToken ct = default);
+    Task<IngestionLease?> ClaimAsync(TimeSpan duration, Guid? jobId = null, CancellationToken ct = default);
+    Task<bool> RenewAsync(IngestionLease lease, TimeSpan duration, CancellationToken ct = default);
+    Task<bool> FinalizeAsync(IngestionLease lease, KnowledgeDocument document, CancellationToken ct = default);
+    Task<bool> FailAsync(IngestionLease lease, string error, CancellationToken ct = default);
+    Task<IReadOnlyList<ObjectDeletionIntent>> ListObjectDeletionsAsync(CancellationToken ct = default);
+    Task MarkObjectDeletionCompleteAsync(Guid documentId, CancellationToken ct = default);
+}
+
+public sealed class DocumentVersionConflictException(string message) : InvalidOperationException(message);
+
+public sealed class LogicalDocumentQuotaException(int limit) : InvalidOperationException($"Document limit ({limit}) reached.");

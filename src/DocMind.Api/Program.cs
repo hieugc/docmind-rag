@@ -34,6 +34,7 @@ builder.Services.AddCors(options =>
         policy.WithOrigins(allowedOrigins)
             .AllowAnyHeader()
             .AllowAnyMethod()
+            .WithExposedHeaders("Accept-Ranges", "Content-Range", "Content-Disposition")
             .AllowCredentials());
 });
 
@@ -101,6 +102,7 @@ app.MapAuthAndAdminEndpoints();
 app.MapOperationalProbes();
 app.MapNotebookAndDocumentEndpoints();
 app.MapDocumentTreeEndpoints();
+app.MapDocumentContentEndpoints();
 app.MapChatAndEvalEndpoints();
 app.MapStudioAndNotesEndpoints();
 

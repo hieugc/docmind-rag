@@ -19,11 +19,12 @@ public sealed class InMemoryStoreState
     public ConcurrentDictionary<Guid, EvalRun> EvalRuns { get; } = new();
     public ConcurrentDictionary<string, OcrCacheEntry> OcrCache { get; } = new(StringComparer.Ordinal);
     public object QuotaLock { get; } = new();
+    internal ConcurrentDictionary<(Guid TenantId, Guid DocumentId), ObjectDeletionIntent> ObjectDeletions { get; } = new();
     internal object TreeLock { get; } = new();
     public Dictionary<(Guid TenantId, DateOnly Day), int> OcrPagesUsed { get; } = new();
 }
 
-public sealed partial class InMemoryDocumentStore(ITenantContext tenantContext, InMemoryStoreState state) : IDocumentStore, IOcrCacheStore, IPageChunkStore, IOcrUsageStore, IDocumentTreeStore, IStructuredTableStore
+public sealed partial class InMemoryDocumentStore(ITenantContext tenantContext, InMemoryStoreState state, TimeProvider? timeProvider = null) : IDocumentStore, IOcrCacheStore, IPageChunkStore, IOcrUsageStore, IDocumentTreeStore, IStructuredTableStore
 {
     private ConcurrentDictionary<Guid, Notebook> _notebooks => state.Notebooks;
     private ConcurrentDictionary<Guid, KnowledgeDocument> _documents => state.Documents;
@@ -85,20 +86,28 @@ public sealed partial class InMemoryDocumentStore(ITenantContext tenantContext, 
 
     public Task<bool> DeleteNotebookAsync(Guid id, CancellationToken ct = default)
     {
-        if (!_notebooks.TryGetValue(id, out var nb) || nb.TenantId != CurrentTenantId)
-            return Task.FromResult(false);
-
-        var removed = _notebooks.TryRemove(id, out _);
-        if (removed)
+        lock (state.TreeLock)
         {
-            foreach (var docId in _documents.Values.Where(d => d.NotebookId == id && d.TenantId == CurrentTenantId).Select(d => d.Id).ToList())
-                _documents.TryRemove(docId, out _);
-            foreach (var artId in _artifacts.Values.Where(a => a.NotebookId == id && a.TenantId == CurrentTenantId).Select(a => a.Id).ToList())
-                _artifacts.TryRemove(artId, out _);
-            foreach (var noteId in _notes.Values.Where(n => n.NotebookId == id && n.TenantId == CurrentTenantId).Select(n => n.Id).ToList())
-                _notes.TryRemove(noteId, out _);
+            if (!_notebooks.TryGetValue(id, out var nb) || nb.TenantId != CurrentTenantId)
+                return Task.FromResult(false);
+
+            var removed = _notebooks.TryRemove(id, out _);
+            if (removed)
+            {
+                foreach (var docId in _documents.Values.Where(d => d.NotebookId == id && d.TenantId == CurrentTenantId).Select(d => d.Id).ToList())
+                {
+                    _documents.TryRemove(docId, out _);
+                    AddObjectDeletion(docId);
+                    foreach (var job in _jobs.Values.Where(job => job.DocumentId == docId && job.TenantId == CurrentTenantId))
+                        _jobs.TryRemove(job.Id, out _);
+                }
+                foreach (var artId in _artifacts.Values.Where(a => a.NotebookId == id && a.TenantId == CurrentTenantId).Select(a => a.Id).ToList())
+                    _artifacts.TryRemove(artId, out _);
+                foreach (var noteId in _notes.Values.Where(n => n.NotebookId == id && n.TenantId == CurrentTenantId).Select(n => n.Id).ToList())
+                    _notes.TryRemove(noteId, out _);
+            }
+            return Task.FromResult(removed);
         }
-        return Task.FromResult(removed);
     }
 
     public Task<KnowledgeDocument?> FindByHashAsync(string contentHash, Guid notebookId, CancellationToken ct = default)
@@ -121,6 +130,8 @@ public sealed partial class InMemoryDocumentStore(ITenantContext tenantContext, 
         lock (state.TreeLock)
         {
             if (document.TenantId == Guid.Empty) document.TenantId = CurrentTenantId;
+            if (string.IsNullOrEmpty(document.LogicalDocKey))
+                document.LogicalDocKey = DocumentVersionKey.FromFileName(document.FileName);
             _documents[document.Id] = document;
             return Task.CompletedTask;
         }
@@ -149,7 +160,14 @@ public sealed partial class InMemoryDocumentStore(ITenantContext tenantContext, 
     {
         if (!_documents.TryGetValue(id, out var doc) || doc.TenantId != CurrentTenantId)
             return Task.FromResult(false);
-        return Task.FromResult(_documents.TryRemove(id, out _));
+        lock (state.TreeLock)
+        {
+            if (!_documents.TryRemove(id, out _)) return Task.FromResult(false);
+            AddObjectDeletion(id);
+            foreach (var job in _jobs.Values.Where(job => job.DocumentId == id && job.TenantId == CurrentTenantId))
+                _jobs.TryRemove(job.Id, out _);
+            return Task.FromResult(true);
+        }
     }
 
     public Task<IReadOnlyList<DocumentChunk>> GetChunksByNotebookAsync(
@@ -158,15 +176,18 @@ public sealed partial class InMemoryDocumentStore(ITenantContext tenantContext, 
         int limit = 24,
         CancellationToken ct = default)
     {
-        var docs = _documents.Values
-            .Where(d => d.TenantId == CurrentTenantId && d.NotebookId == notebookId && d.Status == DocumentStatus.Indexed)
-            .Where(d => documentIds is { Count: > 0 } ? documentIds.Contains(d.Id) : d.IsSelected);
+        lock (state.TreeLock)
+        {
+            var docs = _documents.Values
+                .Where(d => d.TenantId == CurrentTenantId && d.NotebookId == notebookId && d.Status == DocumentStatus.Indexed && d.IsActive)
+                .Where(d => documentIds is { Count: > 0 } ? documentIds.Contains(d.Id) : d.IsSelected);
 
-        IReadOnlyList<DocumentChunk> chunks = docs
-            .SelectMany(d => d.Chunks)
-            .Take(limit)
-            .ToList();
-        return Task.FromResult(chunks);
+            IReadOnlyList<DocumentChunk> chunks = docs
+                .SelectMany(d => d.Chunks)
+                .Take(limit)
+                .ToList();
+            return Task.FromResult(chunks);
+        }
     }
 
     public Task<IReadOnlyList<DocumentChunk>> ListChunksByDocumentAsync(Guid documentId, CancellationToken ct = default)

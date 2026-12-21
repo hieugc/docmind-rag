@@ -2,6 +2,7 @@ using DocMind.Application.Abstractions;
 using DocMind.Application.Services;
 using DocMind.Domain.Models;
 using DocMind.Infrastructure.Options;
+using DocMind.Infrastructure.Ocr;
 using Microsoft.Extensions.Options;
 using UglyToad.PdfPig;
 
@@ -78,7 +79,9 @@ public sealed class PdfDocumentParser(
                         Bbox: [corners.Min(c => c.X), corners.Min(c => c.Y), corners.Max(c => c.X), corners.Max(c => c.Y)],
                         FigureIndex: images.Count + 1,
                         FigureUrl: pageStorage is not null && OcrIngestionScope.CurrentDocumentId is Guid documentId
-                            ? $"/api/documents/{documentId:D}/pages/{page.Number}/images/{images.Count + 1}"
+                            ? OcrIngestionScope.CurrentAssetAttemptId.HasValue
+                                ? $"/api/documents/{documentId:D}/assets/{ObjectOcrPageStorage.AssetName(page.Number, images.Count, mimeType)}"
+                                : $"/api/documents/{documentId:D}/pages/{page.Number}/images/{images.Count + 1}"
                             : null)));
             }
 

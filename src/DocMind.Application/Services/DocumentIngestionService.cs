@@ -6,7 +6,7 @@ using Microsoft.Extensions.AI;
 
 namespace DocMind.Application.Services;
 
-public sealed class DocumentIngestionService(
+public sealed partial class DocumentIngestionService(
     IEnumerable<IDocumentParser> parsers,
     ITextChunker chunker,
     IEmbeddingGenerator<string, Embedding<float>> embeddingGenerator,
@@ -16,7 +16,10 @@ public sealed class DocumentIngestionService(
     IOcrService? ocrService = null,
     IOcrPageStorage? pageStorage = null,
     IPageChunkStore? pageChunkStore = null,
-    DocumentTreeSummaryService? summaryService = null)
+    DocumentTreeSummaryService? summaryService = null,
+    IObjectStorage? objectStorage = null,
+    IDurableIngestionStore? durableStore = null,
+    IIngestionLeaseRunner? leaseRunner = null)
 {
     public async Task<IngestionOutcome> IngestAsync(
         Stream content,
@@ -26,6 +29,23 @@ public sealed class DocumentIngestionService(
         Guid? notebookId = null,
         CancellationToken ct = default)
     {
+        if (objectStorage is not null && durableStore is not null)
+        {
+            var outcome = await UploadDurablyAsync(content, fileName, contentType, fileSizeBytes, notebookId, null, null, ct);
+            if (outcome.Deduplicated && outcome.Document.Status == DocumentStatus.Indexed)
+                return new IngestionOutcome(outcome.Document, Deduplicated: true);
+            if (outcome.Job is null) throw new InvalidOperationException("The document was not queued for ingestion.");
+
+            var claim = await durableStore.ClaimAsync(DefaultLeaseDuration, outcome.Job.Id, ct);
+            if (claim is not null)
+            {
+                if (leaseRunner is null) await ProcessClaimedJobAsync(claim, null, ct);
+                else await leaseRunner.RunAsync(claim, ct);
+            }
+
+            var indexed = await WaitForIndexedVersionAsync(outcome.Job.Id, ct);
+            return new IngestionOutcome(indexed, outcome.Deduplicated);
+        }
         var parser = ResolveParser(fileName, contentType);
         var targetNotebookId = notebookId ?? (await store.EnsureDefaultNotebookAsync(ct)).Id;
 
@@ -64,8 +84,13 @@ public sealed class DocumentIngestionService(
         long fileSizeBytes,
         string stagingDirectory,
         Guid? notebookId = null,
-        CancellationToken ct = default)
+        CancellationToken ct = default,
+        Guid? replacesDocumentId = null,
+        int? maxLogicalDocuments = null)
     {
+        if (objectStorage is not null && durableStore is not null)
+            return await UploadDurablyAsync(content, fileName, contentType, fileSizeBytes, notebookId,
+                replacesDocumentId, maxLogicalDocuments, ct);
         _ = ResolveParser(fileName, contentType);
         var targetNotebookId = notebookId ?? (await store.EnsureDefaultNotebookAsync(ct)).Id;
 
@@ -124,6 +149,10 @@ public sealed class DocumentIngestionService(
 
     public async Task ProcessStagedJobAsync(Guid jobId, CancellationToken ct = default)
     {
+        if (durableStore is not null)
+        {
+            throw new InvalidOperationException("Durable jobs must be processed under an ingestion lease.");
+        }
         var job = await store.GetJobAsync(jobId, ct);
         if (job is null || job.Status is IngestionJobStatus.Ready or IngestionJobStatus.Failed)
             return;
@@ -180,11 +209,12 @@ public sealed class DocumentIngestionService(
         Guid tenantId,
         Guid documentId,
         Guid? accountId,
-        CancellationToken ct)
+        CancellationToken ct,
+        Guid? assetAttemptId = null)
     {
         IReadOnlyList<ParsedSegment> segments;
         IReadOnlyList<ParsedSheet> sheets = [];
-        using (OcrIngestionScope.Begin(documentId, tenantId, accountId))
+        using (OcrIngestionScope.Begin(documentId, tenantId, accountId, assetAttemptId))
         {
             if (parser is ISpreadsheetParser spreadsheet)
             {
@@ -270,7 +300,13 @@ public sealed class DocumentIngestionService(
         DocumentTreeSnapshot snapshot, Stream original, CancellationToken ct = default)
     {
         var document = snapshot.Document;
-        if (!original.CanSeek) throw new ArgumentException("Tree reconstruction requires seekable original content.", nameof(original));
+        if (!original.CanSeek)
+        {
+            await using var spool = CreateScratchFile();
+            var storedHash = await SpoolAndHashAsync(original, spool, document.FileSizeBytes, ct);
+            if (!storedHash.Equals(document.ContentHash, StringComparison.OrdinalIgnoreCase)) return null;
+            return await BuildReconstructedTreeAsync(snapshot, spool, ct);
+        }
         var position = original.Position;
         var hash = Convert.ToHexStringLower(await SHA256.HashDataAsync(original, ct));
         if (!hash.Equals(document.ContentHash, StringComparison.OrdinalIgnoreCase)) return null;
@@ -278,35 +314,55 @@ public sealed class DocumentIngestionService(
         original.Position = position;
         var parser = ResolveParser(document.FileName, document.ContentType);
         IReadOnlyList<ParsedSegment> segments;
+        IReadOnlyList<ParsedSheet>? sheets = null;
         using (OcrIngestionScope.Begin(document.Id, document.TenantId, tenantContext.AccountId))
-            segments = await parser.ParseAsync(original, document.FileName, ct);
+        {
+            if (parser is ISpreadsheetParser spreadsheet)
+            {
+                var parsed = await spreadsheet.ParseSpreadsheetAsync(original, document.FileName, ct);
+                segments = parsed.Segments;
+                sheets = parsed.Sheets;
+            }
+            else
+            {
+                segments = await parser.ParseAsync(original, document.FileName, ct);
+            }
+        }
 
         var tree = new DocumentTreeBuilder(document);
-        var assignments = new Dictionary<string, Queue<Guid>>(StringComparer.Ordinal);
-        var byLocation = new Dictionary<(int?, string?), Guid>();
+        var assignments = new Dictionary<string, Queue<(Guid Node, DocumentSourceMeta? Source)>>(StringComparer.Ordinal);
+        var byLocation = new Dictionary<(int?, string?), (Guid Node, DocumentSourceMeta? Source)>();
         for (var index = 0; index < segments.Count; index++)
         {
             var segment = segments[index];
             var node = tree.Add(segment, index);
-            byLocation.TryAdd((segment.PageNumber, segment.SectionTitle), node);
+            var binding = (node, segment.SourceMeta);
+            byLocation.TryAdd((segment.PageNumber, segment.SectionTitle), binding);
             foreach (var draft in chunker.Chunk([segment]))
             {
                 if (!assignments.TryGetValue(draft.Content, out var ids))
                 {
-                    ids = new Queue<Guid>();
+                    ids = new Queue<(Guid, DocumentSourceMeta?)>();
                     assignments.Add(draft.Content, ids);
                 }
-                ids.Enqueue(node);
+                ids.Enqueue(binding);
             }
         }
         foreach (var chunk in snapshot.Chunks)
         {
-            chunk.NodeId = assignments.TryGetValue(chunk.Content, out var ids) && ids.TryDequeue(out var node)
-                ? node
-                : byLocation.GetValueOrDefault((chunk.PageNumber, chunk.SectionTitle), document.Id);
+            var binding = assignments.TryGetValue(chunk.Content, out var ids) && ids.TryDequeue(out var match)
+                ? match
+                : byLocation.GetValueOrDefault((chunk.PageNumber, chunk.SectionTitle), (document.Id, null));
+            chunk.NodeId = binding.Node;
+            if (binding.Source is not null)
+                chunk.SourceMetaJson = DocumentSourceMeta.Serialize(binding.Source);
         }
 
-        return snapshot with { Nodes = tree.Build() };
+        return snapshot with
+        {
+            Nodes = tree.Build(),
+            RebuiltSheets = sheets is null ? null : SpreadsheetProfiles.Create(document, sheets, snapshot.Chunks)
+        };
     }
 
     public async Task<DocumentChunk?> ReindexChunkAsync(

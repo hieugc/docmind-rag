@@ -59,7 +59,13 @@ public sealed class DocMindDbContext(
             entity.Property(x => x.FileName).HasMaxLength(512).IsRequired();
             entity.Property(x => x.ContentType).HasMaxLength(128).IsRequired();
             entity.Property(x => x.ContentHash).HasMaxLength(128).IsRequired();
-            entity.HasIndex(x => new { x.TenantId, x.NotebookId, x.ContentHash }).IsUnique();
+            entity.Property(x => x.LogicalDocKey).IsRequired();
+            entity.Property(x => x.Version).HasDefaultValue(1);
+            entity.Property(x => x.IsActive).HasDefaultValue(true).HasSentinel(true);
+            entity.Property(x => x.OriginalObjectKey).HasMaxLength(512);
+            entity.HasIndex(x => new { x.TenantId, x.NotebookId, x.LogicalDocKey, x.Version }).IsUnique();
+            entity.HasIndex(x => new { x.TenantId, x.NotebookId, x.LogicalDocKey }).IsUnique().HasFilter("\"IsActive\"");
+            entity.HasIndex(x => new { x.TenantId, x.NotebookId, x.LogicalDocKey, x.ContentHash });
             entity.Ignore(x => x.Chunks);
             entity.Ignore(x => x.Nodes);
             entity.Ignore(x => x.Sheets);
@@ -160,7 +166,15 @@ public sealed class DocMindDbContext(
             entity.Property(x => x.ContentHash).HasMaxLength(128).IsRequired();
             entity.Property(x => x.StagingPath).HasMaxLength(1024).IsRequired();
             entity.HasIndex(x => new { x.TenantId, x.Status });
+            entity.HasIndex(x => new { x.Status, x.LockedUntilUtc, x.CreatedAtUtc });
             entity.HasQueryFilter(x => x.TenantId == tenantContext.TenantId);
+        });
+
+        modelBuilder.Entity<ObjectDeletionIntent>(entity =>
+        {
+            entity.ToTable("object_deletion_intents");
+            entity.HasKey(job => new { job.TenantId, job.DocumentId });
+            entity.HasQueryFilter(job => job.TenantId == tenantContext.TenantId);
         });
 
         modelBuilder.Entity<ProvisionedAccount>(entity =>

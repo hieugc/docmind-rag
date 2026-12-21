@@ -12,7 +12,8 @@ public enum IngestionJobStatus
     Queued = 0,
     Processing = 1,
     Ready = 2,
-    Failed = 3
+    Failed = 3,
+    Uploading = 4
 }
 
 public enum AccountRole
@@ -38,6 +39,12 @@ public sealed class KnowledgeDocument
     public required string FileName { get; init; }
     public required string ContentType { get; init; }
     public required string ContentHash { get; init; }
+    public string LogicalDocKey { get; set; } = "";
+    public int Version { get; set; } = 1;
+    public bool IsActive { get; set; } = true;
+    public Guid? ReplacesDocumentId { get; set; }
+    public string? OriginalObjectKey { get; set; }
+    public Guid? AssetAttemptId { get; set; }
     public long FileSizeBytes { get; init; }
     public DocumentStatus Status { get; set; } = DocumentStatus.Processing;
     public bool IsSelected { get; set; } = true;
@@ -65,6 +72,8 @@ public sealed class IngestionJob
     public required string StagingPath { get; set; }
     public IngestionJobStatus Status { get; set; } = IngestionJobStatus.Queued;
     public int Attempts { get; set; }
+    public DateTimeOffset? LockedUntilUtc { get; set; }
+    public Guid? LeaseId { get; set; }
     public string? ErrorMessage { get; set; }
     public DateTimeOffset CreatedAtUtc { get; init; } = DateTimeOffset.UtcNow;
     public DateTimeOffset? CompletedAtUtc { get; set; }

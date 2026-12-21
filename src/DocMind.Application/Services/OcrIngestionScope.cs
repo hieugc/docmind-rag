@@ -10,11 +10,12 @@ public static class OcrIngestionScope
     public static Guid? CurrentDocumentId => Document.Value?.Id;
     public static Guid? CurrentTenantId => Document.Value?.TenantId;
     public static Guid? CurrentAccountId => Document.Value?.AccountId;
+    public static Guid? CurrentAssetAttemptId => Document.Value?.AssetAttemptId;
 
-    public static IDisposable Begin(Guid documentId, Guid? tenantId = null, Guid? accountId = null)
+    public static IDisposable Begin(Guid documentId, Guid? tenantId = null, Guid? accountId = null, Guid? assetAttemptId = null)
     {
         var previous = Document.Value;
-        Document.Value = new DocumentScope(documentId, tenantId, accountId);
+        Document.Value = new DocumentScope(documentId, tenantId, accountId, assetAttemptId);
         return new RestoreScope(() => Document.Value = previous);
     }
 
@@ -44,7 +45,7 @@ public static class OcrIngestionScope
     private static OcrQuotaExceededException PageLimitExceeded(int limit)
         => new($"OCR file limit of {limit} pages exceeded.");
 
-    private sealed record DocumentScope(Guid Id, Guid? TenantId, Guid? AccountId)
+    private sealed record DocumentScope(Guid Id, Guid? TenantId, Guid? AccountId, Guid? AssetAttemptId)
     {
         public HashSet<int> Pages { get; } = [];
     }

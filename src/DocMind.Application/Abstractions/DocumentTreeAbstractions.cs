@@ -12,14 +12,15 @@ public sealed record RetrievalScope(
     IReadOnlyList<Guid>? NodeIds)
 {
     public bool Allows(KnowledgeDocument document)
-        => document.Status == DocumentStatus.Indexed
+        => document.Status == DocumentStatus.Indexed && document.IsActive
             && (!NotebookId.HasValue || document.NotebookId == NotebookId)
             && (DocumentIds is { Count: > 0 } ? DocumentIds.Contains(document.Id)
                 : DocumentId.HasValue ? document.Id == DocumentId : document.IsSelected);
 }
 
 public sealed record DocumentTreeSnapshot(
-    KnowledgeDocument Document, IReadOnlyList<DocumentNode> Nodes, IReadOnlyList<DocumentChunk> Chunks);
+    KnowledgeDocument Document, IReadOnlyList<DocumentNode> Nodes, IReadOnlyList<DocumentChunk> Chunks,
+    IReadOnlyList<SpreadsheetSheet>? RebuiltSheets = null);
 
 public sealed record PendingDocumentTree(Guid TenantId, Guid DocumentId);
 

@@ -9,6 +9,7 @@ public static class UploadValidator
 
     public static async Task<(bool IsValid, string? Error)> ValidateAsync(IFormFile file, CancellationToken ct)
     {
+        if (file.FileName.Length > 512) return (false, "The file name exceeds 512 characters.");
         var ext = Path.GetExtension(file.FileName);
         if (string.IsNullOrWhiteSpace(ext) || !AllowedExtensions.Contains(ext))
         {

@@ -9,7 +9,7 @@ public sealed class DocumentChunk
     public required string Content { get; set; }
     public string? SectionTitle { get; init; }
     public int? PageNumber { get; init; }
-    public string? SourceMetaJson { get; init; }
+    public string? SourceMetaJson { get; set; }
     public int TokenEstimate { get; set; }
     public bool IsOcr { get; set; }
     public double? OcrConfidence { get; set; }

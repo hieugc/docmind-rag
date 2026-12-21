@@ -146,6 +146,12 @@ namespace DocMind.Infrastructure.Persistence.Migrations
                     b.Property<long>("FileSizeBytes")
                         .HasColumnType("bigint");
 
+                    b.Property<Guid?>("LeaseId")
+                        .HasColumnType("uuid");
+
+                    b.Property<DateTimeOffset?>("LockedUntilUtc")
+                        .HasColumnType("timestamp with time zone");
+
                     b.Property<Guid>("NotebookId")
                         .HasColumnType("uuid");
 
@@ -164,6 +170,8 @@ namespace DocMind.Infrastructure.Persistence.Migrations
 
                     b.HasIndex("TenantId", "Status");
 
+                    b.HasIndex("Status", "LockedUntilUtc", "CreatedAtUtc");
+
                     b.ToTable("ingestion_jobs", (string)null);
                 });
 
@@ -171,6 +179,9 @@ namespace DocMind.Infrastructure.Persistence.Migrations
                 {
                     b.Property<Guid>("Id")
                         .ValueGeneratedOnAdd()
+                        .HasColumnType("uuid");
+
+                    b.Property<Guid?>("AssetAttemptId")
                         .HasColumnType("uuid");
 
                     b.Property<int>("ChunkCount")
@@ -200,10 +211,26 @@ namespace DocMind.Infrastructure.Persistence.Migrations
                     b.Property<long>("FileSizeBytes")
                         .HasColumnType("bigint");
 
+                    b.Property<bool>("IsActive")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("boolean")
+                        .HasDefaultValue(true);
+
                     b.Property<bool>("IsSelected")
                         .HasColumnType("boolean");
 
+                    b.Property<string>("LogicalDocKey")
+                        .IsRequired()
+                        .HasColumnType("text");
+
                     b.Property<Guid>("NotebookId")
+                        .HasColumnType("uuid");
+
+                    b.Property<string>("OriginalObjectKey")
+                        .HasMaxLength(512)
+                        .HasColumnType("character varying(512)");
+
+                    b.Property<Guid?>("ReplacesDocumentId")
                         .HasColumnType("uuid");
 
                     b.Property<int>("Status")
@@ -219,9 +246,20 @@ namespace DocMind.Infrastructure.Persistence.Migrations
                         .IsConcurrencyToken()
                         .HasColumnType("bigint");
 
+                    b.Property<int>("Version")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("integer")
+                        .HasDefaultValue(1);
+
                     b.HasKey("Id");
 
-                    b.HasIndex("TenantId", "NotebookId", "ContentHash")
+                    b.HasIndex("TenantId", "NotebookId", "LogicalDocKey")
+                        .IsUnique()
+                        .HasFilter("\"IsActive\"");
+
+                    b.HasIndex("TenantId", "NotebookId", "LogicalDocKey", "ContentHash");
+
+                    b.HasIndex("TenantId", "NotebookId", "LogicalDocKey", "Version")
                         .IsUnique();
 
                     b.ToTable("documents", (string)null);
@@ -290,6 +328,22 @@ namespace DocMind.Infrastructure.Persistence.Migrations
                     b.HasIndex("TenantId");
 
                     b.ToTable("notebooks", (string)null);
+                });
+
+            modelBuilder.Entity("DocMind.Domain.Entities.ObjectDeletionIntent", b =>
+                {
+                    b.Property<Guid>("TenantId")
+                        .HasColumnType("uuid");
+
+                    b.Property<Guid>("DocumentId")
+                        .HasColumnType("uuid");
+
+                    b.Property<DateTimeOffset>("CreatedAtUtc")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.HasKey("TenantId", "DocumentId");
+
+                    b.ToTable("object_deletion_intents", (string)null);
                 });
 
             modelBuilder.Entity("DocMind.Domain.Entities.OcrCacheEntry", b =>

@@ -191,7 +191,7 @@ public sealed class RetrievalQualityTests
             var memory = new InMemoryDocumentStore(tenant, new InMemoryStoreState());
             var notebook = await postgres.EnsureDefaultNotebookAsync();
             var relevant = BuildDocument(tenant.TenantId, notebook.Id, "Điều khoản hợp đồng lao động.");
-            var distractor = BuildDocument(tenant.TenantId, notebook.Id, "Điều khoản của hợp tác xã.");
+            var distractor = BuildDocument(tenant.TenantId, notebook.Id, "Điều khoản của hợp tác xã.", "different.md");
             foreach (var store in new IDocumentStore[] { postgres, memory })
             {
                 await store.SaveAsync(relevant);

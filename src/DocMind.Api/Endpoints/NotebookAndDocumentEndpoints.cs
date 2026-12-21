@@ -65,6 +65,10 @@ public static class NotebookAndDocumentEndpoints
                 d.FileSizeBytes,
                 status = d.Status.ToString(),
                 d.IsSelected,
+                d.IsActive,
+                d.Version,
+                d.LogicalDocKey,
+                d.ReplacesDocumentId,
                 d.ChunkCount,
                 d.ErrorMessage,
                 d.CreatedAtUtc
@@ -74,8 +78,8 @@ public static class NotebookAndDocumentEndpoints
         app.MapPost("/api/documents", async (
             IFormFile file,
             Guid? notebookId,
+            Guid? replacesDocumentId,
             DocumentIngestionService ingestion,
-            IDocumentStore store,
             IQuotaService quotaService,
             IOptions<IngestionOptions> ingestionOpts,
             CancellationToken ct) =>
@@ -93,36 +97,40 @@ public static class NotebookAndDocumentEndpoints
             if (!validSig)
                 return Results.BadRequest(new { error = sigError, code = "invalid_file_signature" });
 
-            if (quota is not null && !quota.IsBypass)
-            {
-                var docs = await store.ListAsync(null, ct);
-                if (docs.Count >= quota.MaxDocuments)
-                    return Results.Json(new { error = $"Document limit ({quota.MaxDocuments}) reached.", code = "document_limit_exceeded" }, statusCode: 429);
-            }
-
             var check = await quotaService.TryConsumeRequestAsync(ct);
             if (!check.Allowed)
                 return EndpointHelpers.MapQuotaFailure(check);
 
             await using var stream = file.OpenReadStream();
-            var outcome = await ingestion.EnqueueAsync(
-                stream,
-                file.FileName,
-                file.ContentType ?? "application/octet-stream",
-                file.Length,
-                ingestionOpts.Value.StagingPath,
-                notebookId,
-                ct);
+            QueuedIngestionOutcome outcome;
+            try
+            {
+                outcome = await ingestion.EnqueueAsync(
+                    stream, file.FileName, file.ContentType ?? "application/octet-stream", file.Length,
+                    ingestionOpts.Value.StagingPath, notebookId, ct, replacesDocumentId,
+                    quota is { IsBypass: false } ? quota.MaxDocuments : null);
+            }
+            catch (LogicalDocumentQuotaException ex)
+            {
+                return Results.Json(new { error = ex.Message, code = "document_limit_exceeded" }, statusCode: 429);
+            }
+            catch (DocumentVersionConflictException ex)
+            {
+                return Results.Conflict(new { error = ex.Message, code = "version_conflict" });
+            }
 
             var d = outcome.Document;
-            if (outcome.Deduplicated)
+            if (outcome.Deduplicated && outcome.Job?.Status == IngestionJobStatus.Uploading)
+                return Results.Conflict(new { error = "The matching upload is still being persisted.", code = "upload_pending" });
+
+            if (outcome.Deduplicated && d.Status == DocumentStatus.Indexed)
             {
                 return Results.Ok(new
                 {
                     d.Id,
                     d.NotebookId,
                     d.FileName,
-                    d.IsSelected,
+                    d.IsSelected, d.Version, d.IsActive, d.LogicalDocKey, d.ReplacesDocumentId,
                     d.ChunkCount,
                     status = d.Status.ToString(),
                     deduplicated = true,
@@ -135,10 +143,10 @@ public static class NotebookAndDocumentEndpoints
                 d.Id,
                 d.NotebookId,
                 d.FileName,
-                d.IsSelected,
+                d.IsSelected, d.Version, d.IsActive, d.LogicalDocKey, d.ReplacesDocumentId,
                 d.ChunkCount,
                 status = outcome.Job.Status.ToString(),
-                deduplicated = false,
+                deduplicated = outcome.Deduplicated,
                 jobId = outcome.Job.Id
             });
         }).DisableAntiforgery().RequireRateLimiting("rag-api");

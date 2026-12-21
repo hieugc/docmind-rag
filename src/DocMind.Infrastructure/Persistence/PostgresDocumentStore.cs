@@ -53,7 +53,18 @@ public sealed partial class PostgresDocumentStore(
     }
 
     public async Task<bool> DeleteNotebookAsync(Guid id, CancellationToken ct = default)
-        => await db.Notebooks.Where(n => n.Id == id).ExecuteDeleteAsync(ct) > 0;
+    {
+        await using var transaction = await db.Database.BeginTransactionAsync(ct);
+        if (!await db.Notebooks.AnyAsync(notebook => notebook.Id == id, ct)) return false;
+        await LockNotebookAsync(id, ct);
+        var docs = await db.Documents.Where(doc => doc.NotebookId == id).Select(doc => doc.Id).ToArrayAsync(ct);
+        foreach (var documentId in docs)
+            await AddObjectDeletionAsync(documentId, ct);
+        await db.IngestionJobs.Where(job => job.NotebookId == id).ExecuteDeleteAsync(ct);
+        var deleted = await db.Notebooks.Where(notebook => notebook.Id == id).ExecuteDeleteAsync(ct);
+        await transaction.CommitAsync(ct);
+        return deleted > 0;
+    }
 
     public Task<KnowledgeDocument?> FindByHashAsync(string contentHash, Guid notebookId, CancellationToken ct = default)
         => db.Documents.AsNoTracking().FirstOrDefaultAsync(d => d.NotebookId == notebookId && d.ContentHash == contentHash, ct);
@@ -75,6 +86,15 @@ public sealed partial class PostgresDocumentStore(
 
         await using var tx = await db.Database.BeginTransactionAsync(ct);
 
+        if (string.IsNullOrEmpty(document.LogicalDocKey))
+            document.LogicalDocKey = DocumentVersionKey.FromFileName(document.FileName);
+        await SaveDocumentCoreAsync(document, ct);
+        await tx.CommitAsync(ct);
+        db.ChangeTracker.Clear();
+    }
+
+    private async Task SaveDocumentCoreAsync(KnowledgeDocument document, CancellationToken ct)
+    {
         var existing = await db.Documents.FirstOrDefaultAsync(d => d.Id == document.Id, ct);
         if (existing is null)
         {
@@ -88,6 +108,9 @@ public sealed partial class PostgresDocumentStore(
             existing.IsSelected = document.IsSelected;
             existing.TreeRevision = document.TreeRevision;
             existing.SummaryPending = document.SummaryPending;
+            existing.IsActive = document.IsActive;
+            existing.OriginalObjectKey = document.OriginalObjectKey ?? existing.OriginalObjectKey;
+            existing.AssetAttemptId = document.AssetAttemptId ?? existing.AssetAttemptId;
             await db.Chunks.Where(c => c.DocumentId == document.Id).ExecuteDeleteAsync(ct);
             await db.Nodes.Where(node => node.DocumentId == document.Id).ExecuteDeleteAsync(ct);
             await db.Sheets.Where(sheet => sheet.DocumentId == document.Id).ExecuteDeleteAsync(ct);
@@ -117,7 +140,6 @@ public sealed partial class PostgresDocumentStore(
         }
 
         await db.SaveChangesAsync(ct);
-        await tx.CommitAsync(ct);
     }
 
     public async Task UpdateDocumentStatusAsync(Guid documentId, DocumentStatus status, int chunkCount, string? errorMessage = null, CancellationToken ct = default)
@@ -134,7 +156,17 @@ public sealed partial class PostgresDocumentStore(
             .ExecuteUpdateAsync(s => s.SetProperty(d => d.IsSelected, isSelected), ct) > 0;
 
     public async Task<bool> DeleteAsync(Guid id, CancellationToken ct = default)
-        => await db.Documents.Where(d => d.Id == id).ExecuteDeleteAsync(ct) > 0;
+    {
+        await using var transaction = await db.Database.BeginTransactionAsync(ct);
+        var doc = await db.Documents.AsNoTracking().FirstOrDefaultAsync(item => item.Id == id, ct);
+        if (doc is null) return false;
+        await LockNotebookAsync(doc.NotebookId, ct);
+        await db.IngestionJobs.Where(job => job.DocumentId == id).ExecuteDeleteAsync(ct);
+        var deleted = await db.Documents.Where(item => item.Id == id).ExecuteDeleteAsync(ct);
+        if (deleted > 0) await AddObjectDeletionAsync(id, ct);
+        await transaction.CommitAsync(ct);
+        return deleted > 0;
+    }
 
     public async Task<IReadOnlyList<DocumentChunk>> GetChunksByNotebookAsync(
         Guid notebookId,
@@ -145,7 +177,7 @@ public sealed partial class PostgresDocumentStore(
         var query = db.Chunks
             .AsNoTracking()
             .Include(c => c.Document)
-            .Where(c => c.Document != null && c.Document.NotebookId == notebookId && c.Document.Status == DocumentStatus.Indexed);
+            .Where(c => c.Document != null && c.Document.NotebookId == notebookId && c.Document.Status == DocumentStatus.Indexed && c.Document.IsActive);
 
         if (documentIds is { Count: > 0 })
             query = query.Where(c => documentIds.Contains(c.DocumentId));

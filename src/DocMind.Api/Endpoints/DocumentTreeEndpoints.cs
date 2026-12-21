@@ -21,7 +21,7 @@ public static class DocumentTreeEndpoints
 
         routes.MapPost("/api/documents/{id:guid}/rebuild-tree", async (
             Guid id, HttpRequest request, IDocumentTreeStore store, DocumentIngestionService ingestion,
-            IQuotaService quota, IOptions<IngestionOptions> options, CancellationToken ct) =>
+            IObjectStorage objects, IQuotaService quota, IOptions<IngestionOptions> options, CancellationToken ct) =>
         {
             var snapshot = await store.GetTreeAsync(id, ct);
             if (snapshot is null) return Results.NotFound();
@@ -45,6 +45,20 @@ public static class DocumentTreeEndpoints
                 snapshot = await ingestion.BuildReconstructedTreeAsync(snapshot, stream, ct);
                 if (snapshot is null)
                     return Results.Conflict(new { code = "original_hash_mismatch", error = "The uploaded file differs from the indexed original." });
+            }
+            else if (snapshot.Document.OriginalObjectKey is { } key)
+            {
+                await using var original = await objects.OpenReadAsync(key, ct: ct);
+                if (original is not null)
+                {
+                    snapshot = await ingestion.BuildReconstructedTreeAsync(snapshot, original.Stream, ct);
+                    if (snapshot is null)
+                        return Results.Conflict(new { code = "original_hash_mismatch", error = "The stored file differs from the indexed original." });
+                }
+                else if (snapshot.Nodes.Count == 0)
+                {
+                    return Results.Conflict(new { code = "original_required", error = "Supply the original document to rebuild its tree." });
+                }
             }
             else if (snapshot.Nodes.Count == 0)
             {

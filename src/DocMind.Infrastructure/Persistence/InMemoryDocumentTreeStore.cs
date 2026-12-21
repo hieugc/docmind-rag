@@ -39,16 +39,23 @@ public sealed partial class InMemoryDocumentStore
                     throw new InvalidOperationException("The document tree contains an out-of-scope node.");
             }
 
-            var assignments = snapshot.Chunks.ToDictionary(chunk => chunk.Id, chunk => chunk.NodeId);
+            var assignments = snapshot.Chunks.ToDictionary(chunk => chunk.Id);
             foreach (var chunk in copy.Chunks)
             {
-                chunk.NodeId = assignments.GetValueOrDefault(chunk.Id);
+                if (!assignments.TryGetValue(chunk.Id, out var assignment)) continue;
+                chunk.NodeId = assignment.NodeId;
+                chunk.SourceMetaJson = assignment.SourceMetaJson;
                 if (chunk.NodeId is Guid node && !nodes.ContainsKey(node))
                     throw new InvalidOperationException("The document tree contains an invalid chunk assignment.");
             }
 
             copy.Nodes.Clear();
             copy.Nodes.AddRange(snapshot.Nodes);
+            if (snapshot.RebuiltSheets is not null)
+            {
+                copy.Sheets.Clear();
+                copy.Sheets.AddRange(snapshot.RebuiltSheets);
+            }
             copy.TreeRevision++;
             copy.SummaryPending = true;
             _documents[doc.Id] = copy;
@@ -190,6 +197,12 @@ public sealed partial class InMemoryDocumentStore
         ErrorMessage = doc.ErrorMessage,
         CreatedAtUtc = doc.CreatedAtUtc,
         TreeRevision = doc.TreeRevision,
+        LogicalDocKey = doc.LogicalDocKey,
+        Version = doc.Version,
+        IsActive = doc.IsActive,
+        ReplacesDocumentId = doc.ReplacesDocumentId,
+        OriginalObjectKey = doc.OriginalObjectKey,
+        AssetAttemptId = doc.AssetAttemptId,
         SummaryPending = doc.SummaryPending,
         Nodes = [.. doc.Nodes],
         Sheets = [.. doc.Sheets],

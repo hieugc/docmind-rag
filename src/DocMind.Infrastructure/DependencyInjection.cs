@@ -1,4 +1,6 @@
 using System.ClientModel;
+using Amazon;
+using Amazon.S3;
 using DocMind.Application.Abstractions;
 using DocMind.Application.Services;
 using DocMind.Infrastructure.AI;
@@ -8,6 +10,7 @@ using DocMind.Infrastructure.Options;
 using DocMind.Infrastructure.Parsing;
 using DocMind.Infrastructure.Persistence;
 using DocMind.Infrastructure.Services;
+using DocMind.Infrastructure.Storage;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.AI;
 using Microsoft.Extensions.Configuration;
@@ -27,6 +30,7 @@ public static class DependencyInjection
         services.Configure<AiOptions>(configuration.GetSection(AiOptions.SectionName));
         services.Configure<AuthOptions>(configuration.GetSection(AuthOptions.SectionName));
         services.Configure<IngestionOptions>(configuration.GetSection(IngestionOptions.SectionName));
+        services.Configure<ObjectStorageOptions>(configuration.GetSection(ObjectStorageOptions.SectionName));
         services.Configure<OcrStorageOptions>(configuration.GetSection(OcrStorageOptions.SectionName));
 
         var ingestionOptions = new IngestionOptions();
@@ -47,6 +51,7 @@ public static class DependencyInjection
             services.AddScoped<IPageChunkStore>(sp => (InMemoryDocumentStore)sp.GetRequiredService<IDocumentStore>());
             services.AddScoped<IOcrUsageStore>(sp => (InMemoryDocumentStore)sp.GetRequiredService<IDocumentStore>());
             services.AddScoped<IDocumentTreeStore>(sp => (InMemoryDocumentStore)sp.GetRequiredService<IDocumentStore>());
+            services.AddScoped<IDurableIngestionStore>(sp => (InMemoryDocumentStore)sp.GetRequiredService<IDocumentStore>());
             services.AddScoped<IStructuredTableStore>(sp => (InMemoryDocumentStore)sp.GetRequiredService<IDocumentStore>());
             services.AddSingleton<InMemoryStoreState>();
         }
@@ -62,13 +67,43 @@ public static class DependencyInjection
             services.AddScoped<IPageChunkStore>(sp => (PostgresDocumentStore)sp.GetRequiredService<IDocumentStore>());
             services.AddScoped<IOcrUsageStore>(sp => (PostgresDocumentStore)sp.GetRequiredService<IDocumentStore>());
             services.AddScoped<IDocumentTreeStore>(sp => (PostgresDocumentStore)sp.GetRequiredService<IDocumentStore>());
+            services.AddScoped<IDurableIngestionStore>(sp => (PostgresDocumentStore)sp.GetRequiredService<IDocumentStore>());
             services.AddScoped<IStructuredTableStore>(sp => (PostgresDocumentStore)sp.GetRequiredService<IDocumentStore>());
         }
 
-        services.AddSingleton<IOcrPageStorage, FileSystemOcrPageStorage>();
+        var storage = configuration.GetSection(ObjectStorageOptions.SectionName).Get<ObjectStorageOptions>() ?? new();
+        if (storage.Provider.Equals("S3", StringComparison.OrdinalIgnoreCase))
+        {
+            services.AddSingleton<IAmazonS3>(_ =>
+            {
+                var config = new AmazonS3Config { ForcePathStyle = storage.ForcePathStyle };
+                if (string.IsNullOrWhiteSpace(storage.ServiceUrl))
+                    config.RegionEndpoint = RegionEndpoint.GetBySystemName(storage.Region);
+                else
+                {
+                    config.ServiceURL = storage.ServiceUrl;
+                    config.AuthenticationRegion = storage.Region;
+                }
+                return new AmazonS3Client(config);
+            });
+            services.AddSingleton<IObjectStorage, S3ObjectStorage>();
+        }
+        else if (storage.Provider.Equals("Local", StringComparison.OrdinalIgnoreCase))
+        {
+            services.AddSingleton<IObjectStorage, LocalFileObjectStorage>();
+        }
+        else
+        {
+            throw new InvalidOperationException("Storage:Provider must be Local or S3.");
+        }
+
+        services.AddSingleton<FileSystemOcrPageStorage>();
+        services.AddSingleton<ObjectOcrPageStorage>();
+        services.AddSingleton<IOcrPageStorage>(sp => sp.GetRequiredService<ObjectOcrPageStorage>());
+        services.AddSingleton<IIngestionLeaseRunner, IngestionLeaseRunner>();
 
         services.AddSingleton(new IngestionQueue(ingestionOptions.ChannelCapacity));
-        services.AddHostedService<IngestionBackgroundService>();
+        services.AddHostedService<DurableIngestionWorker>();
         services.AddHostedService<DocumentTreeSummaryWorker>();
 
         services.AddHttpClient(nameof(LayoutSidecarPdfExtractor));

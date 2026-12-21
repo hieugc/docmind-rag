@@ -41,10 +41,19 @@ public sealed partial class PostgresDocumentStore
         db.Nodes.AddRange(snapshot.Nodes.Select(DocumentNodeEntity.FromDomain));
         await db.SaveChangesAsync(ct);
 
-        var assignments = snapshot.Chunks.ToDictionary(chunk => chunk.Id, chunk => chunk.NodeId);
+        var assignments = snapshot.Chunks.ToDictionary(chunk => chunk.Id);
         var existing = await db.Chunks.Where(chunk => chunk.DocumentId == documentId).ToListAsync(ct);
         foreach (var chunk in existing)
-            chunk.NodeId = assignments.GetValueOrDefault(chunk.Id);
+        {
+            if (!assignments.TryGetValue(chunk.Id, out var assignment)) continue;
+            chunk.NodeId = assignment.NodeId;
+            chunk.SourceMetaJson = assignment.SourceMetaJson;
+        }
+        if (snapshot.RebuiltSheets is not null)
+        {
+            await db.Sheets.Where(sheet => sheet.DocumentId == documentId).ExecuteDeleteAsync(ct);
+            db.Sheets.AddRange(snapshot.RebuiltSheets);
+        }
         await db.SaveChangesAsync(ct);
         await tx.CommitAsync(ct);
         db.ChangeTracker.Clear();
@@ -155,7 +164,7 @@ public sealed partial class PostgresDocumentStore
 
     private IQueryable<KnowledgeDocument> ScopedDocuments(RetrievalScope scope)
     {
-        var query = db.Documents.AsNoTracking().Where(doc => doc.Status == DocumentStatus.Indexed);
+        var query = db.Documents.AsNoTracking().Where(doc => doc.Status == DocumentStatus.Indexed && doc.IsActive);
         if (scope.NotebookId is Guid notebookId) query = query.Where(doc => doc.NotebookId == notebookId);
         if (scope.DocumentIds is { Count: > 0 } documents) return query.Where(doc => documents.Contains(doc.Id));
         if (scope.DocumentId is Guid documentId) return query.Where(doc => doc.Id == documentId);

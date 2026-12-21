@@ -1,0 +1,11 @@
+namespace DocMind.Application.Services;
+
+public static class DocumentObjectKeys
+{
+    public static string Prefix(Guid tenantId, Guid documentId) => $"tenants/{tenantId:N}/documents/{documentId:N}/";
+
+    public static string Original(Guid tenantId, Guid documentId) => Prefix(tenantId, documentId) + "original";
+
+    public static string Figures(Guid tenantId, Guid documentId, Guid attemptId)
+        => Prefix(tenantId, documentId) + $"figures/{attemptId:N}/";
+}
