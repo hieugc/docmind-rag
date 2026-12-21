@@ -3,10 +3,10 @@ using System.Net.Http.Headers;
 using System.Net.Http.Json;
 using System.Text;
 using System.Text.Json;
+using DocMind.Domain.Entities;
 using DocMind.Domain.Models;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Mvc.Testing;
-using Microsoft.Extensions.Configuration;
 
 namespace DocMind.IntegrationTests;
 
@@ -39,19 +39,20 @@ public sealed class RagPipelineApiTests : IClassFixture<DocMindWebFactory>
             Unused leave up to 5 days can be carried over into Q1 of the following year.
             """;
 
-        using var form1 = CreateFileForm("leave-policy.md", markdown);
+        using var form1 = CreateFileForm("leave-policy.md", markdown, "text/markdown");
         var upload1 = await _client.PostAsync("/api/documents", form1);
         upload1.EnsureSuccessStatusCode();
         var json1 = await upload1.Content.ReadFromJsonAsync<JsonElement>();
         Assert.False(json1.GetProperty("deduplicated").GetBoolean());
 
-        using var form2 = CreateFileForm("leave-policy.md", markdown);
+        using var form2 = CreateFileForm("leave-policy.md", markdown, "text/markdown");
         var upload2 = await _client.PostAsync("/api/documents", form2);
         upload2.EnsureSuccessStatusCode();
         var json2 = await upload2.Content.ReadFromJsonAsync<JsonElement>();
         Assert.True(json2.GetProperty("deduplicated").GetBoolean());
 
-        var chatResp = await _client.PostAsJsonAsync("/api/chat/stream", new ChatRequest("How many days of paid annual leave do employees receive?"));
+        var chatResp = await _client.PostAsJsonAsync("/api/chat/stream",
+            new ChatRequest("How many days of paid annual leave do employees receive?"));
         chatResp.EnsureSuccessStatusCode();
         var ssePayload = await chatResp.Content.ReadAsStringAsync();
 
@@ -59,6 +60,53 @@ public sealed class RagPipelineApiTests : IClassFixture<DocMindWebFactory>
         Assert.Contains("leave-policy.md", ssePayload);
         Assert.Contains("\"type\":\"token\"", ssePayload);
         Assert.Contains("\"type\":\"done\"", ssePayload);
+    }
+
+    [Fact]
+    public async Task NotebookLmWorkflow_Sources_Studio_Audio_And_PinNote_WorksEndToEnd()
+    {
+        var nbResp = await _client.PostAsJsonAsync("/api/notebooks", new CreateNotebookRequest("Q4 Product Launch"));
+        nbResp.EnsureSuccessStatusCode();
+        var notebook = await nbResp.Content.ReadFromJsonAsync<Notebook>();
+        Assert.NotNull(notebook);
+
+        const string csv = "Plan,Price,Users\nStarter,29,5\nEnterprise,299,Unlimited\n";
+        using var form = CreateFileForm("pricing.csv", csv, "text/csv");
+        var upload = await _client.PostAsync($"/api/documents?notebookId={notebook.Id}", form);
+        upload.EnsureSuccessStatusCode();
+        var docJson = await upload.Content.ReadFromJsonAsync<JsonElement>();
+        var docId = docJson.GetProperty("id").GetGuid();
+
+        var toggleOff = await _client.PatchAsync($"/api/documents/{docId}/toggle?isSelected=false", null);
+        toggleOff.EnsureSuccessStatusCode();
+        var toggleOn = await _client.PatchAsync($"/api/documents/{docId}/toggle?isSelected=true", null);
+        toggleOn.EnsureSuccessStatusCode();
+
+        var studioResp = await _client.PostAsJsonAsync(
+            $"/api/notebooks/{notebook.Id}/studio",
+            new StudioGenerateRequest(StudioArtifactType.Summary));
+        studioResp.EnsureSuccessStatusCode();
+        var studioJson = await studioResp.Content.ReadFromJsonAsync<JsonElement>();
+        Assert.Equal("Summary", studioJson.GetProperty("type").GetString());
+
+        var audioResp = await _client.PostAsJsonAsync<IReadOnlyList<Guid>?>(
+            $"/api/notebooks/{notebook.Id}/audio-overview", null);
+        audioResp.EnsureSuccessStatusCode();
+        var audio = await audioResp.Content.ReadFromJsonAsync<AudioOverviewResult>();
+        Assert.NotNull(audio);
+        Assert.True(audio.Script.Count >= 2);
+
+        var noteResp = await _client.PostAsJsonAsync(
+            $"/api/notebooks/{notebook.Id}/notes",
+            new CreateNoteRequest("Pricing Summary", "Enterprise plan is 299 USD with unlimited users."));
+        noteResp.EnsureSuccessStatusCode();
+        var note = await noteResp.Content.ReadFromJsonAsync<Note>();
+        Assert.NotNull(note);
+
+        var pinResp = await _client.PostAsync($"/api/notes/{note.Id}/pin", null);
+        pinResp.EnsureSuccessStatusCode();
+        var pinJson = await pinResp.Content.ReadFromJsonAsync<JsonElement>();
+        Assert.True(pinJson.GetProperty("note").GetProperty("isPinnedAsSource").GetBoolean());
     }
 
     [Fact]
@@ -77,11 +125,11 @@ public sealed class RagPipelineApiTests : IClassFixture<DocMindWebFactory>
         Assert.True(report.MeanReciprocalRank > 0);
     }
 
-    private static MultipartFormDataContent CreateFileForm(string fileName, string content)
+    private static MultipartFormDataContent CreateFileForm(string fileName, string content, string mimeType)
     {
         var form = new MultipartFormDataContent();
         var bytes = new ByteArrayContent(Encoding.UTF8.GetBytes(content));
-        bytes.Headers.ContentType = new MediaTypeHeaderValue("text/markdown");
+        bytes.Headers.ContentType = new MediaTypeHeaderValue(mimeType);
         form.Add(bytes, "file", fileName);
         return form;
     }

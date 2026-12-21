@@ -2,12 +2,20 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
+  BookmarkPlus,
   BookOpen,
   Database,
   FileText,
+  FolderPlus,
+  Headphones,
   Loader2,
+  Network,
+  Pin,
+  Play,
   Send,
   Sparkles,
+  Square,
+  StickyNote,
   Trash2,
   Upload,
   X,
@@ -15,11 +23,19 @@ import {
 
 const API_URL = process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:5080";
 
+interface Notebook {
+  id: string;
+  title: string;
+  description?: string | null;
+}
+
 interface DocItem {
   id: string;
+  notebookId: string;
   fileName: string;
   fileSizeBytes: number;
   status: string;
+  isSelected: boolean;
   chunkCount: number;
   createdAtUtc: string;
 }
@@ -50,6 +66,38 @@ interface Message {
   metrics?: RetrievalMetrics;
 }
 
+interface StudioArtifact {
+  id: string;
+  notebookId: string;
+  type: string;
+  title: string;
+  content: string;
+  createdAtUtc: string;
+}
+
+interface AudioTurn {
+  speaker: string;
+  text: string;
+}
+
+interface AudioOverview {
+  id: string;
+  notebookId: string;
+  title: string;
+  mode: string;
+  audioUrl?: string | null;
+  script: AudioTurn[];
+}
+
+interface NoteItem {
+  id: string;
+  notebookId: string;
+  title: string;
+  content: string;
+  isPinnedAsSource: boolean;
+  sourceDocumentId?: string | null;
+}
+
 interface HealthInfo {
   status: string;
   provider: string;
@@ -60,45 +108,72 @@ interface HealthInfo {
 const SAMPLE_PROMPTS = [
   "What is the remote work and core collaboration hours policy?",
   "What is the P1 incident SLA and escalation path?",
-  "What database and vector index does DocMind use?",
+  "Summarize the key architecture and policies across my selected sources.",
 ];
 
 export default function Home() {
+  const [notebooks, setNotebooks] = useState<Notebook[]>([]);
+  const [activeNotebookId, setActiveNotebookId] = useState<string>("");
+  const [newNotebookTitle, setNewNotebookTitle] = useState("");
+  const [showNewNotebook, setShowNewNotebook] = useState(false);
+
   const [docs, setDocs] = useState<DocItem[]>([]);
   const [health, setHealth] = useState<HealthInfo | null>(null);
   const [messages, setMessages] = useState<Message[]>([]);
   const [query, setQuery] = useState("");
   const [isStreaming, setIsStreaming] = useState(false);
   const [isUploading, setIsUploading] = useState(false);
+
+  const [rightTab, setRightTab] = useState<"studio" | "notes" | "inspector">("studio");
+  const [artifacts, setArtifacts] = useState<StudioArtifact[]>([]);
+  const [activeArtifact, setActiveArtifact] = useState<StudioArtifact | null>(null);
+  const [isGeneratingStudio, setIsGeneratingStudio] = useState(false);
+
+  const [audioOverview, setAudioOverview] = useState<AudioOverview | null>(null);
+  const [isGeneratingAudio, setIsGeneratingAudio] = useState(false);
+  const [activeSpeechTurn, setActiveSpeechTurn] = useState<number | null>(null);
+
+  const [notes, setNotes] = useState<NoteItem[]>([]);
   const [activeCitation, setActiveCitation] = useState<Citation | null>(null);
   const [error, setError] = useState<string | null>(null);
+
   const fileInputRef = useRef<HTMLInputElement>(null);
   const chatEndRef = useRef<HTMLDivElement>(null);
 
-  const loadState = useCallback(async () => {
-    try {
-      const [hRes, dRes] = await Promise.all([
-        fetch(`${API_URL}/api/health`),
-        fetch(`${API_URL}/api/documents`),
-      ]);
-      if (hRes.ok) setHealth(await hRes.json());
-      if (dRes.ok) setDocs(await dRes.json());
-    } catch {
-      setError(`Cannot reach API at ${API_URL}. Start DocMind.Api first.`);
+  const loadNotebookData = useCallback(async (nbId: string) => {
+    if (!nbId) return;
+    const [dRes, aRes, nRes] = await Promise.all([
+      fetch(`${API_URL}/api/documents?notebookId=${nbId}`),
+      fetch(`${API_URL}/api/notebooks/${nbId}/studio`),
+      fetch(`${API_URL}/api/notebooks/${nbId}/notes`),
+    ]);
+    if (dRes.ok) setDocs(await dRes.json());
+    if (aRes.ok) {
+      const list: StudioArtifact[] = await aRes.json();
+      setArtifacts(list);
+      if (list.length > 0) setActiveArtifact(list[0]);
     }
+    if (nRes.ok) setNotes(await nRes.json());
   }, []);
 
   useEffect(() => {
     let active = true;
     async function init() {
       try {
-        const [hRes, dRes] = await Promise.all([
+        const [hRes, nbRes] = await Promise.all([
           fetch(`${API_URL}/api/health`),
-          fetch(`${API_URL}/api/documents`),
+          fetch(`${API_URL}/api/notebooks`),
         ]);
         if (!active) return;
         if (hRes.ok) setHealth(await hRes.json());
-        if (dRes.ok) setDocs(await dRes.json());
+        if (nbRes.ok) {
+          const list: Notebook[] = await nbRes.json();
+          setNotebooks(list);
+          if (list.length > 0) {
+            setActiveNotebookId(list[0].id);
+            await loadNotebookData(list[0].id);
+          }
+        }
       } catch {
         if (active) setError(`Cannot reach API at ${API_URL}. Start DocMind.Api first.`);
       }
@@ -106,20 +181,50 @@ export default function Home() {
     void init();
     return () => {
       active = false;
+      if (typeof window !== "undefined" && "speechSynthesis" in window) {
+        window.speechSynthesis.cancel();
+      }
     };
-  }, []);
+  }, [loadNotebookData]);
 
   useEffect(() => {
     chatEndRef.current?.scrollIntoView({ behavior: "smooth" });
   }, [messages]);
 
+  const handleSelectNotebook = async (nbId: string) => {
+    setActiveNotebookId(nbId);
+    setMessages([]);
+    setActiveArtifact(null);
+    setAudioOverview(null);
+    setActiveCitation(null);
+    await loadNotebookData(nbId);
+  };
+
+  const handleCreateNotebook = async () => {
+    const title = newNotebookTitle.trim();
+    if (!title) return;
+    const res = await fetch(`${API_URL}/api/notebooks`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ title }),
+    });
+    if (res.ok) {
+      const created: Notebook = await res.json();
+      setNotebooks((prev) => [created, ...prev]);
+      setNewNotebookTitle("");
+      setShowNewNotebook(false);
+      await handleSelectNotebook(created.id);
+    }
+  };
+
   const handleUpload = async (file: File) => {
+    if (!activeNotebookId) return;
     setError(null);
     setIsUploading(true);
     try {
       const form = new FormData();
       form.append("file", file);
-      const res = await fetch(`${API_URL}/api/documents`, {
+      const res = await fetch(`${API_URL}/api/documents?notebookId=${activeNotebookId}`, {
         method: "POST",
         body: form,
       });
@@ -127,7 +232,7 @@ export default function Home() {
         const body = await res.json().catch(() => ({}));
         throw new Error(body.error ?? "Upload failed");
       }
-      await loadState();
+      await loadNotebookData(activeNotebookId);
     } catch (e) {
       setError(e instanceof Error ? e.message : "Upload failed");
     } finally {
@@ -136,12 +241,15 @@ export default function Home() {
   };
 
   const handleSeedDemo = async () => {
+    if (!activeNotebookId) return;
     setError(null);
     setIsUploading(true);
     try {
-      const res = await fetch(`${API_URL}/api/demo/seed`, { method: "POST" });
+      const res = await fetch(`${API_URL}/api/demo/seed?notebookId=${activeNotebookId}`, {
+        method: "POST",
+      });
       if (!res.ok) throw new Error("Failed to seed sample documents");
-      await loadState();
+      await loadNotebookData(activeNotebookId);
     } catch (e) {
       setError(e instanceof Error ? e.message : "Seed failed");
     } finally {
@@ -149,16 +257,24 @@ export default function Home() {
     }
   };
 
+  const handleToggleDoc = async (doc: DocItem) => {
+    const next = !doc.isSelected;
+    setDocs((prev) => prev.map((d) => (d.id === doc.id ? { ...d, isSelected: next } : d)));
+    await fetch(`${API_URL}/api/documents/${doc.id}/toggle?isSelected=${next}`, {
+      method: "PATCH",
+    });
+  };
+
   const handleDeleteDoc = async (id: string) => {
     const res = await fetch(`${API_URL}/api/documents/${id}`, { method: "DELETE" });
-    if (res.ok) {
-      setDocs((prev) => prev.filter((d) => d.id !== id));
-    }
+    if (res.ok) setDocs((prev) => prev.filter((d) => d.id !== id));
   };
+
+  const selectedDocIds = docs.filter((d) => d.isSelected).map((d) => d.id);
 
   const sendQuery = async (text: string) => {
     const trimmed = text.trim();
-    if (!trimmed || isStreaming) return;
+    if (!trimmed || isStreaming || !activeNotebookId) return;
 
     setError(null);
     setQuery("");
@@ -177,7 +293,13 @@ export default function Home() {
       const res = await fetch(`${API_URL}/api/chat/stream`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ query: trimmed, history, topK: 5 }),
+        body: JSON.stringify({
+          query: trimmed,
+          history,
+          topK: 5,
+          notebookId: activeNotebookId,
+          documentIds: selectedDocIds,
+        }),
       });
 
       if (!res.ok || !res.body) throw new Error("Streaming request failed");
@@ -225,258 +347,615 @@ export default function Home() {
     }
   };
 
+  const handleGenerateStudio = async (type: "Summary" | "Faq" | "StudyGuide" | "Mindmap") => {
+    if (!activeNotebookId) return;
+    setError(null);
+    setIsGeneratingStudio(true);
+    setRightTab("studio");
+    try {
+      const res = await fetch(`${API_URL}/api/notebooks/${activeNotebookId}/studio`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ type, documentIds: selectedDocIds }),
+      });
+      if (!res.ok) {
+        const body = await res.json().catch(() => ({}));
+        throw new Error(body.error ?? "Studio generation failed");
+      }
+      const artifact: StudioArtifact = await res.json();
+      setArtifacts((prev) => [artifact, ...prev]);
+      setActiveArtifact(artifact);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Studio generation failed");
+    } finally {
+      setIsGeneratingStudio(false);
+    }
+  };
+
+  const handleGenerateAudio = async () => {
+    if (!activeNotebookId) return;
+    setError(null);
+    setIsGeneratingAudio(true);
+    setRightTab("studio");
+    try {
+      const res = await fetch(`${API_URL}/api/notebooks/${activeNotebookId}/audio-overview`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(selectedDocIds),
+      });
+      if (!res.ok) {
+        const body = await res.json().catch(() => ({}));
+        throw new Error(body.error ?? "Audio generation failed");
+      }
+      const result: AudioOverview = await res.json();
+      setAudioOverview(result);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Audio generation failed");
+    } finally {
+      setIsGeneratingAudio(false);
+    }
+  };
+
+  const playWebSpeech = (script: AudioTurn[]) => {
+    if (!("speechSynthesis" in window)) return;
+    window.speechSynthesis.cancel();
+    let idx = 0;
+
+    const speakNext = () => {
+      if (idx >= script.length) {
+        setActiveSpeechTurn(null);
+        return;
+      }
+      const turn = script[idx];
+      setActiveSpeechTurn(idx);
+      const utterance = new SpeechSynthesisUtterance(turn.text);
+      utterance.pitch = turn.speaker.toLowerCase().includes("maya") ? 1.12 : 0.95;
+      utterance.rate = 1.02;
+      utterance.onend = () => {
+        idx += 1;
+        speakNext();
+      };
+      window.speechSynthesis.speak(utterance);
+    };
+
+    speakNext();
+  };
+
+  const stopWebSpeech = () => {
+    if ("speechSynthesis" in window) window.speechSynthesis.cancel();
+    setActiveSpeechTurn(null);
+  };
+
+  const handleSaveNote = async (content: string) => {
+    if (!activeNotebookId || !content.trim()) return;
+    const title = content.trim().split(/\s+/).slice(0, 6).join(" ") + "...";
+    const res = await fetch(`${API_URL}/api/notebooks/${activeNotebookId}/notes`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ title, content }),
+    });
+    if (res.ok) {
+      const created: NoteItem = await res.json();
+      setNotes((prev) => [created, ...prev]);
+      setRightTab("notes");
+    }
+  };
+
+  const handlePinNote = async (noteId: string) => {
+    const res = await fetch(`${API_URL}/api/notes/${noteId}/pin`, { method: "POST" });
+    if (res.ok && activeNotebookId) {
+      await loadNotebookData(activeNotebookId);
+    }
+  };
+
+  const handleDeleteNote = async (noteId: string) => {
+    const res = await fetch(`${API_URL}/api/notes/${noteId}`, { method: "DELETE" });
+    if (res.ok) setNotes((prev) => prev.filter((n) => n.id !== noteId));
+  };
+
   return (
-    <div className="flex h-screen bg-zinc-950 text-zinc-100">
-      {/* Left Sidebar: Knowledge Base */}
-      <aside className="flex w-80 flex-col border-r border-zinc-800 bg-zinc-900/50">
-        <div className="flex items-center justify-between border-b border-zinc-800 px-4 py-4">
+    <div className="flex h-screen flex-col bg-zinc-950 text-zinc-100">
+      {/* Top Bar */}
+      <header className="flex items-center justify-between border-b border-zinc-800 bg-zinc-900/70 px-4 py-2.5">
+        <div className="flex items-center gap-3">
           <div className="flex items-center gap-2">
             <BookOpen className="h-5 w-5 text-indigo-400" />
-            <span className="font-semibold tracking-tight">DocMind RAG</span>
+            <span className="font-semibold tracking-tight">DocMind Studio</span>
           </div>
-          {health && (
-            <span className="rounded-full bg-emerald-500/10 px-2.5 py-0.5 text-xs font-medium text-emerald-400">
-              {health.provider}
-            </span>
-          )}
-        </div>
 
-        <div className="space-y-2 p-4">
-          <input
-            ref={fileInputRef}
-            type="file"
-            accept=".pdf,.md,.markdown,.txt"
-            className="hidden"
-            onChange={(e) => {
-              const file = e.target.files?.[0];
-              if (file) void handleUpload(file);
-              e.target.value = "";
-            }}
-          />
-          <button
-            type="button"
-            disabled={isUploading}
-            onClick={() => fileInputRef.current?.click()}
-            className="flex w-full items-center justify-center gap-2 rounded-lg bg-indigo-600 px-3 py-2 text-sm font-medium text-white transition hover:bg-indigo-500 disabled:opacity-50"
+          <select
+            value={activeNotebookId}
+            onChange={(e) => void handleSelectNotebook(e.target.value)}
+            className="rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-1.5 text-sm text-zinc-200 focus:border-indigo-500 focus:outline-none"
           >
-            {isUploading ? <Loader2 className="h-4 w-4 animate-spin" /> : <Upload className="h-4 w-4" />}
-            Upload PDF / MD / TXT
-          </button>
-
-          <button
-            type="button"
-            disabled={isUploading}
-            onClick={() => void handleSeedDemo()}
-            className="flex w-full items-center justify-center gap-2 rounded-lg border border-zinc-700 bg-zinc-800/70 px-3 py-2 text-xs font-medium text-zinc-200 transition hover:bg-zinc-800 disabled:opacity-50"
-          >
-            <Sparkles className="h-3.5 w-3.5 text-amber-400" />
-            Seed Sample Enterprise Docs
-          </button>
-        </div>
-
-        <div className="flex-1 overflow-y-auto px-4 pb-4">
-          <div className="mb-2 flex items-center justify-between text-xs font-medium uppercase tracking-wider text-zinc-500">
-            <span>Indexed Documents ({docs.length})</span>
-          </div>
-          <div className="space-y-2">
-            {docs.map((doc) => (
-              <div
-                key={doc.id}
-                className="group flex items-center justify-between rounded-lg border border-zinc-800 bg-zinc-900 px-3 py-2.5 text-sm"
-              >
-                <div className="min-w-0 flex-1">
-                  <div className="flex items-center gap-2">
-                    <FileText className="h-4 w-4 shrink-0 text-indigo-400" />
-                    <span className="truncate font-medium text-zinc-200">{doc.fileName}</span>
-                  </div>
-                  <p className="mt-0.5 text-xs text-zinc-500">{doc.chunkCount} chunks</p>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => void handleDeleteDoc(doc.id)}
-                  className="ml-2 rounded p-1 text-zinc-500 opacity-0 transition hover:bg-zinc-800 hover:text-rose-400 group-hover:opacity-100"
-                  aria-label={`Delete ${doc.fileName}`}
-                >
-                  <Trash2 className="h-4 w-4" />
-                </button>
-              </div>
+            {notebooks.map((nb) => (
+              <option key={nb.id} value={nb.id}>
+                {nb.title}
+              </option>
             ))}
-            {docs.length === 0 && (
-              <p className="rounded-lg border border-dashed border-zinc-800 p-4 text-center text-xs text-zinc-500">
-                No documents indexed yet. Upload a file or click &ldquo;Seed Sample Enterprise Docs&rdquo;.
-              </p>
-            )}
-          </div>
+          </select>
+
+          {showNewNotebook ? (
+            <div className="flex items-center gap-1.5">
+              <input
+                type="text"
+                value={newNotebookTitle}
+                onChange={(e) => setNewNotebookTitle(e.target.value)}
+                placeholder="Notebook title..."
+                className="rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 py-1 text-xs text-zinc-100 focus:border-indigo-500 focus:outline-none"
+              />
+              <button
+                type="button"
+                onClick={() => void handleCreateNotebook()}
+                className="rounded-lg bg-indigo-600 px-2.5 py-1 text-xs font-medium text-white hover:bg-indigo-500"
+              >
+                Create
+              </button>
+              <button
+                type="button"
+                onClick={() => setShowNewNotebook(false)}
+                className="rounded p-1 text-zinc-400 hover:bg-zinc-800"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
+          ) : (
+            <button
+              type="button"
+              onClick={() => setShowNewNotebook(true)}
+              className="flex items-center gap-1.5 rounded-lg border border-zinc-700 px-2.5 py-1.5 text-xs font-medium text-zinc-300 hover:bg-zinc-800"
+            >
+              <FolderPlus className="h-3.5 w-3.5" />
+              New Notebook
+            </button>
+          )}
         </div>
 
         {health && (
-          <div className="border-t border-zinc-800 px-4 py-3 text-xs text-zinc-500">
-            <div className="flex items-center gap-1.5">
+          <div className="flex items-center gap-2 text-xs">
+            <span className="flex items-center gap-1 text-zinc-400">
               <Database className="h-3.5 w-3.5" />
-              <span>{health.store}</span>
-            </div>
+              {health.store}
+            </span>
+            <span className="rounded-full bg-emerald-500/10 px-2.5 py-0.5 font-medium text-emerald-400">
+              {health.provider}
+            </span>
           </div>
         )}
-      </aside>
+      </header>
 
-      {/* Main Chat Panel */}
-      <main className="flex flex-1 flex-col">
-        {error && (
-          <div className="flex items-center justify-between bg-rose-500/10 px-4 py-2 text-xs text-rose-300">
-            <span>{error}</span>
-            <button type="button" onClick={() => setError(null)}>
-              <X className="h-4 w-4" />
-            </button>
-          </div>
-        )}
-
-        <div className="flex-1 overflow-y-auto p-6">
-          {messages.length === 0 ? (
-            <div className="mx-auto mt-16 max-w-xl text-center">
-              <h1 className="text-2xl font-semibold tracking-tight text-zinc-100">
-                Enterprise Knowledge Base Q&amp;A
-              </h1>
-              <p className="mt-2 text-sm text-zinc-400">
-                Hybrid retrieval powered by PostgreSQL pgvector + Full-Text Search (RRF) and Microsoft.Extensions.AI.
-              </p>
-              <div className="mt-6 flex flex-col gap-2">
-                {SAMPLE_PROMPTS.map((prompt) => (
-                  <button
-                    key={prompt}
-                    type="button"
-                    onClick={() => void sendQuery(prompt)}
-                    className="rounded-xl border border-zinc-800 bg-zinc-900/70 px-4 py-3 text-left text-sm text-zinc-300 transition hover:border-indigo-500/50 hover:bg-zinc-900"
-                  >
-                    {prompt}
-                  </button>
-                ))}
-              </div>
-            </div>
-          ) : (
-            <div className="mx-auto max-w-3xl space-y-6">
-              {messages.map((msg) => (
-                <div
-                  key={msg.id}
-                  className={`flex flex-col ${msg.role === "user" ? "items-end" : "items-start"}`}
-                >
-                  <div
-                    className={`max-w-[85%] rounded-2xl px-4 py-3 text-sm leading-relaxed ${
-                      msg.role === "user"
-                        ? "bg-indigo-600 text-white"
-                        : "border border-zinc-800 bg-zinc-900 text-zinc-100"
-                    }`}
-                  >
-                    <p className="whitespace-pre-wrap">{msg.content || "..."}</p>
-
-                    {msg.citations && msg.citations.length > 0 && (
-                      <div className="mt-3 flex flex-wrap gap-1.5 border-t border-zinc-800 pt-2.5">
-                        {msg.citations.map((c) => (
-                          <button
-                            key={c.chunkId}
-                            type="button"
-                            onClick={() => setActiveCitation(c)}
-                            className={`rounded-md px-2 py-0.5 text-xs font-medium transition ${
-                              activeCitation?.chunkId === c.chunkId
-                                ? "bg-indigo-500/30 text-indigo-200 ring-1 ring-indigo-400"
-                                : "bg-zinc-800 text-zinc-300 hover:bg-zinc-700"
-                            }`}
-                          >
-                            [{c.index}] {c.fileName}
-                            {c.pageNumber ? ` p.${c.pageNumber}` : ""}
-                          </button>
-                        ))}
-                      </div>
-                    )}
-
-                    {msg.metrics && (
-                      <p className="mt-2 text-[11px] text-zinc-500">
-                        Retrieval: {msg.metrics.retrievalMs}ms · Embed: {msg.metrics.embeddingMs}ms ·{" "}
-                        {msg.metrics.candidateCount} chunks · {msg.metrics.provider}
-                      </p>
-                    )}
-                  </div>
-                </div>
-              ))}
-              <div ref={chatEndRef} />
-            </div>
-          )}
+      {error && (
+        <div className="flex items-center justify-between bg-rose-500/10 px-4 py-2 text-xs text-rose-300">
+          <span>{error}</span>
+          <button type="button" onClick={() => setError(null)}>
+            <X className="h-4 w-4" />
+          </button>
         </div>
+      )}
 
-        <form
-          onSubmit={(e) => {
-            e.preventDefault();
-            void sendQuery(query);
-          }}
-          className="border-t border-zinc-800 bg-zinc-900/40 p-4"
-        >
-          <div className="mx-auto flex max-w-3xl gap-2">
+      <div className="flex flex-1 overflow-hidden">
+        {/* Left Sidebar: Sources + Checkboxes */}
+        <aside className="flex w-76 flex-col border-r border-zinc-800 bg-zinc-900/40">
+          <div className="space-y-2 p-3">
             <input
-              type="text"
-              value={query}
-              onChange={(e) => setQuery(e.target.value)}
-              placeholder="Ask anything across your indexed documents..."
-              className="flex-1 rounded-xl border border-zinc-700 bg-zinc-900 px-4 py-2.5 text-sm text-zinc-100 placeholder:text-zinc-500 focus:border-indigo-500 focus:outline-none"
+              ref={fileInputRef}
+              type="file"
+              accept=".pdf,.docx,.xlsx,.csv,.md,.markdown,.txt"
+              className="hidden"
+              onChange={(e) => {
+                const file = e.target.files?.[0];
+                if (file) void handleUpload(file);
+                e.target.value = "";
+              }}
             />
             <button
-              type="submit"
-              disabled={isStreaming || !query.trim()}
-              className="flex items-center gap-2 rounded-xl bg-indigo-600 px-4 py-2.5 text-sm font-medium text-white transition hover:bg-indigo-500 disabled:opacity-50"
+              type="button"
+              disabled={isUploading}
+              onClick={() => fileInputRef.current?.click()}
+              className="flex w-full items-center justify-center gap-2 rounded-lg bg-indigo-600 px-3 py-2 text-xs font-medium text-white transition hover:bg-indigo-500 disabled:opacity-50"
             >
-              {isStreaming ? <Loader2 className="h-4 w-4 animate-spin" /> : <Send className="h-4 w-4" />}
-              Ask
+              {isUploading ? <Loader2 className="h-4 w-4 animate-spin" /> : <Upload className="h-4 w-4" />}
+              Upload PDF / DOCX / XLSX / CSV / MD
             </button>
-          </div>
-        </form>
-      </main>
 
-      {/* Right Drawer: Source Chunk Inspector */}
-      {activeCitation && (
-        <aside className="flex w-80 flex-col border-l border-zinc-800 bg-zinc-900/50 p-4">
-          <div className="flex items-center justify-between border-b border-zinc-800 pb-3">
-            <h2 className="text-sm font-semibold text-zinc-200">
-              Source [{activeCitation.index}] Inspector
-            </h2>
             <button
               type="button"
-              onClick={() => setActiveCitation(null)}
-              className="rounded p-1 text-zinc-400 hover:bg-zinc-800"
+              disabled={isUploading}
+              onClick={() => void handleSeedDemo()}
+              className="flex w-full items-center justify-center gap-2 rounded-lg border border-zinc-700 bg-zinc-800/70 px-3 py-1.5 text-xs font-medium text-zinc-200 transition hover:bg-zinc-800 disabled:opacity-50"
             >
-              <X className="h-4 w-4" />
+              <Sparkles className="h-3.5 w-3.5 text-amber-400" />
+              Seed Sample Docs
             </button>
           </div>
 
-          <div className="mt-4 space-y-3 text-xs">
-            <div>
-              <span className="text-zinc-500">Document</span>
-              <p className="font-medium text-zinc-200">{activeCitation.fileName}</p>
+          <div className="flex-1 overflow-y-auto px-3 pb-3">
+            <div className="mb-2 flex items-center justify-between text-[11px] font-medium uppercase tracking-wider text-zinc-500">
+              <span>Sources ({selectedDocIds.length}/{docs.length} active)</span>
             </div>
-            {activeCitation.sectionTitle && (
-              <div>
-                <span className="text-zinc-500">Section</span>
-                <p className="font-medium text-zinc-200">{activeCitation.sectionTitle}</p>
-              </div>
-            )}
-            <div className="flex gap-4">
-              {activeCitation.pageNumber && (
-                <div>
-                  <span className="text-zinc-500">Page</span>
-                  <p className="font-medium text-zinc-200">{activeCitation.pageNumber}</p>
+            <div className="space-y-1.5">
+              {docs.map((doc) => (
+                <div
+                  key={doc.id}
+                  className={`group flex items-center gap-2 rounded-lg border px-2.5 py-2 text-xs ${
+                    doc.isSelected
+                      ? "border-indigo-500/40 bg-zinc-900"
+                      : "border-zinc-800 bg-zinc-950/60 opacity-60"
+                  }`}
+                >
+                  <input
+                    type="checkbox"
+                    checked={doc.isSelected}
+                    onChange={() => void handleToggleDoc(doc)}
+                    className="h-3.5 w-3.5 accent-indigo-500"
+                  />
+                  <FileText className="h-3.5 w-3.5 shrink-0 text-indigo-400" />
+                  <div className="min-w-0 flex-1">
+                    <p className="truncate font-medium text-zinc-200">{doc.fileName}</p>
+                    <p className="text-[11px] text-zinc-500">{doc.chunkCount} chunks</p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => void handleDeleteDoc(doc.id)}
+                    className="rounded p-1 text-zinc-500 opacity-0 transition hover:bg-zinc-800 hover:text-rose-400 group-hover:opacity-100"
+                    aria-label={`Delete ${doc.fileName}`}
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                  </button>
                 </div>
+              ))}
+              {docs.length === 0 && (
+                <p className="rounded-lg border border-dashed border-zinc-800 p-4 text-center text-xs text-zinc-500">
+                  No sources in this notebook yet.
+                </p>
               )}
-              <div>
-                <span className="text-zinc-500">RRF Score</span>
-                <p className="font-medium text-indigo-400">{activeCitation.score}</p>
-              </div>
-            </div>
-            <div>
-              <span className="text-zinc-500">Retrieved Chunk</span>
-              <div className="mt-1.5 rounded-lg border border-zinc-800 bg-zinc-950 p-3 leading-relaxed text-zinc-300">
-                {activeCitation.snippet}
-              </div>
             </div>
           </div>
         </aside>
-      )}
+
+        {/* Center Chat Panel */}
+        <main className="flex flex-1 flex-col">
+          <div className="flex-1 overflow-y-auto p-5">
+            {messages.length === 0 ? (
+              <div className="mx-auto mt-12 max-w-lg text-center">
+                <h1 className="text-xl font-semibold tracking-tight text-zinc-100">
+                  Ask across {selectedDocIds.length} selected source{selectedDocIds.length === 1 ? "" : "s"}
+                </h1>
+                <p className="mt-1.5 text-xs text-zinc-400">
+                  Toggle sources on the left, generate Studio Briefings or Podcasts on the right, or ask a question below.
+                </p>
+                <div className="mt-5 flex flex-col gap-2">
+                  {SAMPLE_PROMPTS.map((prompt) => (
+                    <button
+                      key={prompt}
+                      type="button"
+                      onClick={() => void sendQuery(prompt)}
+                      className="rounded-xl border border-zinc-800 bg-zinc-900/70 px-4 py-2.5 text-left text-xs text-zinc-300 transition hover:border-indigo-500/50 hover:bg-zinc-900"
+                    >
+                      {prompt}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            ) : (
+              <div className="mx-auto max-w-2xl space-y-5">
+                {messages.map((msg) => (
+                  <div
+                    key={msg.id}
+                    className={`flex flex-col ${msg.role === "user" ? "items-end" : "items-start"}`}
+                  >
+                    <div
+                      className={`max-w-[88%] rounded-2xl px-4 py-3 text-sm leading-relaxed ${
+                        msg.role === "user"
+                          ? "bg-indigo-600 text-white"
+                          : "border border-zinc-800 bg-zinc-900 text-zinc-100"
+                      }`}
+                    >
+                      <p className="whitespace-pre-wrap">{msg.content || "..."}</p>
+
+                      {msg.citations && msg.citations.length > 0 && (
+                        <div className="mt-3 flex flex-wrap gap-1.5 border-t border-zinc-800 pt-2.5">
+                          {msg.citations.map((c) => (
+                            <button
+                              key={c.chunkId}
+                              type="button"
+                              onClick={() => {
+                                setActiveCitation(c);
+                                setRightTab("inspector");
+                              }}
+                              className={`rounded-md px-2 py-0.5 text-xs font-medium transition ${
+                                activeCitation?.chunkId === c.chunkId
+                                  ? "bg-indigo-500/30 text-indigo-200 ring-1 ring-indigo-400"
+                                  : "bg-zinc-800 text-zinc-300 hover:bg-zinc-700"
+                              }`}
+                            >
+                              [{c.index}] {c.fileName}
+                              {c.pageNumber ? ` p.${c.pageNumber}` : ""}
+                            </button>
+                          ))}
+                        </div>
+                      )}
+
+                      {msg.role === "assistant" && msg.content && (
+                        <div className="mt-2 flex items-center justify-between gap-2 text-[11px] text-zinc-500">
+                          {msg.metrics ? (
+                            <span>
+                              {msg.metrics.retrievalMs}ms retrieval · {msg.metrics.candidateCount} chunks ·{" "}
+                              {msg.metrics.provider}
+                            </span>
+                          ) : (
+                            <span />
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => void handleSaveNote(msg.content)}
+                            className="flex items-center gap-1 rounded px-1.5 py-0.5 text-zinc-400 hover:bg-zinc-800 hover:text-indigo-300"
+                          >
+                            <BookmarkPlus className="h-3.5 w-3.5" />
+                            Save to Note
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                ))}
+                <div ref={chatEndRef} />
+              </div>
+            )}
+          </div>
+
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              void sendQuery(query);
+            }}
+            className="border-t border-zinc-800 bg-zinc-900/40 p-3"
+          >
+            <div className="mx-auto flex max-w-2xl gap-2">
+              <input
+                type="text"
+                value={query}
+                onChange={(e) => setQuery(e.target.value)}
+                placeholder="Ask anything across your selected notebook sources..."
+                className="flex-1 rounded-xl border border-zinc-700 bg-zinc-900 px-3.5 py-2 text-sm text-zinc-100 placeholder:text-zinc-500 focus:border-indigo-500 focus:outline-none"
+              />
+              <button
+                type="submit"
+                disabled={isStreaming || !query.trim()}
+                className="flex items-center gap-1.5 rounded-xl bg-indigo-600 px-4 py-2 text-sm font-medium text-white transition hover:bg-indigo-500 disabled:opacity-50"
+              >
+                {isStreaming ? <Loader2 className="h-4 w-4 animate-spin" /> : <Send className="h-4 w-4" />}
+                Ask
+              </button>
+            </div>
+          </form>
+        </main>
+
+        {/* Right Panel: Studio / Notes / Source Inspector */}
+        <aside className="flex w-96 flex-col border-l border-zinc-800 bg-zinc-900/40">
+          <div className="flex border-b border-zinc-800 text-xs font-medium">
+            {(["studio", "notes", "inspector"] as const).map((tab) => (
+              <button
+                key={tab}
+                type="button"
+                onClick={() => setRightTab(tab)}
+                className={`flex-1 py-2.5 capitalize transition ${
+                  rightTab === tab
+                    ? "border-b-2 border-indigo-500 text-indigo-300"
+                    : "text-zinc-500 hover:text-zinc-300"
+                }`}
+              >
+                {tab === "inspector" ? "Citations" : tab}
+              </button>
+            ))}
+          </div>
+
+          <div className="flex-1 overflow-y-auto p-4">
+            {rightTab === "studio" && (
+              <div className="space-y-4">
+                <div className="grid grid-cols-2 gap-2">
+                  {(
+                    [
+                      ["Summary", "Briefing Doc"],
+                      ["Faq", "FAQ"],
+                      ["StudyGuide", "Study Guide"],
+                      ["Mindmap", "Mindmap"],
+                    ] as const
+                  ).map(([type, label]) => (
+                    <button
+                      key={type}
+                      type="button"
+                      disabled={isGeneratingStudio}
+                      onClick={() => void handleGenerateStudio(type)}
+                      className="flex items-center gap-1.5 rounded-lg border border-zinc-800 bg-zinc-900 px-3 py-2 text-xs font-medium text-zinc-200 transition hover:border-indigo-500/50 hover:bg-zinc-800 disabled:opacity-50"
+                    >
+                      {type === "Mindmap" ? (
+                        <Network className="h-3.5 w-3.5 text-indigo-400" />
+                      ) : (
+                        <Sparkles className="h-3.5 w-3.5 text-indigo-400" />
+                      )}
+                      {label}
+                    </button>
+                  ))}
+                </div>
+
+                {/* Audio Overview Card */}
+                <div className="rounded-xl border border-zinc-800 bg-zinc-900 p-3">
+                  <div className="flex items-center justify-between">
+                    <div className="flex items-center gap-2 text-xs font-semibold text-zinc-200">
+                      <Headphones className="h-4 w-4 text-emerald-400" />
+                      Audio Overview (2-Host)
+                    </div>
+                    <button
+                      type="button"
+                      disabled={isGeneratingAudio}
+                      onClick={() => void handleGenerateAudio()}
+                      className="rounded-md bg-emerald-600 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-emerald-500 disabled:opacity-50"
+                    >
+                      {isGeneratingAudio ? "Generating..." : "Generate"}
+                    </button>
+                  </div>
+
+                  {audioOverview && (
+                    <div className="mt-3 space-y-2 border-t border-zinc-800 pt-2.5 text-xs">
+                      {audioOverview.audioUrl ? (
+                        <audio controls className="w-full" src={`${API_URL}${audioOverview.audioUrl}`} />
+                      ) : (
+                        <div className="flex items-center gap-2">
+                          <button
+                            type="button"
+                            onClick={() => playWebSpeech(audioOverview.script)}
+                            className="flex items-center gap-1 rounded bg-zinc-800 px-2.5 py-1 text-zinc-200 hover:bg-zinc-700"
+                          >
+                            <Play className="h-3 w-3" /> Play Podcast (Browser TTS)
+                          </button>
+                          {activeSpeechTurn !== null && (
+                            <button
+                              type="button"
+                              onClick={stopWebSpeech}
+                              className="flex items-center gap-1 rounded bg-rose-500/20 px-2 py-1 text-rose-300"
+                            >
+                              <Square className="h-3 w-3" /> Stop
+                            </button>
+                          )}
+                        </div>
+                      )}
+
+                      <div className="max-h-40 space-y-1.5 overflow-y-auto pt-1">
+                        {audioOverview.script.map((turn, i) => (
+                          <div
+                            key={i}
+                            className={`rounded p-1.5 ${
+                              activeSpeechTurn === i ? "bg-indigo-500/20 text-indigo-200" : "bg-zinc-950/60 text-zinc-400"
+                            }`}
+                          >
+                            <span className="font-semibold text-zinc-200">{turn.speaker}: </span>
+                            {turn.text}
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+                </div>
+
+                {/* Artifacts Viewer */}
+                {artifacts.length > 0 && (
+                  <div className="space-y-2">
+                    <div className="flex flex-wrap gap-1.5">
+                      {artifacts.map((art) => (
+                        <button
+                          key={art.id}
+                          type="button"
+                          onClick={() => setActiveArtifact(art)}
+                          className={`rounded-md px-2 py-1 text-[11px] font-medium ${
+                            activeArtifact?.id === art.id
+                              ? "bg-indigo-600 text-white"
+                              : "bg-zinc-800 text-zinc-300 hover:bg-zinc-700"
+                          }`}
+                        >
+                          {art.type}
+                        </button>
+                      ))}
+                    </div>
+
+                    {activeArtifact && (
+                      <div className="rounded-xl border border-zinc-800 bg-zinc-950 p-3 text-xs leading-relaxed text-zinc-300">
+                        <p className="mb-2 font-semibold text-zinc-100">{activeArtifact.title}</p>
+                        <pre className="whitespace-pre-wrap font-sans">{activeArtifact.content}</pre>
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+            )}
+
+            {rightTab === "notes" && (
+              <div className="space-y-2.5">
+                {notes.length === 0 ? (
+                  <p className="rounded-lg border border-dashed border-zinc-800 p-4 text-center text-xs text-zinc-500">
+                    Click &ldquo;Save to Note&rdquo; on any AI response to keep it here and pin it as a source.
+                  </p>
+                ) : (
+                  notes.map((note) => (
+                    <div key={note.id} className="rounded-xl border border-zinc-800 bg-zinc-900 p-3 text-xs">
+                      <div className="flex items-start justify-between gap-2">
+                        <div className="flex items-center gap-1.5 font-semibold text-zinc-200">
+                          <StickyNote className="h-3.5 w-3.5 text-amber-400" />
+                          <span>{note.title}</span>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => void handleDeleteNote(note.id)}
+                          className="text-zinc-500 hover:text-rose-400"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                        </button>
+                      </div>
+                      <p className="mt-2 whitespace-pre-wrap text-zinc-400">{note.content}</p>
+                      <div className="mt-2.5 flex justify-end">
+                        <button
+                          type="button"
+                          disabled={note.isPinnedAsSource}
+                          onClick={() => void handlePinNote(note.id)}
+                          className={`flex items-center gap-1 rounded px-2 py-1 text-[11px] font-medium ${
+                            note.isPinnedAsSource
+                              ? "bg-emerald-500/10 text-emerald-400"
+                              : "bg-zinc-800 text-zinc-200 hover:bg-indigo-600"
+                          }`}
+                        >
+                          <Pin className="h-3 w-3" />
+                          {note.isPinnedAsSource ? "Pinned as Source" : "Pin as Source"}
+                        </button>
+                      </div>
+                    </div>
+                  ))
+                )}
+              </div>
+            )}
+
+            {rightTab === "inspector" && (
+              <div className="text-xs">
+                {activeCitation ? (
+                  <div className="space-y-3">
+                    <div>
+                      <span className="text-zinc-500">Document</span>
+                      <p className="font-medium text-zinc-200">{activeCitation.fileName}</p>
+                    </div>
+                    {activeCitation.sectionTitle && (
+                      <div>
+                        <span className="text-zinc-500">Section</span>
+                        <p className="font-medium text-zinc-200">{activeCitation.sectionTitle}</p>
+                      </div>
+                    )}
+                    <div className="flex gap-4">
+                      {activeCitation.pageNumber && (
+                        <div>
+                          <span className="text-zinc-500">Page</span>
+                          <p className="font-medium text-zinc-200">{activeCitation.pageNumber}</p>
+                        </div>
+                      )}
+                      <div>
+                        <span className="text-zinc-500">RRF Score</span>
+                        <p className="font-medium text-indigo-400">{activeCitation.score}</p>
+                      </div>
+                    </div>
+                    <div>
+                      <span className="text-zinc-500">Retrieved Chunk</span>
+                      <div className="mt-1.5 rounded-lg border border-zinc-800 bg-zinc-950 p-3 leading-relaxed text-zinc-300">
+                        {activeCitation.snippet}
+                      </div>
+                    </div>
+                  </div>
+                ) : (
+                  <p className="rounded-lg border border-dashed border-zinc-800 p-4 text-center text-zinc-500">
+                    Click any [1], [2] citation badge in the chat to inspect the exact source chunk.
+                  </p>
+                )}
+              </div>
+            )}
+          </div>
+        </aside>
+      </div>
     </div>
   );
 }

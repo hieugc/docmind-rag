@@ -33,6 +33,8 @@ public sealed class RagChatService(
             queryEmbedding.ToArray(),
             Math.Clamp(request.TopK, 1, 15),
             request.DocumentIdFilter,
+            request.NotebookId,
+            request.DocumentIds,
             ct);
         retrievalSw.Stop();
 
@@ -46,7 +48,7 @@ public sealed class RagChatService(
                 CandidateCount: hits.Count,
                 Provider: providerName));
 
-        var messages = BuildMessages(request, citations, hits);
+        var messages = BuildMessages(request, hits);
 
         await foreach (var update in chatClient.GetStreamingResponseAsync(messages, cancellationToken: ct))
         {
@@ -76,13 +78,12 @@ public sealed class RagChatService(
 
     private static List<ChatMessage> BuildMessages(
         ChatRequest request,
-        IReadOnlyList<Citation> citations,
         IReadOnlyList<RetrievalResult> hits)
     {
         var contextBuilder = new StringBuilder();
         if (hits.Count == 0)
         {
-            contextBuilder.AppendLine("No relevant document chunks were found in the knowledge base.");
+            contextBuilder.AppendLine("No relevant document chunks were found in the selected sources.");
         }
         else
         {

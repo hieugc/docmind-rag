@@ -1,3 +1,5 @@
+using DocMind.Domain.Entities;
+
 namespace DocMind.Domain.Models;
 
 public sealed record RetrievalResult(
@@ -28,7 +30,9 @@ public sealed record ChatRequest(
     string Query,
     IReadOnlyList<ChatTurn>? History = null,
     int TopK = 5,
-    Guid? DocumentIdFilter = null);
+    Guid? DocumentIdFilter = null,
+    Guid? NotebookId = null,
+    IReadOnlyList<Guid>? DocumentIds = null);
 
 public sealed record RetrievalMetrics(
     long RetrievalMs,
@@ -42,6 +46,24 @@ public sealed record ChatStreamEvent(
     IReadOnlyList<Citation>? Citations = null,
     RetrievalMetrics? Metrics = null,
     string? Error = null);
+
+public sealed record StudioGenerateRequest(
+    StudioArtifactType Type,
+    IReadOnlyList<Guid>? DocumentIds = null);
+
+public sealed record AudioDialogueTurn(string Speaker, string Text);
+
+public sealed record AudioOverviewResult(
+    Guid Id,
+    Guid NotebookId,
+    string Title,
+    string Mode,
+    string? AudioUrl,
+    IReadOnlyList<AudioDialogueTurn> Script,
+    DateTimeOffset CreatedAtUtc);
+
+public sealed record CreateNoteRequest(string Title, string Content);
+public sealed record CreateNotebookRequest(string Title, string? Description = null);
 
 public sealed record EvalQuery(
     string Query,

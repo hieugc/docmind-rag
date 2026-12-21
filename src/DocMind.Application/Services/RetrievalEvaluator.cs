@@ -20,7 +20,7 @@ public sealed class RetrievalEvaluator(
         {
             var queryEmbedding = await embeddingGenerator.GenerateVectorAsync(item.Query, cancellationToken: ct);
             var sw = Stopwatch.StartNew();
-            var hits = await store.HybridSearchAsync(item.Query, queryEmbedding.ToArray(), topK, null, ct);
+            var hits = await store.HybridSearchAsync(item.Query, queryEmbedding.ToArray(), topK, null, null, null, ct);
             sw.Stop();
 
             var rank = FindFirstMatchingRank(hits, item.ExpectedSourceFile, item.ExpectedKeywords);

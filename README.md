@@ -1,6 +1,6 @@
-# DocMind RAG
+# DocMind RAG — NotebookLM Edition
 
-Enterprise Knowledge Base & Document Q&A platform built with **.NET 10 (ASP.NET Core + Clean Architecture)**, **PostgreSQL (`pgvector` + Full-Text Search)**, **`Microsoft.Extensions.AI`**, and **Next.js (TypeScript + Tailwind CSS)**.
+Enterprise Knowledge Base & NotebookLM-style Document Workspace built with **.NET 10 (ASP.NET Core + Clean Architecture)**, **PostgreSQL (`pgvector` + Full-Text Search)**, **`Microsoft.Extensions.AI`**, and **Next.js (TypeScript + Tailwind CSS)**.
 
 ---
 
@@ -8,56 +8,48 @@ Enterprise Knowledge Base & Document Q&A platform built with **.NET 10 (ASP.NET 
 
 ```mermaid
 flowchart LR
-    UI["Next.js Web UI"] -->|Upload PDF/MD/TXT| API["ASP.NET Core 10 API"]
-    UI -->|POST /api/chat/stream SSE| API
-    API --> ING["Ingestion Pipeline (PdfPig + Recursive Chunker)"]
-    API --> RAG["RAG Chat Service"]
-    ING -->|Batch Embeddings| AI["Microsoft.Extensions.AI (OpenAI / Ollama / Gemini)"]
-    ING -->|Store Chunks + Vectors| PG[("PostgreSQL 17 + pgvector")]
+    UI["Next.js Studio UI (Sources | Chat | Studio & Notes)"] -->|REST + SSE| API["ASP.NET Core 10 API"]
+    API --> ING["Ingestion (PDF, DOCX, XLSX, CSV, MD)"]
+    API --> RAG["Hybrid RAG Chat + Studio + Audio Overview"]
+    ING -->|Batch Embeddings| AI["Microsoft.Extensions.AI (OpenAI / Gemini / Ollama)"]
+    ING -->|Chunks + Vectors| PG[("PostgreSQL 17 + pgvector")]
     RAG -->|Dense Cosine + GIN FTS + RRF k=60| PG
-    RAG -->|Grounded Streaming + Citations| AI
+    RAG -->|Streaming + Citations + TTS| AI
 ```
 
 ### Key Engineering Highlights
-- **Hybrid Retrieval + Reciprocal Rank Fusion (RRF):** Combines `pgvector` cosine similarity with PostgreSQL `tsvector` / `ts_rank` full-text search using RRF (`k = 60`).
-- **Provider-Agnostic AI Layer:** Powered by `Microsoft.Extensions.AI` (`IChatClient` & `IEmbeddingGenerator`), supporting **OpenAI** (`gpt-4o-mini`, `text-embedding-3-small`), **Ollama** (local models), **Gemini**, and a deterministic **Mock** provider for zero-key CI testing.
-- **Multi-Format Ingestion:** Extracts text per page from `.pdf` (`PdfPig`) and section-aware headings from `.md`/`.txt`, with SHA-256 content-hash deduplication and sentence-aware overlapping chunking.
-- **Grounded SSE Streaming & Citations:** Streams tokens over Server-Sent Events (`POST /api/chat/stream`) alongside structured `[1]`, `[2]` citations, retrieval latency metrics, and an interactive **Source Chunk Inspector** in the UI.
-- **Retrieval Evaluation Harness:** Built-in `POST /api/eval/run` endpoint measuring **Recall@K**, **MRR**, and average retrieval latency.
+- **Multi-Format Ingestion:** Supports **`.pdf`** (`PdfPig`), **`.docx`** (`DocumentFormat.OpenXml`), **`.xlsx` / `.csv`** (Markdown tables with repeated headers), **`.md`**, and **`.txt`**, with SHA-256 deduplication.
+- **Notebooks & Source Toggles:** Organize documents into Notebooks and toggle individual sources on/off for scoped retrieval.
+- **Hybrid Retrieval + RRF (`k = 60`):** Fuses `pgvector` cosine similarity and PostgreSQL `tsvector` full-text search.
+- **Studio Panel & Audio Overview:** 1-click **Briefing Doc**, **FAQ**, **Study Guide**, **Mindmap**, and **2-Host Audio Overview** (OpenAI TTS MP3 + browser Web Speech fallback).
+- **Notes & Pin-to-Source:** Save chat answers as Notes and pin them back into the Notebook as indexed sources.
+- **Retrieval Evaluation:** Built-in `POST /api/eval/run` measuring **Recall@K** and **MRR**.
 
 ---
 
 ## Quick Start
 
-### 1. Start PostgreSQL (`pgvector`)
-```bash
-docker compose up -d db
-```
-
-### 2. Configure Environment (Optional for Mock Mode)
-Copy `.env.example` to `.env` or set `Ai__Provider=OpenAI` & `Ai__ApiKey=sk-...` in `src/DocMind.Api/appsettings.json`.  
-Out of the box, `Ai:Provider` defaults to `Mock` so you can test the full pipeline immediately without an API key.
-
-### 3. Run the .NET 10 Backend
-```bash
-dotnet run --project src/DocMind.Api
-```
-- API: `http://localhost:5080`
-- Scalar OpenAPI Docs: `http://localhost:5080/scalar/v1`
-
-### 4. Run the Next.js Frontend
-```bash
-cd web
-pnpm install
-pnpm dev
-```
-Open `http://localhost:3000`, click **Seed Sample Enterprise Docs**, and ask a question!
+1. **Start PostgreSQL (`pgvector`)**
+   ```bash
+   docker compose up -d db
+   ```
+2. **Run the .NET 10 Backend** (defaults to `Mock` AI mode out of the box; set `Ai__Provider=OpenAI` or `Gemini` in `.env` / `appsettings.json` for live LLM & TTS)
+   ```bash
+   dotnet run --project src/DocMind.Api
+   ```
+   - API: `http://localhost:5080` · Scalar OpenAPI: `http://localhost:5080/scalar/v1`
+3. **Run the Next.js Frontend**
+   ```bash
+   cd web && pnpm install && pnpm dev
+   ```
+   Open `http://localhost:3000`, click **Seed Sample Docs**, and explore Chat, Studio, Audio Overview, and Notes!
 
 ---
 
-## Running Tests
-
-```bash
-dotnet test --configuration Release
-cd web && pnpm lint && pnpm build
-```
+## Documentation & Tests
+- Specification & Roadmap: [docs/SPEC.md](docs/SPEC.md)
+- Tests:
+  ```bash
+  dotnet test --configuration Release
+  cd web && pnpm lint && pnpm build
+  ```

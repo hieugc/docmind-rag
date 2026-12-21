@@ -40,10 +40,14 @@ public static class DependencyInjection
 
         services.AddSingleton<IDocumentParser, MarkdownAndTextParser>();
         services.AddSingleton<IDocumentParser, PdfDocumentParser>();
+        services.AddSingleton<IDocumentParser, DocxDocumentParser>();
+        services.AddSingleton<IDocumentParser, SpreadsheetDocumentParser>();
         services.AddSingleton<ITextChunker, RecursiveTextChunker>();
         services.AddScoped<DocumentIngestionService>();
         services.AddScoped<RagChatService>();
         services.AddScoped<RetrievalEvaluator>();
+        services.AddSingleton<StudioAudioCache>();
+        services.AddScoped<StudioService>();
 
         RegisterAiClients(services, aiOptions);
         return services;
@@ -57,10 +61,14 @@ public static class DependencyInjection
             services.AddSingleton<IEmbeddingGenerator<string, Embedding<float>>>(
                 new MockEmbeddingGenerator(ai.EmbeddingDimensions));
             services.AddSingleton<IChatClient>(new MockChatClient());
+            services.AddSingleton<IAudioSpeechSynthesizer>(new OpenAiAudioSynthesizer(null));
             return;
         }
 
         var clientOptions = new OpenAIClientOptions();
+        var isOpenAiNative = ai.Provider.Equals("OpenAI", StringComparison.OrdinalIgnoreCase)
+            && string.IsNullOrWhiteSpace(ai.BaseUrl);
+
         if (!string.IsNullOrWhiteSpace(ai.BaseUrl))
         {
             clientOptions.Endpoint = new Uri(ai.BaseUrl);
@@ -80,5 +88,7 @@ public static class DependencyInjection
             openAiClient.GetChatClient(ai.ChatModel).AsIChatClient());
         services.AddSingleton<IEmbeddingGenerator<string, Embedding<float>>>(
             openAiClient.GetEmbeddingClient(ai.EmbeddingModel).AsIEmbeddingGenerator());
+        services.AddSingleton<IAudioSpeechSynthesizer>(
+            new OpenAiAudioSynthesizer(isOpenAiNative ? openAiClient : null));
     }
 }

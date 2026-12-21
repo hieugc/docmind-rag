@@ -1,0 +1,99 @@
+using System.Text;
+using DocMind.Application.Abstractions;
+using DocumentFormat.OpenXml.Packaging;
+using DocumentFormat.OpenXml.Wordprocessing;
+
+namespace DocMind.Infrastructure.Parsing;
+
+public sealed class DocxDocumentParser : IDocumentParser
+{
+    private const string DocxMime = "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
+
+    public bool CanParse(string fileName, string contentType)
+        => Path.GetExtension(fileName).Equals(".docx", StringComparison.OrdinalIgnoreCase)
+           || contentType.Equals(DocxMime, StringComparison.OrdinalIgnoreCase);
+
+    public Task<IReadOnlyList<ParsedSegment>> ParseAsync(
+        Stream content,
+        string fileName,
+        CancellationToken ct = default)
+    {
+        using var doc = WordprocessingDocument.Open(content, isEditable: false);
+        var body = doc.MainDocumentPart?.Document?.Body;
+        if (body is null) return Task.FromResult<IReadOnlyList<ParsedSegment>>([]);
+
+        var segments = new List<ParsedSegment>();
+        var currentTitle = Path.GetFileNameWithoutExtension(fileName);
+        var currentText = new StringBuilder();
+
+        foreach (var element in body.Elements())
+        {
+            ct.ThrowIfCancellationRequested();
+
+            if (element is Paragraph p)
+            {
+                var text = p.InnerText.Trim();
+                if (string.IsNullOrWhiteSpace(text)) continue;
+
+                var styleId = p.ParagraphProperties?.ParagraphStyleId?.Val?.Value;
+                var isHeading = styleId is not null &&
+                    styleId.StartsWith("Heading", StringComparison.OrdinalIgnoreCase);
+
+                if (isHeading)
+                {
+                    if (currentText.Length > 0)
+                    {
+                        segments.Add(new ParsedSegment(currentText.ToString().Trim(), PageNumber: null, SectionTitle: currentTitle));
+                        currentText.Clear();
+                    }
+
+                    currentTitle = text;
+                    currentText.AppendLine($"## {text}");
+                }
+                else
+                {
+                    currentText.AppendLine(text);
+                }
+            }
+            else if (element is Table table)
+            {
+                var mdTable = FormatWordTable(table);
+                if (!string.IsNullOrWhiteSpace(mdTable))
+                {
+                    currentText.AppendLine();
+                    currentText.AppendLine(mdTable);
+                }
+            }
+        }
+
+        if (currentText.Length > 0)
+        {
+            segments.Add(new ParsedSegment(currentText.ToString().Trim(), PageNumber: null, SectionTitle: currentTitle));
+        }
+
+        return Task.FromResult<IReadOnlyList<ParsedSegment>>(segments);
+    }
+
+    private static string FormatWordTable(Table table)
+    {
+        var rows = table.Elements<TableRow>().ToList();
+        if (rows.Count == 0) return string.Empty;
+
+        var sb = new StringBuilder();
+        for (var r = 0; r < rows.Count; r++)
+        {
+            var cells = rows[r].Elements<TableCell>()
+                .Select(c => c.InnerText.Replace('\n', ' ').Replace('|', '/').Trim())
+                .ToList();
+            if (cells.Count == 0) continue;
+
+            sb.AppendLine($"| {string.Join(" | ", cells)} |");
+            if (r == 0)
+            {
+                sb.AppendLine($"| {string.Join(" | ", cells.Select(_ => "---"))} |");
+            }
+        }
+
+        return sb.ToString().Trim();
+    }
+}

@@ -16,17 +16,21 @@ public sealed class DocumentIngestionService(
         string fileName,
         string contentType,
         long fileSizeBytes,
+        Guid? notebookId = null,
         CancellationToken ct = default)
     {
         var parser = parsers.FirstOrDefault(p => p.CanParse(fileName, contentType))
-            ?? throw new NotSupportedException($"Unsupported file format: {fileName} ({contentType}). Supported: .pdf, .md, .txt");
+            ?? throw new NotSupportedException(
+                $"Unsupported file format: {fileName} ({contentType}). Supported: .pdf, .docx, .xlsx, .csv, .md, .txt");
+
+        var targetNotebookId = notebookId ?? (await store.EnsureDefaultNotebookAsync(ct)).Id;
 
         await using var buffer = new MemoryStream();
         await content.CopyToAsync(buffer, ct);
         buffer.Position = 0;
 
         var hash = Convert.ToHexStringLower(await SHA256.HashDataAsync(buffer, ct));
-        var existing = await store.FindByHashAsync(hash, ct);
+        var existing = await store.FindByHashAsync(hash, targetNotebookId, ct);
         if (existing is not null)
         {
             return new IngestionOutcome(existing, Deduplicated: true);
@@ -47,11 +51,13 @@ public sealed class DocumentIngestionService(
 
         var doc = new KnowledgeDocument
         {
+            NotebookId = targetNotebookId,
             FileName = fileName,
             ContentType = contentType,
             ContentHash = hash,
             FileSizeBytes = fileSizeBytes,
             Status = DocumentStatus.Indexed,
+            IsSelected = true,
             ChunkCount = drafts.Count
         };
 
