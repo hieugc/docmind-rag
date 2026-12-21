@@ -431,6 +431,15 @@ namespace DocMind.Infrastructure.Persistence.Migrations
                     b.Property<Vector>("Embedding")
                         .HasColumnType("vector");
 
+                    b.Property<bool>("IsOcr")
+                        .HasColumnType("boolean");
+
+                    b.Property<bool>("NeedsReview")
+                        .HasColumnType("boolean");
+
+                    b.Property<double?>("OcrConfidence")
+                        .HasColumnType("double precision");
+
                     b.Property<int?>("PageNumber")
                         .HasColumnType("integer");
 

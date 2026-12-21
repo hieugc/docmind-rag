@@ -146,6 +146,9 @@ public sealed class DocumentChunkEntity
     public string? SectionTitle { get; set; }
     public int? PageNumber { get; set; }
     public int TokenEstimate { get; set; }
+    public bool IsOcr { get; set; }
+    public double? OcrConfidence { get; set; }
+    public bool NeedsReview { get; set; }
     public Vector? Embedding { get; set; }
     public KnowledgeDocument? Document { get; set; }
 }

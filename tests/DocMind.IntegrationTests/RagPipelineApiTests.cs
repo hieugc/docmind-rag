@@ -179,6 +179,47 @@ public sealed class RagPipelineApiTests : IClassFixture<DocMindWebFactory>
     }
 
     [Fact]
+    public async Task OcrImageUpload_FlagsNeedsReview_And_ReindexChunkClearsFlag()
+    {
+        var nbResp = await _client.PostAsJsonAsync("/api/notebooks", new CreateNotebookRequest("OCR Test NB"));
+        nbResp.EnsureSuccessStatusCode();
+        var notebook = await nbResp.Content.ReadFromJsonAsync<Notebook>();
+        Assert.NotNull(notebook);
+
+        // Minimal 1x1 PNG bytes
+        var pngBytes = Convert.FromBase64String(
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=");
+        using var form = new MultipartFormDataContent();
+        var content = new ByteArrayContent(pngBytes);
+        content.Headers.ContentType = new MediaTypeHeaderValue("image/png");
+        form.Add(content, "file", "scanned-invoice.png");
+
+        var upload = await _client.PostAsync($"/api/documents?notebookId={notebook.Id}", form);
+        Assert.Equal(HttpStatusCode.Accepted, upload.StatusCode);
+        var uploadJson = await upload.Content.ReadFromJsonAsync<JsonElement>();
+        var docId = uploadJson.GetProperty("id").GetGuid();
+        await WaitForJobReadyAsync(_client, uploadJson.GetProperty("jobId").GetGuid());
+
+        var chunksResp = await _client.GetAsync($"/api/documents/{docId}/chunks");
+        chunksResp.EnsureSuccessStatusCode();
+        var chunks = await chunksResp.Content.ReadFromJsonAsync<JsonElement[]>();
+        Assert.NotNull(chunks);
+        Assert.Single(chunks);
+        Assert.True(chunks[0].GetProperty("isOcr").GetBoolean());
+        Assert.True(chunks[0].GetProperty("needsReview").GetBoolean());
+        var chunkId = chunks[0].GetProperty("id").GetGuid();
+
+        // Edit & re-embed chunk -> NeedsReview cleared
+        var patchResp = await _client.PatchAsJsonAsync(
+            $"/api/chunks/{chunkId}",
+            new UpdateChunkRequest("Invoice #INV-2026 Total: $4,500", MarkReviewed: true));
+        patchResp.EnsureSuccessStatusCode();
+        var updated = await patchResp.Content.ReadFromJsonAsync<JsonElement>();
+        Assert.False(updated.GetProperty("needsReview").GetBoolean());
+        Assert.Contains("INV-2026", updated.GetProperty("content").GetString());
+    }
+
+    [Fact]
     public async Task EnforcedAuth_AdminProvisionsRecruiter_WithQuotaAndTenantIsolation()
     {
         using var factory = new EnforcedAuthWebFactory();

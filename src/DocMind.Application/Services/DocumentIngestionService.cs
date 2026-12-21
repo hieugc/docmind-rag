@@ -200,11 +200,29 @@ public sealed class DocumentIngestionService(
                 SectionTitle = draft.SectionTitle,
                 PageNumber = draft.PageNumber,
                 TokenEstimate = draft.TokenEstimate,
+                IsOcr = draft.IsOcr,
+                OcrConfidence = draft.OcrConfidence,
+                NeedsReview = draft.NeedsReview,
                 Embedding = embeddings[i].Vector.ToArray()
             });
         }
 
         return doc;
+    }
+
+    public async Task<DocumentChunk?> ReindexChunkAsync(
+        Guid chunkId,
+        string updatedContent,
+        bool markReviewed,
+        CancellationToken ct = default)
+    {
+        var normalized = TextNormalizer.Normalize(updatedContent);
+        if (string.IsNullOrWhiteSpace(normalized))
+            throw new InvalidOperationException("Chunk content cannot be empty.");
+
+        var embedding = await embeddingGenerator.GenerateVectorAsync(normalized, cancellationToken: ct);
+        var tokenEstimate = Math.Max(1, (int)Math.Ceiling(normalized.Length / 4.0));
+        return await store.UpdateChunkAsync(chunkId, normalized, embedding.ToArray(), tokenEstimate, !markReviewed, ct);
     }
 
     private static void TryDeleteFile(string path)

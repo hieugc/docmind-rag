@@ -12,7 +12,10 @@ public sealed record RetrievalResult(
     int? PageNumber,
     double VectorScore,
     double LexicalScore,
-    double RrfScore);
+    double RrfScore,
+    bool IsOcr = false,
+    double? OcrConfidence = null,
+    bool NeedsReview = false);
 
 public sealed record Citation(
     int Index,
@@ -22,7 +25,12 @@ public sealed record Citation(
     int? PageNumber,
     string? SectionTitle,
     string Snippet,
-    double Score);
+    double Score,
+    bool IsOcr = false,
+    double? OcrConfidence = null,
+    bool NeedsReview = false);
+
+public sealed record UpdateChunkRequest(string Content, bool MarkReviewed = true);
 
 public sealed record ChatTurn(string Role, string Content);
 

@@ -150,6 +150,39 @@ public sealed class InMemoryDocumentStore(ITenantContext tenantContext, InMemory
         return Task.FromResult(chunks);
     }
 
+    public Task<IReadOnlyList<DocumentChunk>> ListChunksByDocumentAsync(Guid documentId, CancellationToken ct = default)
+    {
+        if (!_documents.TryGetValue(documentId, out var doc) || doc.TenantId != CurrentTenantId)
+            return Task.FromResult<IReadOnlyList<DocumentChunk>>([]);
+
+        IReadOnlyList<DocumentChunk> result = doc.Chunks.OrderBy(c => c.ChunkIndex).ToList();
+        return Task.FromResult(result);
+    }
+
+    public Task<DocumentChunk?> UpdateChunkAsync(
+        Guid chunkId,
+        string content,
+        float[] embedding,
+        int tokenEstimate,
+        bool needsReview,
+        CancellationToken ct = default)
+    {
+        foreach (var doc in _documents.Values.Where(d => d.TenantId == CurrentTenantId))
+        {
+            var chunk = doc.Chunks.FirstOrDefault(c => c.Id == chunkId);
+            if (chunk is not null)
+            {
+                chunk.Content = content;
+                chunk.Embedding = embedding;
+                chunk.TokenEstimate = tokenEstimate;
+                chunk.NeedsReview = needsReview;
+                return Task.FromResult<DocumentChunk?>(chunk);
+            }
+        }
+
+        return Task.FromResult<DocumentChunk?>(null);
+    }
+
     public Task SaveJobAsync(IngestionJob job, CancellationToken ct = default)
     {
         if (job.TenantId == Guid.Empty) job.TenantId = CurrentTenantId;
@@ -351,7 +384,10 @@ public sealed class InMemoryDocumentStore(ITenantContext tenantContext, InMemory
                 x.Chunk.PageNumber,
                 VectorScore: Math.Max(0, x.Score),
                 LexicalScore: 0,
-                RrfScore: 0))
+                RrfScore: 0,
+                IsOcr: x.Chunk.IsOcr,
+                OcrConfidence: x.Chunk.OcrConfidence,
+                NeedsReview: x.Chunk.NeedsReview))
             .ToList();
 
         var queryTerms = query.Split(' ', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
@@ -380,7 +416,10 @@ public sealed class InMemoryDocumentStore(ITenantContext tenantContext, InMemory
                 x.Chunk.PageNumber,
                 VectorScore: 0,
                 LexicalScore: x.Score,
-                RrfScore: 0))
+                RrfScore: 0,
+                IsOcr: x.Chunk.IsOcr,
+                OcrConfidence: x.Chunk.OcrConfidence,
+                NeedsReview: x.Chunk.NeedsReview))
             .ToList();
 
         return Task.FromResult(ReciprocalRankFusion.Fuse(vectorResults, lexicalResults, topK));

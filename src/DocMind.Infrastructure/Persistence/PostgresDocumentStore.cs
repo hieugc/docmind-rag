@@ -79,6 +79,9 @@ public sealed class PostgresDocumentStore(
                 SectionTitle = chunk.SectionTitle,
                 PageNumber = chunk.PageNumber,
                 TokenEstimate = chunk.TokenEstimate,
+                IsOcr = chunk.IsOcr,
+                OcrConfidence = chunk.OcrConfidence,
+                NeedsReview = chunk.NeedsReview,
                 Embedding = chunk.Embedding is null ? null : new Vector(chunk.Embedding)
             });
         }
@@ -130,9 +133,67 @@ public sealed class PostgresDocumentStore(
                 Content = c.Content,
                 SectionTitle = c.SectionTitle,
                 PageNumber = c.PageNumber,
-                TokenEstimate = c.TokenEstimate
+                TokenEstimate = c.TokenEstimate,
+                IsOcr = c.IsOcr,
+                OcrConfidence = c.OcrConfidence,
+                NeedsReview = c.NeedsReview
             })
             .ToListAsync(ct);
+    }
+
+    public async Task<IReadOnlyList<DocumentChunk>> ListChunksByDocumentAsync(Guid documentId, CancellationToken ct = default)
+        => await db.Chunks
+            .AsNoTracking()
+            .Include(c => c.Document)
+            .Where(c => c.Document != null && c.DocumentId == documentId)
+            .OrderBy(c => c.ChunkIndex)
+            .Select(c => new DocumentChunk
+            {
+                Id = c.Id,
+                DocumentId = c.DocumentId,
+                ChunkIndex = c.ChunkIndex,
+                Content = c.Content,
+                SectionTitle = c.SectionTitle,
+                PageNumber = c.PageNumber,
+                TokenEstimate = c.TokenEstimate,
+                IsOcr = c.IsOcr,
+                OcrConfidence = c.OcrConfidence,
+                NeedsReview = c.NeedsReview
+            })
+            .ToListAsync(ct);
+
+    public async Task<DocumentChunk?> UpdateChunkAsync(
+        Guid chunkId,
+        string content,
+        float[] embedding,
+        int tokenEstimate,
+        bool needsReview,
+        CancellationToken ct = default)
+    {
+        var entity = await db.Chunks
+            .Include(c => c.Document)
+            .FirstOrDefaultAsync(c => c.Document != null && c.Id == chunkId, ct);
+        if (entity is null) return null;
+
+        entity.Content = content;
+        entity.Embedding = new Vector(embedding);
+        entity.TokenEstimate = tokenEstimate;
+        entity.NeedsReview = needsReview;
+        await db.SaveChangesAsync(ct);
+
+        return new DocumentChunk
+        {
+            Id = entity.Id,
+            DocumentId = entity.DocumentId,
+            ChunkIndex = entity.ChunkIndex,
+            Content = entity.Content,
+            SectionTitle = entity.SectionTitle,
+            PageNumber = entity.PageNumber,
+            TokenEstimate = entity.TokenEstimate,
+            IsOcr = entity.IsOcr,
+            OcrConfidence = entity.OcrConfidence,
+            NeedsReview = entity.NeedsReview
+        };
     }
 
     public async Task SaveJobAsync(IngestionJob job, CancellationToken ct = default)
@@ -327,6 +388,9 @@ public sealed class PostgresDocumentStore(
                 c.Content,
                 c.SectionTitle,
                 c.PageNumber,
+                c.IsOcr,
+                c.OcrConfidence,
+                c.NeedsReview,
                 Distance = c.Embedding!.CosineDistance(queryVector)
             })
             .OrderBy(x => x.Distance)
@@ -344,7 +408,10 @@ public sealed class PostgresDocumentStore(
                 x.PageNumber,
                 VectorScore: Math.Max(0, 1.0 - x.Distance),
                 LexicalScore: 0,
-                RrfScore: 0))
+                RrfScore: 0,
+                IsOcr: x.IsOcr,
+                OcrConfidence: x.OcrConfidence,
+                NeedsReview: x.NeedsReview))
             .ToList();
 
         var lexicalHits = await baseQuery
@@ -359,6 +426,9 @@ public sealed class PostgresDocumentStore(
                 c.Content,
                 c.SectionTitle,
                 c.PageNumber,
+                c.IsOcr,
+                c.OcrConfidence,
+                c.NeedsReview,
                 Rank = (double)EF.Functions.ToTsVector("english", c.Content)
                     .Rank(EF.Functions.PlainToTsQuery("english", query))
             })
@@ -377,7 +447,10 @@ public sealed class PostgresDocumentStore(
                 x.PageNumber,
                 VectorScore: 0,
                 LexicalScore: x.Rank,
-                RrfScore: 0))
+                RrfScore: 0,
+                IsOcr: x.IsOcr,
+                OcrConfidence: x.OcrConfidence,
+                NeedsReview: x.NeedsReview))
             .ToList();
 
         return ReciprocalRankFusion.Fuse(vectorResults, lexicalResults, topK);

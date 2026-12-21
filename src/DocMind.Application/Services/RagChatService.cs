@@ -164,7 +164,10 @@ public sealed class RagChatService(
                 PageNumber: h.PageNumber,
                 SectionTitle: h.SectionTitle,
                 Snippet: h.Content.Length > 280 ? h.Content[..280] + "..." : h.Content,
-                Score: h.RrfScore))
+                Score: h.RrfScore,
+                IsOcr: h.IsOcr,
+                OcrConfidence: h.OcrConfidence,
+                NeedsReview: h.NeedsReview))
             .ToList();
     }
 
@@ -186,6 +189,7 @@ public sealed class RagChatService(
                 var meta = new StringBuilder($"[{i + 1}] Source: {hit.FileName}");
                 if (hit.PageNumber.HasValue) meta.Append($" | Page {hit.PageNumber}");
                 if (!string.IsNullOrWhiteSpace(hit.SectionTitle)) meta.Append($" | Section: {hit.SectionTitle}");
+                if (hit.NeedsReview) meta.Append(" | [Low OCR confidence - verify figures]");
                 contextBuilder.AppendLine(meta.ToString());
                 contextBuilder.AppendLine(hit.Content);
                 contextBuilder.AppendLine();

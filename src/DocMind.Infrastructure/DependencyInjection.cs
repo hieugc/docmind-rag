@@ -59,6 +59,7 @@ public static class DependencyInjection
         services.AddSingleton<IDocumentParser, PdfDocumentParser>();
         services.AddSingleton<IDocumentParser, DocxDocumentParser>();
         services.AddSingleton<IDocumentParser, SpreadsheetDocumentParser>();
+        services.AddSingleton<IDocumentParser, ImageDocumentParser>();
         services.AddSingleton<ITextChunker, RecursiveTextChunker>();
         services.AddScoped<DocumentIngestionService>();
         services.AddScoped<RagChatService>();
@@ -68,9 +69,18 @@ public static class DependencyInjection
 
         RegisterAiClients(services, aiOptions);
 
-        var rerankEnabled = configuration.GetValue<bool>("Rerank:Enabled");
         var isMockAi = aiOptions.Provider.Equals("Mock", StringComparison.OrdinalIgnoreCase)
             || string.IsNullOrWhiteSpace(aiOptions.ApiKey);
+        if (isMockAi)
+        {
+            services.AddSingleton<IOcrService, MockOcrService>();
+        }
+        else
+        {
+            services.AddSingleton<IOcrService, VisionLlmOcrService>();
+        }
+
+        var rerankEnabled = configuration.GetValue<bool>("Rerank:Enabled");
         if (rerankEnabled && !isMockAi)
         {
             services.AddSingleton<IReranker, LlmReranker>();

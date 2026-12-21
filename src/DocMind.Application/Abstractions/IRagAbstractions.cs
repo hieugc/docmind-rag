@@ -39,20 +39,45 @@ public interface IQuotaService
     Task<QuotaStatus?> GetCurrentQuotaAsync(CancellationToken ct = default);
 }
 
+public sealed record OcrResult(string MarkdownText, double Confidence, string? Warning = null);
+
+public interface IOcrService
+{
+    Task<OcrResult> ExtractMarkdownAsync(
+        byte[] imageBytes,
+        string mimeType,
+        string contextHint,
+        CancellationToken ct = default);
+}
+
 public interface IDocumentParser
 {
     bool CanParse(string fileName, string contentType);
     Task<IReadOnlyList<ParsedSegment>> ParseAsync(Stream content, string fileName, CancellationToken ct = default);
 }
 
-public sealed record ParsedSegment(string Text, int? PageNumber, string? SectionTitle);
+public sealed record ParsedSegment(
+    string Text,
+    int? PageNumber,
+    string? SectionTitle,
+    bool IsOcr = false,
+    double? OcrConfidence = null,
+    bool NeedsReview = false);
 
 public interface ITextChunker
 {
     IReadOnlyList<ChunkDraft> Chunk(IReadOnlyList<ParsedSegment> segments, int maxChars = 800, int overlapChars = 150);
 }
 
-public sealed record ChunkDraft(int Index, string Content, int? PageNumber, string? SectionTitle, int TokenEstimate);
+public sealed record ChunkDraft(
+    int Index,
+    string Content,
+    int? PageNumber,
+    string? SectionTitle,
+    int TokenEstimate,
+    bool IsOcr = false,
+    double? OcrConfidence = null,
+    bool NeedsReview = false);
 
 public interface IAudioSpeechSynthesizer
 {
@@ -79,6 +104,14 @@ public interface IDocumentStore
         Guid notebookId,
         IReadOnlyList<Guid>? documentIds = null,
         int limit = 24,
+        CancellationToken ct = default);
+    Task<IReadOnlyList<DocumentChunk>> ListChunksByDocumentAsync(Guid documentId, CancellationToken ct = default);
+    Task<DocumentChunk?> UpdateChunkAsync(
+        Guid chunkId,
+        string content,
+        float[] embedding,
+        int tokenEstimate,
+        bool needsReview,
         CancellationToken ct = default);
 
     Task SaveJobAsync(IngestionJob job, CancellationToken ct = default);

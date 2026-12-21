@@ -51,6 +51,9 @@ interface Citation {
   sectionTitle?: string | null;
   snippet: string;
   score: number;
+  isOcr?: boolean;
+  ocrConfidence?: number | null;
+  needsReview?: boolean;
 }
 
 interface RetrievalMetrics {
@@ -158,6 +161,9 @@ export default function Home() {
 
   const [notes, setNotes] = useState<NoteItem[]>([]);
   const [activeCitation, setActiveCitation] = useState<Citation | null>(null);
+  const [editingChunkContent, setEditingChunkContent] = useState("");
+  const [isSavingChunk, setIsSavingChunk] = useState(false);
+  const [chunkSaveMsg, setChunkSaveMsg] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -532,8 +538,41 @@ export default function Home() {
   };
 
   const handleDeleteNote = async (noteId: string) => {
-    const res = await fetch(`${API_URL}/api/notes/${noteId}`, { method: "DELETE" });
+    const res = await fetch(`${API_URL}/api/notes/${noteId}`, { method: "DELETE", credentials: "include" });
     if (res.ok) setNotes((prev) => prev.filter((n) => n.id !== noteId));
+  };
+
+  const handleSelectCitation = (c: Citation) => {
+    setActiveCitation(c);
+    setEditingChunkContent(c.snippet);
+    setChunkSaveMsg(null);
+    setRightTab("inspector");
+  };
+
+  const handleSaveAndReembedChunk = async () => {
+    if (!activeCitation || !editingChunkContent.trim()) return;
+    setIsSavingChunk(true);
+    setChunkSaveMsg(null);
+    try {
+      const res = await fetch(`${API_URL}/api/chunks/${activeCitation.chunkId}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        credentials: "include",
+        body: JSON.stringify({ content: editingChunkContent.trim(), markReviewed: true }),
+      });
+      if (!res.ok) throw new Error("Failed to re-embed chunk");
+      const updated = await res.json();
+      setActiveCitation({
+        ...activeCitation,
+        snippet: updated.content,
+        needsReview: updated.needsReview,
+      });
+      setChunkSaveMsg("Saved & re-embedded chunk.");
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Failed to save chunk");
+    } finally {
+      setIsSavingChunk(false);
+    }
   };
 
   return (
@@ -658,7 +697,7 @@ export default function Home() {
             <input
               ref={fileInputRef}
               type="file"
-              accept=".pdf,.docx,.xlsx,.csv,.md,.markdown,.txt"
+              accept=".pdf,.docx,.xlsx,.csv,.md,.markdown,.txt,.png,.jpg,.jpeg,.webp"
               className="hidden"
               onChange={(e) => {
                 const file = e.target.files?.[0];
@@ -673,7 +712,7 @@ export default function Home() {
               className="flex w-full items-center justify-center gap-2 rounded-lg bg-indigo-600 px-3 py-2 text-xs font-medium text-white transition hover:bg-indigo-500 disabled:opacity-50"
             >
               {isUploading ? <Loader2 className="h-4 w-4 animate-spin" /> : <Upload className="h-4 w-4" />}
-              Upload PDF / DOCX / XLSX / CSV / MD
+              Upload PDF / Image / Office / MD
             </button>
 
             <button
@@ -834,10 +873,7 @@ export default function Home() {
                             <button
                               key={c.chunkId}
                               type="button"
-                              onClick={() => {
-                                setActiveCitation(c);
-                                setRightTab("inspector");
-                              }}
+                              onClick={() => handleSelectCitation(c)}
                               className={`rounded-md px-2 py-0.5 text-xs font-medium transition ${
                                 activeCitation?.chunkId === c.chunkId
                                   ? "bg-indigo-500/30 text-indigo-200 ring-1 ring-indigo-400"
@@ -846,6 +882,7 @@ export default function Home() {
                             >
                               [{c.index}] {c.fileName}
                               {c.pageNumber ? ` p.${c.pageNumber}` : ""}
+                              {c.needsReview ? " ⚠ OCR" : ""}
                             </button>
                           ))}
                         </div>
@@ -1104,6 +1141,18 @@ export default function Home() {
               <div className="text-xs">
                 {activeCitation ? (
                   <div className="space-y-3">
+                    {activeCitation.isOcr && (
+                      <div
+                        className={`rounded-lg border px-2.5 py-1.5 text-[11px] font-medium ${
+                          activeCitation.needsReview
+                            ? "border-amber-500/40 bg-amber-500/10 text-amber-300"
+                            : "border-emerald-500/30 bg-emerald-500/10 text-emerald-300"
+                        }`}
+                      >
+                        OCR · {Math.round((activeCitation.ocrConfidence ?? 1) * 100)}% Confidence ·{" "}
+                        {activeCitation.needsReview ? "Needs Review" : "Reviewed"}
+                      </div>
+                    )}
                     <div>
                       <span className="text-zinc-500">Document</span>
                       <p className="font-medium text-zinc-200">{activeCitation.fileName}</p>
@@ -1127,15 +1176,29 @@ export default function Home() {
                       </div>
                     </div>
                     <div>
-                      <span className="text-zinc-500">Retrieved Chunk</span>
-                      <div className="mt-1.5 rounded-lg border border-zinc-800 bg-zinc-950 p-3 leading-relaxed text-zinc-300">
-                        {activeCitation.snippet}
-                      </div>
+                      <span className="text-zinc-500">Chunk Content (Edit &amp; Re-embed)</span>
+                      <textarea
+                        rows={7}
+                        value={editingChunkContent}
+                        onChange={(e) => setEditingChunkContent(e.target.value)}
+                        className="mt-1.5 w-full rounded-lg border border-zinc-800 bg-zinc-950 p-3 font-mono text-xs leading-relaxed text-zinc-200 focus:border-indigo-500 focus:outline-none"
+                      />
                     </div>
+                    {chunkSaveMsg && (
+                      <p className="text-[11px] text-emerald-400">{chunkSaveMsg}</p>
+                    )}
+                    <button
+                      type="button"
+                      disabled={isSavingChunk || !editingChunkContent.trim()}
+                      onClick={() => void handleSaveAndReembedChunk()}
+                      className="w-full rounded-lg bg-indigo-600 px-3 py-2 text-xs font-medium text-white transition hover:bg-indigo-500 disabled:opacity-50"
+                    >
+                      {isSavingChunk ? "Re-embedding..." : "Save & Re-embed Chunk"}
+                    </button>
                   </div>
                 ) : (
                   <p className="rounded-lg border border-dashed border-zinc-800 p-4 text-center text-zinc-500">
-                    Click any [1], [2] citation badge in the chat to inspect the exact source chunk.
+                    Click any [1], [2] citation badge in the chat to inspect or fix OCR chunks.
                   </p>
                 )}
               </div>

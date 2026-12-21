@@ -449,6 +449,59 @@ app.MapDelete("/api/documents/{id:guid}", async (Guid id, IDocumentStore store, 
     return removed ? Results.NoContent() : Results.NotFound();
 });
 
+// Chunks & OCR Review / Re-embed
+app.MapGet("/api/documents/{documentId:guid}/chunks", async (
+    Guid documentId,
+    IDocumentStore store,
+    CancellationToken ct) =>
+{
+    var chunks = await store.ListChunksByDocumentAsync(documentId, ct);
+    return Results.Ok(chunks.Select(c => new
+    {
+        c.Id,
+        c.DocumentId,
+        c.ChunkIndex,
+        c.Content,
+        c.SectionTitle,
+        c.PageNumber,
+        c.TokenEstimate,
+        c.IsOcr,
+        c.OcrConfidence,
+        c.NeedsReview
+    }));
+});
+
+app.MapPatch("/api/chunks/{chunkId:guid}", async (
+    Guid chunkId,
+    UpdateChunkRequest req,
+    DocumentIngestionService ingestion,
+    CancellationToken ct) =>
+{
+    try
+    {
+        var updated = await ingestion.ReindexChunkAsync(chunkId, req.Content, req.MarkReviewed, ct);
+        if (updated is null) return Results.NotFound();
+
+        return Results.Ok(new
+        {
+            updated.Id,
+            updated.DocumentId,
+            updated.ChunkIndex,
+            updated.Content,
+            updated.SectionTitle,
+            updated.PageNumber,
+            updated.TokenEstimate,
+            updated.IsOcr,
+            updated.OcrConfidence,
+            updated.NeedsReview
+        });
+    }
+    catch (InvalidOperationException ex)
+    {
+        return Results.BadRequest(new { error = ex.Message });
+    }
+});
+
 // Grounded SSE Chat
 app.MapPost("/api/chat/stream", async (
     ChatRequest request,

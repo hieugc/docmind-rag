@@ -25,7 +25,7 @@ public sealed class RecursiveTextChunker : ITextChunker
 
         foreach (var segment in segments)
         {
-            var normalized = NormalizeWhitespace(segment.Text);
+            var normalized = TextNormalizer.Normalize(NormalizeWhitespace(segment.Text));
             if (string.IsNullOrWhiteSpace(normalized)) continue;
 
             var start = 0;
@@ -37,7 +37,7 @@ public sealed class RecursiveTextChunker : ITextChunker
                     var tail = normalized[start..].Trim();
                     if (tail.Length > 0)
                     {
-                        drafts.Add(CreateDraft(chunkIndex++, tail, segment.PageNumber, segment.SectionTitle));
+                        drafts.Add(CreateDraft(chunkIndex++, tail, segment));
                     }
                     break;
                 }
@@ -46,7 +46,7 @@ public sealed class RecursiveTextChunker : ITextChunker
                 var slice = normalized[start..splitAt].Trim();
                 if (slice.Length > 0)
                 {
-                    drafts.Add(CreateDraft(chunkIndex++, slice, segment.PageNumber, segment.SectionTitle));
+                    drafts.Add(CreateDraft(chunkIndex++, slice, segment));
                 }
 
                 var nextStart = splitAt - overlapChars;
@@ -83,10 +83,18 @@ public sealed class RecursiveTextChunker : ITextChunker
         return windowEnd;
     }
 
-    private static ChunkDraft CreateDraft(int index, string content, int? page, string? section)
+    private static ChunkDraft CreateDraft(int index, string content, ParsedSegment segment)
     {
         var tokenEstimate = Math.Max(1, (int)Math.Ceiling(content.Length / 4.0));
-        return new ChunkDraft(index, content, page, section, tokenEstimate);
+        return new ChunkDraft(
+            index,
+            content,
+            segment.PageNumber,
+            segment.SectionTitle,
+            tokenEstimate,
+            segment.IsOcr,
+            segment.OcrConfidence,
+            segment.NeedsReview);
     }
 
     private static string NormalizeWhitespace(string input)
