@@ -3,12 +3,14 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import {
+  AlertCircle,
   BookmarkPlus,
   BookOpen,
   Database,
   FileText,
   FolderPlus,
   Loader2,
+  MessagesSquare,
   Send,
   ShieldCheck,
   Sparkles,
@@ -113,6 +115,7 @@ export default function Home() {
   const [isUploading, setIsUploading] = useState(false);
 
   const [activeCitation, setActiveCitation] = useState<Citation | null>(null);
+  const [workspacePanel, setWorkspacePanel] = useState<"sources" | "sessions" | "citation" | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -171,11 +174,22 @@ export default function Home() {
     chatEndRef.current?.scrollIntoView({ behavior: "smooth" });
   }, [messages]);
 
+  async function refreshQuota() {
+    if (!quota || quota.isBypass) return;
+    try {
+      const res = await fetch(`${API_URL}/api/auth/me`, { credentials: "include" });
+      if (res.ok) setQuota((await res.json()).quota);
+    } catch {
+      // The next successful request can refresh the last known quota.
+    }
+  }
+
   const handleSelectNotebook = async (nbId: string) => {
     setActiveNotebookId(nbId);
     setActiveSessionId("");
     setMessages([]);
     setActiveCitation(null);
+    setWorkspacePanel(null);
     await loadNotebookData(nbId);
   };
 
@@ -185,6 +199,8 @@ export default function Home() {
     if (res.ok) {
       const list: Message[] = await res.json();
       setMessages(list);
+      setActiveCitation(null);
+      setWorkspacePanel(null);
     }
   };
 
@@ -192,6 +208,7 @@ export default function Home() {
     setActiveSessionId("");
     setMessages([]);
     setActiveCitation(null);
+    setWorkspacePanel(null);
   };
 
   const handleDeleteSession = async (sessionId: string) => {
@@ -258,6 +275,7 @@ export default function Home() {
       setError(e instanceof Error ? e.message : "Upload failed");
     } finally {
       setIsUploading(false);
+      void refreshQuota();
     }
   };
 
@@ -268,6 +286,7 @@ export default function Home() {
     try {
       const res = await fetch(`${API_URL}/api/demo/seed?notebookId=${activeNotebookId}`, {
         method: "POST",
+        credentials: "include",
       });
       if (!res.ok) throw new Error("Failed to seed sample documents");
       await loadNotebookData(activeNotebookId);
@@ -280,18 +299,29 @@ export default function Home() {
 
   const handleToggleDoc = async (doc: DocItem) => {
     const next = !doc.isSelected;
-    setDocs((prev) => prev.map((d) => (d.id === doc.id ? { ...d, isSelected: next } : d)));
-    await fetch(`${API_URL}/api/documents/${doc.id}/toggle?isSelected=${next}`, {
-      method: "PATCH",
-    });
+    try {
+      const res = await fetch(`${API_URL}/api/documents/${doc.id}/toggle?isSelected=${next}`, {
+        method: "PATCH",
+        credentials: "include",
+      });
+      if (!res.ok) throw new Error("Could not update source selection.");
+      setDocs((prev) => prev.map((d) => (d.id === doc.id ? { ...d, isSelected: next } : d)));
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Could not update source selection.");
+    }
   };
 
   const handleDeleteDoc = async (id: string) => {
-    const res = await fetch(`${API_URL}/api/documents/${id}`, { method: "DELETE" });
+    const res = await fetch(`${API_URL}/api/documents/${id}`, { method: "DELETE", credentials: "include" });
     if (res.ok) setDocs((prev) => prev.filter((d) => d.id !== id));
   };
 
   const selectedDocIds = docs.filter((d) => d.isSelected).map((d) => d.id);
+  const activeNotebook = notebooks.find((notebook) => notebook.id === activeNotebookId);
+
+  function togglePanel(panel: "sources" | "sessions" | "citation") {
+    setWorkspacePanel((current) => current === panel ? null : panel);
+  }
 
   const sendQuery = async (text: string) => {
     const trimmed = text.trim();
@@ -325,7 +355,17 @@ export default function Home() {
         }),
       });
 
-      if (!res.ok || !res.body) throw new Error("Streaming request failed");
+      if (!res.ok) {
+        const failure = await res.json().catch(() => null);
+        setMessages((prev) => prev.filter((message) => message.id !== assistantId));
+        if (res.status === 401) setAuthRequired(true);
+        if (res.status === 429) {
+          const resetAt = failure?.resetAtUtc ? new Date(failure.resetAtUtc) : null;
+          throw new Error(`Daily request quota reached.${resetAt && !Number.isNaN(resetAt.getTime()) ? ` Resets ${resetAt.toLocaleString()}.` : ""}`);
+        }
+        throw new Error(failure?.error ?? (res.status === 403 ? "Your account cannot access this workspace." : "Streaming request failed"));
+      }
+      if (!res.body) throw new Error("Streaming request failed");
 
       const reader = res.body.getReader();
       const decoder = new TextDecoder();
@@ -372,6 +412,7 @@ export default function Home() {
       setError(e instanceof Error ? e.message : "Failed to stream response");
     } finally {
       setIsStreaming(false);
+      void refreshQuota();
     }
   };
 
@@ -387,19 +428,19 @@ export default function Home() {
   };
 
   return (
-    <div className="flex h-screen flex-col bg-zinc-950 text-zinc-100">
-      {/* Top Bar */}
-      <header className="flex items-center justify-between border-b border-zinc-800 bg-zinc-900/70 px-4 py-2.5">
-        <div className="flex items-center gap-3">
-          <div className="flex items-center gap-2">
-            <BookOpen className="h-5 w-5 text-indigo-400" />
-            <span className="font-semibold tracking-tight">DocMind Studio</span>
-          </div>
+    <div className="flex h-dvh flex-col bg-zinc-950 text-zinc-100">
+      <header className="flex shrink-0 flex-wrap items-center justify-between gap-x-4 gap-y-2 border-b border-zinc-800 bg-panel-low px-4 py-2.5">
+        <div className="flex min-w-0 flex-wrap items-center gap-2">
+          <Link href="/" className="flex items-center gap-2">
+            <span className="dm-brand"><BookOpen className="size-4" /></span>
+            <span className="text-sm font-semibold tracking-tight">DocMind RAG</span>
+          </Link>
 
           <select
             value={activeNotebookId}
             onChange={(e) => void handleSelectNotebook(e.target.value)}
-            className="rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-1.5 text-sm text-zinc-200 focus:border-indigo-500 focus:outline-none"
+            aria-label="Current notebook"
+            className="dm-field max-w-40 py-1.5 text-xs sm:max-w-60"
           >
             {notebooks.map((nb) => (
               <option key={nb.id} value={nb.id}>
@@ -409,25 +450,27 @@ export default function Home() {
           </select>
 
           {showNewNotebook ? (
-            <div className="flex items-center gap-1.5">
+            <div className="flex min-w-0 flex-wrap items-center gap-1.5">
               <input
                 type="text"
                 value={newNotebookTitle}
                 onChange={(e) => setNewNotebookTitle(e.target.value)}
                 placeholder="Notebook title..."
-                className="rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 py-1 text-xs text-zinc-100 focus:border-indigo-500 focus:outline-none"
+                aria-label="Notebook title"
+                className="dm-field w-36 py-1.5 text-xs"
               />
               <button
                 type="button"
                 onClick={() => void handleCreateNotebook()}
-                className="rounded-lg bg-indigo-600 px-2.5 py-1 text-xs font-medium text-white hover:bg-indigo-500"
+                className="dm-button dm-primary"
               >
                 Create
               </button>
               <button
                 type="button"
                 onClick={() => setShowNewNotebook(false)}
-                className="rounded p-1 text-zinc-400 hover:bg-zinc-800"
+                className="dm-icon"
+                aria-label="Cancel notebook creation"
               >
                 <X className="h-3.5 w-3.5" />
               </button>
@@ -436,7 +479,7 @@ export default function Home() {
             <button
               type="button"
               onClick={() => setShowNewNotebook(true)}
-              className="flex items-center gap-1.5 rounded-lg border border-zinc-700 px-2.5 py-1.5 text-xs font-medium text-zinc-300 hover:bg-zinc-800"
+              className="dm-button"
             >
               <FolderPlus className="h-3.5 w-3.5" />
               New Notebook
@@ -444,59 +487,127 @@ export default function Home() {
           )}
         </div>
 
-        {health && (
-          <div className="flex items-center gap-2 text-xs">
-            {quota && !quota.isBypass && (
-              <span className="inline-flex items-center gap-1.5 rounded-full border border-indigo-500/40 bg-indigo-500/10 px-2.5 py-0.5 font-medium text-indigo-300">
-                <ShieldCheck className="h-3.5 w-3.5" />
-                {quota.role} · {Math.max(0, quota.maxRequestsPerDay - quota.requestsUsedToday)}/{quota.maxRequestsPerDay} left
-              </span>
-            )}
-            <Link
-              href="/manage"
-              className="rounded-lg border border-zinc-700 bg-zinc-800/70 px-3 py-1 text-zinc-200 transition hover:bg-zinc-800"
+        <div className="flex min-w-0 flex-wrap items-center gap-2 text-xs">
+          {quota && !quota.isBypass && (
+            <span
+              className="inline-flex items-center gap-1.5 rounded-md border border-indigo-500/30 bg-indigo-500/10 px-2.5 py-1.5 font-medium text-indigo-200 tabular-nums"
+              title={`Access expires ${new Date(quota.expiresAtUtc).toLocaleString()}`}
             >
-              Manage
-            </Link>
-            <Link
-              href="/invite"
-              className="rounded-lg border border-zinc-700 px-2.5 py-1 text-zinc-400 transition hover:bg-zinc-800 hover:text-zinc-200"
-            >
-              Invite Gate
-            </Link>
-            <span className="flex items-center gap-1 text-zinc-400">
-              <Database className="h-3.5 w-3.5" />
-              {health.store}
+              <ShieldCheck className="h-3.5 w-3.5" />
+              {quota.role} · {Math.max(0, quota.maxRequestsPerDay - quota.requestsUsedToday)}/{quota.maxRequestsPerDay} requests left
             </span>
-            <span className="rounded-full bg-emerald-500/10 px-2.5 py-0.5 font-medium text-emerald-400">
-              {health.provider}
+          )}
+          <Link
+            href="/manage"
+            className="dm-button"
+          >
+            Manage
+          </Link>
+          <Link
+            href="/invite"
+            className="dm-button"
+          >
+            Invite Gate
+          </Link>
+          {health && (
+            <span className="flex items-center gap-1.5 text-zinc-400">
+              <Database className="size-3.5" />
+              {health.store} · {health.provider}
             </span>
-          </div>
-        )}
+          )}
+        </div>
       </header>
 
       {authRequired && (
-        <div className="flex items-center justify-between border-b border-amber-500/30 bg-amber-500/10 px-4 py-2 text-xs text-amber-200">
+        <div role="alert" className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-amber-500/30 bg-amber-500/10 px-4 py-2 text-xs text-amber-200">
           <span>Authentication required. Redeem an admin-issued recruiter invite token to access this workspace.</span>
-          <Link href="/invite" className="rounded bg-indigo-600 px-2.5 py-1 font-medium text-white hover:bg-indigo-500">
+          <Link href="/invite" className="dm-button dm-primary">
             Open Invite Gate
           </Link>
         </div>
       )}
 
       {error && (
-        <div className="flex items-center justify-between bg-rose-500/10 px-4 py-2 text-xs text-rose-300">
-          <span>{error}</span>
-          <button type="button" onClick={() => setError(null)}>
+        <div role="alert" className="flex shrink-0 items-center gap-2 border-b border-rose-500/25 bg-rose-500/10 px-4 py-1 text-xs text-rose-200">
+          <AlertCircle className="size-4 shrink-0" />
+          <span className="flex-1 break-words">{error}</span>
+          <button type="button" className="dm-icon" aria-label="Dismiss error" onClick={() => setError(null)}>
             <X className="h-4 w-4" />
           </button>
         </div>
       )}
 
-      <div className="flex flex-1 overflow-hidden">
-        {/* Left Sidebar: Sources + Checkboxes */}
-        <aside className="flex w-76 flex-col border-r border-zinc-800 bg-zinc-900/40">
-          <div className="space-y-2 p-3">
+      <nav aria-label="Workspace panels" className="flex shrink-0 flex-wrap gap-2 border-b border-zinc-800 bg-panel-low px-3 py-2 xl:hidden">
+        <button type="button" className="dm-button lg:hidden" aria-pressed={workspacePanel === "sources"} aria-controls="workspace-sources" onClick={() => togglePanel("sources")}>
+          <FileText className="size-3.5" /> Sources
+        </button>
+        <button type="button" className="dm-button" aria-pressed={workspacePanel === "sessions"} aria-controls="workspace-sessions" onClick={() => togglePanel("sessions")}>
+          <MessagesSquare className="size-3.5" /> Chat Sessions
+        </button>
+        {activeCitation && (
+          <button type="button" className="dm-button lg:hidden" aria-pressed={workspacePanel === "citation"} aria-controls="workspace-citation" onClick={() => togglePanel("citation")}>
+            Citation
+          </button>
+        )}
+      </nav>
+
+      <div className="flex min-h-0 flex-1 flex-col lg:flex-row">
+        <aside
+          id="workspace-sessions"
+          aria-label="Chat sessions"
+          className={`max-h-[32dvh] shrink-0 flex-col border-b border-zinc-800 bg-panel-low lg:max-h-none lg:w-44 lg:border-r lg:border-b-0 xl:flex xl:w-52 ${workspacePanel === "sessions" ? "flex" : "hidden"}`}
+        >
+          <div className="min-h-0 overflow-y-auto p-3">
+            <div className="mb-3 space-y-2">
+              <div className="flex items-center justify-between gap-2">
+                <h2 className="text-sm font-semibold">Chat Sessions</h2>
+                <span className="text-xs text-zinc-400 tabular-nums">{sessions.length}</span>
+              </div>
+              <button
+                type="button"
+                onClick={handleNewChat}
+                className="dm-button dm-primary w-full"
+              >
+                + New Chat
+              </button>
+            </div>
+            <div className="space-y-1">
+              {sessions.map((s) => (
+                <div
+                  key={s.id}
+                  className={`group flex items-center justify-between rounded-lg border px-2.5 py-1.5 text-xs ${
+                    activeSessionId === s.id
+                      ? "border-indigo-500/40 bg-zinc-900 text-zinc-100"
+                      : "border-zinc-800/70 bg-zinc-950/40 text-zinc-400 hover:bg-zinc-900/60"
+                  }`}
+                >
+                  <button
+                    type="button"
+                    onClick={() => void handleSelectSession(s.id)}
+                    className="min-w-0 flex-1 truncate text-left"
+                  >
+                    {s.title}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void handleDeleteSession(s.id)}
+                    className="dm-icon ml-1 size-7 hover:text-rose-400"
+                    aria-label={`Delete session ${s.title}`}
+                  >
+                    <Trash2 className="h-3 w-3" />
+                  </button>
+                </div>
+              ))}
+            </div>
+          </div>
+        </aside>
+
+        <aside id="workspace-sources" aria-label="Notebook sources" className={`max-h-[36dvh] shrink-0 flex-col border-b border-zinc-800 bg-panel-low lg:flex lg:max-h-none lg:w-60 lg:border-r lg:border-b-0 xl:w-64 ${workspacePanel === "sources" ? "flex" : "hidden"}`}>
+          <div className="grid grid-cols-2 gap-2 p-3 lg:grid-cols-1">
+            <div className="col-span-full flex items-center justify-between gap-2">
+              <h2 className="text-sm font-semibold">Sources</h2>
+              <span className="text-[11px] text-zinc-400 tabular-nums">{selectedDocIds.length}/{docs.length} active</span>
+            </div>
             <input
               ref={fileInputRef}
               type="file"
@@ -512,27 +623,24 @@ export default function Home() {
               type="button"
               disabled={isUploading}
               onClick={() => fileInputRef.current?.click()}
-              className="flex w-full items-center justify-center gap-2 rounded-lg bg-indigo-600 px-3 py-2 text-xs font-medium text-white transition hover:bg-indigo-500 disabled:opacity-50"
+              className="dm-button dm-primary min-w-0 shrink px-2"
             >
               {isUploading ? <Loader2 className="h-4 w-4 animate-spin" /> : <Upload className="h-4 w-4" />}
-              Upload PDF / Image / Office / MD
+              Upload file
             </button>
 
             <button
               type="button"
               disabled={isUploading}
               onClick={() => void handleSeedDemo()}
-              className="flex w-full items-center justify-center gap-2 rounded-lg border border-zinc-700 bg-zinc-800/70 px-3 py-1.5 text-xs font-medium text-zinc-200 transition hover:bg-zinc-800 disabled:opacity-50"
+              className="dm-button min-w-0 shrink px-2"
             >
               <Sparkles className="h-3.5 w-3.5 text-amber-400" />
               Seed Sample Docs
             </button>
           </div>
 
-          <div className="flex-1 overflow-y-auto px-3 pb-3">
-            <div className="mb-2 flex items-center justify-between text-[11px] font-medium uppercase tracking-wider text-zinc-500">
-              <span>Sources ({selectedDocIds.length}/{docs.length} active)</span>
-            </div>
+          <div className="min-h-0 flex-1 overflow-y-auto px-3 pb-3">
             <div className="space-y-1.5">
               {docs.map((doc) => (
                 <div
@@ -540,19 +648,20 @@ export default function Home() {
                   className={`group flex items-center gap-2 rounded-lg border px-2.5 py-2 text-xs ${
                     doc.isSelected
                       ? "border-indigo-500/40 bg-zinc-900"
-                      : "border-zinc-800 bg-zinc-950/60 opacity-60"
+                      : "border-zinc-800 bg-zinc-950/60"
                   }`}
                 >
                   <input
                     type="checkbox"
                     checked={doc.isSelected}
                     onChange={() => void handleToggleDoc(doc)}
+                    aria-label={`Use ${doc.fileName} as a source`}
                     className="h-3.5 w-3.5 accent-indigo-500"
                   />
                   <FileText className="h-3.5 w-3.5 shrink-0 text-indigo-400" />
                   <div className="min-w-0 flex-1">
-                    <p className="truncate font-medium text-zinc-200">{doc.fileName}</p>
-                    <div className="mt-0.5 flex items-center gap-1.5 text-[11px] text-zinc-500">
+                    <p className="truncate font-medium text-zinc-200" title={doc.fileName}>{doc.fileName}</p>
+                    <div className="mt-1 flex flex-wrap items-center gap-1.5 text-[11px] text-zinc-400">
                       <span>{doc.chunkCount} chunks</span>
                       <span
                         className={`rounded px-1.5 py-0.2 text-[10px] font-medium ${
@@ -570,7 +679,7 @@ export default function Home() {
                   <button
                     type="button"
                     onClick={() => void handleDeleteDoc(doc.id)}
-                    className="rounded p-1 text-zinc-500 opacity-0 transition hover:bg-zinc-800 hover:text-rose-400 group-hover:opacity-100"
+                    className="dm-icon size-7 hover:text-rose-400"
                     aria-label={`Delete ${doc.fileName}`}
                   >
                     <Trash2 className="h-3.5 w-3.5" />
@@ -584,72 +693,31 @@ export default function Home() {
               )}
             </div>
 
-            {/* Persistent Chat Sessions */}
-            <div className="mt-5 border-t border-zinc-800 pt-3">
-              <div className="mb-2 flex items-center justify-between">
-                <span className="text-[11px] font-medium uppercase tracking-wider text-zinc-500">
-                  Chat Sessions ({sessions.length})
-                </span>
-                <button
-                  type="button"
-                  onClick={handleNewChat}
-                  className="rounded border border-zinc-700 px-2 py-0.5 text-[11px] text-zinc-300 hover:bg-zinc-800"
-                >
-                  + New Chat
-                </button>
-              </div>
-              <div className="space-y-1">
-                {sessions.map((s) => (
-                  <div
-                    key={s.id}
-                    className={`group flex items-center justify-between rounded-lg border px-2.5 py-1.5 text-xs ${
-                      activeSessionId === s.id
-                        ? "border-indigo-500/40 bg-zinc-900 text-zinc-100"
-                        : "border-zinc-800/70 bg-zinc-950/40 text-zinc-400 hover:bg-zinc-900/60"
-                    }`}
-                  >
-                    <button
-                      type="button"
-                      onClick={() => void handleSelectSession(s.id)}
-                      className="min-w-0 flex-1 truncate text-left"
-                    >
-                      {s.title}
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => void handleDeleteSession(s.id)}
-                      className="ml-1 rounded p-0.5 text-zinc-500 opacity-0 hover:text-rose-400 group-hover:opacity-100"
-                      aria-label={`Delete session ${s.title}`}
-                    >
-                      <Trash2 className="h-3 w-3" />
-                    </button>
-                  </div>
-                ))}
-              </div>
-            </div>
+
           </div>
         </aside>
 
-        {/* Center Chat Panel */}
-        <main className="flex flex-1 flex-col">
-          <div className="flex-1 overflow-y-auto p-5">
+        <main aria-label="Notebook chat" className="flex min-h-0 min-w-0 flex-1 flex-col">
+          <div className="min-h-0 flex-1 overflow-y-auto px-4 py-5 sm:px-6">
             {messages.length === 0 ? (
-              <div className="mx-auto mt-12 max-w-lg text-center">
-                <h1 className="text-xl font-semibold tracking-tight text-zinc-100">
-                  Ask across {selectedDocIds.length} selected source{selectedDocIds.length === 1 ? "" : "s"}
+              <div className="mx-auto mt-5 max-w-xl sm:mt-12">
+                <h1 className="break-words text-2xl font-semibold tracking-tight">
+                  {activeNotebook?.title ?? "Notebook workspace"}
                 </h1>
-                <p className="mt-1.5 text-xs text-zinc-400">
-                  Toggle sources on the left and ask anything across your selected documents.
+                <p className="mt-2 text-sm text-zinc-400">
+                  Ask across {selectedDocIds.length} selected source{selectedDocIds.length === 1 ? "" : "s"}
                 </p>
-                <div className="mt-5 flex flex-col gap-2">
+                <div className="mt-6 grid gap-2.5">
                   {SAMPLE_PROMPTS.map((prompt) => (
                     <button
                       key={prompt}
                       type="button"
+                      disabled={!activeNotebookId || isStreaming}
                       onClick={() => void sendQuery(prompt)}
-                      className="rounded-xl border border-zinc-800 bg-zinc-900/70 px-4 py-2.5 text-left text-xs text-zinc-300 transition hover:border-indigo-500/50 hover:bg-zinc-900"
+                      className="dm-card flex items-center justify-between gap-2 px-4 py-3 text-left text-sm text-zinc-200 hover:border-indigo-500/50 hover:bg-panel-high disabled:opacity-50"
                     >
                       {prompt}
+                      <Send className="size-3.5 shrink-0 text-indigo-300" />
                     </button>
                   ))}
                 </div>
@@ -662,22 +730,27 @@ export default function Home() {
                     className={`flex flex-col ${msg.role === "user" ? "items-end" : "items-start"}`}
                   >
                     <div
-                      className={`max-w-[88%] rounded-2xl px-4 py-3 text-sm leading-relaxed ${
+                      className={`max-w-full rounded-lg px-4 py-3 text-sm leading-relaxed sm:max-w-[92%] ${
                         msg.role === "user"
-                          ? "bg-indigo-600 text-white"
-                          : "border border-zinc-800 bg-zinc-900 text-zinc-100"
+                          ? "border border-zinc-700 bg-panel-high text-zinc-100"
+                          : "dm-card text-zinc-100"
                       }`}
                     >
-                      <p className="whitespace-pre-wrap">{msg.content || "..."}</p>
+                      {msg.role === "assistant" && <p className="mb-2 text-xs font-medium text-indigo-300">{msg.citations?.length ? "Grounded response" : "Assistant"}</p>}
+                      <p className="break-words whitespace-pre-wrap">{msg.content || "..."}</p>
 
                       {msg.citations && msg.citations.length > 0 && (
                         <div className="mt-3 flex flex-wrap gap-1.5 border-t border-zinc-800 pt-2.5">
                           {msg.citations.map((c) => (
                             <button
-                              key={c.chunkId}
+                              key={`${c.index}-${c.chunkId}`}
                               type="button"
-                              onClick={() => setActiveCitation(c)}
-                              className={`rounded-md px-2 py-0.5 text-xs font-medium transition ${
+                              onClick={() => {
+                                setActiveCitation(c);
+                                setWorkspacePanel("citation");
+                              }}
+                              aria-pressed={activeCitation?.chunkId === c.chunkId}
+                              className={`max-w-full break-all rounded-md px-2 py-0.5 text-xs font-medium ${
                                 activeCitation?.chunkId === c.chunkId
                                   ? "bg-indigo-500/30 text-indigo-200 ring-1 ring-indigo-400"
                                   : "bg-zinc-800 text-zinc-300 hover:bg-zinc-700"
@@ -692,9 +765,9 @@ export default function Home() {
                       )}
 
                       {msg.role === "assistant" && msg.content && (
-                        <div className="mt-2 flex items-center justify-between gap-2 text-[11px] text-zinc-500">
+                        <div className="mt-2 flex flex-wrap items-center justify-between gap-2 text-[11px] text-zinc-400">
                           {msg.metrics ? (
-                            <span className="flex items-center gap-1.5">
+                            <span className="flex flex-wrap items-center gap-1.5">
                               <span>
                                 {msg.metrics.retrievalMs}ms retrieval · {msg.metrics.candidateCount} chunks ·{" "}
                                 {msg.metrics.provider}
@@ -736,7 +809,7 @@ export default function Home() {
               e.preventDefault();
               void sendQuery(query);
             }}
-            className="border-t border-zinc-800 bg-zinc-900/40 p-3"
+            className="shrink-0 border-t border-zinc-800 bg-panel-low p-3"
           >
             <div className="mx-auto flex max-w-2xl gap-2">
               <input
@@ -744,12 +817,13 @@ export default function Home() {
                 value={query}
                 onChange={(e) => setQuery(e.target.value)}
                 placeholder="Ask anything across your selected notebook sources..."
-                className="flex-1 rounded-xl border border-zinc-700 bg-zinc-900 px-3.5 py-2 text-sm text-zinc-100 placeholder:text-zinc-500 focus:border-indigo-500 focus:outline-none"
+                aria-label="Ask across your notebook sources"
+                className="dm-field flex-1"
               />
               <button
                 type="submit"
-                disabled={isStreaming || !query.trim()}
-                className="flex items-center gap-1.5 rounded-xl bg-indigo-600 px-4 py-2 text-sm font-medium text-white transition hover:bg-indigo-500 disabled:opacity-50"
+                disabled={isStreaming || !activeNotebookId || !query.trim()}
+                className="dm-button dm-primary px-4 text-sm"
               >
                 {isStreaming ? <Loader2 className="h-4 w-4 animate-spin" /> : <Send className="h-4 w-4" />}
                 Ask
@@ -757,6 +831,30 @@ export default function Home() {
             </div>
           </form>
         </main>
+        {activeCitation && (
+          <aside id="workspace-citation" aria-label="Citation inspector" className={`order-first max-h-[34dvh] shrink-0 flex-col overflow-y-auto border-b border-zinc-800 bg-panel-low p-4 lg:order-none lg:flex lg:max-h-none lg:w-72 lg:border-b-0 lg:border-l xl:w-80 ${workspacePanel === "citation" ? "flex" : "hidden"}`}>
+            <div className="flex items-center justify-between gap-2">
+              <h2 className="flex items-center gap-2 text-sm font-semibold"><FileText className="size-4 text-indigo-300" /> Citation Inspector</h2>
+              <button className="dm-icon" type="button" aria-label="Close citation inspector" onClick={() => {
+                setActiveCitation(null);
+                setWorkspacePanel(null);
+              }}><X className="size-4" /></button>
+            </div>
+            <p className="mt-2 break-words text-xs text-zinc-300">[{activeCitation.index}] {activeCitation.fileName}</p>
+            <p className="mt-1 break-words text-xs text-zinc-400">
+              {[activeCitation.pageNumber ? `Page ${activeCitation.pageNumber}` : null, activeCitation.sectionTitle].filter(Boolean).join(" · ")}
+            </p>
+            {activeCitation.isOcr && (
+              <p className="mt-3 w-fit rounded-md border border-amber-500/25 bg-amber-500/10 px-2 py-1 text-xs text-amber-200">
+                OCR{activeCitation.ocrConfidence == null ? "" : ` · ${Math.round(activeCitation.ocrConfidence * 100)}% confidence`}{activeCitation.needsReview ? " · Needs review" : ""}
+              </p>
+            )}
+            <div className="dm-card mt-4 p-3">
+              <h3 className="text-xs font-semibold text-zinc-300">Source excerpt</h3>
+              <p className="mt-2 break-words whitespace-pre-wrap text-xs leading-relaxed text-zinc-200">{activeCitation.snippet}</p>
+            </div>
+          </aside>
+        )}
       </div>
     </div>
   );

@@ -18,3 +18,17 @@
 | Chrome | Verified a direct Evaluation link, reload, moving between tabs, Back and Forward, preservation of query and fragment, repeated tab selection, and fallback for missing or invalid `tab`. |
 | Codex and Google Standards | A fresh Codex app-server recognized all five project skills and eight upstream skills. Both Google reference documents were read over MCP. All 10 advertised tools were read-only. |
 | Stitch | Codex configuration is installed. The authenticated project-list check awaits `STITCH_API_KEY`. |
+
+## Stitch v2.1 interface refresh
+
+The supplied `stitch_docmind_rag_recruiter_portal.zip` provided the design system and 10 v2.1 screen variants. The refresh covers the workspace, invite gate, and four management tabs. Workspace sources and sessions are separate panels on wide displays, and the citation inspector displays the source excerpt and OCR metadata from the current response. The management console keeps its existing tab URLs and redirects. Inter and JetBrains Mono are served locally with their licenses.
+
+The workspace sends the existing session cookie on source changes and refreshes the remaining quota after chat and upload. The layout adapted from the Studio variants uses the current chat, citation, and note actions. The accounts, notes, OCR, and evaluation panels display values returned by the current APIs.
+
+| Check | Result |
+| --- | --- |
+| Visual comparison | Rendered the exported HTML and compared it with the Next.js views. Captured all six views at 1440, 768, and 390 pixels and verified that tables scroll within their own regions without page-wide horizontal overflow. |
+| Browser flows | Verified invite redemption, recruiter provisioning and revocation, source selection, persisted sessions, SSE chat, citations, quota refresh, document ingestion, notebook creation, chunk editing and Re-OCR, note creation and pinning, evaluation details, legacy redirects, and tab history. The API used InMemory storage and Mock AI. |
+| Error states | Verified a rejected invite and revoked-session `401`, recruiter access to the admin panel returning `403`, and quota recovery messaging with a controlled `429` response. |
+| Repository gate | `bash scripts/verify.sh` passed with 19 tests, successful Next.js lint and production build, and 0 legacy-scan findings. The existing NuGet `NU1510` warning remains. |
+| Design source | The local ZIP supplied the tested reference screens. Direct Stitch MCP authentication remains pending. |

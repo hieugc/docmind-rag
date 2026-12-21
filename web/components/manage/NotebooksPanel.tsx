@@ -322,85 +322,48 @@ export function NotebooksPanel() {
   const canReOcrActivePage = activeChunk?.pageNumber != null && ocrPages.includes(activeChunk.pageNumber);
 
   return (
-    <div className="flex flex-1 flex-col overflow-hidden">
+    <div className="flex min-h-0 min-w-0 flex-1 flex-col">
       {error && (
-        <div className="border-b border-rose-500/30 bg-rose-500/10 px-6 py-2 text-xs text-rose-300">
-          {error}
-        </div>
+        <div role="alert" className="border-b border-rose-500/30 bg-rose-500/10 px-4 py-2 text-xs text-rose-300">{error}</div>
       )}
 
       {showCreateNb && (
-        <form onSubmit={(e) => void handleCreateNotebook(e)} className="flex items-center gap-3 border-b border-zinc-800 bg-zinc-900 px-6 py-3">
-          <input
-            type="text"
-            value={newTitle}
-            onChange={(e) => setNewTitle(e.target.value)}
-            placeholder="Notebook title..."
-            className="w-64 rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-1.5 text-xs text-zinc-100 focus:border-indigo-500 focus:outline-none"
-          />
-          <input
-            type="text"
-            value={newDesc}
-            onChange={(e) => setNewDesc(e.target.value)}
-            placeholder="Description (optional)"
-            className="flex-1 rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-1.5 text-xs text-zinc-100 focus:border-indigo-500 focus:outline-none"
-          />
-          <button type="submit" className="rounded-lg bg-indigo-600 px-3.5 py-1.5 text-xs font-medium text-white hover:bg-indigo-500">
-            Create
-          </button>
+        <form onSubmit={(e) => void handleCreateNotebook(e)} className="flex flex-wrap gap-2 border-b border-zinc-800 bg-panel px-4 py-3">
+          <input type="text" value={newTitle} onChange={(e) => setNewTitle(e.target.value)} placeholder="Notebook title…" aria-label="Notebook title" className="dm-field w-full sm:w-56" />
+          <input type="text" value={newDesc} onChange={(e) => setNewDesc(e.target.value)} placeholder="Description (optional)" aria-label="Notebook description" className="dm-field w-full sm:flex-1" />
+          <button type="submit" className="dm-button dm-primary">Create</button>
         </form>
       )}
 
-      <div className="flex flex-1 overflow-hidden">
-        <aside className="flex w-72 flex-col border-r border-zinc-800 bg-zinc-900/40 p-3">
-          <div className="mb-2 flex items-center justify-between">
-            <p className="text-[11px] font-medium uppercase tracking-wider text-zinc-500">
-              Notebooks ({notebooks.length})
-            </p>
-            <button
-              type="button"
-              onClick={() => setShowCreateNb((v) => !v)}
-              className="inline-flex items-center gap-1 rounded border border-zinc-700 px-2 py-0.5 text-[11px] text-zinc-300 hover:bg-zinc-800"
-            >
-              <FolderPlus className="h-3 w-3" /> New
+      <div className="grid min-h-0 min-w-0 flex-1 grid-cols-1 lg:grid-cols-[13rem_minmax(0,1fr)_17rem] xl:grid-cols-[15rem_minmax(0,1fr)_21rem]">
+        <aside aria-label="Notebooks" className="min-w-0 border-b border-zinc-800 bg-panel-low p-4 lg:overflow-y-auto lg:border-r lg:border-b-0">
+          <div className="mb-3 flex items-center justify-between gap-2">
+            <h2 className="text-sm font-semibold">Notebooks <span className="ml-1 text-xs font-normal text-zinc-400">{notebooks.length}</span></h2>
+            <button type="button" onClick={() => setShowCreateNb((value) => !value)} aria-expanded={showCreateNb} className="dm-button px-2">
+              <FolderPlus className="size-3.5" /> New
             </button>
           </div>
-          <div className="flex-1 space-y-1.5 overflow-y-auto">
+          <div className="grid grid-cols-2 gap-2 lg:grid-cols-1">
             {notebooks.map((nb) => (
-              <div
-                key={nb.id}
-                className={`group flex items-center justify-between rounded-lg border px-3 py-2 text-xs ${
-                  activeNotebookId === nb.id
-                    ? "border-indigo-500/40 bg-zinc-900 text-zinc-100"
-                    : "border-zinc-800 bg-zinc-950/50 text-zinc-400 hover:bg-zinc-900/60"
-                }`}
-              >
-                <button
-                  type="button"
-                  onClick={() => void handleSelectNotebook(nb.id)}
-                  className="min-w-0 flex-1 text-left"
-                >
-                  <p className="truncate font-medium">{nb.title}</p>
-                  {nb.description && <p className="truncate text-[11px] text-zinc-500">{nb.description}</p>}
+              <div key={nb.id} className={`flex min-w-0 items-start gap-1 rounded-md border px-2.5 py-2 text-xs ${activeNotebookId === nb.id ? "border-indigo-500/45 bg-panel text-zinc-100" : "border-zinc-800 bg-zinc-950/60 text-zinc-300"}`}>
+                <button type="button" aria-pressed={activeNotebookId === nb.id} onClick={() => void handleSelectNotebook(nb.id)} className="min-w-0 flex-1 text-left">
+                  <span className="block truncate font-medium" title={nb.title}>{nb.title}</span>
+                  {nb.description && <span className="mt-1 line-clamp-2 block text-[11px] text-zinc-400">{nb.description}</span>}
                 </button>
-                <button
-                  type="button"
-                  onClick={() => void handleDeleteNotebook(nb.id)}
-                  className="ml-2 rounded p-1 text-zinc-500 opacity-0 hover:text-rose-400 group-hover:opacity-100"
-                  aria-label={`Delete notebook ${nb.title}`}
-                >
-                  <Trash2 className="h-3.5 w-3.5" />
+                <button type="button" onClick={() => void handleDeleteNotebook(nb.id)} className="dm-icon size-7 hover:text-rose-400" aria-label={`Delete notebook ${nb.title}`}>
+                  <Trash2 className="size-3.5" />
                 </button>
               </div>
             ))}
           </div>
         </aside>
 
-        <section className="flex flex-1 flex-col overflow-hidden border-r border-zinc-800 p-4">
-          <div className="mb-3 flex items-center justify-between">
-            <h2 className="text-xs font-semibold uppercase tracking-wider text-zinc-400">
-              Documents &amp; Ingestion Pipeline ({docs.length})
-            </h2>
+        <section className="min-w-0 border-b border-zinc-800 p-4 sm:p-5 lg:overflow-y-auto lg:border-r lg:border-b-0">
+          <header className="mb-4 flex flex-wrap items-start justify-between gap-2">
+            <div className="min-w-0">
+              <h2 className="text-lg font-semibold tracking-tight">Documents &amp; Ingestion Pipeline</h2>
+              <p className="mt-1 break-words text-xs text-zinc-400">{notebooks.find((nb) => nb.id === activeNotebookId)?.title ?? "Select a notebook"}</p>
+            </div>
             <div>
               <input
                 ref={fileInputRef}
@@ -413,165 +376,131 @@ export function NotebooksPanel() {
                   e.target.value = "";
                 }}
               />
-              <button
-                type="button"
-                disabled={isUploading || !activeNotebookId}
-                onClick={() => fileInputRef.current?.click()}
-                className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-indigo-500 disabled:opacity-50"
-              >
-                {isUploading ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Upload className="h-3.5 w-3.5" />}
+              <button type="button" disabled={isUploading || !activeNotebookId} onClick={() => fileInputRef.current?.click()} className="dm-button">
+                {isUploading ? <Loader2 className="size-3.5 animate-spin" /> : <Upload className="size-3.5" />}
                 Upload File
               </button>
             </div>
-          </div>
+          </header>
 
-          <div className="flex-1 space-y-2 overflow-y-auto">
-            {docs.map((doc) => (
-              <div
-                key={doc.id}
-                onClick={() => {
-                  setActiveDocId(doc.id);
-                  setStatusMsg(null);
-                  void loadChunks(doc.id);
-                }}
-                className={`flex cursor-pointer items-center justify-between rounded-xl border px-3.5 py-2.5 text-xs ${
-                  activeDocId === doc.id
-                    ? "border-indigo-500/50 bg-zinc-900"
-                    : "border-zinc-800 bg-zinc-900/40 hover:bg-zinc-900/70"
-                }`}
-              >
-                <div className="flex min-w-0 items-center gap-3">
-                  <input
-                    type="checkbox"
-                    checked={doc.isSelected}
-                    onClick={(e) => e.stopPropagation()}
-                    onChange={() => void handleToggleDoc(doc)}
-                    className="h-3.5 w-3.5 accent-indigo-500"
-                  />
-                  <FileText className="h-4 w-4 shrink-0 text-indigo-400" />
-                  <div className="min-w-0">
-                    <p className="truncate font-medium text-zinc-100">{doc.fileName}</p>
-                    <p className="text-[11px] text-zinc-500">
-                      {doc.chunkCount} chunks · {(doc.fileSizeBytes / 1024).toFixed(1)} KB
-                    </p>
-                  </div>
-                </div>
-
-                <div className="flex items-center gap-2">
-                  <span
-                    className={`rounded px-2 py-0.5 text-[11px] font-medium ${
-                      doc.status === "Indexed"
-                        ? "bg-emerald-500/15 text-emerald-300"
-                        : doc.status === "Failed"
-                          ? "bg-rose-500/15 text-rose-300"
-                          : "bg-indigo-500/15 text-indigo-300"
-                    }`}
-                  >
-                    {doc.status}
-                  </span>
-                  <button
-                    type="button"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      void handleDeleteDoc(doc.id);
-                    }}
-                    className="rounded p-1 text-zinc-500 hover:bg-zinc-800 hover:text-rose-400"
-                  >
-                    <Trash2 className="h-3.5 w-3.5" />
-                  </button>
-                </div>
-              </div>
-            ))}
-            {docs.length === 0 && (
-              <div className="rounded-xl border border-dashed border-zinc-800 p-8 text-center text-xs text-zinc-500">
-                No documents in this notebook. Upload a PDF, Image, DOCX, XLSX, CSV, or MD file.
-              </div>
-            )}
-          </div>
+          {docs.length > 0 ? (
+            <div className="dm-card relative overflow-x-auto" tabIndex={0} role="region" aria-label="Documents table">
+              <table className="w-full min-w-[27rem] border-collapse text-left text-xs">
+                <thead className="border-b border-zinc-800 bg-panel-low text-zinc-400">
+                  <tr>
+                    <th scope="col" className="p-3 font-medium">Filename</th>
+                    <th scope="col" className="px-2 font-medium">Chunks</th>
+                    <th scope="col" className="px-2 font-medium">Status</th>
+                    <th scope="col" className="px-2 font-medium">Active</th>
+                    <th scope="col" aria-label="Delete" className="px-2 font-medium" />
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-zinc-800">
+                  {docs.map((doc) => (
+                    <tr key={doc.id} className={activeDocId === doc.id ? "bg-indigo-500/10" : "hover:bg-panel-high"}>
+                      <td className="px-3 py-2">
+                        <button
+                          type="button"
+                          aria-pressed={activeDocId === doc.id}
+                          onClick={() => {
+                            setActiveDocId(doc.id);
+                            setStatusMsg(null);
+                            void loadChunks(doc.id);
+                          }}
+                          className="flex w-full min-w-0 items-start gap-2 text-left"
+                        >
+                          <FileText className="mt-0.5 size-4 shrink-0 text-indigo-300" />
+                          <span className="min-w-0">
+                            <span className="block max-w-[16rem] truncate font-medium text-zinc-100" title={doc.fileName}>{doc.fileName}</span>
+                            <span className="mt-0.5 block text-[11px] text-zinc-400">{(doc.fileSizeBytes / 1024).toFixed(1)} KB</span>
+                          </span>
+                        </button>
+                      </td>
+                      <td className="px-2 tabular-nums text-zinc-300">{doc.chunkCount}</td>
+                      <td className="px-2">
+                        <span className={`inline-flex rounded px-2 py-0.5 text-[11px] font-medium ${doc.status === "Indexed" ? "bg-emerald-500/15 text-emerald-300" : doc.status === "Failed" ? "bg-rose-500/15 text-rose-300" : "bg-indigo-500/15 text-indigo-200"}`}>
+                          {doc.status}
+                        </span>
+                      </td>
+                      <td className="px-2">
+                        <input type="checkbox" checked={doc.isSelected} onChange={() => void handleToggleDoc(doc)} aria-label={`Use ${doc.fileName} as a source`} className="size-4 accent-indigo-500" />
+                      </td>
+                      <td className="px-2">
+                        <button type="button" onClick={() => void handleDeleteDoc(doc.id)} aria-label={`Delete ${doc.fileName}`} className="dm-icon size-7 hover:text-rose-400">
+                          <Trash2 className="size-3.5" />
+                        </button>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          ) : (
+            <p className="rounded-lg border border-dashed border-zinc-800 p-8 text-center text-sm text-zinc-400">
+              No documents in this notebook. Upload a PDF, image, DOCX, XLSX, CSV, or text file.
+            </p>
+          )}
         </section>
 
-        <aside className="flex w-[420px] flex-col overflow-hidden bg-zinc-900/40 p-4">
-          <h2 className="mb-3 text-xs font-semibold uppercase tracking-wider text-zinc-400">
-            Chunks &amp; OCR Review ({chunks.length})
-          </h2>
+        <aside aria-label="Chunks and OCR inspector" className="flex min-w-0 flex-col bg-panel-low p-4 lg:overflow-y-auto">
+          <h2 className="flex items-center gap-2 text-sm font-semibold"><FileText className="size-4 text-indigo-300" /> Chunks &amp; OCR Inspector</h2>
+          {activeDocId && (
+            <p className="mt-1 break-words text-xs text-zinc-400">{docs.find((doc) => doc.id === activeDocId)?.fileName}</p>
+          )}
 
           {chunks.length > 0 && (
-            <div className="mb-3 flex max-h-28 flex-wrap gap-1.5 overflow-y-auto">
-              {chunks.map((c) => (
+            <div aria-label="Document chunks" className="my-3 flex max-h-28 shrink-0 flex-wrap gap-1.5 overflow-y-auto">
+              {chunks.map((chunk) => (
                 <button
-                  key={c.id}
+                  key={chunk.id}
                   type="button"
+                  aria-pressed={activeChunkId === chunk.id}
                   onClick={() => {
-                    setActiveChunkId(c.id);
-                    setEditContent(c.content);
+                    setActiveChunkId(chunk.id);
+                    setEditContent(chunk.content);
                     setStatusMsg(null);
                   }}
-                  className={`rounded-md border px-2 py-1 text-[11px] font-medium ${
-                    activeChunkId === c.id
-                      ? "border-indigo-500 bg-indigo-500/20 text-indigo-200"
-                      : c.needsReview
-                        ? "border-amber-500/40 bg-amber-500/10 text-amber-300"
-                        : "border-zinc-800 bg-zinc-900 text-zinc-400"
-                  }`}
+                  className={`dm-button min-h-7 px-2 text-[11px] ${activeChunkId === chunk.id ? "border-indigo-500/60 bg-indigo-500/15 text-indigo-200" : chunk.needsReview ? "border-amber-500/30 text-amber-300" : ""}`}
                 >
-                  #{c.chunkIndex + 1} {c.needsReview ? "⚠ OCR" : c.isOcr ? "OCR" : ""}
+                  #{chunk.chunkIndex + 1} {chunk.needsReview || chunk.isOcr ? "OCR" : ""}
                 </button>
               ))}
             </div>
           )}
 
           {activeChunk ? (
-            <div className="flex flex-1 flex-col gap-3 overflow-y-auto text-xs">
+            <div className="flex flex-1 flex-col gap-3 text-xs">
               {activeChunk.isOcr && (
-                <div
-                  className={`rounded-lg border px-3 py-1.5 text-[11px] font-medium ${
-                    activeChunk.needsReview
-                      ? "border-amber-500/40 bg-amber-500/10 text-amber-300"
-                      : "border-emerald-500/30 bg-emerald-500/10 text-emerald-300"
-                  }`}
-                >
-                  OCR · {Math.round((activeChunk.ocrConfidence ?? 1) * 100)}% Confidence ·{" "}
-                  {activeChunk.needsReview ? "Needs Review" : "Reviewed"}
-                </div>
+                <p className={`rounded-md border px-2.5 py-1.5 font-medium ${activeChunk.needsReview ? "border-amber-500/30 bg-amber-500/10 text-amber-200" : "border-emerald-500/30 bg-emerald-500/10 text-emerald-200"}`}>
+                  OCR{activeChunk.ocrConfidence == null ? "" : ` · ${Math.round(activeChunk.ocrConfidence * 100)}% confidence`} · {activeChunk.needsReview ? "Needs review" : "Reviewed"}
+                </p>
               )}
-              <div className="flex gap-4 text-[11px] text-zinc-400">
+              <div className="flex flex-wrap gap-x-3 gap-y-1 text-[11px] text-zinc-400">
                 {activeChunk.pageNumber && <span>Page {activeChunk.pageNumber}</span>}
-                {activeChunk.sectionTitle && <span>{activeChunk.sectionTitle}</span>}
-                <span>~{activeChunk.tokenEstimate} tokens</span>
+                {activeChunk.sectionTitle && <span className="break-words">{activeChunk.sectionTitle}</span>}
+                <span className="tabular-nums">~{activeChunk.tokenEstimate} tokens</span>
               </div>
-              <textarea
-                rows={10}
-                value={editContent}
-                onChange={(e) => setEditContent(e.target.value)}
-                className="flex-1 rounded-lg border border-zinc-800 bg-zinc-950 p-3 font-mono text-xs leading-relaxed text-zinc-200 focus:border-indigo-500 focus:outline-none"
-              />
-              {statusMsg && <p className="text-[11px] text-emerald-400">{statusMsg}</p>}
-              <div className="flex gap-2">
-                <button
-                  type="button"
-                  disabled={isSavingChunk || isReOcring || !editContent.trim()}
-                  onClick={() => void handleSaveAndReembedChunk()}
-                  className="flex-1 rounded-lg bg-indigo-600 px-3 py-2 text-xs font-medium text-white hover:bg-indigo-500 disabled:opacity-50"
-                >
+              <label className="flex flex-1 flex-col gap-2 text-zinc-300">
+                Chunk text
+                <textarea rows={10} value={editContent} onChange={(e) => setEditContent(e.target.value)} className="dm-field min-h-32 flex-1 resize-y p-3 font-mono text-xs leading-relaxed" />
+              </label>
+              {statusMsg && <p role="status" className="text-xs text-emerald-300">{statusMsg}</p>}
+              <div className="flex flex-wrap gap-2">
+                <button type="button" disabled={isSavingChunk || isReOcring || !editContent.trim()} onClick={() => void handleSaveAndReembedChunk()} className="dm-button dm-primary grow">
                   {isSavingChunk ? "Re-embedding..." : "Save & Re-embed Chunk"}
                 </button>
-                {canReOcrActivePage && activeChunk?.pageNumber && (
-                  <button
-                    type="button"
-                    disabled={isReOcring || isSavingChunk}
-                    onClick={() => void handleReOcrPage(activeChunk.pageNumber!)}
-                    className="inline-flex items-center gap-1.5 rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs font-medium text-amber-300 hover:bg-amber-500/20 disabled:opacity-50"
-                  >
-                    <RefreshCw className={`h-3.5 w-3.5 ${isReOcring ? "animate-spin" : ""}`} />
+                {canReOcrActivePage && activeChunk.pageNumber && (
+                  <button type="button" disabled={isReOcring || isSavingChunk} onClick={() => void handleReOcrPage(activeChunk.pageNumber!)} className="dm-button grow border-amber-500/40 bg-amber-500/10 text-amber-200">
+                    <RefreshCw className={`size-3.5 ${isReOcring ? "animate-spin" : ""}`} />
                     {isReOcring ? "Re-OCR..." : `Re-OCR Page ${activeChunk.pageNumber}`}
                   </button>
                 )}
               </div>
             </div>
           ) : (
-            <div className="rounded-xl border border-dashed border-zinc-800 p-6 text-center text-xs text-zinc-500">
+            <p className="mt-4 rounded-lg border border-dashed border-zinc-800 p-4 text-center text-xs text-zinc-400">
               Select an indexed document to inspect or edit its OCR chunks.
-            </div>
+            </p>
           )}
         </aside>
       </div>

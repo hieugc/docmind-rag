@@ -132,24 +132,26 @@ export function AccountsPanel() {
   };
 
   return (
-    <div className="mx-auto flex w-full max-w-6xl flex-1 flex-col gap-6 px-6 py-6">
-      <div className="flex items-center justify-between">
-        <p className="text-xs text-zinc-400">
-          Issue scoped recruiter invite tokens, monitor daily RAG query consumption, and revoke expired sandboxes.
-        </p>
-        <div className="flex items-center gap-2">
+    <div className="mx-auto flex w-full min-w-0 max-w-7xl flex-1 flex-col gap-6 px-4 py-6 sm:px-6 lg:py-8">
+      <div className="flex flex-wrap items-end justify-between gap-3">
+        <div>
+          <h2 className="text-2xl font-semibold tracking-tight">Provisioned Accounts &amp; Quotas</h2>
+          <p className="mt-1 text-sm text-zinc-400">Issue recruiter invites and monitor daily requests.</p>
+        </div>
+        <div className="flex max-w-full items-center gap-2">
           <KeyRound className="h-3.5 w-3.5 text-zinc-500" />
           <input
             type="password"
             value={adminKey}
             onChange={(e) => setAdminKey(e.target.value)}
             placeholder="X-Admin-Key"
-            className="w-48 rounded border border-zinc-700 bg-zinc-950 px-2.5 py-1 text-xs text-zinc-200 focus:border-indigo-500 focus:outline-none"
+            aria-label="Admin key"
+            className="dm-field w-44 py-1.5 font-mono text-xs"
           />
           <button
             type="button"
             onClick={() => void loadAccounts()}
-            className="rounded border border-zinc-700 bg-zinc-800 px-2.5 py-1 text-xs text-zinc-200 hover:bg-zinc-700"
+            className="dm-button"
           >
             Refresh
           </button>
@@ -157,21 +159,21 @@ export function AccountsPanel() {
       </div>
 
       {error && (
-        <div className="rounded-lg border border-rose-500/30 bg-rose-500/10 px-4 py-2.5 text-xs text-rose-300">
+        <div role="alert" className="rounded-lg border border-rose-500/30 bg-rose-500/10 px-4 py-2.5 text-xs text-rose-300">
           {error}
         </div>
       )}
 
       {lastToken && (
-        <div className="flex items-center justify-between rounded-xl border border-emerald-500/30 bg-emerald-500/10 px-4 py-3 text-xs text-emerald-200">
-          <div>
+        <div role="status" className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-4 py-3 text-xs text-emerald-200">
+          <div className="min-w-0">
             <p className="font-semibold">Recruiter invite token created (copy now — shown once):</p>
-            <p className="mt-1 font-mono text-sm text-white">{lastToken}</p>
+            <p className="mt-1 break-all font-mono text-sm text-white">{lastToken}</p>
           </div>
           <button
             type="button"
             onClick={() => void copyText(lastToken, "new-token")}
-            className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-emerald-500"
+            className="dm-button border-emerald-500/30 bg-emerald-500/10 text-emerald-200"
           >
             <Copy className="h-3.5 w-3.5" />
             {copiedId === "new-token" ? "Copied!" : "Copy Token"}
@@ -179,67 +181,67 @@ export function AccountsPanel() {
         </div>
       )}
 
-      <section className="rounded-xl border border-zinc-800 bg-zinc-900 p-6">
+      <section className="dm-card p-4 sm:p-5">
         <div className="mb-4 flex items-center justify-between border-b border-zinc-800 pb-3">
           <div>
-            <h2 className="text-sm font-semibold">Provision Recruiter Account</h2>
+            <h3 className="text-sm font-semibold">Provision Recruiter Account</h3>
             <p className="text-xs text-zinc-400">Generate a time-boxed invite token with isolated workspace quotas.</p>
           </div>
         </div>
 
-        <form onSubmit={(e) => void handleProvision(e)} className="grid grid-cols-12 items-end gap-4">
-          <label className="col-span-4 flex flex-col gap-1">
+        <form onSubmit={(e) => void handleProvision(e)} className="grid grid-cols-2 items-end gap-3 sm:gap-4 xl:grid-cols-12">
+          <label className="col-span-2 flex min-w-0 flex-col gap-1.5 xl:col-span-4">
             <span className="text-xs font-medium text-zinc-300">Label</span>
             <input
               type="text"
               value={label}
               onChange={(e) => setLabel(e.target.value)}
-              placeholder="e.g. Stripe Eng — Staff Panel"
-              className="rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-2 text-sm text-zinc-100 placeholder:text-zinc-600 focus:border-indigo-500 focus:outline-none"
+              placeholder="Recruiter or hiring team"
+              className="dm-field"
             />
           </label>
-          <label className="col-span-2 flex flex-col gap-1">
+          <label className="flex min-w-0 flex-col gap-1.5 xl:col-span-2">
             <span className="text-xs font-medium text-zinc-300">Max Notebooks</span>
             <input
               type="number"
               min={1}
               value={maxNotebooks}
               onChange={(e) => setMaxNotebooks(Number(e.target.value))}
-              className="rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-2 text-sm text-zinc-100 focus:border-indigo-500 focus:outline-none"
+              className="dm-field"
             />
           </label>
-          <label className="col-span-2 flex flex-col gap-1">
+          <label className="flex min-w-0 flex-col gap-1.5 xl:col-span-2">
             <span className="text-xs font-medium text-zinc-300">Max Docs</span>
             <input
               type="number"
               min={1}
               value={maxDocuments}
               onChange={(e) => setMaxDocuments(Number(e.target.value))}
-              className="rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-2 text-sm text-zinc-100 focus:border-indigo-500 focus:outline-none"
+              className="dm-field"
             />
           </label>
-          <label className="col-span-2 flex flex-col gap-1">
+          <label className="flex min-w-0 flex-col gap-1.5 xl:col-span-2">
             <span className="text-xs font-medium text-zinc-300">Daily Quota</span>
             <input
               type="number"
               min={1}
               value={maxRequestsPerDay}
               onChange={(e) => setMaxRequestsPerDay(Number(e.target.value))}
-              className="rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-2 text-sm text-zinc-100 focus:border-indigo-500 focus:outline-none"
+              className="dm-field"
             />
           </label>
-          <label className="col-span-2 flex flex-col gap-1">
+          <label className="flex min-w-0 flex-col gap-1.5 xl:col-span-2">
             <span className="text-xs font-medium text-zinc-300">TTL Hours</span>
             <input
               type="number"
               min={1}
               value={ttlHours}
               onChange={(e) => setTtlHours(Number(e.target.value))}
-              className="rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-2 text-sm text-zinc-100 focus:border-indigo-500 focus:outline-none"
+              className="dm-field"
             />
           </label>
 
-          <div className="col-span-12 flex items-center justify-between border-t border-zinc-800 pt-4">
+          <div className="col-span-full flex flex-wrap items-center justify-between gap-3 border-t border-zinc-700/70 pt-4">
             <label className="flex cursor-pointer items-center gap-2.5 text-xs text-zinc-300">
               <input
                 type="checkbox"
@@ -253,7 +255,7 @@ export function AccountsPanel() {
             <button
               type="submit"
               disabled={isLoading || !label.trim()}
-              className="inline-flex items-center gap-2 rounded-lg bg-indigo-600 px-4 py-2 text-xs font-medium text-white transition hover:bg-indigo-500 disabled:opacity-50"
+              className="dm-button dm-primary"
             >
               <UserPlus className="h-4 w-4" />
               Provision Account
@@ -262,86 +264,92 @@ export function AccountsPanel() {
         </form>
       </section>
 
-      <section className="overflow-hidden rounded-xl border border-zinc-800 bg-zinc-900">
-        <table className="w-full border-collapse text-left text-xs">
-          <thead className="border-b border-zinc-800 bg-zinc-950/60 text-zinc-400">
-            <tr>
-              <th className="px-4 py-3 font-medium">Account Label</th>
-              <th className="px-4 py-3 font-medium">Status</th>
-              <th className="px-4 py-3 font-medium">Scope Limits</th>
-              <th className="px-4 py-3 font-medium">Daily Usage</th>
-              <th className="px-4 py-3 font-medium">Expires</th>
-              <th className="px-4 py-3 text-right font-medium">Actions</th>
-            </tr>
-          </thead>
-          <tbody className="divide-y divide-zinc-800">
-            {accounts.map((a) => {
-              const expired = nowMs > 0 && new Date(a.expiresAtUtc).getTime() <= nowMs;
-              const pct = Math.min(100, Math.round((a.requestsUsedToday / Math.max(1, a.maxRequestsPerDay)) * 100));
-              return (
-                <tr key={a.id} className="hover:bg-zinc-800/40">
-                  <td className="px-4 py-3">
-                    <p className="font-medium text-zinc-100">{a.label}</p>
-                    <p className="font-mono text-[11px] text-zinc-500">{a.tenantId.slice(0, 8)}...</p>
-                  </td>
-                  <td className="px-4 py-3">
-                    {a.isRevoked ? (
-                      <span className="inline-flex items-center gap-1 rounded bg-rose-500/15 px-2 py-0.5 text-[11px] text-rose-300">
-                        <ShieldAlert className="h-3 w-3" /> Revoked
-                      </span>
-                    ) : expired ? (
-                      <span className="inline-flex items-center gap-1 rounded bg-zinc-800 px-2 py-0.5 text-[11px] text-zinc-400">
-                        Expired
-                      </span>
-                    ) : (
-                      <span className="inline-flex items-center gap-1 rounded bg-emerald-500/15 px-2 py-0.5 text-[11px] text-emerald-300">
-                        <CheckCircle2 className="h-3 w-3" /> Active
-                      </span>
-                    )}
-                  </td>
-                  <td className="px-4 py-3 text-zinc-400">
-                    {a.maxNotebooks} notebooks · {a.maxDocuments} docs
-                  </td>
-                  <td className="px-4 py-3">
-                    <div className="w-40 space-y-1">
-                      <div className="flex justify-between text-[11px]">
-                        <span>{a.requestsUsedToday}/{a.maxRequestsPerDay} today</span>
-                        <span className="text-zinc-400">{pct}%</span>
+      <section className="dm-card min-w-0">
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-zinc-800 px-4 py-3">
+          <h3 className="text-sm font-semibold">Provisioned Recruiter Accounts</h3>
+          <span className="text-xs text-zinc-400 tabular-nums">{accounts.length} {accounts.length === 1 ? "account" : "accounts"}</span>
+        </div>
+        <div className="overflow-x-auto" tabIndex={0} role="region" aria-label="Recruiter accounts table">
+          <table className="w-full min-w-[46rem] border-collapse text-left text-xs">
+            <thead className="border-b border-zinc-800 bg-zinc-950/60 text-zinc-400">
+              <tr>
+                <th className="px-4 py-3 font-medium">Account Label</th>
+                <th className="px-4 py-3 font-medium">Status</th>
+                <th className="px-4 py-3 font-medium">Scope Limits</th>
+                <th className="px-4 py-3 font-medium">Daily Usage</th>
+                <th className="px-4 py-3 font-medium">Expires</th>
+                <th className="px-4 py-3 text-right font-medium">Actions</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-zinc-800">
+              {accounts.map((a) => {
+                const expired = nowMs > 0 && new Date(a.expiresAtUtc).getTime() <= nowMs;
+                const pct = Math.min(100, Math.round((a.requestsUsedToday / Math.max(1, a.maxRequestsPerDay)) * 100));
+                return (
+                  <tr key={a.id} className="hover:bg-zinc-800/40">
+                    <td className="px-4 py-3">
+                      <p className="font-medium text-zinc-100">{a.label}</p>
+                      <p className="font-mono text-[11px] text-zinc-500">{a.tenantId.slice(0, 8)}...</p>
+                    </td>
+                    <td className="px-4 py-3">
+                      {a.isRevoked ? (
+                        <span className="inline-flex items-center gap-1 rounded bg-rose-500/15 px-2 py-0.5 text-[11px] text-rose-300">
+                          <ShieldAlert className="h-3 w-3" /> Revoked
+                        </span>
+                      ) : expired ? (
+                        <span className="inline-flex items-center gap-1 rounded bg-zinc-800 px-2 py-0.5 text-[11px] text-zinc-400">
+                          Expired
+                        </span>
+                      ) : (
+                        <span className="inline-flex items-center gap-1 rounded bg-emerald-500/15 px-2 py-0.5 text-[11px] text-emerald-300">
+                          <CheckCircle2 className="h-3 w-3" /> Active
+                        </span>
+                      )}
+                    </td>
+                    <td className="px-4 py-3 text-zinc-400">
+                      {a.maxNotebooks} notebooks · {a.maxDocuments} docs
+                    </td>
+                    <td className="px-4 py-3">
+                      <div className="w-40 space-y-1">
+                        <div className="flex justify-between text-[11px]">
+                          <span>{a.requestsUsedToday}/{a.maxRequestsPerDay} today</span>
+                          <span className="text-zinc-400">{pct}%</span>
+                        </div>
+                        <div role="progressbar" aria-label={`Daily usage for ${a.label}`} aria-valuenow={pct} className="h-1.5 w-full overflow-hidden rounded-full bg-zinc-800">
+                          <div
+                            className={`h-full rounded-full ${pct >= 80 ? "bg-amber-500" : "bg-indigo-500"}`}
+                            style={{ width: `${pct}%` }}
+                          />
+                        </div>
                       </div>
-                      <div className="h-1.5 w-full overflow-hidden rounded-full bg-zinc-800">
-                        <div
-                          className={`h-full rounded-full ${pct >= 80 ? "bg-amber-500" : "bg-indigo-500"}`}
-                          style={{ width: `${pct}%` }}
-                        />
-                      </div>
-                    </div>
-                  </td>
-                  <td className="px-4 py-3 text-zinc-300">
-                    {new Date(a.expiresAtUtc).toLocaleString()}
-                  </td>
-                  <td className="px-4 py-3 text-right">
-                    {!a.isRevoked && !expired && (
-                      <button
-                        type="button"
-                        onClick={() => void handleRevoke(a.id)}
-                        className="inline-flex items-center gap-1 rounded border border-rose-500/30 bg-rose-500/10 px-2.5 py-1 text-[11px] text-rose-300 hover:bg-rose-500/20"
-                      >
-                        <Trash2 className="h-3 w-3" /> Revoke
-                      </button>
-                    )}
+                    </td>
+                    <td className="px-4 py-3 text-zinc-300">
+                      {new Date(a.expiresAtUtc).toLocaleString()}
+                    </td>
+                    <td className="px-4 py-3 text-right">
+                      {!a.isRevoked && !expired && (
+                        <button
+                          type="button"
+                          onClick={() => void handleRevoke(a.id)}
+                          className="inline-flex items-center gap-1 rounded border border-rose-500/30 bg-rose-500/10 px-2.5 py-1 text-[11px] text-rose-300 hover:bg-rose-500/20"
+                        >
+                          <Trash2 className="h-3 w-3" /> Revoke
+                        </button>
+                      )}
+                    </td>
+                  </tr>
+                );
+              })}
+              {accounts.length === 0 && (
+                <tr>
+                  <td colSpan={6} className="px-4 py-8 text-center text-zinc-500">
+                    No recruiter accounts provisioned yet.
                   </td>
                 </tr>
-              );
-            })}
-            {accounts.length === 0 && (
-              <tr>
-                <td colSpan={6} className="px-4 py-8 text-center text-zinc-500">
-                  No recruiter accounts provisioned yet.
-                </td>
-              </tr>
-            )}
-          </tbody>
-        </table>
+              )}
+            </tbody>
+          </table>
+        </div>
       </section>
     </div>
   );

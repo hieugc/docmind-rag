@@ -38,12 +38,12 @@ export default function RecruiterInvitePage() {
   };
 
   return (
-    <div className="flex min-h-screen flex-col justify-between bg-zinc-950 text-zinc-100">
-      <header className="flex w-full items-center justify-between border-b border-zinc-800 px-6 py-4">
+    <div className="flex min-h-dvh flex-col bg-zinc-950 text-zinc-100">
+      <header className="flex w-full flex-wrap items-center justify-between gap-2 border-b border-zinc-800 bg-panel-low px-4 py-3 sm:px-6">
         <Link href="/" className="flex items-center gap-3">
-          <div className="flex h-8 w-8 items-center justify-center rounded border border-indigo-500 bg-indigo-500/20 text-indigo-300">
+          <span className="dm-brand">
             <ShieldCheck className="h-4 w-4" />
-          </div>
+          </span>
           <div className="flex items-center gap-2">
             <span className="text-sm font-semibold">DocMind RAG</span>
             <span className="rounded border border-zinc-700 bg-zinc-900 px-2 py-0.5 text-[11px] font-medium text-zinc-400">
@@ -54,12 +54,12 @@ export default function RecruiterInvitePage() {
         <span className="text-xs text-zinc-400">Enterprise Knowledge Base</span>
       </header>
 
-      <main className="flex flex-1 items-center justify-center px-4 py-12">
-        <article className="flex w-full max-w-md flex-col gap-6 rounded-xl border border-zinc-800 bg-zinc-900 p-6 shadow-xl">
+      <main className="flex flex-1 items-center justify-center px-4 py-9 sm:py-14">
+        <article className="dm-card flex w-full max-w-[28rem] flex-col gap-5 p-5 shadow-xl shadow-black/30 sm:p-7">
           <header className="flex flex-col gap-2">
-            <div className="flex items-center gap-2">
+            <div className="flex items-center gap-2.5">
               <ShieldCheck className="h-5 w-5 text-indigo-400" />
-              <h1 className="text-lg font-semibold text-zinc-100">Recruiter Access Gate</h1>
+              <h1 className="text-xl font-semibold tracking-tight">Recruiter Access Gate</h1>
             </div>
             <p className="text-sm text-zinc-400">
               Enter your admin-issued invite token to open an isolated evaluation workspace.
@@ -67,7 +67,7 @@ export default function RecruiterInvitePage() {
           </header>
 
           {error && (
-            <div className="rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-xs text-rose-300">
+            <div role="alert" className="rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-xs text-rose-300">
               {error}
             </div>
           )}
@@ -81,10 +81,10 @@ export default function RecruiterInvitePage() {
                   type="text"
                   value={token}
                   onChange={(e) => setToken(e.target.value)}
-                  placeholder="dm_9f4a...82c1"
+                  placeholder="Paste your invite token"
                   autoComplete="off"
                   spellCheck={false}
-                  className="w-full rounded-lg border border-zinc-700 bg-zinc-950 py-2.5 pl-10 pr-3 font-mono text-sm text-zinc-100 placeholder:text-zinc-600 focus:border-indigo-500 focus:outline-none focus:ring-1 focus:ring-indigo-500"
+                  className="dm-field w-full py-2.5 pl-10 font-mono"
                 />
               </div>
               <span className="text-[11px] text-zinc-500">
@@ -95,16 +95,14 @@ export default function RecruiterInvitePage() {
             <button
               type="submit"
               disabled={isSubmitting || !token.trim()}
-              className="inline-flex w-full items-center justify-center gap-2 rounded-lg bg-indigo-600 px-4 py-2.5 text-sm font-medium text-white transition hover:bg-indigo-500 disabled:opacity-50"
+              className="dm-button dm-primary w-full py-2.5 text-sm"
             >
               <span>{isSubmitting ? "Verifying..." : "Redeem Access"}</span>
               <ArrowRight className="h-4 w-4" />
             </button>
           </form>
 
-          <div className="border-t border-zinc-800" />
-
-          <section aria-label="Included recruiter access scope" className="flex flex-col gap-3">
+          <section aria-label="Included recruiter access scope" className="flex flex-col gap-3 border-t border-zinc-700/70 pt-4">
             <h2 className="text-xs font-medium text-zinc-400">What limited recruiter access includes</h2>
             <ul className="flex flex-col gap-3">
               <li className="flex items-start gap-3">
@@ -113,7 +111,7 @@ export default function RecruiterInvitePage() {
                 </div>
                 <div>
                   <p className="text-xs font-medium text-zinc-200">Isolated workspace</p>
-                  <p className="text-xs text-zinc-400">Private sandboxed notebooks pre-loaded with sample engineering docs.</p>
+                  <p className="text-xs text-zinc-400">Private notebooks with access scoped to your invite.</p>
                 </div>
               </li>
               <li className="flex items-start gap-3">
@@ -139,8 +137,7 @@ export default function RecruiterInvitePage() {
         </article>
       </main>
 
-      <footer className="flex w-full items-center justify-between border-t border-zinc-800 px-6 py-4 text-[11px] text-zinc-500">
-        <span>DocMind RAG v2.1 · Isolated evaluation sandbox</span>
+      <footer className="flex w-full justify-center border-t border-zinc-800 px-4 py-4 text-center text-xs text-zinc-400">
         <span>Need a new token? Contact your workspace admin.</span>
       </footer>
     </div>
