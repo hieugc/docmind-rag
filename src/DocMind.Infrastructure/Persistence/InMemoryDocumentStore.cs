@@ -23,7 +23,7 @@ public sealed class InMemoryStoreState
     public Dictionary<(Guid TenantId, DateOnly Day), int> OcrPagesUsed { get; } = new();
 }
 
-public sealed partial class InMemoryDocumentStore(ITenantContext tenantContext, InMemoryStoreState state) : IDocumentStore, IOcrCacheStore, IPageChunkStore, IOcrUsageStore, IDocumentTreeStore
+public sealed partial class InMemoryDocumentStore(ITenantContext tenantContext, InMemoryStoreState state) : IDocumentStore, IOcrCacheStore, IPageChunkStore, IOcrUsageStore, IDocumentTreeStore, IStructuredTableStore
 {
     private ConcurrentDictionary<Guid, Notebook> _notebooks => state.Notebooks;
     private ConcurrentDictionary<Guid, KnowledgeDocument> _documents => state.Documents;
@@ -504,11 +504,7 @@ public sealed partial class InMemoryDocumentStore(ITenantContext tenantContext, 
                     SourceMeta: DocumentSourceMeta.Deserialize(x.Chunk.SourceMetaJson)))
                 .ToList();
 
-            var queryTerms = query.Split(' ', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
-                .Select(t => t.Trim(',', '.', '?', '!', ':', ';').ToLowerInvariant())
-                .Where(t => t.Length >= 2)
-                .Distinct()
-                .ToArray();
+            var queryTerms = AccentInsensitiveText.Terms(query).Distinct(StringComparer.Ordinal).ToArray();
 
             var lexicalResults = allChunks
                 .Select(x => new
@@ -560,8 +556,15 @@ public sealed partial class InMemoryDocumentStore(ITenantContext tenantContext, 
     private static double ComputeLexicalScore(string content, string[] queryTerms)
     {
         if (queryTerms.Length == 0) return 0;
-        var lower = content.ToLowerInvariant();
-        var hits = queryTerms.Count(term => lower.Contains(term, StringComparison.Ordinal));
-        return hits / (double)queryTerms.Length;
+
+        var terms = AccentInsensitiveText.Terms(content).CountBy(term => term).ToDictionary();
+        var frequency = 0.0;
+        foreach (var term in queryTerms)
+        {
+            if (!terms.TryGetValue(term, out var count)) return 0;
+            frequency += count / (count + 1.0);
+        }
+
+        return frequency / queryTerms.Length;
     }
 }

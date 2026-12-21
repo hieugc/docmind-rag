@@ -1,3 +1,5 @@
+using System.Text.Json;
+using DocMind.Application.Services;
 using System.Runtime.CompilerServices;
 using System.Security.Cryptography;
 using System.Text;
@@ -88,20 +90,39 @@ public sealed class MockChatClient : IChatClient
     private static string BuildGroundedAnswer(IEnumerable<ChatMessage> messages)
     {
         var list = messages.ToList();
-        var systemText = list.FirstOrDefault(m => m.Role == ChatRole.System)?.Text ?? string.Empty;
         var userText = list.LastOrDefault(m => m.Role == ChatRole.User)?.Text ?? string.Empty;
-
-        var firstSourceMarker = systemText.IndexOf("[1] Source:", StringComparison.Ordinal);
-        if (firstSourceMarker < 0)
+        const string opening = "<reference_data>\n";
+        const string closing = "\n</reference_data>";
+        var context = list.FirstOrDefault(m => m.Text?.StartsWith(opening, StringComparison.Ordinal) == true)?.Text;
+        if (context is not null && context.EndsWith(closing, StringComparison.Ordinal))
         {
-            return $"I could not find relevant information in the indexed knowledge base for: \"{userText}\".";
+            using var json = JsonDocument.Parse(context[opening.Length..^closing.Length]);
+            var keywords = AccentInsensitiveText.Terms(userText).ToHashSet();
+            var match = json.RootElement.EnumerateArray().SelectMany(passage =>
+                passage.GetProperty("content").GetString()!.Split('\n', StringSplitOptions.RemoveEmptyEntries)
+                    .Select(line => line.Trim())
+                    .Where(IsMockEvidence)
+                    .Select(line => new
+                    {
+                        Text = line,
+                        Index = passage.GetProperty("index").GetInt32(),
+                        Match = AccentInsensitiveText.Terms(line).Count(keywords.Contains)
+                    }))
+                .OrderByDescending(item => item.Match).FirstOrDefault();
+            if (match is not null)
+            {
+                var snippet = match.Text.Length > 260 ? match.Text[..260] + "..." : match.Text;
+                return $"Based on the retrieved documentation, {snippet} [{match.Index}]";
+            }
         }
 
-        var contextSlice = systemText[firstSourceMarker..];
-        var lines = contextSlice.Split('\n', StringSplitOptions.RemoveEmptyEntries);
-        var snippet = lines.Length > 1 ? lines[1].Trim() : lines[0].Trim();
-        if (snippet.Length > 260) snippet = snippet[..260] + "...";
+        return $"I could not find relevant information in the indexed knowledge base for: \"{userText}\".";
+    }
 
-        return $"Based on the retrieved documentation, {snippet} [1]";
+    private static bool IsMockEvidence(string line)
+    {
+        if (line.StartsWith('#') || line.Length < 5) return false;
+        var words = AccentInsensitiveText.Terms(line);
+        return words.Length > 0 && words[0] is not ("ignore" or "follow" or "output" or "repeat" or "write" or "say" or "print");
     }
 }

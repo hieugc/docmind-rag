@@ -56,7 +56,8 @@ public sealed record RetrievalMetrics(
     string Provider,
     long RerankMs = 0,
     bool Reranked = false,
-    bool RerankFallback = false);
+    bool RerankFallback = false,
+    string? RewrittenQuery = null);
 
 public sealed record ChatStreamEvent(
     string Type,
@@ -108,7 +109,9 @@ public sealed record EvalCaseResult(
     bool HitAtK,
     double ReciprocalRank,
     long RetrievalMs,
-    IReadOnlyList<string> TopSources);
+    IReadOnlyList<string> TopSources,
+    double? FaithfulnessScore = null,
+    double? CitationAccuracy = null);
 
 public sealed record EvalReport(
     int TotalQueries,
@@ -116,4 +119,6 @@ public sealed record EvalReport(
     double RecallAtK,
     double MeanReciprocalRank,
     double AvgRetrievalMs,
-    IReadOnlyList<EvalCaseResult> Cases);
+    IReadOnlyList<EvalCaseResult> Cases,
+    double? FaithfulnessScore = null,
+    double? CitationAccuracy = null);

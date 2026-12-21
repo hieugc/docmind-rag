@@ -168,7 +168,7 @@ public sealed class DocumentTreeTests
                 """);
             await migrator.MigrateAsync(latest);
             await migrator.MigrateAsync(previous);
-            await migrator.MigrateAsync(latest);
+            await migrator.MigrateAsync();
             Assert.True(await db.Notebooks.AnyAsync(row => row.Id == notebook));
 
             var postgres = new PostgresDocumentStore(db, tenant);

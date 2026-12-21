@@ -47,6 +47,7 @@ public static class DependencyInjection
             services.AddScoped<IPageChunkStore>(sp => (InMemoryDocumentStore)sp.GetRequiredService<IDocumentStore>());
             services.AddScoped<IOcrUsageStore>(sp => (InMemoryDocumentStore)sp.GetRequiredService<IDocumentStore>());
             services.AddScoped<IDocumentTreeStore>(sp => (InMemoryDocumentStore)sp.GetRequiredService<IDocumentStore>());
+            services.AddScoped<IStructuredTableStore>(sp => (InMemoryDocumentStore)sp.GetRequiredService<IDocumentStore>());
             services.AddSingleton<InMemoryStoreState>();
         }
         else
@@ -61,6 +62,7 @@ public static class DependencyInjection
             services.AddScoped<IPageChunkStore>(sp => (PostgresDocumentStore)sp.GetRequiredService<IDocumentStore>());
             services.AddScoped<IOcrUsageStore>(sp => (PostgresDocumentStore)sp.GetRequiredService<IDocumentStore>());
             services.AddScoped<IDocumentTreeStore>(sp => (PostgresDocumentStore)sp.GetRequiredService<IDocumentStore>());
+            services.AddScoped<IStructuredTableStore>(sp => (PostgresDocumentStore)sp.GetRequiredService<IDocumentStore>());
         }
 
         services.AddSingleton<IOcrPageStorage, FileSystemOcrPageStorage>();
@@ -83,6 +85,7 @@ public static class DependencyInjection
         services.AddSingleton<ITextChunker, RecursiveTextChunker>();
         services.AddScoped<DocumentIngestionService>();
         services.AddScoped<RagChatService>();
+        services.AddScoped<IStructuredTableQueryService, StructuredTableQueryService>();
         services.AddScoped<RetrievalEvaluator>();
         services.AddSingleton<StudioAudioCache>();
         services.AddScoped<StudioService>();
@@ -91,6 +94,10 @@ public static class DependencyInjection
 
         var isMockAi = aiOptions.Provider.Equals("Mock", StringComparison.OrdinalIgnoreCase)
             || string.IsNullOrWhiteSpace(aiOptions.ApiKey);
+        services.AddScoped<IQueryRewriter>(sp => new QueryRewriter(sp.GetRequiredService<IChatClient>(),
+            sp.GetRequiredService<Microsoft.Extensions.Logging.ILogger<QueryRewriter>>(), isMockAi));
+        services.AddScoped<IGroundingJudge>(sp => new GroundingJudge(sp.GetRequiredService<IChatClient>(),
+            sp.GetRequiredService<Microsoft.Extensions.Logging.ILogger<GroundingJudge>>(), isMockAi));
         services.AddScoped(sp => new DocumentTreeSummaryService(sp.GetRequiredService<IChatClient>(),
             sp.GetRequiredService<IEmbeddingGenerator<string, Embedding<float>>>(), isMockAi));
         if (isMockAi)

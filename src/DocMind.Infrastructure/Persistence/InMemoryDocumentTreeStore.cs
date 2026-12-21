@@ -192,6 +192,7 @@ public sealed partial class InMemoryDocumentStore
         TreeRevision = doc.TreeRevision,
         SummaryPending = doc.SummaryPending,
         Nodes = [.. doc.Nodes],
+        Sheets = [.. doc.Sheets],
         Chunks = doc.Chunks.Select(chunk => new DocumentChunk
         {
             Id = chunk.Id,

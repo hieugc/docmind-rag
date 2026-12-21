@@ -127,6 +127,8 @@ public static class ChatAndEvalEndpoints
                 r.RecallAtK,
                 r.MeanReciprocalRank,
                 r.AvgRetrievalMs,
+                r.FaithfulnessScore,
+                r.CitationAccuracy,
                 report = JsonSerializer.Deserialize<EvalReport>(r.ReportJson, jsonOpts),
                 r.CreatedAtUtc
             }));
@@ -143,6 +145,9 @@ public static class ChatAndEvalEndpoints
         {
             var check = await quotaService.TryConsumeRequestAsync(ct);
             if (!check.Allowed) return EndpointHelpers.MapQuotaFailure(check);
+
+            if (queries is { Count: > 25 } || queries?.Any(query => query.Query.Length > 2000) == true)
+                return Results.BadRequest(new { error = "Evaluation supports up to 25 cases of at most 2000 characters." });
 
             var evalSet = queries is { Count: > 0 }
                 ? queries
@@ -163,6 +168,8 @@ public static class ChatAndEvalEndpoints
                 RecallAtK = report.RecallAtK,
                 MeanReciprocalRank = report.MeanReciprocalRank,
                 AvgRetrievalMs = report.AvgRetrievalMs,
+                FaithfulnessScore = report.FaithfulnessScore,
+                CitationAccuracy = report.CitationAccuracy,
                 ReportJson = JsonSerializer.Serialize(report, jsonOpts)
             }, ct);
 

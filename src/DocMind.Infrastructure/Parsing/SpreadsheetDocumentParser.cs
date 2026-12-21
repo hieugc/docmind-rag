@@ -12,7 +12,7 @@ namespace DocMind.Infrastructure.Parsing;
 /// Parses .xlsx and .csv tabular files into Markdown tables, repeating the header row
 /// in every row-batch segment so each RAG chunk remains self-contained.
 /// </summary>
-public sealed class SpreadsheetDocumentParser(IOptions<IngestionOptions>? options = null) : IDocumentParser
+public sealed class SpreadsheetDocumentParser(IOptions<IngestionOptions>? options = null) : ISpreadsheetParser
 {
     private const int RowsPerBatch = 20;
     private const string XlsxMime = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
@@ -31,38 +31,29 @@ public sealed class SpreadsheetDocumentParser(IOptions<IngestionOptions>? option
         string fileName,
         CancellationToken ct = default)
     {
-        var ext = Path.GetExtension(fileName);
-        if (ext.Equals(".csv", StringComparison.OrdinalIgnoreCase))
-        {
-            return await ParseCsvAsync(content, fileName, ct);
-        }
-
-        using var package = await OpenXmlPackageGuard.OpenAsync(content, options?.Value ?? new IngestionOptions(), ct);
-        return ParseXlsx(package.Stream, ct);
+        return (await ParseSpreadsheetAsync(content, fileName, ct)).Segments;
     }
 
-    private static async Task<IReadOnlyList<ParsedSegment>> ParseCsvAsync(
-        Stream content,
-        string fileName,
-        CancellationToken ct)
+    public async Task<ParsedSpreadsheet> ParseSpreadsheetAsync(
+        Stream content, string fileName, CancellationToken ct = default)
     {
-        using var reader = new StreamReader(content, Encoding.UTF8, detectEncodingFromByteOrderMarks: true, leaveOpen: true);
-        var raw = await reader.ReadToEndAsync(ct);
-        if (string.IsNullOrWhiteSpace(raw)) return [];
-
-        var rows = new List<(int RowNumber, IReadOnlyList<string> Cells)>();
-        var rowNumber = 0;
-        foreach (var line in raw.Replace("\r\n", "\n").Split('\n'))
+        IReadOnlyList<ParsedSheet> sheets;
+        if (Path.GetExtension(fileName).Equals(".csv", StringComparison.OrdinalIgnoreCase))
         {
-            rowNumber++;
-            if (string.IsNullOrWhiteSpace(line)) continue;
-            rows.Add((rowNumber, ParseCsvLine(line)));
+            using var reader = new StreamReader(content, Encoding.UTF8, detectEncodingFromByteOrderMarks: true, leaveOpen: true);
+            var text = await reader.ReadToEndAsync(ct);
+            sheets = [new ParsedSheet(Path.GetFileNameWithoutExtension(fileName), ParseCsvRows(text, ct))];
         }
-
-        return BuildTableSegments(Path.GetFileNameWithoutExtension(fileName), rows);
+        else
+        {
+            using var package = await OpenXmlPackageGuard.OpenAsync(content, options?.Value ?? new IngestionOptions(), ct);
+            sheets = ParseXlsx(package.Stream, ct);
+        }
+        var segments = sheets.SelectMany(sheet => BuildTableSegments(sheet.Name, sheet.Rows)).ToArray();
+        return new ParsedSpreadsheet(segments, sheets);
     }
 
-    private static IReadOnlyList<ParsedSegment> ParseXlsx(Stream content, CancellationToken ct)
+    private static IReadOnlyList<ParsedSheet> ParseXlsx(Stream content, CancellationToken ct)
     {
         using var spreadsheet = SpreadsheetDocument.Open(content, isEditable: false);
         var workbookPart = spreadsheet.WorkbookPart;
@@ -74,7 +65,7 @@ public sealed class SpreadsheetDocumentParser(IOptions<IngestionOptions>? option
             .Select(s => s.InnerText)
             .ToArray() ?? [];
 
-        var segments = new List<ParsedSegment>();
+        var parsedSheets = new List<ParsedSheet>();
 
         foreach (var sheet in sheets.Elements<Sheet>())
         {
@@ -86,34 +77,39 @@ public sealed class SpreadsheetDocumentParser(IOptions<IngestionOptions>? option
             var sheetData = wsPart.Worksheet?.Elements<SheetData>().FirstOrDefault();
             if (sheetData is null) continue;
 
-            var rows = new List<(int RowNumber, IReadOnlyList<string> Cells)>();
+            var rows = new List<ParsedTableRow>();
             var rowNumber = 0;
             foreach (var row in sheetData.Elements<Row>())
             {
-                rowNumber = row.RowIndex is { Value: var index } ? checked((int)index) : rowNumber + 1;
+                var index = row.RowIndex is { Value: var savedIndex } ? checked((int)savedIndex) : rowNumber + 1;
+                if (index <= rowNumber || index > 1_048_576)
+                    throw new InvalidDataException("The worksheet has invalid source row indices.");
+                rowNumber = index;
                 var rowValues = new List<string>();
                 foreach (var cell in row.Elements<Cell>())
                 {
-                    var colIdx = GetColumnIndex(cell.CellReference?.Value);
+                    var colIdx = cell.CellReference?.Value is { } reference ? GetColumnIndex(reference) : rowValues.Count;
+                    if (colIdx < rowValues.Count || colIdx >= 16_384)
+                        throw new InvalidDataException("The worksheet has invalid source column indices.");
                     while (rowValues.Count < colIdx) rowValues.Add(string.Empty);
                     rowValues.Add(ReadCellText(cell, sharedStrings));
                 }
 
                 if (rowValues.Any(v => !string.IsNullOrWhiteSpace(v)))
                 {
-                    rows.Add((rowNumber, rowValues));
+                    rows.Add(new ParsedTableRow(rowNumber, rowValues));
                 }
             }
 
-            segments.AddRange(BuildTableSegments(sheetName, rows));
+            parsedSheets.Add(new ParsedSheet(sheetName, rows));
         }
 
-        return segments;
+        return parsedSheets;
     }
 
     internal static IReadOnlyList<ParsedSegment> BuildTableSegments(
         string sheetName,
-        IReadOnlyList<(int RowNumber, IReadOnlyList<string> Cells)> rows)
+        IReadOnlyList<ParsedTableRow> rows)
     {
         if (rows.Count == 0) return [];
 
@@ -137,7 +133,7 @@ public sealed class SpreadsheetDocumentParser(IOptions<IngestionOptions>? option
                 .ToList();
 
             var startRow = dataRows[offset].RowNumber;
-            var endRow = offset + batch.Count + 1;
+            var endRow = dataRows[offset + batch.Count - 1].RowNumber;
             var section = $"Sheet: {sheetName} (Rows {startRow}-{endRow})";
             var md = $"### {section}\n\n{FormatMarkdownTable(normalizedHeader, batch)}";
             segments.Add(new ParsedSegment(md, PageNumber: null, SectionTitle: section,
@@ -172,7 +168,9 @@ public sealed class SpreadsheetDocumentParser(IOptions<IngestionOptions>? option
 
     private static string ReadCellText(Cell cell, string[] sharedStrings)
     {
-        var value = cell.CellValue?.InnerText ?? cell.InnerText ?? string.Empty;
+        var value = cell.CellValue?.InnerText ?? cell.InlineString?.InnerText ?? string.Empty;
+        if (cell.DataType?.Value == CellValues.Boolean)
+            return value switch { "1" => "true", "0" => "false", _ => string.Empty };
         if (cell.DataType?.Value == CellValues.SharedString &&
             int.TryParse(value, out var idx) &&
             idx >= 0 && idx < sharedStrings.Length)
@@ -190,25 +188,28 @@ public sealed class SpreadsheetDocumentParser(IOptions<IngestionOptions>? option
         foreach (var ch in cellReference)
         {
             if (!char.IsLetter(ch)) break;
+            if (!char.IsAsciiLetter(ch) || index > 16384) return -1;
             index = index * 26 + (char.ToUpperInvariant(ch) - 'A' + 1);
         }
         return Math.Max(0, index - 1);
     }
 
-    private static IReadOnlyList<string> ParseCsvLine(string line)
+    private static IReadOnlyList<ParsedTableRow> ParseCsvRows(string text, CancellationToken ct)
     {
-        var cells = new List<string>();
-        var current = new StringBuilder();
+        var rows = new List<ParsedTableRow>();
+        var fields = new List<string>();
+        var field = new StringBuilder();
         var inQuotes = false;
-
-        for (var i = 0; i < line.Length; i++)
+        var rowNumber = 0;
+        for (var i = 0; i < text.Length; i++)
         {
-            var ch = line[i];
-            if (ch == '"')
+            if (i % 4096 == 0) ct.ThrowIfCancellationRequested();
+            var ch = text[i];
+            if (ch == '"' && (inQuotes || field.Length == 0))
             {
-                if (inQuotes && i + 1 < line.Length && line[i + 1] == '"')
+                if (inQuotes && i + 1 < text.Length && text[i + 1] == '"')
                 {
-                    current.Append('"');
+                    field.Append('"');
                     i++;
                 }
                 else
@@ -218,16 +219,31 @@ public sealed class SpreadsheetDocumentParser(IOptions<IngestionOptions>? option
             }
             else if (ch == ',' && !inQuotes)
             {
-                cells.Add(current.ToString().Trim());
-                current.Clear();
+                fields.Add(field.ToString());
+                field.Clear();
+            }
+            else if (ch is '\r' or '\n' && !inQuotes)
+            {
+                FinishRow();
+                if (ch == '\r' && i + 1 < text.Length && text[i + 1] == '\n') i++;
             }
             else
             {
-                current.Append(ch);
+                field.Append(ch);
             }
         }
+        if (inQuotes) throw new InvalidDataException("CSV ends inside an open quoted field.");
+        if (field.Length > 0 || fields.Count > 0) FinishRow();
+        return rows;
 
-        cells.Add(current.ToString().Trim());
-        return cells;
+        void FinishRow()
+        {
+            rowNumber++;
+            fields.Add(field.ToString());
+            if (fields.Any(value => !string.IsNullOrWhiteSpace(value)))
+                rows.Add(new ParsedTableRow(rowNumber, fields.ToArray()));
+            field.Clear();
+            fields.Clear();
+        }
     }
 }

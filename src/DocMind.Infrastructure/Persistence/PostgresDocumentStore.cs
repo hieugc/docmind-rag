@@ -10,7 +10,7 @@ namespace DocMind.Infrastructure.Persistence;
 
 public sealed partial class PostgresDocumentStore(
     DocMindDbContext db,
-    ITenantContext tenantContext) : IDocumentStore, IOcrCacheStore, IPageChunkStore, IOcrUsageStore, IDocumentTreeStore
+    ITenantContext tenantContext) : IDocumentStore, IOcrCacheStore, IPageChunkStore, IOcrUsageStore, IDocumentTreeStore, IStructuredTableStore
 {
     public async Task<bool> TryReservePageAsync(DateOnly utcDay, int pageLimit, CancellationToken ct = default)
     {
@@ -90,9 +90,11 @@ public sealed partial class PostgresDocumentStore(
             existing.SummaryPending = document.SummaryPending;
             await db.Chunks.Where(c => c.DocumentId == document.Id).ExecuteDeleteAsync(ct);
             await db.Nodes.Where(node => node.DocumentId == document.Id).ExecuteDeleteAsync(ct);
+            await db.Sheets.Where(sheet => sheet.DocumentId == document.Id).ExecuteDeleteAsync(ct);
         }
 
         db.Nodes.AddRange(document.Nodes.Select(DocumentNodeEntity.FromDomain));
+        db.Sheets.AddRange(document.Sheets);
 
         foreach (var chunk in document.Chunks)
         {
@@ -550,8 +552,8 @@ public sealed partial class PostgresDocumentStore(
             .ToList();
 
         var lexicalHits = await baseQuery
-            .Where(c => EF.Functions.ToTsVector("english", c.Content)
-                .Matches(EF.Functions.PlainToTsQuery("english", query)))
+            .Where(c => EF.Functions.ToTsVector("simple", DocMindDbContext.ImmutableUnaccent(c.Content))
+                .Matches(EF.Functions.PlainToTsQuery("simple", DocMindDbContext.ImmutableUnaccent(query))))
             .Select(c => new
             {
                 c.Id,
@@ -566,8 +568,8 @@ public sealed partial class PostgresDocumentStore(
                 c.NeedsReview,
                 c.NodeId,
                 c.SourceMetaJson,
-                Rank = (double)EF.Functions.ToTsVector("english", c.Content)
-                    .Rank(EF.Functions.PlainToTsQuery("english", query))
+                Rank = (double)EF.Functions.ToTsVector("simple", DocMindDbContext.ImmutableUnaccent(c.Content))
+                    .Rank(EF.Functions.PlainToTsQuery("simple", DocMindDbContext.ImmutableUnaccent(query)))
             })
             .OrderByDescending(x => x.Rank)
             .Take(candidateLimit)

@@ -183,9 +183,19 @@ public sealed class DocumentIngestionService(
         CancellationToken ct)
     {
         IReadOnlyList<ParsedSegment> segments;
+        IReadOnlyList<ParsedSheet> sheets = [];
         using (OcrIngestionScope.Begin(documentId, tenantId, accountId))
         {
-            segments = await parser.ParseAsync(stream, fileName, ct);
+            if (parser is ISpreadsheetParser spreadsheet)
+            {
+                var parsed = await spreadsheet.ParseSpreadsheetAsync(stream, fileName, ct);
+                segments = parsed.Segments;
+                sheets = parsed.Sheets;
+            }
+            else
+            {
+                segments = await parser.ParseAsync(stream, fileName, ct);
+            }
         }
         var doc = new KnowledgeDocument
         {
@@ -236,6 +246,8 @@ public sealed class DocumentIngestionService(
                 Embedding = embeddings[i].Vector.ToArray()
             });
         }
+
+        doc.Sheets.AddRange(SpreadsheetProfiles.Create(doc, sheets));
 
         if (summaryService is not null)
         {

@@ -8,7 +8,10 @@ namespace DocMind.Application.Services;
 public sealed class RetrievalEvaluator(
     IEmbeddingGenerator<string, Embedding<float>> embeddingGenerator,
     IDocumentStore store,
-    IReranker reranker)
+    IReranker reranker,
+    IChatClient? chat = null,
+    IGroundingJudge? groundingJudge = null,
+    RagChatService? rag = null)
 {
     public async Task<EvalReport> EvaluateAsync(
         IReadOnlyList<EvalQuery> queries,
@@ -20,24 +23,55 @@ public sealed class RetrievalEvaluator(
 
         foreach (var item in queries)
         {
-            var queryEmbedding = await embeddingGenerator.GenerateVectorAsync(item.Query, cancellationToken: ct);
-            var sw = Stopwatch.StartNew();
-            var rawHits = await store.HybridSearchAsync(item.Query, queryEmbedding.ToArray(), candidatePool, null, null, null, ct);
-            var reranked = await reranker.RerankAsync(item.Query, rawHits, topK, ct);
-            sw.Stop();
-
-            var hits = reranked.Results;
+            var scope = new RetrievalScope(null, null, null, null);
+            IReadOnlyList<RetrievalResult> evidence;
+            IReadOnlyList<RetrievalResult> hits;
+            long retrievalMs;
+            if (rag is not null)
+            {
+                var retrieved = await rag.RetrieveAsync(item.Query, scope, topK, ct);
+                evidence = retrieved.Hits;
+                hits = retrieved.Ranked;
+                retrievalMs = retrieved.Metrics.RetrievalMs;
+            }
+            else
+            {
+                var queryEmbedding = await embeddingGenerator.GenerateVectorAsync(item.Query, cancellationToken: ct);
+                var sw = Stopwatch.StartNew();
+                var rawHits = await store.HybridSearchAsync(item.Query, queryEmbedding.ToArray(), candidatePool, ct: ct);
+                var reranked = await reranker.RerankAsync(item.Query, rawHits, topK, ct);
+                hits = evidence = reranked.Results;
+                retrievalMs = sw.ElapsedMilliseconds;
+            }
             var rank = FindFirstMatchingRank(hits, item.ExpectedSourceFile, item.ExpectedKeywords);
             var hitAtK = rank > 0;
             var rr = hitAtK ? 1.0 / rank : 0.0;
+
+            GroundingScores? scores = null;
+            if (chat is not null && groundingJudge is not null)
+            {
+                using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                deadline.CancelAfter(TimeSpan.FromSeconds(30));
+                try
+                {
+                    var response = await chat.GetResponseAsync(RagChatService.BuildMessages(item.Query, [], evidence),
+                        new ChatOptions { MaxOutputTokens = 1200 }, deadline.Token);
+                    scores = await groundingJudge.JudgeAsync(item.Query, response.Text ?? "", evidence, deadline.Token);
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested)
+                {
+                    Activity.Current?.AddEvent(new("evaluation.grounding.unavailable"));
+                }
+            }
 
             cases.Add(new EvalCaseResult(
                 Query: item.Query,
                 ExpectedSourceFile: item.ExpectedSourceFile,
                 HitAtK: hitAtK,
                 ReciprocalRank: Math.Round(rr, 4),
-                RetrievalMs: sw.ElapsedMilliseconds,
-                TopSources: hits.Select(h => h.FileName).Distinct().ToList()));
+                RetrievalMs: retrievalMs,
+                TopSources: hits.Select(h => h.FileName).Distinct().ToList(),
+                FaithfulnessScore: scores?.FaithfulnessScore, CitationAccuracy: scores?.CitationAccuracy));
         }
 
         var recall = cases.Count == 0 ? 0 : cases.Count(c => c.HitAtK) / (double)cases.Count;
@@ -50,7 +84,9 @@ public sealed class RetrievalEvaluator(
             RecallAtK: Math.Round(recall, 4),
             MeanReciprocalRank: Math.Round(mrr, 4),
             AvgRetrievalMs: Math.Round(avgMs, 2),
-            Cases: cases);
+            Cases: cases,
+            FaithfulnessScore: cases.Average(c => c.FaithfulnessScore),
+            CitationAccuracy: cases.Average(c => c.CitationAccuracy));
     }
 
     private static int FindFirstMatchingRank(

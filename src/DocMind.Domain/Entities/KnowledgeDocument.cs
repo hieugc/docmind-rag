@@ -46,6 +46,7 @@ public sealed class KnowledgeDocument
     public DateTimeOffset CreatedAtUtc { get; init; } = DateTimeOffset.UtcNow;
     public List<DocumentChunk> Chunks { get; init; } = [];
     public List<DocumentNode> Nodes { get; init; } = [];
+    public List<SpreadsheetSheet> Sheets { get; init; } = [];
     public long TreeRevision { get; set; }
     public bool SummaryPending { get; set; }
 }
@@ -154,6 +155,8 @@ public sealed class EvalRun
     public double RecallAtK { get; init; }
     public double MeanReciprocalRank { get; init; }
     public double AvgRetrievalMs { get; init; }
+    public double? FaithfulnessScore { get; init; }
+    public double? CitationAccuracy { get; init; }
     public required string ReportJson { get; init; }
     public DateTimeOffset CreatedAtUtc { get; init; } = DateTimeOffset.UtcNow;
 }

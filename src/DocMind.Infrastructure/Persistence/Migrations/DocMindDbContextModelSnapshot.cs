@@ -64,8 +64,14 @@ namespace DocMind.Infrastructure.Persistence.Migrations
                     b.Property<double>("AvgRetrievalMs")
                         .HasColumnType("double precision");
 
+                    b.Property<double?>("CitationAccuracy")
+                        .HasColumnType("double precision");
+
                     b.Property<DateTimeOffset>("CreatedAtUtc")
                         .HasColumnType("timestamp with time zone");
+
+                    b.Property<double?>("FaithfulnessScore")
+                        .HasColumnType("double precision");
 
                     b.Property<double>("MeanReciprocalRank")
                         .HasColumnType("double precision");
@@ -401,6 +407,64 @@ namespace DocMind.Infrastructure.Persistence.Migrations
                     b.ToTable("provisioned_accounts", (string)null);
                 });
 
+            modelBuilder.Entity("DocMind.Domain.Entities.SpreadsheetRow", b =>
+                {
+                    b.Property<Guid>("SheetId")
+                        .HasColumnType("uuid");
+
+                    b.Property<int>("RowNumber")
+                        .HasColumnType("integer");
+
+                    b.Property<string>("CellsJson")
+                        .IsRequired()
+                        .HasColumnType("jsonb");
+
+                    b.Property<Guid>("NodeId")
+                        .HasColumnType("uuid");
+
+                    b.HasKey("SheetId", "RowNumber");
+
+                    b.HasIndex("NodeId");
+
+                    b.ToTable("spreadsheet_rows", (string)null);
+                });
+
+            modelBuilder.Entity("DocMind.Domain.Entities.SpreadsheetSheet", b =>
+                {
+                    b.Property<Guid>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("uuid");
+
+                    b.Property<string>("ColumnsJson")
+                        .IsRequired()
+                        .HasColumnType("jsonb");
+
+                    b.Property<Guid>("DocumentId")
+                        .HasColumnType("uuid");
+
+                    b.Property<int>("HeaderRow")
+                        .HasColumnType("integer");
+
+                    b.Property<string>("Name")
+                        .IsRequired()
+                        .HasColumnType("text");
+
+                    b.Property<Guid>("NotebookId")
+                        .HasColumnType("uuid");
+
+                    b.Property<Guid>("TenantId")
+                        .HasColumnType("uuid");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("DocumentId", "Name")
+                        .IsUnique();
+
+                    b.HasIndex("TenantId", "NotebookId", "DocumentId");
+
+                    b.ToTable("spreadsheet_sheets", (string)null);
+                });
+
             modelBuilder.Entity("DocMind.Domain.Entities.StoredChatMessage", b =>
                 {
                     b.Property<Guid>("Id")
@@ -607,6 +671,25 @@ namespace DocMind.Infrastructure.Persistence.Migrations
                     b.ToTable("ocr_daily_usage", (string)null);
                 });
 
+            modelBuilder.Entity("DocMind.Domain.Entities.SpreadsheetRow", b =>
+                {
+                    b.HasOne("DocMind.Domain.Entities.SpreadsheetSheet", null)
+                        .WithMany("Rows")
+                        .HasForeignKey("SheetId")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired();
+                });
+
+            modelBuilder.Entity("DocMind.Domain.Entities.SpreadsheetSheet", b =>
+                {
+                    b.HasOne("DocMind.Domain.Entities.KnowledgeDocument", null)
+                        .WithMany()
+                        .HasForeignKey("TenantId", "NotebookId", "DocumentId")
+                        .HasPrincipalKey("TenantId", "NotebookId", "Id")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired();
+                });
+
             modelBuilder.Entity("DocMind.Infrastructure.Persistence.DocumentChunkEntity", b =>
                 {
                     b.HasOne("DocMind.Domain.Entities.KnowledgeDocument", "Document")
@@ -642,6 +725,11 @@ namespace DocMind.Infrastructure.Persistence.Migrations
                         .IsRequired();
 
                     b.Navigation("Document");
+                });
+
+            modelBuilder.Entity("DocMind.Domain.Entities.SpreadsheetSheet", b =>
+                {
+                    b.Navigation("Rows");
                 });
 #pragma warning restore 612, 618
         }

@@ -14,6 +14,8 @@ public sealed class DocMindDbContext(
     public DbSet<KnowledgeDocument> Documents => Set<KnowledgeDocument>();
     public DbSet<DocumentChunkEntity> Chunks => Set<DocumentChunkEntity>();
     internal DbSet<DocumentNodeEntity> Nodes => Set<DocumentNodeEntity>();
+    internal DbSet<SpreadsheetSheet> Sheets => Set<SpreadsheetSheet>();
+    internal DbSet<SpreadsheetRow> SheetRows => Set<SpreadsheetRow>();
     public DbSet<StudioArtifact> StudioArtifacts => Set<StudioArtifact>();
     public DbSet<Note> Notes => Set<Note>();
     public DbSet<IngestionJob> IngestionJobs => Set<IngestionJob>();
@@ -23,10 +25,15 @@ public sealed class DocMindDbContext(
     public DbSet<EvalRun> EvalRuns => Set<EvalRun>();
     public DbSet<OcrCacheEntry> OcrCacheEntries => Set<OcrCacheEntry>();
 
+    public static string ImmutableUnaccent(string value)
+        => throw new NotSupportedException("This function is translated to PostgreSQL.");
+
     protected override void OnModelCreating(ModelBuilder modelBuilder)
     {
         modelBuilder.HasPostgresExtension("vector");
         modelBuilder.HasPostgresExtension("ltree");
+        modelBuilder.HasDbFunction(typeof(DocMindDbContext).GetMethod(nameof(ImmutableUnaccent))!)
+            .HasName("immutable_unaccent").HasSchema("public");
 
         modelBuilder.Entity<OcrDailyUsage>(entity =>
         {
@@ -55,6 +62,7 @@ public sealed class DocMindDbContext(
             entity.HasIndex(x => new { x.TenantId, x.NotebookId, x.ContentHash }).IsUnique();
             entity.Ignore(x => x.Chunks);
             entity.Ignore(x => x.Nodes);
+            entity.Ignore(x => x.Sheets);
             entity.Property(x => x.TreeRevision).IsConcurrencyToken();
             entity.HasQueryFilter(x => x.TenantId == tenantContext.TenantId);
         });
@@ -80,6 +88,27 @@ public sealed class DocMindDbContext(
                 .HasPrincipalKey(x => new { x.DocumentId, x.Id })
                 .OnDelete(DeleteBehavior.NoAction);
             entity.HasQueryFilter(x => x.TenantId == tenantContext.TenantId);
+        });
+
+        modelBuilder.Entity<SpreadsheetSheet>(entity =>
+        {
+            entity.ToTable("spreadsheet_sheets");
+            entity.HasKey(sheet => sheet.Id);
+            entity.Property(sheet => sheet.ColumnsJson).HasColumnType("jsonb");
+            entity.HasIndex(sheet => new { sheet.DocumentId, sheet.Name }).IsUnique();
+            entity.HasOne<KnowledgeDocument>().WithMany()
+                .HasForeignKey(sheet => new { sheet.TenantId, sheet.NotebookId, sheet.DocumentId })
+                .HasPrincipalKey(doc => new { doc.TenantId, doc.NotebookId, doc.Id }).OnDelete(DeleteBehavior.Cascade);
+            entity.HasMany(sheet => sheet.Rows).WithOne()
+                .HasForeignKey(row => row.SheetId).OnDelete(DeleteBehavior.Cascade);
+            entity.HasQueryFilter(sheet => sheet.TenantId == tenantContext.TenantId);
+        });
+        modelBuilder.Entity<SpreadsheetRow>(entity =>
+        {
+            entity.ToTable("spreadsheet_rows");
+            entity.HasKey(row => new { row.SheetId, row.RowNumber });
+            entity.Property(row => row.CellsJson).HasColumnType("jsonb");
+            entity.HasIndex(row => row.NodeId);
         });
 
         modelBuilder.Entity<DocumentChunkEntity>(entity =>
