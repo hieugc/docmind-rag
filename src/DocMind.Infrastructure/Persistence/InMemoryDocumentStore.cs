@@ -230,7 +230,7 @@ public sealed class InMemoryDocumentStore(ITenantContext tenantContext, InMemory
             if (acct.QuotaResetAtUtc <= now)
             {
                 acct.RequestsUsedToday = 0;
-                acct.QuotaResetAtUtc = now.Date.AddDays(1);
+                acct.QuotaResetAtUtc = new DateTimeOffset(now.UtcDateTime.Date.AddDays(1), TimeSpan.Zero);
             }
 
             if (acct.RequestsUsedToday >= acct.MaxRequestsPerDay)

@@ -238,7 +238,7 @@ public sealed class PostgresDocumentStore(
     public async Task<QuotaCheckResult> TryConsumeAccountRequestAsync(Guid accountId, CancellationToken ct = default)
     {
         var now = DateTimeOffset.UtcNow;
-        var nextReset = now.Date.AddDays(1);
+        var nextReset = new DateTimeOffset(now.UtcDateTime.Date.AddDays(1), TimeSpan.Zero);
 
         await db.ProvisionedAccounts
             .Where(a => a.Id == accountId && a.QuotaResetAtUtc <= now)

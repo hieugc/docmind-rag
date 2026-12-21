@@ -172,7 +172,7 @@ public sealed class DbQuotaService(
                 MaxNotebooks: 999,
                 MaxDocuments: 999,
                 MaxFileSizeBytes: 25 * 1024 * 1024,
-                QuotaResetAtUtc: DateTimeOffset.UtcNow.Date.AddDays(1),
+                QuotaResetAtUtc: new DateTimeOffset(DateTime.UtcNow.Date.AddDays(1), TimeSpan.Zero),
                 ExpiresAtUtc: DateTimeOffset.UtcNow.AddYears(1),
                 IsBypass: isBypass);
         }

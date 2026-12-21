@@ -68,8 +68,8 @@ if (app.Environment.IsDevelopment())
 }
 
 app.UseCors();
-app.UseRateLimiter();
 app.UseTenantAuth();
+app.UseRateLimiter();
 
 app.MapOpenApi();
 app.MapScalarApiReference();

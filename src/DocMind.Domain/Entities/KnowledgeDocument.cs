@@ -78,7 +78,7 @@ public sealed class ProvisionedAccount
     public long MaxFileSizeBytes { get; set; } = 10 * 1024 * 1024;
     public int MaxRequestsPerDay { get; set; } = 50;
     public int RequestsUsedToday { get; set; }
-    public DateTimeOffset QuotaResetAtUtc { get; set; } = DateTimeOffset.UtcNow.Date.AddDays(1);
+    public DateTimeOffset QuotaResetAtUtc { get; set; } = new DateTimeOffset(DateTime.UtcNow.Date.AddDays(1), TimeSpan.Zero);
     public DateTimeOffset ExpiresAtUtc { get; set; } = DateTimeOffset.UtcNow.AddHours(72);
     public bool IsRevoked { get; set; }
     public DateTimeOffset CreatedAtUtc { get; init; } = DateTimeOffset.UtcNow;
