@@ -641,31 +641,11 @@ export default function Home() {
                 {quota.role} · {Math.max(0, quota.maxRequestsPerDay - quota.requestsUsedToday)}/{quota.maxRequestsPerDay} left
               </span>
             )}
-            {(!quota || quota.role === "Admin") && (
-              <Link
-                href="/admin"
-                className="rounded-lg border border-zinc-700 bg-zinc-800/70 px-2.5 py-1 text-zinc-200 transition hover:bg-zinc-800"
-              >
-                Admin
-              </Link>
-            )}
             <Link
-              href="/notebooks"
-              className="rounded-lg border border-zinc-700 bg-zinc-800/70 px-2.5 py-1 text-zinc-200 transition hover:bg-zinc-800"
+              href="/manage"
+              className="rounded-lg border border-zinc-700 bg-zinc-800/70 px-3 py-1 text-zinc-200 transition hover:bg-zinc-800"
             >
-              Notebooks
-            </Link>
-            <Link
-              href="/notes"
-              className="rounded-lg border border-zinc-700 bg-zinc-800/70 px-2.5 py-1 text-zinc-200 transition hover:bg-zinc-800"
-            >
-              Notes
-            </Link>
-            <Link
-              href="/eval"
-              className="rounded-lg border border-zinc-700 bg-zinc-800/70 px-2.5 py-1 text-zinc-200 transition hover:bg-zinc-800"
-            >
-              Eval
+              Manage
             </Link>
             <Link
               href="/invite"
