@@ -35,6 +35,7 @@ public sealed class OcrCacheAndReOcrTests
             o.Provider = "Gemini";
             o.ChatModel = "gemini-3.8-flash";
         });
+        services.Configure<AuthOptions>(_ => { });
         services.AddSingleton<IChatClient>(fakeChat);
         services.AddSingleton<VisionLlmOcrService>();
 
@@ -42,26 +43,37 @@ public sealed class OcrCacheAndReOcrTests
         var ocr = sp.GetRequiredService<VisionLlmOcrService>();
         var imgBytes = Encoding.UTF8.GetBytes("fake-png-bytes-page-1");
 
-        // 1. First call: cache miss -> calls LLM
-        var first = await ocr.ExtractMarkdownAsync(imgBytes, "image/png", "doc.pdf Page 1", bypassCache: false);
-        Assert.Equal("Initial OCR text", first.MarkdownText);
-        Assert.Equal(1, fakeChat.Calls);
+        // 1. First call for Tenant A: cache miss -> calls LLM
+        var tenantA = Guid.Parse("11111111-1111-1111-1111-111111111111");
+        using (OcrIngestionScope.Begin(Guid.NewGuid(), tenantA))
+        {
+            var first = await ocr.ExtractMarkdownAsync(imgBytes, "image/png", "doc.pdf Page 1", bypassCache: false);
+            Assert.Equal("Initial OCR text", first.MarkdownText);
+            Assert.Equal(1, fakeChat.Calls);
 
-        // 2. Second call with same image: cache hit -> does NOT call LLM
-        var second = await ocr.ExtractMarkdownAsync(imgBytes, "image/png", "doc2.pdf Page 1", bypassCache: false);
-        Assert.Equal("Initial OCR text", second.MarkdownText);
-        Assert.Equal(1, fakeChat.Calls);
+            // 2. Second call for Tenant A with same image: cache hit -> does NOT call LLM
+            var second = await ocr.ExtractMarkdownAsync(imgBytes, "image/png", "doc2.pdf Page 1", bypassCache: false);
+            Assert.Equal("Initial OCR text", second.MarkdownText);
+            Assert.Equal(1, fakeChat.Calls);
+        }
 
-        // 3. Re-OCR with bypassCache: true -> calls LLM again & updates cache
-        var third = await ocr.ExtractMarkdownAsync(imgBytes, "image/png", "doc.pdf Page 1", bypassCache: true);
-        Assert.Equal("Refreshed OCR text", third.MarkdownText);
-        Assert.Equal(0.98, third.Confidence);
-        Assert.Equal(2, fakeChat.Calls);
+        // 3. Tenant B with the SAME image: must NOT hit Tenant A's cache
+        var tenantB = Guid.Parse("22222222-2222-2222-2222-222222222222");
+        using (OcrIngestionScope.Begin(Guid.NewGuid(), tenantB))
+        {
+            var tenantBResult = await ocr.ExtractMarkdownAsync(imgBytes, "image/png", "doc-b.pdf Page 1", bypassCache: false);
+            Assert.Equal("Refreshed OCR text", tenantBResult.MarkdownText);
+            Assert.Equal(2, fakeChat.Calls);
+        }
 
-        // 4. Subsequent cached call reflects updated cache entry
-        var fourth = await ocr.ExtractMarkdownAsync(imgBytes, "image/png", "doc.pdf Page 1", bypassCache: false);
-        Assert.Equal("Refreshed OCR text", fourth.MarkdownText);
-        Assert.Equal(2, fakeChat.Calls);
+        // 4. Re-OCR for Tenant A with bypassCache: true -> calls LLM again & updates Tenant A cache
+        using (OcrIngestionScope.Begin(Guid.NewGuid(), tenantA))
+        {
+            var third = await ocr.ExtractMarkdownAsync(imgBytes, "image/png", "doc.pdf Page 1", bypassCache: true);
+            Assert.Equal("Refreshed OCR text", third.MarkdownText);
+            Assert.Equal(0.98, third.Confidence);
+            Assert.Equal(3, fakeChat.Calls);
+        }
     }
 
     [Fact]

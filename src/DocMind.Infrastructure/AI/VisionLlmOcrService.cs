@@ -3,6 +3,7 @@ using System.Text.Json;
 using DocMind.Application.Abstractions;
 using DocMind.Application.Services;
 using DocMind.Domain.Entities;
+using DocMind.Infrastructure.Auth;
 using DocMind.Infrastructure.Options;
 using Microsoft.Extensions.AI;
 using Microsoft.Extensions.DependencyInjection;
@@ -40,7 +41,8 @@ public sealed class MockOcrService : ICacheableOcrService
 public sealed class VisionLlmOcrService(
     IChatClient chatClient,
     IServiceScopeFactory scopeFactory,
-    IOptions<AiOptions> aiOptions) : ICacheableOcrService
+    IOptions<AiOptions> aiOptions,
+    IOptions<AuthOptions> authOptions) : ICacheableOcrService
 {
     private static readonly JsonSerializerOptions JsonOpts = new(JsonSerializerDefaults.Web);
 
@@ -61,14 +63,16 @@ public sealed class VisionLlmOcrService(
         var imageHash = Convert.ToHexStringLower(SHA256.HashData(imageBytes));
         var provider = aiOptions.Value.Provider;
         var model = aiOptions.Value.ChatModel;
+        var tenantId = OcrIngestionScope.CurrentTenantId ?? authOptions.Value.DemoTenantId;
 
         if (!bypassCache)
         {
             using var readScope = scopeFactory.CreateScope();
+            readScope.ServiceProvider.GetService<MutableTenantContext>()?.Set(tenantId, null, "System", true);
             var cacheStore = readScope.ServiceProvider.GetService<IOcrCacheStore>();
             if (cacheStore is not null)
             {
-                var cached = await cacheStore.GetAsync(imageHash, provider, model, ct);
+                var cached = await cacheStore.GetAsync(tenantId, imageHash, provider, model, ct);
                 if (cached is not null)
                 {
                     return new OcrResult(cached.MarkdownText, cached.Confidence, cached.Warning);
@@ -103,7 +107,7 @@ public sealed class VisionLlmOcrService(
                 {
                     var conf = Math.Clamp(parsed.Confidence ?? 0.85, 0.0, 1.0);
                     result = new OcrResult(TextNormalizer.Normalize(parsed.Markdown), conf);
-                    await SaveToCacheAsync(imageHash, provider, model, result, ct);
+                    await SaveToCacheAsync(tenantId, imageHash, provider, model, result, ct);
                     return result;
                 }
             }
@@ -114,11 +118,12 @@ public sealed class VisionLlmOcrService(
         }
 
         result = new OcrResult(TextNormalizer.Normalize(raw), 0.70, "Unstructured Vision OCR response");
-        await SaveToCacheAsync(imageHash, provider, model, result, ct);
+        await SaveToCacheAsync(tenantId, imageHash, provider, model, result, ct);
         return result;
     }
 
     private async Task SaveToCacheAsync(
+        Guid tenantId,
         string imageHash,
         string provider,
         string model,
@@ -128,11 +133,13 @@ public sealed class VisionLlmOcrService(
         if (string.IsNullOrWhiteSpace(result.MarkdownText)) return;
 
         using var writeScope = scopeFactory.CreateScope();
+        writeScope.ServiceProvider.GetService<MutableTenantContext>()?.Set(tenantId, null, "System", true);
         var cacheStore = writeScope.ServiceProvider.GetService<IOcrCacheStore>();
         if (cacheStore is null) return;
 
         await cacheStore.SetAsync(new OcrCacheEntry
         {
+            TenantId = tenantId,
             ImageHash = imageHash,
             Provider = provider,
             Model = model,

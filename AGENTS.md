@@ -8,7 +8,7 @@ For every non-trivial feature, refactor, UI change, or architecture task (unless
 
 1. **Clarify (`/grill-me`):** Explore the codebase (`README.md`, `docs/SPEC.md`, and relevant source files) first, then ask the user **one question at a time** via `ask_question` (recommended option first) until all design decisions are aligned.
 2. **Plan (`/plan`):** Write a detailed `implementation_plan.md` artifact (`RequestFeedback: true`, `UserFacing: true`) and wait for explicit user approval before editing code.
-3. **Execute Thoroughly (`/goal`):** Implement the approved plan, run all verification gates (`bash scripts/verify.sh`), check rendered UI when `web/` changes, and deliver a `walkthrough.md` summary.
+3. **Execute Thoroughly (`/goal`):** Implement the approved plan, run all verification gates (`bash scripts/verify.sh`), check rendered UI when `web/` changes, deliver a `walkthrough.md` summary, and stage, commit, and `git push` to `origin` once all gates pass.
 
 ## 2. Frontend UI Workflow (`/stitch` + Modern Web Guidance)
 

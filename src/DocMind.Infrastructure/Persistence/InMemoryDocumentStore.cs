@@ -247,15 +247,16 @@ public sealed class InMemoryDocumentStore(ITenantContext tenantContext, InMemory
         return Task.FromResult<IReadOnlyList<DocumentChunk>?>(returnedInserted);
     }
 
-    Task<OcrCacheEntry?> IOcrCacheStore.GetAsync(string imageHash, string provider, string model, CancellationToken ct)
+    Task<OcrCacheEntry?> IOcrCacheStore.GetAsync(Guid tenantId, string imageHash, string provider, string model, CancellationToken ct)
     {
-        var key = $"{imageHash}|{provider}|{model}";
+        var key = $"{tenantId:N}|{imageHash}|{provider}|{model}";
         return Task.FromResult(state.OcrCache.TryGetValue(key, out var entry) ? entry : null);
     }
 
     Task IOcrCacheStore.SetAsync(OcrCacheEntry entry, CancellationToken ct)
     {
-        var key = $"{entry.ImageHash}|{entry.Provider}|{entry.Model}";
+        if (entry.TenantId == Guid.Empty) entry.TenantId = CurrentTenantId;
+        var key = $"{entry.TenantId:N}|{entry.ImageHash}|{entry.Provider}|{entry.Model}";
         state.OcrCache[key] = entry;
         return Task.CompletedTask;
     }

@@ -16,6 +16,7 @@ namespace DocMind.Infrastructure.Persistence.Migrations
                 columns: table => new
                 {
                     Id = table.Column<Guid>(type: "uuid", nullable: false),
+                    TenantId = table.Column<Guid>(type: "uuid", nullable: false),
                     ImageHash = table.Column<string>(type: "character varying(128)", maxLength: 128, nullable: false),
                     Provider = table.Column<string>(type: "character varying(64)", maxLength: 64, nullable: false),
                     Model = table.Column<string>(type: "character varying(128)", maxLength: 128, nullable: false),
@@ -30,9 +31,9 @@ namespace DocMind.Infrastructure.Persistence.Migrations
                 });
 
             migrationBuilder.CreateIndex(
-                name: "IX_ocr_cache_entries_ImageHash_Provider_Model",
+                name: "IX_ocr_cache_entries_TenantId_ImageHash_Provider_Model",
                 table: "ocr_cache_entries",
-                columns: new[] { "ImageHash", "Provider", "Model" },
+                columns: new[] { "TenantId", "ImageHash", "Provider", "Model" },
                 unique: true);
         }
 

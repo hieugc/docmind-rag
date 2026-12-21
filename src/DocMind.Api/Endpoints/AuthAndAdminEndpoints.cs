@@ -40,7 +40,8 @@ public static class AuthAndAdminEndpoints
             RedeemInviteRequest req,
             IDocumentStore store,
             AuthTokenService tokenSvc,
-            HttpResponse response,
+            HttpContext httpContext,
+            IWebHostEnvironment env,
             CancellationToken ct) =>
         {
             if (string.IsNullOrWhiteSpace(req.InviteToken))
@@ -63,9 +64,10 @@ public static class AuthAndAdminEndpoints
             var claims = new AuthClaimPayload(account.Id, account.TenantId, account.Role.ToString(), account.Label, account.ExpiresAtUtc);
             var jwt = tokenSvc.CreateSignedToken(claims);
 
-            response.Cookies.Append(AuthItemKeys.CookieName, jwt, new CookieOptions
+            httpContext.Response.Cookies.Append(AuthItemKeys.CookieName, jwt, new CookieOptions
             {
                 HttpOnly = true,
+                Secure = !env.IsDevelopment() || httpContext.Request.IsHttps,
                 SameSite = SameSiteMode.Lax,
                 Expires = account.ExpiresAtUtc
             });
@@ -140,6 +142,8 @@ public static class AuthAndAdminEndpoints
                 if (Directory.Exists(sampleDir))
                 {
                     var prevTenant = mutableTenant.TenantId;
+                    var prevAccountId = mutableTenant.AccountId;
+                    var prevRole = mutableTenant.Role;
                     var prevAuth = mutableTenant.IsAuthenticated;
                     mutableTenant.Set(account.TenantId, account.Id, "Recruiter", true);
                     try
@@ -153,7 +157,7 @@ public static class AuthAndAdminEndpoints
                     }
                     finally
                     {
-                        mutableTenant.Set(prevTenant, null, "Admin", prevAuth);
+                        mutableTenant.Set(prevTenant, prevAccountId, prevRole, prevAuth);
                     }
                 }
             }

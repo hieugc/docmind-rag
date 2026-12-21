@@ -1,7 +1,8 @@
 "use client";
 
-import { useState } from "react";
+import { Suspense, useState } from "react";
 import Link from "next/link";
+import { useSearchParams } from "next/navigation";
 import { Activity, ArrowLeft, BookOpen, Settings2, StickyNote, Users } from "lucide-react";
 import { NotebooksPanel } from "@/components/manage/NotebooksPanel";
 import { NotesPanel } from "@/components/manage/NotesPanel";
@@ -10,6 +11,8 @@ import { EvalPanel } from "@/components/manage/EvalPanel";
 
 type ManageTab = "notebooks" | "notes" | "accounts" | "eval";
 
+const VALID_TABS = new Set<ManageTab>(["notebooks", "notes", "accounts", "eval"]);
+
 const TABS: { id: ManageTab; label: string; icon: typeof BookOpen }[] = [
   { id: "notebooks", label: "Notebooks & OCR", icon: BookOpen },
   { id: "notes", label: "Notes", icon: StickyNote },
@@ -17,8 +20,12 @@ const TABS: { id: ManageTab; label: string; icon: typeof BookOpen }[] = [
   { id: "eval", label: "Evaluation", icon: Activity },
 ];
 
-export default function ManageConsolePage() {
-  const [activeTab, setActiveTab] = useState<ManageTab>("notebooks");
+function ManageConsoleContent() {
+  const searchParams = useSearchParams();
+  const rawTab = searchParams.get("tab") as ManageTab | null;
+  const initialTab: ManageTab = rawTab && VALID_TABS.has(rawTab) ? rawTab : "notebooks";
+  const [selectedTab, setSelectedTab] = useState<ManageTab | null>(null);
+  const activeTab = selectedTab ?? initialTab;
 
   return (
     <div className="flex h-screen flex-col bg-zinc-950 text-zinc-100">
@@ -45,7 +52,7 @@ export default function ManageConsolePage() {
               <button
                 key={tab.id}
                 type="button"
-                onClick={() => setActiveTab(tab.id)}
+                onClick={() => setSelectedTab(tab.id)}
                 className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition ${
                   active
                     ? "bg-indigo-600/20 text-indigo-300 ring-1 ring-indigo-500/40"
@@ -67,5 +74,13 @@ export default function ManageConsolePage() {
         {activeTab === "eval" && <EvalPanel />}
       </main>
     </div>
+  );
+}
+
+export default function ManageConsolePage() {
+  return (
+    <Suspense fallback={<div className="flex h-screen items-center justify-center bg-zinc-950 text-xs text-zinc-400">Loading management console...</div>}>
+      <ManageConsoleContent />
+    </Suspense>
   );
 }

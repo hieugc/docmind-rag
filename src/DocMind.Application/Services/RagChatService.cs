@@ -43,11 +43,11 @@ public sealed class RagChatService(
         }
 
         var embedSw = Stopwatch.StartNew();
+        ReadOnlyMemory<float> queryEmbedding;
         using (DocMindTelemetry.ActivitySource.StartActivity("retrieval.embed"))
         {
-            // Timed embedding generation
+            queryEmbedding = await embeddingGenerator.GenerateVectorAsync(request.Query, cancellationToken: ct);
         }
-        var queryEmbedding = await embeddingGenerator.GenerateVectorAsync(request.Query, cancellationToken: ct);
         embedSw.Stop();
 
         var topK = Math.Clamp(request.TopK, 1, 15);

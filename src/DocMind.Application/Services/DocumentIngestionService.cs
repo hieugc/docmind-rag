@@ -171,7 +171,7 @@ public sealed class DocumentIngestionService(
         CancellationToken ct)
     {
         IReadOnlyList<ParsedSegment> segments;
-        using (OcrIngestionScope.Begin(documentId))
+        using (OcrIngestionScope.Begin(documentId, tenantId))
         {
             segments = await parser.ParseAsync(stream, fileName, ct);
         }
@@ -251,18 +251,21 @@ public sealed class DocumentIngestionService(
         var pageBuilder = new StringBuilder();
         var minConfidence = 1.0;
 
-        foreach (var img in images)
+        using (OcrIngestionScope.Begin(documentId, tenantContext.TenantId))
         {
-            ct.ThrowIfCancellationRequested();
-            var ocr = ocrService is ICacheableOcrService cacheable
-                ? await cacheable.ExtractMarkdownAsync(img.Bytes, img.MimeType, $"{doc.FileName} Page {pageNumber}", bypassCache: true, ct)
-                : await ocrService.ExtractMarkdownAsync(img.Bytes, img.MimeType, $"{doc.FileName} Page {pageNumber}", ct);
-
-            if (!string.IsNullOrWhiteSpace(ocr.MarkdownText))
+            foreach (var img in images)
             {
-                pageBuilder.AppendLine(ocr.MarkdownText);
-                pageBuilder.AppendLine();
-                minConfidence = Math.Min(minConfidence, ocr.Confidence);
+                ct.ThrowIfCancellationRequested();
+                var ocr = ocrService is ICacheableOcrService cacheable
+                    ? await cacheable.ExtractMarkdownAsync(img.Bytes, img.MimeType, $"{doc.FileName} Page {pageNumber}", bypassCache: true, ct)
+                    : await ocrService.ExtractMarkdownAsync(img.Bytes, img.MimeType, $"{doc.FileName} Page {pageNumber}", ct);
+
+                if (!string.IsNullOrWhiteSpace(ocr.MarkdownText))
+                {
+                    pageBuilder.AppendLine(ocr.MarkdownText);
+                    pageBuilder.AppendLine();
+                    minConfidence = Math.Min(minConfidence, ocr.Confidence);
+                }
             }
         }
 

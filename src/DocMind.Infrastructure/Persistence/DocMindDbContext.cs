@@ -54,7 +54,7 @@ public sealed class DocMindDbContext(
             entity.HasKey(x => x.Id);
             entity.Property(x => x.Content).IsRequired();
             entity.Property(x => x.SectionTitle).HasMaxLength(512);
-            entity.Property(x => x.Embedding).HasColumnType("vector");
+            entity.Property(x => x.Embedding).HasColumnType("vector(1536)");
             entity.HasIndex(x => x.DocumentId);
 
             entity.HasOne(x => x.Document)
@@ -145,7 +145,8 @@ public sealed class DocMindDbContext(
             entity.Property(x => x.Model).HasMaxLength(128).IsRequired();
             entity.Property(x => x.MarkdownText).IsRequired();
             entity.Property(x => x.Warning).HasMaxLength(512);
-            entity.HasIndex(x => new { x.ImageHash, x.Provider, x.Model }).IsUnique();
+            entity.HasIndex(x => new { x.TenantId, x.ImageHash, x.Provider, x.Model }).IsUnique();
+            entity.HasQueryFilter(x => x.TenantId == tenantContext.TenantId);
         });
     }
 }

@@ -21,7 +21,7 @@ public interface ICacheableOcrService : IOcrService
 /// </summary>
 public interface IOcrCacheStore
 {
-    Task<OcrCacheEntry?> GetAsync(string imageHash, string provider, string model, CancellationToken ct = default);
+    Task<OcrCacheEntry?> GetAsync(Guid tenantId, string imageHash, string provider, string model, CancellationToken ct = default);
     Task SetAsync(OcrCacheEntry entry, CancellationToken ct = default);
 }
 

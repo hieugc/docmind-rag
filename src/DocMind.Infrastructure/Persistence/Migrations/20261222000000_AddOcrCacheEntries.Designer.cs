@@ -58,13 +58,16 @@ namespace DocMind.Infrastructure.Persistence.Migrations
                         .HasMaxLength(64)
                         .HasColumnType("character varying(64)");
 
+                    b.Property<Guid>("TenantId")
+                        .HasColumnType("uuid");
+
                     b.Property<string>("Warning")
                         .HasMaxLength(512)
                         .HasColumnType("character varying(512)");
 
                     b.HasKey("Id");
 
-                    b.HasIndex("ImageHash", "Provider", "Model")
+                    b.HasIndex("TenantId", "ImageHash", "Provider", "Model")
                         .IsUnique();
 
                     b.ToTable("ocr_cache_entries", (string)null);

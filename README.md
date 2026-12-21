@@ -51,8 +51,12 @@ cd web && pnpm install && pnpm dev
    ```bash
    docker compose up -d db
    ```
-2. **Configure Local AI Key** (gitignored): Edit `src/DocMind.Api/appsettings.Local.json` with your `OpenAI` or `Gemini` `ApiKey` (set `Persistence:UseInMemoryStore` to `false` to use PostgreSQL + EF Core `MigrateAsync()`).
-3. **Run Backend & Frontend:**
+2. **Configure Local AI Key** (gitignored): Create `.env.local` at the repository root with your `Ai__Provider`, `Ai__ApiKey`, and `Persistence__UseInMemoryStore=false` (never commit `.env.local` or put real keys in `appsettings.Development.json`).
+3. **Enable Pre-Push Verification Hook (recommended):**
+   ```bash
+   git config core.hooksPath .githooks
+   ```
+4. **Run Backend & Frontend:**
    ```bash
    dotnet run --project src/DocMind.Api
    cd web && pnpm dev
@@ -65,7 +69,7 @@ cd web && pnpm install && pnpm dev
 ---
 
 ## Documentation & Verification
-- Software Specification (v2.0 Baseline + v2.1+ Design): [docs/SPEC.md](docs/SPEC.md)
+- Software Specification (v2.x Baseline + v3.0 Target Design): [docs/SPEC.md](docs/SPEC.md)
 - Technical Summary & CV Bullets: [docs/CV-HIGHLIGHTS.md](docs/CV-HIGHLIGHTS.md)
 - Automated Tests & Build:
   ```bash

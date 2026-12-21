@@ -4,6 +4,7 @@ using DocMind.Api.Middleware;
 using DocMind.Api.Security;
 using DocMind.Application.Abstractions;
 using DocMind.Infrastructure;
+using DocMind.Infrastructure.Options;
 using DocMind.Infrastructure.Persistence;
 using Microsoft.AspNetCore.Http.Features;
 using Microsoft.AspNetCore.RateLimiting;
@@ -20,10 +21,16 @@ builder.Services.Configure<FormOptions>(o => o.MultipartBodyLengthLimit = maxUpl
 
 builder.Services.AddOpenApi();
 builder.Services.AddDocMindServices(builder.Configuration);
+var allowedOrigins = builder.Configuration.GetSection("Cors:AllowedOrigins").Get<string[]>();
+if (allowedOrigins is null || allowedOrigins.Length == 0)
+{
+    allowedOrigins = ["http://localhost:3000", "http://127.0.0.1:3000"];
+}
+
 builder.Services.AddCors(options =>
 {
     options.AddDefaultPolicy(policy =>
-        policy.WithOrigins("http://localhost:3000", "http://127.0.0.1:3000")
+        policy.WithOrigins(allowedOrigins)
             .AllowAnyHeader()
             .AllowAnyMethod()
             .AllowCredentials());
@@ -55,6 +62,8 @@ builder.Services.AddRateLimiter(options =>
 
 var app = builder.Build();
 
+ValidateProductionSecurity(app.Configuration, app.Environment);
+
 if (!app.Configuration.GetValue<bool>("Persistence:UseInMemoryStore"))
 {
     using var scope = app.Services.CreateScope();
@@ -81,4 +90,24 @@ app.MapStudioAndNotesEndpoints();
 
 app.Run();
 
-public partial class Program;
+public partial class Program
+{
+    public static void ValidateProductionSecurity(IConfiguration configuration, IHostEnvironment environment)
+    {
+        if (environment.IsDevelopment())
+            return;
+
+        var defaults = new AuthOptions();
+        var auth = new AuthOptions();
+        configuration.GetSection(AuthOptions.SectionName).Bind(auth);
+
+        if (auth.Mode.Equals("DemoBypass", StringComparison.OrdinalIgnoreCase))
+            throw new InvalidOperationException("Auth:Mode cannot be 'DemoBypass' outside Development.");
+
+        if (string.IsNullOrWhiteSpace(auth.SigningKey) || auth.SigningKey == defaults.SigningKey)
+            throw new InvalidOperationException("Auth:SigningKey must be overridden with a production secret outside Development.");
+
+        if (string.IsNullOrWhiteSpace(auth.AdminApiKey) || auth.AdminApiKey == defaults.AdminApiKey)
+            throw new InvalidOperationException("Auth:AdminApiKey must be overridden with a production secret outside Development.");
+    }
+}

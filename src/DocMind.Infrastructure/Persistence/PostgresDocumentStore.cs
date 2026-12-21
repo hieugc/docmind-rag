@@ -62,10 +62,20 @@ public sealed class PostgresDocumentStore(
         if (document.TenantId == Guid.Empty)
             document.TenantId = tenantContext.TenantId;
 
-        var exists = await db.Documents.AnyAsync(d => d.Id == document.Id, ct);
-        if (!exists)
+        await using var tx = await db.Database.BeginTransactionAsync(ct);
+
+        var existing = await db.Documents.FirstOrDefaultAsync(d => d.Id == document.Id, ct);
+        if (existing is null)
         {
             db.Documents.Add(document);
+        }
+        else
+        {
+            existing.Status = document.Status;
+            existing.ChunkCount = document.ChunkCount;
+            existing.ErrorMessage = document.ErrorMessage;
+            existing.IsSelected = document.IsSelected;
+            await db.Chunks.Where(c => c.DocumentId == document.Id).ExecuteDeleteAsync(ct);
         }
 
         foreach (var chunk in document.Chunks)
@@ -87,6 +97,7 @@ public sealed class PostgresDocumentStore(
         }
 
         await db.SaveChangesAsync(ct);
+        await tx.CommitAsync(ct);
     }
 
     public async Task UpdateDocumentStatusAsync(Guid documentId, DocumentStatus status, int chunkCount, string? errorMessage = null, CancellationToken ct = default)
@@ -259,14 +270,17 @@ public sealed class PostgresDocumentStore(
         }).ToList();
     }
 
-    Task<OcrCacheEntry?> IOcrCacheStore.GetAsync(string imageHash, string provider, string model, CancellationToken ct)
+    Task<OcrCacheEntry?> IOcrCacheStore.GetAsync(Guid tenantId, string imageHash, string provider, string model, CancellationToken ct)
         => db.OcrCacheEntries.AsNoTracking()
-            .FirstOrDefaultAsync(x => x.ImageHash == imageHash && x.Provider == provider && x.Model == model, ct);
+            .FirstOrDefaultAsync(x => x.TenantId == tenantId && x.ImageHash == imageHash && x.Provider == provider && x.Model == model, ct);
 
     async Task IOcrCacheStore.SetAsync(OcrCacheEntry entry, CancellationToken ct)
     {
+        if (entry.TenantId == Guid.Empty)
+            entry.TenantId = tenantContext.TenantId;
+
         var existing = await db.OcrCacheEntries
-            .FirstOrDefaultAsync(x => x.ImageHash == entry.ImageHash && x.Provider == entry.Provider && x.Model == entry.Model, ct);
+            .FirstOrDefaultAsync(x => x.TenantId == entry.TenantId && x.ImageHash == entry.ImageHash && x.Provider == entry.Provider && x.Model == entry.Model, ct);
         if (existing is null)
         {
             db.OcrCacheEntries.Add(entry);

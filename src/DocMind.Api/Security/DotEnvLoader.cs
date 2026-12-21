@@ -22,7 +22,13 @@ public static class DotEnvLoader
                 if (eqIdx <= 0) continue;
 
                 var key = line[..eqIdx].Trim();
-                var value = line[(eqIdx + 1)..].Trim().Trim('"');
+                var value = line[(eqIdx + 1)..].Trim();
+                if (value.Length >= 2 &&
+                    ((value.StartsWith('"') && value.EndsWith('"')) ||
+                     (value.StartsWith('\'') && value.EndsWith('\''))))
+                {
+                    value = value[1..^1];
+                }
                 if (string.IsNullOrEmpty(key) || string.IsNullOrEmpty(value)) continue;
 
                 if (string.IsNullOrEmpty(Environment.GetEnvironmentVariable(key)))

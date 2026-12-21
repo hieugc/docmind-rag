@@ -75,7 +75,7 @@ Introduce a hierarchical tree table alongside `document_chunks` using PostgreSQL
   - `NodeType` (`Document` | `Chapter` | `Section` | `Sheet` | `XmlElement` | `Table` | `Figure` | `Paragraph`)
   - `Title` (`string`, e.g., heading text, sheet name, or XML tag)
   - `Depth` (`int`), `OrderIndex` (`int`)
-  - `SummaryText` (`string?`), `SummaryEmbedding` (`vector?`) — generated bottom-up (leaf chunks → section summary → document summary)
+  - `SummaryText` (`string?`), `SummaryEmbedding` (`vector?`) — generated bottom-up (leaf chunks → section summary → document summary). When a page is updated via **Per-Page Re-OCR**, mark all ancestor nodes covering that page stale (`SummaryText = null`, `SummaryEmbedding = null`) and enqueue a background bottom-up summary recomputation for those ancestors.
   - `SourceMetaJson` (`jsonb?`) — `{ page, bbox, sheet, rowStart, rowEnd, xpath }`
 - **`DocumentChunk` Extension:** Add `NodeId` (`Guid?`, FK → `document_nodes.Id`) and `SourceMetaJson` (`jsonb?`).
 
@@ -102,7 +102,7 @@ Introduce a hierarchical tree table alongside `document_chunks` using PostgreSQL
 
 #### 3. Legacy `.doc` Parser (`LegacyDocParser`)
 - `DocumentFormat.OpenXml` only supports `.docx`.
-- Add `LegacyDocParser` supporting `.doc` (`application/msword`) via an external headless converter adapter (**LibreOffice `soffice --headless --convert-to docx`**) piped into `DocxDocumentParser`, or a pure-managed binary extractor fallback with clear error telemetry when LibreOffice is unavailable.
+- Add `LegacyDocParser` supporting `.doc` (`application/msword`) via an external headless converter adapter (**LibreOffice `soffice --headless --convert-to docx`**) piped into `DocxDocumentParser`, or a pure-managed binary extractor fallback with clear error telemetry when LibreOffice is unavailable. Enforce strict process guardrails on `soffice`: a per-conversion timeout (e.g., `15s`), an isolated temporary working directory (cleaned up in `finally`), and a bounded concurrency semaphore (`MaxConcurrentDocConversions = 2`) to prevent runaway processes.
 - Update `UploadValidator` to whitelist `.xml` and `.doc` magic bytes/extensions.
 
 #### 4. Structured Query Path for Large `.xlsx` / `.csv`

@@ -23,7 +23,7 @@ echo "==> [3/4] Linting and building Next.js frontend (web/)..."
 )
 
 echo "==> [4/4] Running Modern Web Guidance legacy-scan (web/)..."
-SCAN_JSON="$(cd "$ROOT_DIR/web" && pnpx modern-web-guidance@latest legacy-scan . --json)"
+SCAN_JSON="$(cd "$ROOT_DIR/web" && pnpx modern-web-guidance@1.0.2 legacy-scan . --json)"
 node -e '
   const data = JSON.parse(process.argv[1]);
   const total = data.totalFindings ?? (Array.isArray(data.findings) ? data.findings.length : 0);
