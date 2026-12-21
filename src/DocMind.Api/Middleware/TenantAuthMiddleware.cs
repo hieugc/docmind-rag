@@ -13,6 +13,14 @@ public static class TenantAuthMiddlewareExtensions
     {
         return app.Use(async (context, next) =>
         {
+            var path = context.Request.Path.Value ?? string.Empty;
+            if (path.Equals("/health/live", StringComparison.OrdinalIgnoreCase)
+                || path.Equals("/health/ready", StringComparison.OrdinalIgnoreCase))
+            {
+                await next();
+                return;
+            }
+
             var authOpts = context.RequestServices.GetRequiredService<IOptions<AuthOptions>>().Value;
             var tokenSvc = context.RequestServices.GetRequiredService<AuthTokenService>();
             var store = context.RequestServices.GetRequiredService<IDocumentStore>();
@@ -64,7 +72,6 @@ public static class TenantAuthMiddlewareExtensions
                 context.Items[AuthItemKeys.Claims] = claims;
             }
 
-            var path = context.Request.Path.Value ?? string.Empty;
             var isEnforced = authOpts.Mode.Equals("Enforced", StringComparison.OrdinalIgnoreCase);
             var isPublic = path.Equals("/api/health", StringComparison.OrdinalIgnoreCase)
                 || path.Equals("/api/auth/redeem", StringComparison.OrdinalIgnoreCase)

@@ -1,33 +1,56 @@
+using DocMind.Application.Abstractions;
+
 namespace DocMind.Application.Services;
 
-/// <summary>
-/// Ambient scope carrying the active DocumentId and TenantId during ingestion so parsers
-/// and singleton OCR services can persist per-page images and tenant-scoped OCR cache entries
-/// without breaking the IDocumentParser contract.
-/// </summary>
 public static class OcrIngestionScope
 {
-    private static readonly AsyncLocal<Guid?> CurrentDocId = new();
-    private static readonly AsyncLocal<Guid?> CurrentTenant = new();
+    private static readonly AsyncLocal<DocumentScope?> Document = new();
+    private static readonly AsyncLocal<int?> Page = new();
 
-    public static Guid? CurrentDocumentId => CurrentDocId.Value;
-    public static Guid? CurrentTenantId => CurrentTenant.Value;
+    public static Guid? CurrentDocumentId => Document.Value?.Id;
+    public static Guid? CurrentTenantId => Document.Value?.TenantId;
+    public static Guid? CurrentAccountId => Document.Value?.AccountId;
 
-    public static IDisposable Begin(Guid documentId, Guid? tenantId = null)
+    public static IDisposable Begin(Guid documentId, Guid? tenantId = null, Guid? accountId = null)
     {
-        var prevDoc = CurrentDocId.Value;
-        var prevTenant = CurrentTenant.Value;
-        CurrentDocId.Value = documentId;
-        if (tenantId.HasValue) CurrentTenant.Value = tenantId.Value;
-        return new ScopeGuard(prevDoc, prevTenant);
+        var previous = Document.Value;
+        Document.Value = new DocumentScope(documentId, tenantId, accountId);
+        return new RestoreScope(() => Document.Value = previous);
     }
 
-    private sealed class ScopeGuard(Guid? prevDoc, Guid? prevTenant) : IDisposable
+    public static IDisposable BeginPage(int pageNumber)
     {
-        public void Dispose()
+        var previous = Page.Value;
+        Page.Value = pageNumber;
+        return new RestoreScope(() => Page.Value = previous);
+    }
+
+    public static void CheckFileAllowance(int limit)
+    {
+        if (Document.Value is not { } document || Page.Value is not { } page)
         {
-            CurrentDocId.Value = prevDoc;
-            CurrentTenant.Value = prevTenant;
+            if (limit < 1) throw PageLimitExceeded(limit);
+            return;
         }
+
+        lock (document.Pages)
+        {
+            if (document.Pages.Contains(page)) return;
+            if (document.Pages.Count >= limit) throw PageLimitExceeded(limit);
+            document.Pages.Add(page);
+        }
+    }
+
+    private static OcrQuotaExceededException PageLimitExceeded(int limit)
+        => new($"OCR file limit of {limit} pages exceeded.");
+
+    private sealed record DocumentScope(Guid Id, Guid? TenantId, Guid? AccountId)
+    {
+        public HashSet<int> Pages { get; } = [];
+    }
+
+    private sealed class RestoreScope(Action restore) : IDisposable
+    {
+        public void Dispose() => restore();
     }
 }

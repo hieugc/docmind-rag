@@ -120,6 +120,8 @@ public static class AuthAndAdminEndpoints
         {
             if (string.IsNullOrWhiteSpace(req.Label))
                 return Results.BadRequest(new { error = "Account label is required." });
+            if (req.MaxOcrPagesPerFile is < 0 || req.MaxOcrPagesPerDay is < 0)
+                return Results.BadRequest(new { error = "OCR page limits cannot be negative." });
 
             var rawToken = $"dm_{Convert.ToHexStringLower(RandomNumberGenerator.GetBytes(16))}";
             var account = new ProvisionedAccount
@@ -131,6 +133,8 @@ public static class AuthAndAdminEndpoints
                 MaxDocuments = Math.Clamp(req.MaxDocuments, 1, 200),
                 MaxFileSizeBytes = Math.Clamp(req.MaxFileSizeBytes, 1024, 50 * 1024 * 1024),
                 MaxRequestsPerDay = Math.Clamp(req.MaxRequestsPerDay, 1, 1000),
+                MaxOcrPagesPerFile = req.MaxOcrPagesPerFile,
+                MaxOcrPagesPerDay = req.MaxOcrPagesPerDay,
                 ExpiresAtUtc = DateTimeOffset.UtcNow.AddHours(Math.Clamp(req.TtlHours, 1, 24 * 30))
             };
 

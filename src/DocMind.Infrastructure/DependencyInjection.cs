@@ -37,6 +37,7 @@ public static class DependencyInjection
         services.AddScoped<ITenantContext, HttpTenantContext>();
         services.AddSingleton<AuthTokenService>();
         services.AddScoped<IQuotaService, DbQuotaService>();
+        services.AddSingleton(TimeProvider.System);
 
         var useInMemory = configuration.GetValue<bool>("Persistence:UseInMemoryStore");
         if (useInMemory)
@@ -44,6 +45,7 @@ public static class DependencyInjection
             services.AddScoped<IDocumentStore, InMemoryDocumentStore>();
             services.AddScoped<IOcrCacheStore>(sp => (InMemoryDocumentStore)sp.GetRequiredService<IDocumentStore>());
             services.AddScoped<IPageChunkStore>(sp => (InMemoryDocumentStore)sp.GetRequiredService<IDocumentStore>());
+            services.AddScoped<IOcrUsageStore>(sp => (InMemoryDocumentStore)sp.GetRequiredService<IDocumentStore>());
             services.AddSingleton<InMemoryStoreState>();
         }
         else
@@ -56,6 +58,7 @@ public static class DependencyInjection
             services.AddScoped<IDocumentStore, PostgresDocumentStore>();
             services.AddScoped<IOcrCacheStore>(sp => (PostgresDocumentStore)sp.GetRequiredService<IDocumentStore>());
             services.AddScoped<IPageChunkStore>(sp => (PostgresDocumentStore)sp.GetRequiredService<IDocumentStore>());
+            services.AddScoped<IOcrUsageStore>(sp => (PostgresDocumentStore)sp.GetRequiredService<IDocumentStore>());
         }
 
         services.AddSingleton<IOcrPageStorage, FileSystemOcrPageStorage>();
@@ -63,9 +66,15 @@ public static class DependencyInjection
         services.AddSingleton(new IngestionQueue(ingestionOptions.ChannelCapacity));
         services.AddHostedService<IngestionBackgroundService>();
 
+        services.AddHttpClient(nameof(LayoutSidecarPdfExtractor));
+        services.AddSingleton<LayoutSidecarPdfExtractor>();
+        services.AddSingleton<FullPageVisionPdfExtractor>();
         services.AddSingleton<IDocumentParser, MarkdownAndTextParser>();
         services.AddSingleton<IDocumentParser, PdfDocumentParser>();
-        services.AddSingleton<IDocumentParser, DocxDocumentParser>();
+        services.AddSingleton<DocxDocumentParser>();
+        services.AddSingleton<IDocumentParser>(sp => sp.GetRequiredService<DocxDocumentParser>());
+        services.AddSingleton<IDocumentParser, LegacyDocParser>();
+        services.AddSingleton<IDocumentParser, XmlDocumentParser>();
         services.AddSingleton<IDocumentParser, SpreadsheetDocumentParser>();
         services.AddSingleton<IDocumentParser, ImageDocumentParser>();
         services.AddSingleton<ITextChunker, RecursiveTextChunker>();

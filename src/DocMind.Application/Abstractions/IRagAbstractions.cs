@@ -56,13 +56,19 @@ public interface IDocumentParser
     Task<IReadOnlyList<ParsedSegment>> ParseAsync(Stream content, string fileName, CancellationToken ct = default);
 }
 
+public interface ILayoutPdfExtractor
+{
+    Task<IReadOnlyList<ParsedSegment>> ExtractAsync(Stream content, string fileName, CancellationToken ct = default);
+}
+
 public sealed record ParsedSegment(
     string Text,
     int? PageNumber,
     string? SectionTitle,
     bool IsOcr = false,
     double? OcrConfidence = null,
-    bool NeedsReview = false);
+    bool NeedsReview = false,
+    DocumentSourceMeta? SourceMeta = null);
 
 public interface ITextChunker
 {
@@ -77,7 +83,8 @@ public sealed record ChunkDraft(
     int TokenEstimate,
     bool IsOcr = false,
     double? OcrConfidence = null,
-    bool NeedsReview = false);
+    bool NeedsReview = false,
+    DocumentSourceMeta? SourceMeta = null);
 
 public interface IAudioSpeechSynthesizer
 {

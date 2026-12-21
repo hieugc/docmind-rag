@@ -3,7 +3,7 @@ namespace DocMind.Domain.Models;
 /// <summary>
 /// Raw image bytes and MIME type extracted from a scanned document page for OCR or Re-OCR.
 /// </summary>
-public sealed record OcrPageImageData(byte[] Bytes, string MimeType);
+public sealed record OcrPageImageData(byte[] Bytes, string MimeType, DocumentSourceMeta? SourceMeta = null);
 
 /// <summary>
 /// Summary of a stored OCR-able document page.

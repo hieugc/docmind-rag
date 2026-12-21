@@ -16,6 +16,23 @@ public interface ICacheableOcrService : IOcrService
         CancellationToken ct = default);
 }
 
+public interface IPageOcrService : IOcrService
+{
+    Task<IReadOnlyList<OcrResult>> ExtractPageAsync(
+        IReadOnlyList<OcrPageImageData> images, string contextHint, bool bypassCache, CancellationToken ct = default);
+}
+
+public interface IOcrUsageStore
+{
+    Task<bool> TryReservePageAsync(DateOnly utcDay, int pageLimit, CancellationToken ct = default);
+}
+
+public sealed class OcrQuotaExceededException(string message, DateTimeOffset? resetAtUtc = null)
+    : InvalidOperationException(message)
+{
+    public DateTimeOffset? ResetAtUtc { get; } = resetAtUtc;
+}
+
 /// <summary>
 /// Persistence store for SHA-256 keyed OCR results.
 /// </summary>

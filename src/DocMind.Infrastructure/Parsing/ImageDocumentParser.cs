@@ -8,8 +8,6 @@ public sealed class ImageDocumentParser(
     IOcrService ocrService,
     IOcrPageStorage? pageStorage = null) : IDocumentParser
 {
-    private const double ReviewThreshold = 0.75;
-
     private static readonly Dictionary<string, string> ExtensionMimeMap = new(StringComparer.OrdinalIgnoreCase)
     {
         [".png"] = "image/png",
@@ -37,24 +35,12 @@ public sealed class ImageDocumentParser(
 
         var ext = Path.GetExtension(fileName);
         var mime = ExtensionMimeMap.GetValueOrDefault(ext, "image/png");
+        var image = new OcrPageImageData(bytes, mime);
+        var results = await OcrPageProcessor.ExtractAsync(ocrService, [image], 1, fileName, ct);
         if (pageStorage is not null && OcrIngestionScope.CurrentDocumentId is Guid activeDocId)
-        {
-            await pageStorage.SavePageImagesAsync(activeDocId, 1, [new OcrPageImageData(bytes, mime)], ct);
-        }
+            await pageStorage.SavePageImagesAsync(activeDocId, 1, [image], ct);
 
-        var ocr = await ocrService.ExtractMarkdownAsync(bytes, mime, fileName, ct);
-
-        if (string.IsNullOrWhiteSpace(ocr.MarkdownText)) return [];
-
-        return
-        [
-            new ParsedSegment(
-                TextNormalizer.Normalize(ocr.MarkdownText),
-                PageNumber: 1,
-                SectionTitle: "OCR Extracted Image",
-                IsOcr: true,
-                OcrConfidence: ocr.Confidence,
-                NeedsReview: ocr.Confidence < ReviewThreshold)
-        ];
+        var segment = OcrPageProcessor.ToSegment(results[0], image, 1);
+        return segment is null ? [] : [segment with { SectionTitle = "OCR Extracted Image" }];
     }
 }

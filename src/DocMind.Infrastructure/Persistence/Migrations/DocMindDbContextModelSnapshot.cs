@@ -103,6 +103,9 @@ namespace DocMind.Infrastructure.Persistence.Migrations
                         .ValueGeneratedOnAdd()
                         .HasColumnType("uuid");
 
+                    b.Property<Guid?>("AccountId")
+                        .HasColumnType("uuid");
+
                     b.Property<int>("Attempts")
                         .HasColumnType("integer");
 
@@ -275,6 +278,52 @@ namespace DocMind.Infrastructure.Persistence.Migrations
                     b.ToTable("notebooks", (string)null);
                 });
 
+            modelBuilder.Entity("DocMind.Domain.Entities.OcrCacheEntry", b =>
+                {
+                    b.Property<Guid>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("uuid");
+
+                    b.Property<double>("Confidence")
+                        .HasColumnType("double precision");
+
+                    b.Property<DateTimeOffset>("CreatedAtUtc")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<string>("ImageHash")
+                        .IsRequired()
+                        .HasMaxLength(128)
+                        .HasColumnType("character varying(128)");
+
+                    b.Property<string>("MarkdownText")
+                        .IsRequired()
+                        .HasColumnType("text");
+
+                    b.Property<string>("Model")
+                        .IsRequired()
+                        .HasMaxLength(128)
+                        .HasColumnType("character varying(128)");
+
+                    b.Property<string>("Provider")
+                        .IsRequired()
+                        .HasMaxLength(64)
+                        .HasColumnType("character varying(64)");
+
+                    b.Property<Guid>("TenantId")
+                        .HasColumnType("uuid");
+
+                    b.Property<string>("Warning")
+                        .HasMaxLength(512)
+                        .HasColumnType("character varying(512)");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("TenantId", "ImageHash", "Provider", "Model")
+                        .IsUnique();
+
+                    b.ToTable("ocr_cache_entries", (string)null);
+                });
+
             modelBuilder.Entity("DocMind.Domain.Entities.ProvisionedAccount", b =>
                 {
                     b.Property<Guid>("Id")
@@ -310,6 +359,12 @@ namespace DocMind.Infrastructure.Persistence.Migrations
                         .HasColumnType("bigint");
 
                     b.Property<int>("MaxNotebooks")
+                        .HasColumnType("integer");
+
+                    b.Property<int?>("MaxOcrPagesPerDay")
+                        .HasColumnType("integer");
+
+                    b.Property<int?>("MaxOcrPagesPerFile")
                         .HasColumnType("integer");
 
                     b.Property<int>("MaxRequestsPerDay")
@@ -447,6 +502,9 @@ namespace DocMind.Infrastructure.Persistence.Migrations
                         .HasMaxLength(512)
                         .HasColumnType("character varying(512)");
 
+                    b.Property<string>("SourceMetaJson")
+                        .HasColumnType("jsonb");
+
                     b.Property<int>("TokenEstimate")
                         .HasColumnType("integer");
 
@@ -457,50 +515,20 @@ namespace DocMind.Infrastructure.Persistence.Migrations
                     b.ToTable("document_chunks", (string)null);
                 });
 
-            modelBuilder.Entity("DocMind.Domain.Entities.OcrCacheEntry", b =>
+            modelBuilder.Entity("DocMind.Infrastructure.Persistence.OcrDailyUsage", b =>
                 {
-                    b.Property<Guid>("Id")
-                        .ValueGeneratedOnAdd()
-                        .HasColumnType("uuid");
-
-                    b.Property<double>("Confidence")
-                        .HasColumnType("double precision");
-
-                    b.Property<DateTimeOffset>("CreatedAtUtc")
-                        .HasColumnType("timestamp with time zone");
-
-                    b.Property<string>("ImageHash")
-                        .IsRequired()
-                        .HasMaxLength(128)
-                        .HasColumnType("character varying(128)");
-
-                    b.Property<string>("MarkdownText")
-                        .IsRequired()
-                        .HasColumnType("text");
-
-                    b.Property<string>("Model")
-                        .IsRequired()
-                        .HasMaxLength(128)
-                        .HasColumnType("character varying(128)");
-
-                    b.Property<string>("Provider")
-                        .IsRequired()
-                        .HasMaxLength(64)
-                        .HasColumnType("character varying(64)");
-
                     b.Property<Guid>("TenantId")
                         .HasColumnType("uuid");
 
-                    b.Property<string>("Warning")
-                        .HasMaxLength(512)
-                        .HasColumnType("character varying(512)");
+                    b.Property<DateOnly>("UtcDay")
+                        .HasColumnType("date");
 
-                    b.HasKey("Id");
+                    b.Property<int>("PagesUsed")
+                        .HasColumnType("integer");
 
-                    b.HasIndex("TenantId", "ImageHash", "Provider", "Model")
-                        .IsUnique();
+                    b.HasKey("TenantId", "UtcDay");
 
-                    b.ToTable("ocr_cache_entries", (string)null);
+                    b.ToTable("ocr_daily_usage", (string)null);
                 });
 
             modelBuilder.Entity("DocMind.Infrastructure.Persistence.DocumentChunkEntity", b =>

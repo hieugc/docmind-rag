@@ -53,6 +53,7 @@ public sealed class IngestionJob
     public Guid TenantId { get; set; }
     public Guid NotebookId { get; set; }
     public Guid DocumentId { get; set; }
+    public Guid? AccountId { get; init; }
     public required string FileName { get; init; }
     public required string ContentType { get; init; }
     public long FileSizeBytes { get; init; }
@@ -77,6 +78,8 @@ public sealed class ProvisionedAccount
     public int MaxDocuments { get; set; } = 10;
     public long MaxFileSizeBytes { get; set; } = 10 * 1024 * 1024;
     public int MaxRequestsPerDay { get; set; } = 50;
+    public int? MaxOcrPagesPerFile { get; set; }
+    public int? MaxOcrPagesPerDay { get; set; }
     public int RequestsUsedToday { get; set; }
     public DateTimeOffset QuotaResetAtUtc { get; set; } = new DateTimeOffset(DateTime.UtcNow.Date.AddDays(1), TimeSpan.Zero);
     public DateTimeOffset ExpiresAtUtc { get; set; } = DateTimeOffset.UtcNow.AddHours(72);

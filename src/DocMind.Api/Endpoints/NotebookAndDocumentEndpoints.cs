@@ -83,14 +83,15 @@ public static class NotebookAndDocumentEndpoints
             if (file.Length == 0)
                 return Results.BadRequest(new { error = "Uploaded file is empty." });
 
+            var quota = await quotaService.GetCurrentQuotaAsync(ct);
+            var maxBytes = Math.Min(ingestionOpts.Value.MaxFileSizeBytes,
+                quota is not null && !quota.IsBypass ? quota.MaxFileSizeBytes : long.MaxValue);
+            if (file.Length > maxBytes)
+                return Results.BadRequest(new { error = $"File exceeds max size limit ({maxBytes / (1024 * 1024)} MB).", code = "file_too_large" });
+
             var (validSig, sigError) = await UploadValidator.ValidateAsync(file, ct);
             if (!validSig)
                 return Results.BadRequest(new { error = sigError, code = "invalid_file_signature" });
-
-            var quota = await quotaService.GetCurrentQuotaAsync(ct);
-            var maxBytes = quota is not null && !quota.IsBypass ? quota.MaxFileSizeBytes : ingestionOpts.Value.MaxFileSizeBytes;
-            if (file.Length > maxBytes)
-                return Results.BadRequest(new { error = $"File exceeds max size limit ({maxBytes / (1024 * 1024)} MB).", code = "file_too_large" });
 
             if (quota is not null && !quota.IsBypass)
             {
@@ -196,7 +197,8 @@ public static class NotebookAndDocumentEndpoints
                 c.TokenEstimate,
                 c.IsOcr,
                 c.OcrConfidence,
-                c.NeedsReview
+                c.NeedsReview,
+                sourceMeta = DocumentSourceMeta.Deserialize(c.SourceMetaJson)
             }));
         });
 
@@ -284,9 +286,15 @@ public static class NotebookAndDocumentEndpoints
                         c.TokenEstimate,
                         c.IsOcr,
                         c.OcrConfidence,
-                        c.NeedsReview
+                        c.NeedsReview,
+                        sourceMeta = DocumentSourceMeta.Deserialize(c.SourceMetaJson)
                     })
                 });
+            }
+            catch (OcrQuotaExceededException ex)
+            {
+                return Results.Json(new { error = ex.Message, code = "ocr_quota_exceeded", ex.ResetAtUtc },
+                    statusCode: StatusCodes.Status429TooManyRequests);
             }
             catch (InvalidOperationException ex)
             {

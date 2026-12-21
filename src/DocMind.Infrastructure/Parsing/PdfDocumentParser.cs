@@ -1,29 +1,42 @@
-using System.Text;
 using DocMind.Application.Abstractions;
 using DocMind.Application.Services;
 using DocMind.Domain.Models;
+using DocMind.Infrastructure.Options;
+using Microsoft.Extensions.Options;
 using UglyToad.PdfPig;
 
 namespace DocMind.Infrastructure.Parsing;
 
 public sealed class PdfDocumentParser(
     IOcrService ocrService,
-    IOcrPageStorage? pageStorage = null) : IDocumentParser
+    IOcrPageStorage? pageStorage = null,
+    IOptions<IngestionOptions>? options = null,
+    LayoutSidecarPdfExtractor? layoutSidecar = null,
+    FullPageVisionPdfExtractor? fullPageVision = null) : IDocumentParser, ILayoutPdfExtractor
 {
-    private const int MinTextLayerChars = 40;
-    private const double ReviewThreshold = 0.75;
+    private const long MaxImagePixels = 16_000_000;
+    private IngestionOptions Limits { get; } = options?.Value ?? new IngestionOptions();
 
     public bool CanParse(string fileName, string contentType)
-    {
-        return Path.GetExtension(fileName).Equals(".pdf", StringComparison.OrdinalIgnoreCase)
-            || contentType.Equals("application/pdf", StringComparison.OrdinalIgnoreCase);
-    }
+        => Path.GetExtension(fileName).Equals(".pdf", StringComparison.OrdinalIgnoreCase)
+           || contentType.Equals("application/pdf", StringComparison.OrdinalIgnoreCase);
 
-    public async Task<IReadOnlyList<ParsedSegment>> ParseAsync(
-        Stream content,
-        string fileName,
-        CancellationToken ct = default)
+    public Task<IReadOnlyList<ParsedSegment>> ParseAsync(Stream content, string fileName, CancellationToken ct = default)
+        => Limits.PdfLayoutMode switch
+        {
+            PdfLayoutMode.HybridPdfPig => ExtractAsync(content, fileName, ct),
+            PdfLayoutMode.LayoutSidecar => (layoutSidecar ?? throw new InvalidOperationException("PDF layout sidecar is unavailable."))
+                .ExtractAsync(content, fileName, ct),
+            PdfLayoutMode.FullPageVision => (fullPageVision ?? throw new InvalidOperationException("Full-page PDF Vision is unavailable."))
+                .ExtractAsync(content, fileName, ct),
+            _ => throw new InvalidOperationException("Ingestion:PdfLayoutMode is invalid.")
+        };
+
+    public async Task<IReadOnlyList<ParsedSegment>> ExtractAsync(Stream content, string fileName, CancellationToken ct = default)
     {
+        if (Limits.MinImageDimensionPx < 1 || Limits.MinImageBytes < 1)
+            throw new InvalidOperationException("PDF image thresholds must be positive.");
+
         var segments = new List<ParsedSegment>();
         using var pdf = PdfDocument.Open(content);
 
@@ -31,83 +44,54 @@ public sealed class PdfDocumentParser(
         {
             ct.ThrowIfCancellationRequested();
             var rawText = TextNormalizer.Normalize(page.Text);
-            var nonWsCount = rawText.Count(c => !char.IsWhiteSpace(c));
+            var images = new List<OcrPageImageData>();
+            long totalBytes = 0;
 
-            if (nonWsCount >= MinTextLayerChars)
-            {
-                segments.Add(new ParsedSegment(
-                    rawText,
-                    PageNumber: page.Number,
-                    SectionTitle: $"Page {page.Number}",
-                    IsOcr: false,
-                    OcrConfidence: 1.0,
-                    NeedsReview: false));
-                continue;
-            }
-
-            // Scanned or image-heavy page: extract embedded images and run Vision OCR
-            var pageBuilder = new StringBuilder();
-            var minConfidence = 1.0;
-            var hadOcr = false;
-            var storedImages = new List<OcrPageImageData>();
-
-            foreach (var img in page.GetImages())
+            foreach (var image in page.GetImages())
             {
                 ct.ThrowIfCancellationRequested();
-                byte[]? imgBytes = null;
-                var mime = "image/png";
-
-                if (img.TryGetPng(out var pngBytes))
+                if (image.IsImageMask || image.WidthInSamples < Limits.MinImageDimensionPx
+                    || image.HeightInSamples < Limits.MinImageDimensionPx
+                    || (long)image.WidthInSamples * image.HeightInSamples > MaxImagePixels)
                 {
-                    imgBytes = pngBytes;
-                }
-                else if (img.RawBytes.Length > 0)
-                {
-                    imgBytes = img.RawBytes.ToArray();
-                    mime = "image/jpeg";
+                    continue;
                 }
 
-                if (imgBytes is null || imgBytes.Length == 0) continue;
-
-                storedImages.Add(new OcrPageImageData(imgBytes, mime));
-
-                var ocr = await ocrService.ExtractMarkdownAsync(
-                    imgBytes, mime, $"{fileName} Page {page.Number}", ct);
-                if (!string.IsNullOrWhiteSpace(ocr.MarkdownText))
+                var mimeType = "image/png";
+                if (!image.TryGetPng(out var bytes))
                 {
-                    pageBuilder.AppendLine(ocr.MarkdownText);
-                    pageBuilder.AppendLine();
-                    minConfidence = Math.Min(minConfidence, ocr.Confidence);
-                    hadOcr = true;
+                    var raw = image.RawMemory;
+                    if (raw.Length < 3 || !raw.Span[..3].SequenceEqual(new byte[] { 0xff, 0xd8, 0xff })) continue;
+                    bytes = raw.ToArray();
+                    mimeType = "image/jpeg";
                 }
+
+                if (bytes.Length < Limits.MinImageBytes) continue;
+                totalBytes += bytes.Length;
+                if (images.Count >= OcrPageProcessor.MaxImages || totalBytes > OcrPageProcessor.MaxImageBytes)
+                    throw new InvalidDataException("PDF figures exceed the OCR page image budget.");
+
+                var box = image.BoundingBox;
+                var corners = new[] { box.BottomLeft, box.BottomRight, box.TopLeft, box.TopRight };
+                images.Add(new OcrPageImageData(bytes, mimeType,
+                    new DocumentSourceMeta(Page: page.Number,
+                        Bbox: [corners.Min(c => c.X), corners.Min(c => c.Y), corners.Max(c => c.X), corners.Max(c => c.Y)],
+                        FigureIndex: images.Count + 1)));
             }
 
-            if (pageStorage is not null && OcrIngestionScope.CurrentDocumentId is Guid activeDocId && storedImages.Count > 0)
+            var results = await OcrPageProcessor.ExtractAsync(ocrService, images, page.Number, $"{fileName} Page {page.Number}", ct);
+            var figures = results.Select((result, i) => OcrPageProcessor.ToSegment(result, images[i], page.Number))
+                .OfType<ParsedSegment>().ToArray();
+
+            if (!string.IsNullOrWhiteSpace(rawText))
             {
-                await pageStorage.SavePageImagesAsync(activeDocId, page.Number, storedImages, ct);
+                segments.Add(new ParsedSegment(rawText, page.Number, $"Page {page.Number}",
+                    OcrConfidence: 1.0, SourceMeta: new DocumentSourceMeta(Page: page.Number)));
             }
 
-            var combined = TextNormalizer.Normalize(pageBuilder.ToString());
-            if (!string.IsNullOrWhiteSpace(combined))
-            {
-                segments.Add(new ParsedSegment(
-                    combined,
-                    PageNumber: page.Number,
-                    SectionTitle: $"Page {page.Number} (OCR)",
-                    IsOcr: hadOcr,
-                    OcrConfidence: minConfidence,
-                    NeedsReview: minConfidence < ReviewThreshold));
-            }
-            else if (!string.IsNullOrWhiteSpace(rawText))
-            {
-                segments.Add(new ParsedSegment(
-                    rawText,
-                    PageNumber: page.Number,
-                    SectionTitle: $"Page {page.Number}",
-                    IsOcr: false,
-                    OcrConfidence: 1.0,
-                    NeedsReview: false));
-            }
+            segments.AddRange(figures);
+            if (images.Count > 0 && pageStorage is not null && OcrIngestionScope.CurrentDocumentId is Guid doc)
+                await pageStorage.SavePageImagesAsync(doc, page.Number, images, ct);
         }
 
         return segments;

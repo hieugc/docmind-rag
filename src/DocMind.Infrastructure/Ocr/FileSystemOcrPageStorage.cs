@@ -32,7 +32,7 @@ public sealed class FileSystemOcrPageStorage(IOptions<OcrStorageOptions> options
             var fileName = $"img_{i:D3}{ext}";
             var fullPath = Path.Combine(pageDir, fileName);
             await File.WriteAllBytesAsync(fullPath, img.Bytes, ct);
-            manifest.Add(new ManifestEntry(fileName, img.MimeType));
+            manifest.Add(new ManifestEntry(fileName, img.MimeType, img.SourceMeta));
         }
 
         var manifestPath = Path.Combine(pageDir, "manifest.json");
@@ -60,7 +60,7 @@ public sealed class FileSystemOcrPageStorage(IOptions<OcrStorageOptions> options
             var fullPath = Path.Combine(pageDir, entry.FileName);
             if (!File.Exists(fullPath)) continue;
             var bytes = await File.ReadAllBytesAsync(fullPath, ct);
-            result.Add(new OcrPageImageData(bytes, entry.MimeType));
+            result.Add(new OcrPageImageData(bytes, entry.MimeType, entry.SourceMeta));
         }
 
         return result;
@@ -111,5 +111,5 @@ public sealed class FileSystemOcrPageStorage(IOptions<OcrStorageOptions> options
         _ => ".png"
     };
 
-    private sealed record ManifestEntry(string FileName, string MimeType);
+    private sealed record ManifestEntry(string FileName, string MimeType, DocumentSourceMeta? SourceMeta = null);
 }

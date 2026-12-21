@@ -19,6 +19,64 @@ namespace DocMind.IntegrationTests;
 public sealed class OcrCacheAndReOcrTests
 {
     [Fact]
+    public async Task VisionBatchesFiguresAndEnforcesFileAndDailyLimitsBeforeProviderCalls()
+    {
+        var fakeChat = new CountingChatClient(
+            """[{"image":2,"markdown":"Second","confidence":0.91},{"image":1,"markdown":"First","confidence":0.90}]""",
+            """{"markdown":"Next day","confidence":0.98}""");
+        var clock = new TestClock(new DateTimeOffset(2026, 12, 22, 23, 59, 0, TimeSpan.Zero));
+        var services = new ServiceCollection();
+        services.AddScoped<MutableTenantContext>();
+        services.AddScoped<ITenantContext>(sp => sp.GetRequiredService<MutableTenantContext>());
+        services.AddSingleton<TimeProvider>(clock);
+        services.AddSingleton(new InMemoryStoreState());
+        services.AddScoped<InMemoryDocumentStore>();
+        services.AddScoped<IOcrCacheStore>(sp => sp.GetRequiredService<InMemoryDocumentStore>());
+        services.AddScoped<IOcrUsageStore>(sp => sp.GetRequiredService<InMemoryDocumentStore>());
+        services.Configure<IngestionOptions>(o =>
+        {
+            o.MaxOcrPagesPerDay = 1;
+            o.MaxOcrPagesPerFile = 1;
+        });
+        services.AddSingleton<IChatClient>(fakeChat);
+        services.AddSingleton<VisionLlmOcrService>();
+        await using var provider = services.BuildServiceProvider();
+        var ocr = provider.GetRequiredService<VisionLlmOcrService>();
+        var images = new[] { new OcrPageImageData([1], "image/png"), new OcrPageImageData([2], "image/png") };
+        var uncached = new[] { new OcrPageImageData([3], "image/png") };
+        var tenant = Guid.NewGuid();
+
+        using (OcrIngestionScope.Begin(Guid.NewGuid(), tenant))
+        {
+            var result = await OcrPageProcessor.ExtractAsync(ocr, images, 1, "test", CancellationToken.None);
+            Assert.Equal(new[] { "First", "Second" }, result.Select(result => result.MarkdownText));
+            await Assert.ThrowsAsync<OcrQuotaExceededException>(
+                () => OcrPageProcessor.ExtractAsync(ocr, uncached, 2, "test", CancellationToken.None));
+            Assert.Equal(1, fakeChat.Calls);
+        }
+
+        using (OcrIngestionScope.Begin(Guid.NewGuid(), tenant))
+        {
+            var cached = await OcrPageProcessor.ExtractAsync(ocr, images, 1, "test", CancellationToken.None);
+            Assert.Equal(2, cached.Count);
+            var exceeded = await Assert.ThrowsAsync<OcrQuotaExceededException>(
+                () => OcrPageProcessor.ExtractAsync(ocr, uncached, 1, "test", CancellationToken.None));
+            Assert.Equal(new DateTimeOffset(2026, 12, 23, 0, 0, 0, TimeSpan.Zero), exceeded.ResetAtUtc);
+            Assert.Equal(1, fakeChat.Calls);
+            clock.Now = clock.Now.AddMinutes(2);
+            var nextDay = await OcrPageProcessor.ExtractAsync(ocr, uncached, 1, "test", CancellationToken.None);
+            Assert.Equal("Next day", Assert.Single(nextDay).MarkdownText);
+            Assert.Equal(2, fakeChat.Calls);
+        }
+    }
+
+    private sealed class TestClock(DateTimeOffset now) : TimeProvider
+    {
+        public DateTimeOffset Now { get; set; } = now;
+        public override DateTimeOffset GetUtcNow() => Now;
+    }
+
+    [Fact]
     public async Task VisionLlmOcrService_CachesByImageHash_AndBypassesWhenRequested()
     {
         var fakeChat = new CountingChatClient(
@@ -26,10 +84,13 @@ public sealed class OcrCacheAndReOcrTests
             """{"markdown":"Refreshed OCR text","confidence":0.98}""");
 
         var services = new ServiceCollection();
-        services.AddSingleton<ITenantContext>(new TestTenantContext());
+        services.AddScoped<MutableTenantContext>();
+        services.AddScoped<ITenantContext>(sp => sp.GetRequiredService<MutableTenantContext>());
+        services.AddSingleton(TimeProvider.System);
         services.AddSingleton(new InMemoryStoreState());
         services.AddScoped<InMemoryDocumentStore>();
         services.AddScoped<IOcrCacheStore>(sp => sp.GetRequiredService<InMemoryDocumentStore>());
+        services.AddScoped<IOcrUsageStore>(sp => sp.GetRequiredService<InMemoryDocumentStore>());
         services.Configure<AiOptions>(o =>
         {
             o.Provider = "Gemini";
@@ -87,11 +148,14 @@ public sealed class OcrCacheAndReOcrTests
                 """{"markdown":"Improved scanned page content with high clarity","confidence":0.95}""");
 
             var services = new ServiceCollection();
-            services.AddSingleton<ITenantContext>(new TestTenantContext());
+            services.AddScoped<MutableTenantContext>();
+            services.AddScoped<ITenantContext>(sp => sp.GetRequiredService<MutableTenantContext>());
+            services.AddSingleton(TimeProvider.System);
             services.AddSingleton(new InMemoryStoreState());
             services.AddScoped<InMemoryDocumentStore>();
             services.AddScoped<IDocumentStore>(sp => sp.GetRequiredService<InMemoryDocumentStore>());
             services.AddScoped<IOcrCacheStore>(sp => sp.GetRequiredService<InMemoryDocumentStore>());
+            services.AddScoped<IOcrUsageStore>(sp => sp.GetRequiredService<InMemoryDocumentStore>());
             services.AddScoped<IPageChunkStore>(sp => sp.GetRequiredService<InMemoryDocumentStore>());
             services.Configure<AiOptions>(o =>
             {
@@ -110,6 +174,8 @@ public sealed class OcrCacheAndReOcrTests
 
             await using var sp = services.BuildServiceProvider();
             using var scope = sp.CreateScope();
+            scope.ServiceProvider.GetRequiredService<MutableTenantContext>().Set(
+                new TestTenantContext().TenantId, null, "Admin", true);
             var ingestion = scope.ServiceProvider.GetRequiredService<DocumentIngestionService>();
             var pageStorage = scope.ServiceProvider.GetRequiredService<IOcrPageStorage>();
             var store = scope.ServiceProvider.GetRequiredService<IDocumentStore>();

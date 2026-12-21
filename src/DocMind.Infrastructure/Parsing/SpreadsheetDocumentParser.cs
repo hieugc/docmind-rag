@@ -1,7 +1,9 @@
 using System.Text;
 using DocMind.Application.Abstractions;
+using DocMind.Infrastructure.Options;
 using DocumentFormat.OpenXml.Packaging;
 using DocumentFormat.OpenXml.Spreadsheet;
+using Microsoft.Extensions.Options;
 
 namespace DocMind.Infrastructure.Parsing;
 
@@ -9,7 +11,7 @@ namespace DocMind.Infrastructure.Parsing;
 /// Parses .xlsx and .csv tabular files into Markdown tables, repeating the header row
 /// in every row-batch segment so each RAG chunk remains self-contained.
 /// </summary>
-public sealed class SpreadsheetDocumentParser : IDocumentParser
+public sealed class SpreadsheetDocumentParser(IOptions<IngestionOptions>? options = null) : IDocumentParser
 {
     private const int RowsPerBatch = 20;
     private const string XlsxMime = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
@@ -34,7 +36,8 @@ public sealed class SpreadsheetDocumentParser : IDocumentParser
             return await ParseCsvAsync(content, fileName, ct);
         }
 
-        return ParseXlsx(content, ct);
+        using var package = await OpenXmlPackageGuard.OpenAsync(content, options?.Value ?? new IngestionOptions(), ct);
+        return ParseXlsx(package.Stream, ct);
     }
 
     private static async Task<IReadOnlyList<ParsedSegment>> ParseCsvAsync(

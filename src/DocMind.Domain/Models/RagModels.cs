@@ -85,7 +85,9 @@ public sealed record CreateAccountRequest(
     long MaxFileSizeBytes = 10 * 1024 * 1024,
     int MaxRequestsPerDay = 50,
     int TtlHours = 72,
-    bool SeedSampleDocs = true);
+    bool SeedSampleDocs = true,
+    int? MaxOcrPagesPerFile = null,
+    int? MaxOcrPagesPerDay = null);
 
 public sealed record RedeemInviteRequest(string InviteToken);
 

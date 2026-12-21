@@ -1,11 +1,13 @@
 using System.Text;
 using DocMind.Application.Abstractions;
+using DocMind.Infrastructure.Options;
 using DocumentFormat.OpenXml.Packaging;
 using DocumentFormat.OpenXml.Wordprocessing;
+using Microsoft.Extensions.Options;
 
 namespace DocMind.Infrastructure.Parsing;
 
-public sealed class DocxDocumentParser : IDocumentParser
+public sealed class DocxDocumentParser(IOptions<IngestionOptions>? options = null) : IDocumentParser
 {
     private const string DocxMime = "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
 
@@ -13,14 +15,15 @@ public sealed class DocxDocumentParser : IDocumentParser
         => Path.GetExtension(fileName).Equals(".docx", StringComparison.OrdinalIgnoreCase)
            || contentType.Equals(DocxMime, StringComparison.OrdinalIgnoreCase);
 
-    public Task<IReadOnlyList<ParsedSegment>> ParseAsync(
+    public async Task<IReadOnlyList<ParsedSegment>> ParseAsync(
         Stream content,
         string fileName,
         CancellationToken ct = default)
     {
-        using var doc = WordprocessingDocument.Open(content, isEditable: false);
+        using var package = await OpenXmlPackageGuard.OpenAsync(content, options?.Value ?? new IngestionOptions(), ct);
+        using var doc = WordprocessingDocument.Open(package.Stream, isEditable: false);
         var body = doc.MainDocumentPart?.Document?.Body;
-        if (body is null) return Task.FromResult<IReadOnlyList<ParsedSegment>>([]);
+        if (body is null) return [];
 
         var segments = new List<ParsedSegment>();
         var currentTitle = Path.GetFileNameWithoutExtension(fileName);
@@ -71,7 +74,7 @@ public sealed class DocxDocumentParser : IDocumentParser
             segments.Add(new ParsedSegment(currentText.ToString().Trim(), PageNumber: null, SectionTitle: currentTitle));
         }
 
-        return Task.FromResult<IReadOnlyList<ParsedSegment>>(segments);
+        return segments;
     }
 
     private static string FormatWordTable(Table table)

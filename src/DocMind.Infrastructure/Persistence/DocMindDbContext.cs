@@ -26,6 +26,13 @@ public sealed class DocMindDbContext(
     {
         modelBuilder.HasPostgresExtension("vector");
 
+        modelBuilder.Entity<OcrDailyUsage>(entity =>
+        {
+            entity.ToTable("ocr_daily_usage");
+            entity.HasKey(x => new { x.TenantId, x.UtcDay });
+            entity.HasQueryFilter(x => x.TenantId == tenantContext.TenantId);
+        });
+
         modelBuilder.Entity<Notebook>(entity =>
         {
             entity.ToTable("notebooks");
@@ -55,6 +62,7 @@ public sealed class DocMindDbContext(
             entity.Property(x => x.Content).IsRequired();
             entity.Property(x => x.SectionTitle).HasMaxLength(512);
             entity.Property(x => x.Embedding).HasColumnType("vector(1536)");
+            entity.Property(x => x.SourceMetaJson).HasColumnType("jsonb");
             entity.HasIndex(x => x.DocumentId);
 
             entity.HasOne(x => x.Document)
@@ -151,6 +159,13 @@ public sealed class DocMindDbContext(
     }
 }
 
+internal sealed class OcrDailyUsage
+{
+    public Guid TenantId { get; init; }
+    public DateOnly UtcDay { get; init; }
+    public int PagesUsed { get; init; }
+}
+
 public sealed class DocumentChunkEntity
 {
     public Guid Id { get; set; }
@@ -159,6 +174,7 @@ public sealed class DocumentChunkEntity
     public required string Content { get; set; }
     public string? SectionTitle { get; set; }
     public int? PageNumber { get; set; }
+    public string? SourceMetaJson { get; set; }
     public int TokenEstimate { get; set; }
     public bool IsOcr { get; set; }
     public double? OcrConfidence { get; set; }

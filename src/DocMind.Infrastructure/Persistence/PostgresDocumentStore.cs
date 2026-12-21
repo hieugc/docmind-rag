@@ -10,8 +10,19 @@ namespace DocMind.Infrastructure.Persistence;
 
 public sealed class PostgresDocumentStore(
     DocMindDbContext db,
-    ITenantContext tenantContext) : IDocumentStore, IOcrCacheStore, IPageChunkStore
+    ITenantContext tenantContext) : IDocumentStore, IOcrCacheStore, IPageChunkStore, IOcrUsageStore
 {
+    public async Task<bool> TryReservePageAsync(DateOnly utcDay, int pageLimit, CancellationToken ct = default)
+    {
+        if (pageLimit <= 0) return false;
+        return await db.Database.ExecuteSqlInterpolatedAsync($"""
+            INSERT INTO ocr_daily_usage ("TenantId", "UtcDay", "PagesUsed")
+            VALUES ({tenantContext.TenantId}, {utcDay}, 1)
+            ON CONFLICT ("TenantId", "UtcDay") DO UPDATE
+                SET "PagesUsed" = ocr_daily_usage."PagesUsed" + 1
+                WHERE ocr_daily_usage."PagesUsed" < {pageLimit}
+            """, ct) == 1;
+    }
     public async Task<Notebook> EnsureDefaultNotebookAsync(CancellationToken ct = default)
     {
         var existing = await db.Notebooks.OrderBy(n => n.CreatedAtUtc).FirstOrDefaultAsync(ct);
@@ -88,6 +99,7 @@ public sealed class PostgresDocumentStore(
                 Content = chunk.Content,
                 SectionTitle = chunk.SectionTitle,
                 PageNumber = chunk.PageNumber,
+                SourceMetaJson = chunk.SourceMetaJson,
                 TokenEstimate = chunk.TokenEstimate,
                 IsOcr = chunk.IsOcr,
                 OcrConfidence = chunk.OcrConfidence,
@@ -144,6 +156,7 @@ public sealed class PostgresDocumentStore(
                 Content = c.Content,
                 SectionTitle = c.SectionTitle,
                 PageNumber = c.PageNumber,
+                SourceMetaJson = c.SourceMetaJson,
                 TokenEstimate = c.TokenEstimate,
                 IsOcr = c.IsOcr,
                 OcrConfidence = c.OcrConfidence,
@@ -166,6 +179,7 @@ public sealed class PostgresDocumentStore(
                 Content = c.Content,
                 SectionTitle = c.SectionTitle,
                 PageNumber = c.PageNumber,
+                SourceMetaJson = c.SourceMetaJson,
                 TokenEstimate = c.TokenEstimate,
                 IsOcr = c.IsOcr,
                 OcrConfidence = c.OcrConfidence,
@@ -200,6 +214,7 @@ public sealed class PostgresDocumentStore(
             Content = entity.Content,
             SectionTitle = entity.SectionTitle,
             PageNumber = entity.PageNumber,
+            SourceMetaJson = entity.SourceMetaJson,
             TokenEstimate = entity.TokenEstimate,
             IsOcr = entity.IsOcr,
             OcrConfidence = entity.OcrConfidence,
@@ -221,15 +236,15 @@ public sealed class PostgresDocumentStore(
             .OrderBy(c => c.ChunkIndex)
             .ToListAsync(ct);
 
-        var toRemove = existingChunks.Where(c => c.PageNumber == pageNumber).ToList();
+        var toRemove = existingChunks.Where(c => c.PageNumber == pageNumber && c.IsOcr).ToList();
         var insertAt = toRemove.Count > 0
             ? existingChunks.IndexOf(toRemove[0])
-            : existingChunks.Count(c => (c.PageNumber ?? int.MaxValue) < pageNumber);
+            : existingChunks.Count(c => (c.PageNumber ?? int.MaxValue) <= pageNumber);
 
         foreach (var oldChunk in toRemove)
             db.Chunks.Remove(oldChunk);
 
-        var remaining = existingChunks.Where(c => c.PageNumber != pageNumber).ToList();
+        var remaining = existingChunks.Where(c => c.PageNumber != pageNumber || !c.IsOcr).ToList();
         var newEntities = newPageChunks.Select(c => new DocumentChunkEntity
         {
             Id = c.Id,
@@ -238,6 +253,7 @@ public sealed class PostgresDocumentStore(
             Content = c.Content,
             SectionTitle = c.SectionTitle,
             PageNumber = pageNumber,
+            SourceMetaJson = c.SourceMetaJson,
             TokenEstimate = c.TokenEstimate,
             IsOcr = c.IsOcr,
             OcrConfidence = c.OcrConfidence,
@@ -263,6 +279,7 @@ public sealed class PostgresDocumentStore(
             Content = e.Content,
             SectionTitle = e.SectionTitle,
             PageNumber = e.PageNumber,
+            SourceMetaJson = e.SourceMetaJson,
             TokenEstimate = e.TokenEstimate,
             IsOcr = e.IsOcr,
             OcrConfidence = e.OcrConfidence,

@@ -1,5 +1,4 @@
 using System.Security.Cryptography;
-using System.Text;
 using DocMind.Application.Abstractions;
 using DocMind.Domain.Entities;
 using DocMind.Domain.Models;
@@ -41,11 +40,20 @@ public sealed class DocumentIngestionService(
         }
 
         buffer.Position = 0;
-        var doc = await BuildIndexedDocumentAsync(
-            parser, buffer, fileName, contentType, fileSizeBytes, hash, targetNotebookId, tenantContext.TenantId, Guid.NewGuid(), ct);
-
-        await store.SaveAsync(doc, ct);
-        return new IngestionOutcome(doc, Deduplicated: false);
+        var documentId = Guid.NewGuid();
+        try
+        {
+            var doc = await BuildIndexedDocumentAsync(
+                parser, buffer, fileName, contentType, fileSizeBytes, hash, targetNotebookId, tenantContext.TenantId,
+                documentId, tenantContext.AccountId, ct);
+            await store.SaveAsync(doc, ct);
+            return new IngestionOutcome(doc, Deduplicated: false);
+        }
+        catch
+        {
+            if (pageStorage is not null) await pageStorage.DeleteDocumentPagesAsync(documentId, CancellationToken.None);
+            throw;
+        }
     }
 
     public async Task<QueuedIngestionOutcome> EnqueueAsync(
@@ -99,6 +107,7 @@ public sealed class DocumentIngestionService(
             TenantId = tenantContext.TenantId,
             NotebookId = targetNotebookId,
             DocumentId = doc.Id,
+            AccountId = tenantContext.AccountId,
             FileName = fileName,
             ContentType = contentType,
             FileSizeBytes = fileSizeBytes,
@@ -131,7 +140,7 @@ public sealed class DocumentIngestionService(
             await using var fs = File.OpenRead(job.StagingPath);
             var indexed = await BuildIndexedDocumentAsync(
                 parser, fs, job.FileName, job.ContentType, job.FileSizeBytes, job.ContentHash,
-                job.NotebookId, job.TenantId, job.DocumentId, ct);
+                job.NotebookId, job.TenantId, job.DocumentId, job.AccountId, ct);
 
             await store.SaveAsync(indexed, ct);
 
@@ -148,14 +157,16 @@ public sealed class DocumentIngestionService(
             job.CompletedAtUtc = DateTimeOffset.UtcNow;
             await store.SaveJobAsync(job, ct);
             await store.UpdateDocumentStatusAsync(job.DocumentId, DocumentStatus.Failed, 0, ex.Message, ct);
+            if (pageStorage is not null) await pageStorage.DeleteDocumentPagesAsync(job.DocumentId, ct);
             TryDeleteFile(job.StagingPath);
         }
     }
 
     private IDocumentParser ResolveParser(string fileName, string contentType)
-        => parsers.FirstOrDefault(p => p.CanParse(fileName, contentType))
+        => parsers.FirstOrDefault(p => p.CanParse(fileName, string.Empty))
+            ?? parsers.FirstOrDefault(p => p.CanParse(fileName, contentType))
             ?? throw new NotSupportedException(
-                $"Unsupported file format: {fileName} ({contentType}). Supported: .pdf, .docx, .xlsx, .csv, .md, .txt");
+                $"Unsupported file format: {fileName} ({contentType}).");
 
     private async Task<KnowledgeDocument> BuildIndexedDocumentAsync(
         IDocumentParser parser,
@@ -167,10 +178,11 @@ public sealed class DocumentIngestionService(
         Guid notebookId,
         Guid tenantId,
         Guid documentId,
+        Guid? accountId,
         CancellationToken ct)
     {
         IReadOnlyList<ParsedSegment> segments;
-        using (OcrIngestionScope.Begin(documentId, tenantId))
+        using (OcrIngestionScope.Begin(documentId, tenantId, accountId))
         {
             segments = await parser.ParseAsync(stream, fileName, ct);
         }
@@ -207,6 +219,7 @@ public sealed class DocumentIngestionService(
                 Content = draft.Content,
                 SectionTitle = draft.SectionTitle,
                 PageNumber = draft.PageNumber,
+                SourceMetaJson = DocumentSourceMeta.Serialize(draft.SourceMeta),
                 TokenEstimate = draft.TokenEstimate,
                 IsOcr = draft.IsOcr,
                 OcrConfidence = draft.OcrConfidence,
@@ -247,42 +260,21 @@ public sealed class DocumentIngestionService(
         var images = await pageStorage.GetPageImagesAsync(documentId, pageNumber, ct);
         if (images.Count == 0) return null;
 
-        var pageBuilder = new StringBuilder();
-        var minConfidence = 1.0;
-
-        using (OcrIngestionScope.Begin(documentId, tenantContext.TenantId))
+        IReadOnlyList<OcrResult> results;
+        using (OcrIngestionScope.Begin(documentId, tenantContext.TenantId, tenantContext.AccountId))
         {
-            foreach (var img in images)
-            {
-                ct.ThrowIfCancellationRequested();
-                var ocr = ocrService is ICacheableOcrService cacheable
-                    ? await cacheable.ExtractMarkdownAsync(img.Bytes, img.MimeType, $"{doc.FileName} Page {pageNumber}", bypassCache: true, ct)
-                    : await ocrService.ExtractMarkdownAsync(img.Bytes, img.MimeType, $"{doc.FileName} Page {pageNumber}", ct);
-
-                if (!string.IsNullOrWhiteSpace(ocr.MarkdownText))
-                {
-                    pageBuilder.AppendLine(ocr.MarkdownText);
-                    pageBuilder.AppendLine();
-                    minConfidence = Math.Min(minConfidence, ocr.Confidence);
-                }
-            }
+            results = await OcrPageProcessor.ExtractAsync(
+                ocrService, images, pageNumber, $"{doc.FileName} Page {pageNumber}", ct, bypassCache: true);
         }
 
-        var combined = TextNormalizer.Normalize(pageBuilder.ToString());
-        if (string.IsNullOrWhiteSpace(combined))
+        var segments = results.Select((result, i) => OcrPageProcessor.ToSegment(result, images[i], pageNumber))
+            .OfType<ParsedSegment>().ToArray();
+        if (segments.Length == 0)
             throw new InvalidOperationException($"Re-OCR produced empty text for '{doc.FileName}' page {pageNumber}.");
 
-        const double reviewThreshold = 0.75;
-        var needsReview = minConfidence < reviewThreshold;
-        var segment = new ParsedSegment(
-            combined,
-            PageNumber: pageNumber,
-            SectionTitle: $"Page {pageNumber} (OCR)",
-            IsOcr: true,
-            OcrConfidence: minConfidence,
-            NeedsReview: needsReview);
-
-        var drafts = chunker.Chunk([segment]);
+        var minConfidence = segments.Min(segment => segment.OcrConfidence ?? 0);
+        var needsReview = segments.Any(segment => segment.NeedsReview);
+        var drafts = chunker.Chunk(segments);
         if (drafts.Count == 0)
             throw new InvalidOperationException($"No chunks generated after Re-OCR for page {pageNumber}.");
 
@@ -303,8 +295,9 @@ public sealed class DocumentIngestionService(
                 PageNumber = pageNumber,
                 TokenEstimate = draft.TokenEstimate,
                 IsOcr = true,
-                OcrConfidence = minConfidence,
-                NeedsReview = needsReview,
+                OcrConfidence = draft.OcrConfidence,
+                NeedsReview = draft.NeedsReview,
+                SourceMetaJson = DocumentSourceMeta.Serialize(draft.SourceMeta),
                 Embedding = embeddings[i].Vector.ToArray()
             });
         }

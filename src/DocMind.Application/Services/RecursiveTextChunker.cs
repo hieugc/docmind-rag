@@ -94,7 +94,8 @@ public sealed class RecursiveTextChunker : ITextChunker
             tokenEstimate,
             segment.IsOcr,
             segment.OcrConfidence,
-            segment.NeedsReview);
+            segment.NeedsReview,
+            segment.SourceMeta);
     }
 
     private static string NormalizeWhitespace(string input)

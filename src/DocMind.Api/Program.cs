@@ -77,9 +77,12 @@ if (!app.Configuration.GetValue<bool>("Persistence:UseInMemoryStore"))
             postgresEmbeddingDimensions);
     }
 
-    using var scope = app.Services.CreateScope();
-    var db = scope.ServiceProvider.GetRequiredService<DocMindDbContext>();
-    await db.Database.MigrateAsync();
+    if (app.Configuration.GetValue("Persistence:AutoMigrateOnStartup", true))
+    {
+        using var scope = app.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<DocMindDbContext>();
+        await db.Database.MigrateAsync();
+    }
 }
 
 if (app.Environment.IsDevelopment())
@@ -95,6 +98,7 @@ app.MapOpenApi();
 app.MapScalarApiReference();
 
 app.MapAuthAndAdminEndpoints();
+app.MapOperationalProbes();
 app.MapNotebookAndDocumentEndpoints();
 app.MapChatAndEvalEndpoints();
 app.MapStudioAndNotesEndpoints();

@@ -1,0 +1,40 @@
+using System.Data.Common;
+using DocMind.Infrastructure.Persistence;
+using Microsoft.EntityFrameworkCore;
+
+namespace DocMind.Api.Endpoints;
+
+public static class OperationalProbes
+{
+    public static void MapOperationalProbes(this WebApplication app)
+    {
+        app.MapGet("/health/live", () => Results.Ok());
+        app.MapGet("/health/ready", (Delegate)CheckReadinessAsync);
+    }
+
+    private static async Task<IResult> CheckReadinessAsync(HttpContext context)
+    {
+        var db = context.RequestServices.GetService<DocMindDbContext>();
+        if (db is null)
+            return Results.Ok();
+
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(context.RequestAborted);
+        deadline.CancelAfter(TimeSpan.FromSeconds(3));
+        try
+        {
+            var connection = db.Database.GetDbConnection();
+            await connection.OpenAsync(deadline.Token);
+            await using var command = connection.CreateCommand();
+            command.CommandText = "SELECT EXISTS (SELECT 1 FROM pg_extension WHERE extname = 'vector')";
+            command.CommandTimeout = 3;
+            return await command.ExecuteScalarAsync(deadline.Token) is true
+                ? Results.Ok()
+                : Results.StatusCode(StatusCodes.Status503ServiceUnavailable);
+        }
+        catch (Exception ex) when (ex is DbException or TimeoutException
+            || ex is OperationCanceledException && !context.RequestAborted.IsCancellationRequested)
+        {
+            return Results.StatusCode(StatusCodes.Status503ServiceUnavailable);
+        }
+    }
+}

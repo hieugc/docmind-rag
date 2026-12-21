@@ -19,9 +19,10 @@ public sealed class InMemoryStoreState
     public ConcurrentDictionary<Guid, EvalRun> EvalRuns { get; } = new();
     public ConcurrentDictionary<string, OcrCacheEntry> OcrCache { get; } = new(StringComparer.Ordinal);
     public object QuotaLock { get; } = new();
+    public Dictionary<(Guid TenantId, DateOnly Day), int> OcrPagesUsed { get; } = new();
 }
 
-public sealed class InMemoryDocumentStore(ITenantContext tenantContext, InMemoryStoreState state) : IDocumentStore, IOcrCacheStore, IPageChunkStore
+public sealed class InMemoryDocumentStore(ITenantContext tenantContext, InMemoryStoreState state) : IDocumentStore, IOcrCacheStore, IPageChunkStore, IOcrUsageStore
 {
     private ConcurrentDictionary<Guid, Notebook> _notebooks => state.Notebooks;
     private ConcurrentDictionary<Guid, KnowledgeDocument> _documents => state.Documents;
@@ -32,6 +33,19 @@ public sealed class InMemoryDocumentStore(ITenantContext tenantContext, InMemory
     private object _quotaLock => state.QuotaLock;
 
     private Guid CurrentTenantId => tenantContext.TenantId;
+
+    public Task<bool> TryReservePageAsync(DateOnly utcDay, int pageLimit, CancellationToken ct = default)
+    {
+        ct.ThrowIfCancellationRequested();
+        lock (_quotaLock)
+        {
+            var key = (CurrentTenantId, utcDay);
+            var used = state.OcrPagesUsed.GetValueOrDefault(key);
+            if (used >= pageLimit) return Task.FromResult(false);
+            state.OcrPagesUsed[key] = used + 1;
+            return Task.FromResult(true);
+        }
+    }
 
     public Task<Notebook> EnsureDefaultNotebookAsync(CancellationToken ct = default)
     {
@@ -194,12 +208,12 @@ public sealed class InMemoryDocumentStore(ITenantContext tenantContext, InMemory
             return Task.FromResult<IReadOnlyList<DocumentChunk>?>(null);
 
         var ordered = doc.Chunks.OrderBy(c => c.ChunkIndex).ToList();
-        var firstOldIdx = ordered.FindIndex(c => c.PageNumber == pageNumber);
+        var firstOldIdx = ordered.FindIndex(c => c.PageNumber == pageNumber && c.IsOcr);
         var insertAt = firstOldIdx >= 0
             ? firstOldIdx
-            : ordered.Count(c => (c.PageNumber ?? int.MaxValue) < pageNumber);
+            : ordered.Count(c => (c.PageNumber ?? int.MaxValue) <= pageNumber);
 
-        ordered.RemoveAll(c => c.PageNumber == pageNumber);
+        ordered.RemoveAll(c => c.PageNumber == pageNumber && c.IsOcr);
         var inserted = newPageChunks.Select(c => new DocumentChunk
         {
             Id = c.Id,
@@ -208,6 +222,7 @@ public sealed class InMemoryDocumentStore(ITenantContext tenantContext, InMemory
             Content = c.Content,
             SectionTitle = c.SectionTitle,
             PageNumber = pageNumber,
+            SourceMetaJson = c.SourceMetaJson,
             TokenEstimate = c.TokenEstimate,
             IsOcr = c.IsOcr,
             OcrConfidence = c.OcrConfidence,
@@ -230,6 +245,7 @@ public sealed class InMemoryDocumentStore(ITenantContext tenantContext, InMemory
                 Content = c.Content,
                 SectionTitle = c.SectionTitle,
                 PageNumber = c.PageNumber,
+                SourceMetaJson = c.SourceMetaJson,
                 TokenEstimate = c.TokenEstimate,
                 IsOcr = c.IsOcr,
                 OcrConfidence = c.OcrConfidence,
