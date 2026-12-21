@@ -1,0 +1,6 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT_DIR="$(git rev-parse --show-toplevel)"
+echo "Running pre-push verification (scripts/verify.sh)..."
+bash "$ROOT_DIR/scripts/verify.sh"

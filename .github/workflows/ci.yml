@@ -36,3 +36,15 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - run: pnpm lint
       - run: pnpm build
+      - name: Modern Web Guidance legacy-scan
+        run: |
+          SCAN_JSON="$(pnpx modern-web-guidance@latest legacy-scan . --json)"
+          node -e '
+            const data = JSON.parse(process.argv[1]);
+            const total = data.totalFindings ?? (Array.isArray(data.findings) ? data.findings.length : 0);
+            console.log(`legacy-scan totalFindings: ${total}`);
+            if (total > 0) {
+              console.error(JSON.stringify(data, null, 2));
+              process.exit(1);
+            }
+          ' "$SCAN_JSON"
