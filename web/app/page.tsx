@@ -650,6 +650,12 @@ export default function Home() {
               </Link>
             )}
             <Link
+              href="/notebooks"
+              className="rounded-lg border border-zinc-700 bg-zinc-800/70 px-2.5 py-1 text-zinc-200 transition hover:bg-zinc-800"
+            >
+              Notebooks
+            </Link>
+            <Link
               href="/notes"
               className="rounded-lg border border-zinc-700 bg-zinc-800/70 px-2.5 py-1 text-zinc-200 transition hover:bg-zinc-800"
             >
