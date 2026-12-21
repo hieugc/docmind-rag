@@ -1,8 +1,8 @@
 "use client";
 
-import { Suspense, useState } from "react";
+import { Suspense } from "react";
 import Link from "next/link";
-import { useSearchParams } from "next/navigation";
+import { useRouter, useSearchParams } from "next/navigation";
 import { Activity, ArrowLeft, BookOpen, Settings2, StickyNote, Users } from "lucide-react";
 import { NotebooksPanel } from "@/components/manage/NotebooksPanel";
 import { NotesPanel } from "@/components/manage/NotesPanel";
@@ -10,8 +10,6 @@ import { AccountsPanel } from "@/components/manage/AccountsPanel";
 import { EvalPanel } from "@/components/manage/EvalPanel";
 
 type ManageTab = "notebooks" | "notes" | "accounts" | "eval";
-
-const VALID_TABS = new Set<ManageTab>(["notebooks", "notes", "accounts", "eval"]);
 
 const TABS: { id: ManageTab; label: string; icon: typeof BookOpen }[] = [
   { id: "notebooks", label: "Notebooks & OCR", icon: BookOpen },
@@ -21,11 +19,18 @@ const TABS: { id: ManageTab; label: string; icon: typeof BookOpen }[] = [
 ];
 
 function ManageConsoleContent() {
+  const router = useRouter();
   const searchParams = useSearchParams();
-  const rawTab = searchParams.get("tab") as ManageTab | null;
-  const initialTab: ManageTab = rawTab && VALID_TABS.has(rawTab) ? rawTab : "notebooks";
-  const [selectedTab, setSelectedTab] = useState<ManageTab | null>(null);
-  const activeTab = selectedTab ?? initialTab;
+  const rawTab = searchParams.get("tab");
+  const activeTab = TABS.find((tab) => tab.id === rawTab)?.id ?? "notebooks";
+
+  function selectTab(tabId: ManageTab) {
+    if (tabId === activeTab) return;
+
+    const params = new URLSearchParams(searchParams);
+    params.set("tab", tabId);
+    router.push(`/manage?${params}${window.location.hash}`, { scroll: false });
+  }
 
   return (
     <div className="flex h-screen flex-col bg-zinc-950 text-zinc-100">
@@ -52,7 +57,8 @@ function ManageConsoleContent() {
               <button
                 key={tab.id}
                 type="button"
-                onClick={() => setSelectedTab(tab.id)}
+                aria-current={active ? "page" : undefined}
+                onClick={() => selectTab(tab.id)}
                 className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition ${
                   active
                     ? "bg-indigo-600/20 text-indigo-300 ring-1 ring-indigo-500/40"

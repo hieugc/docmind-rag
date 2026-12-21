@@ -134,7 +134,6 @@ public sealed class DocumentIngestionService(
                 job.NotebookId, job.TenantId, job.DocumentId, ct);
 
             await store.SaveAsync(indexed, ct);
-            await store.UpdateDocumentStatusAsync(job.DocumentId, DocumentStatus.Indexed, indexed.ChunkCount, null, ct);
 
             job.Status = IngestionJobStatus.Ready;
             job.ErrorMessage = null;

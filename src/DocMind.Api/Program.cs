@@ -9,6 +9,7 @@ using DocMind.Infrastructure.Persistence;
 using Microsoft.AspNetCore.Http.Features;
 using Microsoft.AspNetCore.RateLimiting;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Options;
 using Scalar.AspNetCore;
 
 DotEnvLoader.LoadEnvLocal(Directory.GetCurrentDirectory());
@@ -66,6 +67,16 @@ ValidateProductionSecurity(app.Configuration, app.Environment);
 
 if (!app.Configuration.GetValue<bool>("Persistence:UseInMemoryStore"))
 {
+    const int postgresEmbeddingDimensions = 1536;
+    var aiOptions = app.Services.GetRequiredService<IOptions<AiOptions>>().Value;
+    if (aiOptions.EmbeddingDimensions != postgresEmbeddingDimensions)
+    {
+        app.Logger.LogWarning(
+            "Ai:EmbeddingDimensions is configured as {ConfiguredDimensions}. PostgreSQL document chunks require embeddings with {RequiredDimensions} dimensions.",
+            aiOptions.EmbeddingDimensions,
+            postgresEmbeddingDimensions);
+    }
+
     using var scope = app.Services.CreateScope();
     var db = scope.ServiceProvider.GetRequiredService<DocMindDbContext>();
     await db.Database.MigrateAsync();

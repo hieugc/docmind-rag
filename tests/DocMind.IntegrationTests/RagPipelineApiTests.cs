@@ -47,6 +47,14 @@ public sealed class RagPipelineApiTests : IClassFixture<DocMindWebFactory>
         var jobId = json1.GetProperty("jobId").GetGuid();
         await WaitForJobReadyAsync(_client, jobId);
 
+        var documentId = json1.GetProperty("id").GetGuid();
+        var documents = await _client.GetFromJsonAsync<JsonElement>("/api/documents");
+        var document = Assert.Single(documents.EnumerateArray(), d => d.GetProperty("id").GetGuid() == documentId);
+        var chunks = await _client.GetFromJsonAsync<JsonElement>($"/api/documents/{documentId}/chunks");
+        Assert.Equal("Indexed", document.GetProperty("status").GetString());
+        Assert.Equal(chunks.GetArrayLength(), document.GetProperty("chunkCount").GetInt32());
+        Assert.True(chunks.GetArrayLength() > 0);
+
         using var form2 = CreateFileForm("leave-policy.md", markdown, "text/markdown");
         var upload2 = await _client.PostAsync("/api/documents", form2);
         upload2.EnsureSuccessStatusCode();

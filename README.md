@@ -71,6 +71,7 @@ cd web && pnpm install && pnpm dev
 ## Documentation & Verification
 - Software Specification (v2.x Baseline + v3.0 Target Design): [docs/SPEC.md](docs/SPEC.md)
 - Technical Summary & CV Bullets: [docs/CV-HIGHLIGHTS.md](docs/CV-HIGHLIGHTS.md)
+- Agent workflow, Google Stitch, skills, and local MCP setup: [AGENTS.md](AGENTS.md) · [docs/AGENT-SETUP.md](docs/AGENT-SETUP.md)
 - Automated Tests & Build:
   ```bash
   dotnet test --configuration Release
