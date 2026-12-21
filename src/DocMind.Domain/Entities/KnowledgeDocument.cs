@@ -7,9 +7,24 @@ public enum DocumentStatus
     Failed = 2
 }
 
+public enum IngestionJobStatus
+{
+    Queued = 0,
+    Processing = 1,
+    Ready = 2,
+    Failed = 3
+}
+
+public enum AccountRole
+{
+    Recruiter = 0,
+    Admin = 1
+}
+
 public sealed class Notebook
 {
     public Guid Id { get; init; } = Guid.NewGuid();
+    public Guid TenantId { get; set; }
     public required string Title { get; set; }
     public string? Description { get; set; }
     public DateTimeOffset CreatedAtUtc { get; init; } = DateTimeOffset.UtcNow;
@@ -18,6 +33,7 @@ public sealed class Notebook
 public sealed class KnowledgeDocument
 {
     public Guid Id { get; init; } = Guid.NewGuid();
+    public Guid TenantId { get; set; }
     public Guid NotebookId { get; set; }
     public required string FileName { get; init; }
     public required string ContentType { get; init; }
@@ -31,6 +47,43 @@ public sealed class KnowledgeDocument
     public List<DocumentChunk> Chunks { get; init; } = [];
 }
 
+public sealed class IngestionJob
+{
+    public Guid Id { get; init; } = Guid.NewGuid();
+    public Guid TenantId { get; set; }
+    public Guid NotebookId { get; set; }
+    public Guid DocumentId { get; set; }
+    public required string FileName { get; init; }
+    public required string ContentType { get; init; }
+    public long FileSizeBytes { get; init; }
+    public required string ContentHash { get; init; }
+    public required string StagingPath { get; set; }
+    public IngestionJobStatus Status { get; set; } = IngestionJobStatus.Queued;
+    public int Attempts { get; set; }
+    public string? ErrorMessage { get; set; }
+    public DateTimeOffset CreatedAtUtc { get; init; } = DateTimeOffset.UtcNow;
+    public DateTimeOffset? CompletedAtUtc { get; set; }
+}
+
+public sealed class ProvisionedAccount
+{
+    public Guid Id { get; init; } = Guid.NewGuid();
+    public required string Label { get; set; }
+    public AccountRole Role { get; init; } = AccountRole.Recruiter;
+    public Guid TenantId { get; init; } = Guid.NewGuid();
+    public required string InviteTokenHash { get; set; }
+    public DateTimeOffset? InviteRedeemedAtUtc { get; set; }
+    public int MaxNotebooks { get; set; } = 3;
+    public int MaxDocuments { get; set; } = 10;
+    public long MaxFileSizeBytes { get; set; } = 10 * 1024 * 1024;
+    public int MaxRequestsPerDay { get; set; } = 50;
+    public int RequestsUsedToday { get; set; }
+    public DateTimeOffset QuotaResetAtUtc { get; set; } = DateTimeOffset.UtcNow.Date.AddDays(1);
+    public DateTimeOffset ExpiresAtUtc { get; set; } = DateTimeOffset.UtcNow.AddHours(72);
+    public bool IsRevoked { get; set; }
+    public DateTimeOffset CreatedAtUtc { get; init; } = DateTimeOffset.UtcNow;
+}
+
 public enum StudioArtifactType
 {
     Summary = 0,
@@ -42,6 +95,7 @@ public enum StudioArtifactType
 public sealed class StudioArtifact
 {
     public Guid Id { get; init; } = Guid.NewGuid();
+    public Guid TenantId { get; set; }
     public Guid NotebookId { get; init; }
     public StudioArtifactType Type { get; init; }
     public required string Title { get; init; }
@@ -52,6 +106,7 @@ public sealed class StudioArtifact
 public sealed class Note
 {
     public Guid Id { get; init; } = Guid.NewGuid();
+    public Guid TenantId { get; set; }
     public Guid NotebookId { get; init; }
     public required string Title { get; set; }
     public required string Content { get; set; }

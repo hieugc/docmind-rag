@@ -41,9 +41,11 @@ public sealed class RagPipelineApiTests : IClassFixture<DocMindWebFactory>
 
         using var form1 = CreateFileForm("leave-policy.md", markdown, "text/markdown");
         var upload1 = await _client.PostAsync("/api/documents", form1);
-        upload1.EnsureSuccessStatusCode();
+        Assert.Equal(HttpStatusCode.Accepted, upload1.StatusCode);
         var json1 = await upload1.Content.ReadFromJsonAsync<JsonElement>();
         Assert.False(json1.GetProperty("deduplicated").GetBoolean());
+        var jobId = json1.GetProperty("jobId").GetGuid();
+        await WaitForJobReadyAsync(_client, jobId);
 
         using var form2 = CreateFileForm("leave-policy.md", markdown, "text/markdown");
         var upload2 = await _client.PostAsync("/api/documents", form2);
@@ -73,9 +75,11 @@ public sealed class RagPipelineApiTests : IClassFixture<DocMindWebFactory>
         const string csv = "Plan,Price,Users\nStarter,29,5\nEnterprise,299,Unlimited\n";
         using var form = CreateFileForm("pricing.csv", csv, "text/csv");
         var upload = await _client.PostAsync($"/api/documents?notebookId={notebook.Id}", form);
-        upload.EnsureSuccessStatusCode();
+        Assert.Equal(HttpStatusCode.Accepted, upload.StatusCode);
         var docJson = await upload.Content.ReadFromJsonAsync<JsonElement>();
         var docId = docJson.GetProperty("id").GetGuid();
+        var jobId = docJson.GetProperty("jobId").GetGuid();
+        await WaitForJobReadyAsync(_client, jobId);
 
         var toggleOff = await _client.PatchAsync($"/api/documents/{docId}/toggle?isSelected=false", null);
         toggleOff.EnsureSuccessStatusCode();
@@ -125,6 +129,91 @@ public sealed class RagPipelineApiTests : IClassFixture<DocMindWebFactory>
         Assert.True(report.MeanReciprocalRank > 0);
     }
 
+    [Fact]
+    public async Task EnforcedAuth_AdminProvisionsRecruiter_WithQuotaAndTenantIsolation()
+    {
+        using var factory = new EnforcedAuthWebFactory();
+        var anon = factory.CreateClient();
+
+        // 1. Unauthenticated access rejected
+        var unauthResp = await anon.GetAsync("/api/notebooks");
+        Assert.Equal(HttpStatusCode.Unauthorized, unauthResp.StatusCode);
+
+        // 2. Admin provisions Recruiter A (quota 2/day) and Recruiter B
+        var admin = factory.CreateClient();
+        admin.DefaultRequestHeaders.Add("X-Admin-Key", "test-admin-key");
+
+        var createA = await admin.PostAsJsonAsync("/api/admin/accounts",
+            new CreateAccountRequest("Recruiter A", MaxNotebooks: 2, MaxDocuments: 5, MaxRequestsPerDay: 2, TtlHours: 24, SeedSampleDocs: false));
+        createA.EnsureSuccessStatusCode();
+        var acctA = await createA.Content.ReadFromJsonAsync<JsonElement>();
+        var idA = acctA.GetProperty("id").GetGuid();
+        var inviteA = acctA.GetProperty("inviteToken").GetString()!;
+
+        var createB = await admin.PostAsJsonAsync("/api/admin/accounts",
+            new CreateAccountRequest("Recruiter B", MaxNotebooks: 2, MaxDocuments: 5, MaxRequestsPerDay: 5, TtlHours: 24, SeedSampleDocs: false));
+        createB.EnsureSuccessStatusCode();
+        var acctB = await createB.Content.ReadFromJsonAsync<JsonElement>();
+        var inviteB = acctB.GetProperty("inviteToken").GetString()!;
+
+        // 3. Redeem tokens
+        var clientA = factory.CreateClient();
+        var redeemA = await clientA.PostAsJsonAsync("/api/auth/redeem", new RedeemInviteRequest(inviteA));
+        redeemA.EnsureSuccessStatusCode();
+        var tokenA = (await redeemA.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("token").GetString()!;
+        clientA.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", tokenA);
+
+        var clientB = factory.CreateClient();
+        var redeemB = await clientB.PostAsJsonAsync("/api/auth/redeem", new RedeemInviteRequest(inviteB));
+        redeemB.EnsureSuccessStatusCode();
+        var tokenB = (await redeemB.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("token").GetString()!;
+        clientB.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", tokenB);
+
+        // 4. Recruiter A uploads a document (uses 1 of 2 daily requests)
+        using var formA = CreateFileForm("secret-a.md", "# Recruiter A\nConfidential notes.", "text/markdown");
+        var uploadA = await clientA.PostAsync("/api/documents", formA);
+        Assert.Equal(HttpStatusCode.Accepted, uploadA.StatusCode);
+        var uploadAJson = await uploadA.Content.ReadFromJsonAsync<JsonElement>();
+        var docIdA = uploadAJson.GetProperty("id").GetGuid();
+        await WaitForJobReadyAsync(clientA, uploadAJson.GetProperty("jobId").GetGuid());
+
+        // 5. Cross-tenant IDOR check: Recruiter B cannot toggle or delete Recruiter A's document
+        var crossToggle = await clientB.PatchAsync($"/api/documents/{docIdA}/toggle?isSelected=false", null);
+        Assert.Equal(HttpStatusCode.NotFound, crossToggle.StatusCode);
+        var crossDelete = await clientB.DeleteAsync($"/api/documents/{docIdA}");
+        Assert.Equal(HttpStatusCode.NotFound, crossDelete.StatusCode);
+
+        // 6. Recruiter A uses 2nd request (chat), then 3rd request hits 429 quota_exceeded
+        var chat1 = await clientA.PostAsJsonAsync("/api/chat/stream", new ChatRequest("Summarize"));
+        Assert.Equal(HttpStatusCode.OK, chat1.StatusCode);
+
+        var chat2 = await clientA.PostAsJsonAsync("/api/chat/stream", new ChatRequest("Another query"));
+        Assert.Equal(HttpStatusCode.TooManyRequests, chat2.StatusCode);
+
+        // 7. Admin revokes Recruiter A -> subsequent requests return 401
+        var revokeResp = await admin.PostAsync($"/api/admin/accounts/{idA}/revoke", null);
+        revokeResp.EnsureSuccessStatusCode();
+
+        var afterRevoke = await clientA.GetAsync("/api/notebooks");
+        Assert.Equal(HttpStatusCode.Unauthorized, afterRevoke.StatusCode);
+    }
+
+    private static async Task WaitForJobReadyAsync(HttpClient client, Guid jobId)
+    {
+        for (var i = 0; i < 40; i++)
+        {
+            var resp = await client.GetAsync($"/api/jobs/{jobId}");
+            resp.EnsureSuccessStatusCode();
+            var json = await resp.Content.ReadFromJsonAsync<JsonElement>();
+            var status = json.GetProperty("status").GetString();
+            if (status == "Ready") return;
+            if (status == "Failed")
+                throw new InvalidOperationException($"Job failed: {json.GetProperty("errorMessage").GetString()}");
+            await Task.Delay(50);
+        }
+        throw new TimeoutException($"Job {jobId} did not complete in time.");
+    }
+
     private static MultipartFormDataContent CreateFileForm(string fileName, string content, string mimeType)
     {
         var form = new MultipartFormDataContent();
@@ -142,5 +231,17 @@ public sealed class DocMindWebFactory : WebApplicationFactory<Program>
         builder.UseSetting("Persistence:UseInMemoryStore", "true");
         builder.UseSetting("Ai:Provider", "Mock");
         builder.UseSetting("Ai:ApiKey", "");
+    }
+}
+
+public sealed class EnforcedAuthWebFactory : WebApplicationFactory<Program>
+{
+    protected override void ConfigureWebHost(IWebHostBuilder builder)
+    {
+        builder.UseSetting("Persistence:UseInMemoryStore", "true");
+        builder.UseSetting("Ai:Provider", "Mock");
+        builder.UseSetting("Ai:ApiKey", "");
+        builder.UseSetting("Auth:Mode", "Enforced");
+        builder.UseSetting("Auth:AdminApiKey", "test-admin-key");
     }
 }

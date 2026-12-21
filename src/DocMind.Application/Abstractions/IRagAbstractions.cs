@@ -3,6 +3,42 @@ using DocMind.Domain.Models;
 
 namespace DocMind.Application.Abstractions;
 
+public interface ITenantContext
+{
+    Guid TenantId { get; }
+    Guid? AccountId { get; }
+    string Role { get; }
+    bool IsAdmin { get; }
+    bool IsAuthenticated { get; }
+}
+
+public sealed record QuotaCheckResult(
+    bool Allowed,
+    string? ErrorCode = null,
+    int RemainingToday = 0,
+    int MaxRequestsPerDay = 0,
+    DateTimeOffset? ResetAtUtc = null,
+    DateTimeOffset? ExpiresAtUtc = null);
+
+public sealed record QuotaStatus(
+    Guid TenantId,
+    string Role,
+    string Label,
+    int RequestsUsedToday,
+    int MaxRequestsPerDay,
+    int MaxNotebooks,
+    int MaxDocuments,
+    long MaxFileSizeBytes,
+    DateTimeOffset QuotaResetAtUtc,
+    DateTimeOffset ExpiresAtUtc,
+    bool IsBypass);
+
+public interface IQuotaService
+{
+    Task<QuotaCheckResult> TryConsumeRequestAsync(CancellationToken ct = default);
+    Task<QuotaStatus?> GetCurrentQuotaAsync(CancellationToken ct = default);
+}
+
 public interface IDocumentParser
 {
     bool CanParse(string fileName, string contentType);
@@ -36,6 +72,7 @@ public interface IDocumentStore
     Task<KnowledgeDocument?> GetAsync(Guid id, CancellationToken ct = default);
     Task<IReadOnlyList<KnowledgeDocument>> ListAsync(Guid? notebookId = null, CancellationToken ct = default);
     Task SaveAsync(KnowledgeDocument document, CancellationToken ct = default);
+    Task UpdateDocumentStatusAsync(Guid documentId, DocumentStatus status, int chunkCount, string? errorMessage = null, CancellationToken ct = default);
     Task<bool> SetSelectedAsync(Guid id, bool isSelected, CancellationToken ct = default);
     Task<bool> DeleteAsync(Guid id, CancellationToken ct = default);
     Task<IReadOnlyList<DocumentChunk>> GetChunksByNotebookAsync(
@@ -43,6 +80,16 @@ public interface IDocumentStore
         IReadOnlyList<Guid>? documentIds = null,
         int limit = 24,
         CancellationToken ct = default);
+
+    Task SaveJobAsync(IngestionJob job, CancellationToken ct = default);
+    Task<IngestionJob?> GetJobAsync(Guid jobId, CancellationToken ct = default);
+    Task<IReadOnlyList<IngestionJob>> ListPendingJobsAsync(CancellationToken ct = default);
+
+    Task SaveAccountAsync(ProvisionedAccount account, CancellationToken ct = default);
+    Task<ProvisionedAccount?> GetAccountByIdAsync(Guid accountId, CancellationToken ct = default);
+    Task<ProvisionedAccount?> GetAccountByTokenHashAsync(string tokenHash, CancellationToken ct = default);
+    Task<IReadOnlyList<ProvisionedAccount>> ListAccountsAsync(CancellationToken ct = default);
+    Task<QuotaCheckResult> TryConsumeAccountRequestAsync(Guid accountId, CancellationToken ct = default);
 
     Task<IReadOnlyList<StudioArtifact>> ListArtifactsAsync(Guid notebookId, CancellationToken ct = default);
     Task SaveArtifactAsync(StudioArtifact artifact, CancellationToken ct = default);

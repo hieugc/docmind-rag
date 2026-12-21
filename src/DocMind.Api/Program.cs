@@ -1,3 +1,4 @@
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using DocMind.Application.Abstractions;
@@ -5,6 +6,7 @@ using DocMind.Application.Services;
 using DocMind.Domain.Entities;
 using DocMind.Domain.Models;
 using DocMind.Infrastructure;
+using DocMind.Infrastructure.Auth;
 using DocMind.Infrastructure.Options;
 using DocMind.Infrastructure.Persistence;
 using Microsoft.EntityFrameworkCore;
@@ -20,7 +22,8 @@ builder.Services.AddCors(options =>
     options.AddDefaultPolicy(policy =>
         policy.WithOrigins("http://localhost:3000", "http://127.0.0.1:3000")
             .AllowAnyHeader()
-            .AllowAnyMethod());
+            .AllowAnyMethod()
+            .AllowCredentials());
 });
 
 var app = builder.Build();
@@ -29,12 +32,7 @@ if (!app.Configuration.GetValue<bool>("Persistence:UseInMemoryStore"))
 {
     using var scope = app.Services.CreateScope();
     var db = scope.ServiceProvider.GetRequiredService<DocMindDbContext>();
-    await db.Database.EnsureCreatedAsync();
-    await db.Database.ExecuteSqlRawAsync(
-        """
-        CREATE INDEX IF NOT EXISTS ix_document_chunks_fts
-        ON document_chunks USING GIN (to_tsvector('english', "Content"));
-        """);
+    await db.Database.MigrateAsync();
 }
 
 if (app.Environment.IsDevelopment())
@@ -43,10 +41,89 @@ if (app.Environment.IsDevelopment())
 }
 
 app.UseCors();
+
+// Auth & Tenant Context Middleware
+app.Use(async (context, next) =>
+{
+    var authOpts = context.RequestServices.GetRequiredService<IOptions<AuthOptions>>().Value;
+    var tokenSvc = context.RequestServices.GetRequiredService<AuthTokenService>();
+    var store = context.RequestServices.GetRequiredService<IDocumentStore>();
+
+    AuthClaimPayload? claims = null;
+
+    if (context.Request.Headers.TryGetValue("X-Admin-Key", out var adminKeyHeader)
+        && !string.IsNullOrWhiteSpace(authOpts.AdminApiKey)
+        && CryptographicOperations.FixedTimeEquals(
+            Encoding.UTF8.GetBytes(adminKeyHeader.ToString()),
+            Encoding.UTF8.GetBytes(authOpts.AdminApiKey)))
+    {
+        claims = new AuthClaimPayload(null, authOpts.DemoTenantId, "Admin", "Admin", DateTimeOffset.UtcNow.AddDays(1));
+    }
+    else
+    {
+        string? rawToken = null;
+        if (context.Request.Headers.Authorization.FirstOrDefault() is { } authHeader
+            && authHeader.StartsWith("Bearer ", StringComparison.OrdinalIgnoreCase))
+        {
+            rawToken = authHeader["Bearer ".Length..].Trim();
+        }
+        else if (context.Request.Cookies.TryGetValue(AuthItemKeys.CookieName, out var cookieToken))
+        {
+            rawToken = cookieToken;
+        }
+
+        if (!string.IsNullOrWhiteSpace(rawToken))
+        {
+            var parsed = tokenSvc.ValidateToken(rawToken);
+            if (parsed is not null)
+            {
+                if (parsed.AccountId is { } acctId)
+                {
+                    var acct = await store.GetAccountByIdAsync(acctId, context.RequestAborted);
+                    if (acct is not null && !acct.IsRevoked && acct.ExpiresAtUtc > DateTimeOffset.UtcNow)
+                        claims = parsed;
+                }
+                else
+                {
+                    claims = parsed;
+                }
+            }
+        }
+    }
+
+    if (claims is not null)
+    {
+        context.Items[AuthItemKeys.Claims] = claims;
+    }
+
+    var path = context.Request.Path.Value ?? string.Empty;
+    var isEnforced = authOpts.Mode.Equals("Enforced", StringComparison.OrdinalIgnoreCase);
+    var isPublic = path.Equals("/api/health", StringComparison.OrdinalIgnoreCase)
+        || path.Equals("/api/auth/redeem", StringComparison.OrdinalIgnoreCase)
+        || path.Equals("/api/auth/logout", StringComparison.OrdinalIgnoreCase)
+        || !path.StartsWith("/api/", StringComparison.OrdinalIgnoreCase);
+
+    if (isEnforced && !isPublic && claims is null)
+    {
+        context.Response.StatusCode = StatusCodes.Status401Unauthorized;
+        await context.Response.WriteAsJsonAsync(new { error = "Authentication required.", code = "auth_required" });
+        return;
+    }
+
+    if (path.StartsWith("/api/admin/", StringComparison.OrdinalIgnoreCase) && isEnforced && claims?.Role != "Admin")
+    {
+        context.Response.StatusCode = StatusCodes.Status403Forbidden;
+        await context.Response.WriteAsJsonAsync(new { error = "Admin role required.", code = "admin_required" });
+        return;
+    }
+
+    await next();
+});
+
 app.MapOpenApi();
 app.MapScalarApiReference();
 
-app.MapGet("/api/health", (IOptions<AiOptions> ai, IConfiguration cfg) =>
+app.MapGet("/api/health", (IOptions<AiOptions> ai, IOptions<AuthOptions> auth, IConfiguration cfg) =>
 {
     var effectiveProvider = string.IsNullOrWhiteSpace(ai.Value.ApiKey) ? "Mock" : ai.Value.Provider;
     var storeType = cfg.GetValue<bool>("Persistence:UseInMemoryStore") ? "InMemory" : "PostgreSQL+pgvector";
@@ -56,8 +133,162 @@ app.MapGet("/api/health", (IOptions<AiOptions> ai, IConfiguration cfg) =>
         provider = effectiveProvider,
         chatModel = ai.Value.ChatModel,
         embeddingModel = ai.Value.EmbeddingModel,
-        store = storeType
+        store = storeType,
+        authMode = auth.Value.Mode
     });
+});
+
+// Auth & Admin Provisioned Accounts
+app.MapGet("/api/auth/me", async (IQuotaService quotaService, IOptions<AuthOptions> auth, CancellationToken ct) =>
+{
+    var quota = await quotaService.GetCurrentQuotaAsync(ct);
+    if (quota is null) return Results.Unauthorized();
+    return Results.Ok(new { authMode = auth.Value.Mode, quota });
+});
+
+app.MapPost("/api/auth/redeem", async (
+    RedeemInviteRequest req,
+    IDocumentStore store,
+    AuthTokenService tokenSvc,
+    HttpResponse response,
+    CancellationToken ct) =>
+{
+    if (string.IsNullOrWhiteSpace(req.InviteToken))
+        return Results.BadRequest(new { error = "Invite token is required." });
+
+    var tokenHash = AuthTokenService.HashToken(req.InviteToken.Trim());
+    var account = await store.GetAccountByTokenHashAsync(tokenHash, ct);
+    if (account is null || account.IsRevoked)
+        return Results.Json(new { error = "Invalid or revoked invite token.", code = "account_revoked" }, statusCode: 401);
+
+    if (account.ExpiresAtUtc <= DateTimeOffset.UtcNow)
+        return Results.Json(new { error = "Invite token has expired.", code = "account_expired" }, statusCode: 401);
+
+    if (account.InviteRedeemedAtUtc is null)
+    {
+        account.InviteRedeemedAtUtc = DateTimeOffset.UtcNow;
+        await store.SaveAccountAsync(account, ct);
+    }
+
+    var claims = new AuthClaimPayload(account.Id, account.TenantId, account.Role.ToString(), account.Label, account.ExpiresAtUtc);
+    var jwt = tokenSvc.CreateSignedToken(claims);
+
+    response.Cookies.Append(AuthItemKeys.CookieName, jwt, new CookieOptions
+    {
+        HttpOnly = true,
+        SameSite = SameSiteMode.Lax,
+        Expires = account.ExpiresAtUtc
+    });
+
+    return Results.Ok(new
+    {
+        token = jwt,
+        tenantId = account.TenantId,
+        role = account.Role.ToString(),
+        label = account.Label,
+        expiresAtUtc = account.ExpiresAtUtc
+    });
+});
+
+app.MapPost("/api/auth/logout", (HttpResponse response) =>
+{
+    response.Cookies.Delete(AuthItemKeys.CookieName);
+    return Results.NoContent();
+});
+
+app.MapGet("/api/admin/accounts", async (IDocumentStore store, CancellationToken ct) =>
+{
+    var accounts = await store.ListAccountsAsync(ct);
+    return Results.Ok(accounts.Select(a => new
+    {
+        a.Id,
+        a.Label,
+        role = a.Role.ToString(),
+        a.TenantId,
+        a.MaxNotebooks,
+        a.MaxDocuments,
+        a.MaxFileSizeBytes,
+        a.MaxRequestsPerDay,
+        a.RequestsUsedToday,
+        a.QuotaResetAtUtc,
+        a.ExpiresAtUtc,
+        a.IsRevoked,
+        a.InviteRedeemedAtUtc,
+        a.CreatedAtUtc
+    }));
+});
+
+app.MapPost("/api/admin/accounts", async (
+    CreateAccountRequest req,
+    IDocumentStore store,
+    DocumentIngestionService ingestion,
+    MutableTenantContext mutableTenant,
+    IWebHostEnvironment env,
+    CancellationToken ct) =>
+{
+    if (string.IsNullOrWhiteSpace(req.Label))
+        return Results.BadRequest(new { error = "Account label is required." });
+
+    var rawToken = $"dm_{Convert.ToHexStringLower(RandomNumberGenerator.GetBytes(16))}";
+    var account = new ProvisionedAccount
+    {
+        Label = req.Label.Trim(),
+        Role = AccountRole.Recruiter,
+        InviteTokenHash = AuthTokenService.HashToken(rawToken),
+        MaxNotebooks = Math.Clamp(req.MaxNotebooks, 1, 50),
+        MaxDocuments = Math.Clamp(req.MaxDocuments, 1, 200),
+        MaxFileSizeBytes = Math.Clamp(req.MaxFileSizeBytes, 1024, 50 * 1024 * 1024),
+        MaxRequestsPerDay = Math.Clamp(req.MaxRequestsPerDay, 1, 1000),
+        ExpiresAtUtc = DateTimeOffset.UtcNow.AddHours(Math.Clamp(req.TtlHours, 1, 24 * 30))
+    };
+
+    await store.SaveAccountAsync(account, ct);
+
+    if (req.SeedSampleDocs)
+    {
+        var sampleDir = Path.GetFullPath(Path.Combine(env.ContentRootPath, "..", "..", "docs", "sample-docs"));
+        if (Directory.Exists(sampleDir))
+        {
+            var prevTenant = mutableTenant.TenantId;
+            var prevAuth = mutableTenant.IsAuthenticated;
+            mutableTenant.Set(account.TenantId, account.Id, "Recruiter", true);
+            try
+            {
+                var nb = await store.EnsureDefaultNotebookAsync(ct);
+                foreach (var path in Directory.GetFiles(sampleDir, "*.md"))
+                {
+                    await using var fs = File.OpenRead(path);
+                    await ingestion.IngestAsync(fs, Path.GetFileName(path), "text/markdown", fs.Length, nb.Id, ct);
+                }
+            }
+            finally
+            {
+                mutableTenant.Set(prevTenant, null, "Admin", prevAuth);
+            }
+        }
+    }
+
+    return Results.Created($"/api/admin/accounts/{account.Id}", new
+    {
+        account.Id,
+        account.Label,
+        account.TenantId,
+        inviteToken = rawToken,
+        account.MaxNotebooks,
+        account.MaxDocuments,
+        account.MaxFileSizeBytes,
+        account.MaxRequestsPerDay,
+        account.ExpiresAtUtc
+    });
+});
+
+app.MapPost("/api/admin/accounts/{id:guid}/revoke", async (Guid id, IDocumentStore store, CancellationToken ct) =>
+{
+    var account = await store.GetAccountByIdAsync(id, ct);
+    if (account is null) return Results.NotFound();
+    account.IsRevoked = true;
+    await store.SaveAccountAsync(account, ct);
+    return Results.Ok(new { account.Id, account.IsRevoked });
 });
 
 // Notebooks
@@ -68,10 +299,22 @@ app.MapGet("/api/notebooks", async (IDocumentStore store, CancellationToken ct) 
     return Results.Ok(notebooks);
 });
 
-app.MapPost("/api/notebooks", async (CreateNotebookRequest req, IDocumentStore store, CancellationToken ct) =>
+app.MapPost("/api/notebooks", async (
+    CreateNotebookRequest req,
+    IDocumentStore store,
+    IQuotaService quotaService,
+    CancellationToken ct) =>
 {
     if (string.IsNullOrWhiteSpace(req.Title))
         return Results.BadRequest(new { error = "Notebook title is required." });
+
+    var quota = await quotaService.GetCurrentQuotaAsync(ct);
+    if (quota is not null && !quota.IsBypass)
+    {
+        var existing = await store.ListNotebooksAsync(ct);
+        if (existing.Count >= quota.MaxNotebooks)
+            return Results.Json(new { error = $"Notebook limit ({quota.MaxNotebooks}) reached.", code = "notebook_limit_exceeded" }, statusCode: 429);
+    }
 
     var notebook = new Notebook { Title = req.Title.Trim(), Description = req.Description?.Trim() };
     await store.SaveNotebookAsync(notebook, ct);
@@ -84,7 +327,7 @@ app.MapDelete("/api/notebooks/{id:guid}", async (Guid id, IDocumentStore store, 
     return deleted ? Results.NoContent() : Results.NotFound();
 });
 
-// Documents & Source Toggles
+// Documents & Async Ingestion Jobs
 app.MapGet("/api/documents", async (Guid? notebookId, IDocumentStore store, CancellationToken ct) =>
 {
     var docs = await store.ListAsync(notebookId, ct);
@@ -98,6 +341,7 @@ app.MapGet("/api/documents", async (Guid? notebookId, IDocumentStore store, Canc
         status = d.Status.ToString(),
         d.IsSelected,
         d.ChunkCount,
+        d.ErrorMessage,
         d.CreatedAtUtc
     }));
 });
@@ -106,32 +350,87 @@ app.MapPost("/api/documents", async (
     IFormFile file,
     Guid? notebookId,
     DocumentIngestionService ingestion,
+    IDocumentStore store,
+    IQuotaService quotaService,
+    IOptions<IngestionOptions> ingestionOpts,
     CancellationToken ct) =>
 {
     if (file.Length == 0)
         return Results.BadRequest(new { error = "Uploaded file is empty." });
 
+    var quota = await quotaService.GetCurrentQuotaAsync(ct);
+    var maxBytes = quota is not null && !quota.IsBypass ? quota.MaxFileSizeBytes : ingestionOpts.Value.MaxFileSizeBytes;
+    if (file.Length > maxBytes)
+        return Results.BadRequest(new { error = $"File exceeds max size limit ({maxBytes / (1024 * 1024)} MB).", code = "file_too_large" });
+
+    if (quota is not null && !quota.IsBypass)
+    {
+        var docs = await store.ListAsync(null, ct);
+        if (docs.Count >= quota.MaxDocuments)
+            return Results.Json(new { error = $"Document limit ({quota.MaxDocuments}) reached.", code = "document_limit_exceeded" }, statusCode: 429);
+    }
+
+    var check = await quotaService.TryConsumeRequestAsync(ct);
+    if (!check.Allowed)
+        return MapQuotaFailure(check);
+
     await using var stream = file.OpenReadStream();
-    var outcome = await ingestion.IngestAsync(
+    var outcome = await ingestion.EnqueueAsync(
         stream,
         file.FileName,
         file.ContentType ?? "application/octet-stream",
         file.Length,
+        ingestionOpts.Value.StagingPath,
         notebookId,
         ct);
 
     var d = outcome.Document;
-    return Results.Ok(new
+    if (outcome.Deduplicated)
+    {
+        return Results.Ok(new
+        {
+            d.Id,
+            d.NotebookId,
+            d.FileName,
+            d.IsSelected,
+            d.ChunkCount,
+            status = d.Status.ToString(),
+            deduplicated = true,
+            jobId = (Guid?)null
+        });
+    }
+
+    return Results.Accepted($"/api/jobs/{outcome.Job!.Id}", new
     {
         d.Id,
         d.NotebookId,
         d.FileName,
         d.IsSelected,
         d.ChunkCount,
-        status = d.Status.ToString(),
-        deduplicated = outcome.Deduplicated
+        status = outcome.Job.Status.ToString(),
+        deduplicated = false,
+        jobId = outcome.Job.Id
     });
 }).DisableAntiforgery();
+
+app.MapGet("/api/jobs/{id:guid}", async (Guid id, IDocumentStore store, CancellationToken ct) =>
+{
+    var job = await store.GetJobAsync(id, ct);
+    if (job is null) return Results.NotFound();
+
+    return Results.Ok(new
+    {
+        job.Id,
+        job.DocumentId,
+        job.NotebookId,
+        job.FileName,
+        status = job.Status.ToString(),
+        job.Attempts,
+        job.ErrorMessage,
+        job.CreatedAtUtc,
+        job.CompletedAtUtc
+    });
+});
 
 app.MapPatch("/api/documents/{id:guid}/toggle", async (
     Guid id,
@@ -153,10 +452,19 @@ app.MapDelete("/api/documents/{id:guid}", async (Guid id, IDocumentStore store, 
 app.MapPost("/api/chat/stream", async (
     ChatRequest request,
     RagChatService chatService,
+    IQuotaService quotaService,
     IOptions<AiOptions> ai,
     HttpResponse response,
     CancellationToken ct) =>
 {
+    var check = await quotaService.TryConsumeRequestAsync(ct);
+    if (!check.Allowed)
+    {
+        response.StatusCode = check.ErrorCode == "quota_exceeded" ? StatusCodes.Status429TooManyRequests : StatusCodes.Status401Unauthorized;
+        await response.WriteAsJsonAsync(new { error = "Quota or session limit reached.", code = check.ErrorCode, check.ResetAtUtc }, ct);
+        return;
+    }
+
     response.Headers.ContentType = "text/event-stream";
     response.Headers.CacheControl = "no-cache";
     response.Headers.Connection = "keep-alive";
@@ -194,8 +502,12 @@ app.MapPost("/api/notebooks/{notebookId:guid}/studio", async (
     Guid notebookId,
     StudioGenerateRequest request,
     StudioService studio,
+    IQuotaService quotaService,
     CancellationToken ct) =>
 {
+    var check = await quotaService.TryConsumeRequestAsync(ct);
+    if (!check.Allowed) return MapQuotaFailure(check);
+
     try
     {
         var artifact = await studio.GenerateArtifactAsync(notebookId, request, ct);
@@ -219,8 +531,12 @@ app.MapPost("/api/notebooks/{notebookId:guid}/audio-overview", async (
     Guid notebookId,
     IReadOnlyList<Guid>? documentIds,
     StudioService studio,
+    IQuotaService quotaService,
     CancellationToken ct) =>
 {
+    var check = await quotaService.TryConsumeRequestAsync(ct);
+    if (!check.Allowed) return MapQuotaFailure(check);
+
     try
     {
         var result = await studio.GenerateAudioOverviewAsync(notebookId, documentIds, ct);
@@ -340,5 +656,24 @@ app.MapPost("/api/eval/run", async (
 });
 
 app.Run();
+
+static IResult MapQuotaFailure(QuotaCheckResult check)
+{
+    var status = check.ErrorCode == "quota_exceeded"
+        ? StatusCodes.Status429TooManyRequests
+        : StatusCodes.Status401Unauthorized;
+    return Results.Json(new
+    {
+        error = check.ErrorCode switch
+        {
+            "quota_exceeded" => "Daily request quota exceeded.",
+            "account_expired" => "Recruiter account has expired.",
+            _ => "Recruiter account is revoked or invalid."
+        },
+        code = check.ErrorCode,
+        resetAtUtc = check.ResetAtUtc,
+        expiresAtUtc = check.ExpiresAtUtc
+    }, statusCode: status);
+}
 
 public partial class Program;

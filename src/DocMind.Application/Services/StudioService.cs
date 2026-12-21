@@ -10,16 +10,17 @@ namespace DocMind.Application.Services;
 
 public sealed class StudioAudioCache
 {
-    private readonly ConcurrentDictionary<Guid, byte[]> _audioCache = new();
-    public void Set(Guid id, byte[] bytes) => _audioCache[id] = bytes;
-    public byte[]? Get(Guid id) => _audioCache.GetValueOrDefault(id);
+    private readonly ConcurrentDictionary<(Guid TenantId, Guid AudioId), byte[]> _audioCache = new();
+    public void Set(Guid tenantId, Guid id, byte[] bytes) => _audioCache[(tenantId, id)] = bytes;
+    public byte[]? Get(Guid tenantId, Guid id) => _audioCache.GetValueOrDefault((tenantId, id));
 }
 
 public sealed partial class StudioService(
     IChatClient chatClient,
     IDocumentStore store,
     IAudioSpeechSynthesizer audioSynthesizer,
-    StudioAudioCache audioCache)
+    StudioAudioCache audioCache,
+    ITenantContext tenantContext)
 {
 
     public async Task<StudioArtifact> GenerateArtifactAsync(
@@ -120,7 +121,7 @@ public sealed partial class StudioService(
             var mp3 = await audioSynthesizer.SynthesizeDialogueAsync(script, ct);
             if (mp3 is { Length: > 0 })
             {
-                audioCache.Set(id, mp3);
+                audioCache.Set(tenantContext.TenantId, id, mp3);
                 audioUrl = $"/api/audio/{id}.mp3";
                 mode = "OpenAITts";
             }
@@ -137,7 +138,7 @@ public sealed partial class StudioService(
     }
 
     public byte[]? GetAudioBytes(Guid audioId)
-        => audioCache.Get(audioId);
+        => audioCache.Get(tenantContext.TenantId, audioId);
 
     private static string BuildSourceContext(IReadOnlyList<DocumentChunk> chunks)
     {

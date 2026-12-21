@@ -1,16 +1,22 @@
+using DocMind.Application.Abstractions;
 using DocMind.Domain.Entities;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Design;
 using Pgvector;
 
 namespace DocMind.Infrastructure.Persistence;
 
-public sealed class DocMindDbContext(DbContextOptions<DocMindDbContext> options) : DbContext(options)
+public sealed class DocMindDbContext(
+    DbContextOptions<DocMindDbContext> options,
+    ITenantContext tenantContext) : DbContext(options)
 {
     public DbSet<Notebook> Notebooks => Set<Notebook>();
     public DbSet<KnowledgeDocument> Documents => Set<KnowledgeDocument>();
     public DbSet<DocumentChunkEntity> Chunks => Set<DocumentChunkEntity>();
     public DbSet<StudioArtifact> StudioArtifacts => Set<StudioArtifact>();
     public DbSet<Note> Notes => Set<Note>();
+    public DbSet<IngestionJob> IngestionJobs => Set<IngestionJob>();
+    public DbSet<ProvisionedAccount> ProvisionedAccounts => Set<ProvisionedAccount>();
 
     protected override void OnModelCreating(ModelBuilder modelBuilder)
     {
@@ -22,6 +28,8 @@ public sealed class DocMindDbContext(DbContextOptions<DocMindDbContext> options)
             entity.HasKey(x => x.Id);
             entity.Property(x => x.Title).HasMaxLength(256).IsRequired();
             entity.Property(x => x.Description).HasMaxLength(1000);
+            entity.HasIndex(x => x.TenantId);
+            entity.HasQueryFilter(x => x.TenantId == tenantContext.TenantId);
         });
 
         modelBuilder.Entity<KnowledgeDocument>(entity =>
@@ -31,8 +39,9 @@ public sealed class DocMindDbContext(DbContextOptions<DocMindDbContext> options)
             entity.Property(x => x.FileName).HasMaxLength(512).IsRequired();
             entity.Property(x => x.ContentType).HasMaxLength(128).IsRequired();
             entity.Property(x => x.ContentHash).HasMaxLength(128).IsRequired();
-            entity.HasIndex(x => new { x.NotebookId, x.ContentHash }).IsUnique();
+            entity.HasIndex(x => new { x.TenantId, x.NotebookId, x.ContentHash }).IsUnique();
             entity.Ignore(x => x.Chunks);
+            entity.HasQueryFilter(x => x.TenantId == tenantContext.TenantId);
         });
 
         modelBuilder.Entity<DocumentChunkEntity>(entity =>
@@ -56,7 +65,8 @@ public sealed class DocMindDbContext(DbContextOptions<DocMindDbContext> options)
             entity.HasKey(x => x.Id);
             entity.Property(x => x.Title).HasMaxLength(256).IsRequired();
             entity.Property(x => x.Content).IsRequired();
-            entity.HasIndex(x => x.NotebookId);
+            entity.HasIndex(x => new { x.TenantId, x.NotebookId });
+            entity.HasQueryFilter(x => x.TenantId == tenantContext.TenantId);
         });
 
         modelBuilder.Entity<Note>(entity =>
@@ -65,7 +75,30 @@ public sealed class DocMindDbContext(DbContextOptions<DocMindDbContext> options)
             entity.HasKey(x => x.Id);
             entity.Property(x => x.Title).HasMaxLength(256).IsRequired();
             entity.Property(x => x.Content).IsRequired();
-            entity.HasIndex(x => x.NotebookId);
+            entity.HasIndex(x => new { x.TenantId, x.NotebookId });
+            entity.HasQueryFilter(x => x.TenantId == tenantContext.TenantId);
+        });
+
+        modelBuilder.Entity<IngestionJob>(entity =>
+        {
+            entity.ToTable("ingestion_jobs");
+            entity.HasKey(x => x.Id);
+            entity.Property(x => x.FileName).HasMaxLength(512).IsRequired();
+            entity.Property(x => x.ContentType).HasMaxLength(128).IsRequired();
+            entity.Property(x => x.ContentHash).HasMaxLength(128).IsRequired();
+            entity.Property(x => x.StagingPath).HasMaxLength(1024).IsRequired();
+            entity.HasIndex(x => new { x.TenantId, x.Status });
+            entity.HasQueryFilter(x => x.TenantId == tenantContext.TenantId);
+        });
+
+        modelBuilder.Entity<ProvisionedAccount>(entity =>
+        {
+            entity.ToTable("provisioned_accounts");
+            entity.HasKey(x => x.Id);
+            entity.Property(x => x.Label).HasMaxLength(256).IsRequired();
+            entity.Property(x => x.InviteTokenHash).HasMaxLength(128).IsRequired();
+            entity.HasIndex(x => x.InviteTokenHash).IsUnique();
+            entity.HasIndex(x => x.TenantId).IsUnique();
         });
     }
 }
@@ -81,4 +114,26 @@ public sealed class DocumentChunkEntity
     public int TokenEstimate { get; set; }
     public Vector? Embedding { get; set; }
     public KnowledgeDocument? Document { get; set; }
+}
+
+internal sealed class DesignTimeDocMindDbContextFactory : IDesignTimeDbContextFactory<DocMindDbContext>
+{
+    public DocMindDbContext CreateDbContext(string[] args)
+    {
+        var optionsBuilder = new DbContextOptionsBuilder<DocMindDbContext>();
+        optionsBuilder.UseNpgsql(
+            "Host=localhost;Port=5433;Database=docmind;Username=docmind;Password=docmind_dev_password",
+            npgsql => npgsql.UseVector());
+
+        return new DocMindDbContext(optionsBuilder.Options, new DesignTimeTenantContext());
+    }
+
+    private sealed class DesignTimeTenantContext : ITenantContext
+    {
+        public Guid TenantId => Guid.Parse("11111111-1111-1111-1111-111111111111");
+        public Guid? AccountId => null;
+        public string Role => "Admin";
+        public bool IsAdmin => true;
+        public bool IsAuthenticated => true;
+    }
 }

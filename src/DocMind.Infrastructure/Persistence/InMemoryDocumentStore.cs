@@ -6,20 +6,40 @@ using DocMind.Domain.Models;
 
 namespace DocMind.Infrastructure.Persistence;
 
-public sealed class InMemoryDocumentStore : IDocumentStore
+public sealed class InMemoryStoreState
 {
-    private readonly ConcurrentDictionary<Guid, Notebook> _notebooks = new();
-    private readonly ConcurrentDictionary<Guid, KnowledgeDocument> _documents = new();
-    private readonly ConcurrentDictionary<Guid, StudioArtifact> _artifacts = new();
-    private readonly ConcurrentDictionary<Guid, Note> _notes = new();
+    public ConcurrentDictionary<Guid, Notebook> Notebooks { get; } = new();
+    public ConcurrentDictionary<Guid, KnowledgeDocument> Documents { get; } = new();
+    public ConcurrentDictionary<Guid, StudioArtifact> Artifacts { get; } = new();
+    public ConcurrentDictionary<Guid, Note> Notes { get; } = new();
+    public ConcurrentDictionary<Guid, IngestionJob> Jobs { get; } = new();
+    public ConcurrentDictionary<Guid, ProvisionedAccount> Accounts { get; } = new();
+    public object QuotaLock { get; } = new();
+}
+
+public sealed class InMemoryDocumentStore(ITenantContext tenantContext, InMemoryStoreState state) : IDocumentStore
+{
+    private ConcurrentDictionary<Guid, Notebook> _notebooks => state.Notebooks;
+    private ConcurrentDictionary<Guid, KnowledgeDocument> _documents => state.Documents;
+    private ConcurrentDictionary<Guid, StudioArtifact> _artifacts => state.Artifacts;
+    private ConcurrentDictionary<Guid, Note> _notes => state.Notes;
+    private ConcurrentDictionary<Guid, IngestionJob> _jobs => state.Jobs;
+    private ConcurrentDictionary<Guid, ProvisionedAccount> _accounts => state.Accounts;
+    private object _quotaLock => state.QuotaLock;
+
+    private Guid CurrentTenantId => tenantContext.TenantId;
 
     public Task<Notebook> EnsureDefaultNotebookAsync(CancellationToken ct = default)
     {
-        var first = _notebooks.Values.OrderBy(n => n.CreatedAtUtc).FirstOrDefault();
+        var first = _notebooks.Values
+            .Where(n => n.TenantId == CurrentTenantId)
+            .OrderBy(n => n.CreatedAtUtc)
+            .FirstOrDefault();
         if (first is not null) return Task.FromResult(first);
 
         var created = new Notebook
         {
+            TenantId = CurrentTenantId,
             Title = "General Knowledge Base",
             Description = "Default enterprise notebook"
         };
@@ -29,41 +49,49 @@ public sealed class InMemoryDocumentStore : IDocumentStore
 
     public Task<IReadOnlyList<Notebook>> ListNotebooksAsync(CancellationToken ct = default)
         => Task.FromResult<IReadOnlyList<Notebook>>(
-            _notebooks.Values.OrderByDescending(n => n.CreatedAtUtc).ToList());
+            _notebooks.Values
+                .Where(n => n.TenantId == CurrentTenantId)
+                .OrderByDescending(n => n.CreatedAtUtc)
+                .ToList());
 
     public Task<Notebook?> GetNotebookAsync(Guid id, CancellationToken ct = default)
-        => Task.FromResult(_notebooks.GetValueOrDefault(id));
+        => Task.FromResult(_notebooks.TryGetValue(id, out var nb) && nb.TenantId == CurrentTenantId ? nb : null);
 
     public Task SaveNotebookAsync(Notebook notebook, CancellationToken ct = default)
     {
+        if (notebook.TenantId == Guid.Empty) notebook.TenantId = CurrentTenantId;
         _notebooks[notebook.Id] = notebook;
         return Task.CompletedTask;
     }
 
     public Task<bool> DeleteNotebookAsync(Guid id, CancellationToken ct = default)
     {
+        if (!_notebooks.TryGetValue(id, out var nb) || nb.TenantId != CurrentTenantId)
+            return Task.FromResult(false);
+
         var removed = _notebooks.TryRemove(id, out _);
         if (removed)
         {
-            foreach (var docId in _documents.Values.Where(d => d.NotebookId == id).Select(d => d.Id).ToList())
+            foreach (var docId in _documents.Values.Where(d => d.NotebookId == id && d.TenantId == CurrentTenantId).Select(d => d.Id).ToList())
                 _documents.TryRemove(docId, out _);
-            foreach (var artId in _artifacts.Values.Where(a => a.NotebookId == id).Select(a => a.Id).ToList())
+            foreach (var artId in _artifacts.Values.Where(a => a.NotebookId == id && a.TenantId == CurrentTenantId).Select(a => a.Id).ToList())
                 _artifacts.TryRemove(artId, out _);
-            foreach (var noteId in _notes.Values.Where(n => n.NotebookId == id).Select(n => n.Id).ToList())
+            foreach (var noteId in _notes.Values.Where(n => n.NotebookId == id && n.TenantId == CurrentTenantId).Select(n => n.Id).ToList())
                 _notes.TryRemove(noteId, out _);
         }
         return Task.FromResult(removed);
     }
 
     public Task<KnowledgeDocument?> FindByHashAsync(string contentHash, Guid notebookId, CancellationToken ct = default)
-        => Task.FromResult(_documents.Values.FirstOrDefault(d => d.NotebookId == notebookId && d.ContentHash == contentHash));
+        => Task.FromResult(_documents.Values.FirstOrDefault(
+            d => d.TenantId == CurrentTenantId && d.NotebookId == notebookId && d.ContentHash == contentHash));
 
     public Task<KnowledgeDocument?> GetAsync(Guid id, CancellationToken ct = default)
-        => Task.FromResult(_documents.GetValueOrDefault(id));
+        => Task.FromResult(_documents.TryGetValue(id, out var doc) && doc.TenantId == CurrentTenantId ? doc : null);
 
     public Task<IReadOnlyList<KnowledgeDocument>> ListAsync(Guid? notebookId = null, CancellationToken ct = default)
     {
-        var query = _documents.Values.AsEnumerable();
+        var query = _documents.Values.Where(d => d.TenantId == CurrentTenantId);
         if (notebookId.HasValue) query = query.Where(d => d.NotebookId == notebookId.Value);
         IReadOnlyList<KnowledgeDocument> result = query.OrderByDescending(d => d.CreatedAtUtc).ToList();
         return Task.FromResult(result);
@@ -71,19 +99,36 @@ public sealed class InMemoryDocumentStore : IDocumentStore
 
     public Task SaveAsync(KnowledgeDocument document, CancellationToken ct = default)
     {
+        if (document.TenantId == Guid.Empty) document.TenantId = CurrentTenantId;
         _documents[document.Id] = document;
+        return Task.CompletedTask;
+    }
+
+    public Task UpdateDocumentStatusAsync(Guid documentId, DocumentStatus status, int chunkCount, string? errorMessage = null, CancellationToken ct = default)
+    {
+        if (_documents.TryGetValue(documentId, out var doc) && doc.TenantId == CurrentTenantId)
+        {
+            doc.Status = status;
+            doc.ChunkCount = chunkCount;
+            doc.ErrorMessage = errorMessage;
+        }
         return Task.CompletedTask;
     }
 
     public Task<bool> SetSelectedAsync(Guid id, bool isSelected, CancellationToken ct = default)
     {
-        if (!_documents.TryGetValue(id, out var doc)) return Task.FromResult(false);
+        if (!_documents.TryGetValue(id, out var doc) || doc.TenantId != CurrentTenantId)
+            return Task.FromResult(false);
         doc.IsSelected = isSelected;
         return Task.FromResult(true);
     }
 
     public Task<bool> DeleteAsync(Guid id, CancellationToken ct = default)
-        => Task.FromResult(_documents.TryRemove(id, out _));
+    {
+        if (!_documents.TryGetValue(id, out var doc) || doc.TenantId != CurrentTenantId)
+            return Task.FromResult(false);
+        return Task.FromResult(_documents.TryRemove(id, out _));
+    }
 
     public Task<IReadOnlyList<DocumentChunk>> GetChunksByNotebookAsync(
         Guid notebookId,
@@ -92,7 +137,7 @@ public sealed class InMemoryDocumentStore : IDocumentStore
         CancellationToken ct = default)
     {
         var docs = _documents.Values
-            .Where(d => d.NotebookId == notebookId && d.Status == DocumentStatus.Indexed)
+            .Where(d => d.TenantId == CurrentTenantId && d.NotebookId == notebookId && d.Status == DocumentStatus.Indexed)
             .Where(d => documentIds is { Count: > 0 } ? documentIds.Contains(d.Id) : d.IsSelected);
 
         IReadOnlyList<DocumentChunk> chunks = docs
@@ -102,31 +147,102 @@ public sealed class InMemoryDocumentStore : IDocumentStore
         return Task.FromResult(chunks);
     }
 
+    public Task SaveJobAsync(IngestionJob job, CancellationToken ct = default)
+    {
+        if (job.TenantId == Guid.Empty) job.TenantId = CurrentTenantId;
+        _jobs[job.Id] = job;
+        return Task.CompletedTask;
+    }
+
+    public Task<IngestionJob?> GetJobAsync(Guid jobId, CancellationToken ct = default)
+        => Task.FromResult(_jobs.TryGetValue(jobId, out var job) && job.TenantId == CurrentTenantId ? job : null);
+
+    public Task<IReadOnlyList<IngestionJob>> ListPendingJobsAsync(CancellationToken ct = default)
+        => Task.FromResult<IReadOnlyList<IngestionJob>>(
+            _jobs.Values
+                .Where(j => j.Status is IngestionJobStatus.Queued or IngestionJobStatus.Processing)
+                .OrderBy(j => j.CreatedAtUtc)
+                .ToList());
+
+    public Task SaveAccountAsync(ProvisionedAccount account, CancellationToken ct = default)
+    {
+        _accounts[account.Id] = account;
+        return Task.CompletedTask;
+    }
+
+    public Task<ProvisionedAccount?> GetAccountByIdAsync(Guid accountId, CancellationToken ct = default)
+        => Task.FromResult(_accounts.GetValueOrDefault(accountId));
+
+    public Task<ProvisionedAccount?> GetAccountByTokenHashAsync(string tokenHash, CancellationToken ct = default)
+        => Task.FromResult(_accounts.Values.FirstOrDefault(a => a.InviteTokenHash == tokenHash));
+
+    public Task<IReadOnlyList<ProvisionedAccount>> ListAccountsAsync(CancellationToken ct = default)
+        => Task.FromResult<IReadOnlyList<ProvisionedAccount>>(
+            _accounts.Values.OrderByDescending(a => a.CreatedAtUtc).ToList());
+
+    public Task<QuotaCheckResult> TryConsumeAccountRequestAsync(Guid accountId, CancellationToken ct = default)
+    {
+        lock (_quotaLock)
+        {
+            var now = DateTimeOffset.UtcNow;
+            if (!_accounts.TryGetValue(accountId, out var acct) || acct.IsRevoked)
+                return Task.FromResult(new QuotaCheckResult(false, "account_revoked"));
+
+            if (acct.ExpiresAtUtc <= now)
+                return Task.FromResult(new QuotaCheckResult(false, "account_expired", ExpiresAtUtc: acct.ExpiresAtUtc));
+
+            if (acct.QuotaResetAtUtc <= now)
+            {
+                acct.RequestsUsedToday = 0;
+                acct.QuotaResetAtUtc = now.Date.AddDays(1);
+            }
+
+            if (acct.RequestsUsedToday >= acct.MaxRequestsPerDay)
+                return Task.FromResult(new QuotaCheckResult(false, "quota_exceeded", 0, acct.MaxRequestsPerDay, acct.QuotaResetAtUtc, acct.ExpiresAtUtc));
+
+            acct.RequestsUsedToday += 1;
+            return Task.FromResult(new QuotaCheckResult(
+                true,
+                RemainingToday: Math.Max(0, acct.MaxRequestsPerDay - acct.RequestsUsedToday),
+                MaxRequestsPerDay: acct.MaxRequestsPerDay,
+                ResetAtUtc: acct.QuotaResetAtUtc,
+                ExpiresAtUtc: acct.ExpiresAtUtc));
+        }
+    }
+
     public Task<IReadOnlyList<StudioArtifact>> ListArtifactsAsync(Guid notebookId, CancellationToken ct = default)
         => Task.FromResult<IReadOnlyList<StudioArtifact>>(
-            _artifacts.Values.Where(a => a.NotebookId == notebookId).OrderByDescending(a => a.CreatedAtUtc).ToList());
+            _artifacts.Values.Where(a => a.TenantId == CurrentTenantId && a.NotebookId == notebookId)
+                .OrderByDescending(a => a.CreatedAtUtc).ToList());
 
     public Task SaveArtifactAsync(StudioArtifact artifact, CancellationToken ct = default)
     {
+        if (artifact.TenantId == Guid.Empty) artifact.TenantId = CurrentTenantId;
         _artifacts[artifact.Id] = artifact;
         return Task.CompletedTask;
     }
 
     public Task<IReadOnlyList<Note>> ListNotesAsync(Guid notebookId, CancellationToken ct = default)
         => Task.FromResult<IReadOnlyList<Note>>(
-            _notes.Values.Where(n => n.NotebookId == notebookId).OrderByDescending(n => n.CreatedAtUtc).ToList());
+            _notes.Values.Where(n => n.TenantId == CurrentTenantId && n.NotebookId == notebookId)
+                .OrderByDescending(n => n.CreatedAtUtc).ToList());
 
     public Task<Note?> GetNoteAsync(Guid noteId, CancellationToken ct = default)
-        => Task.FromResult(_notes.GetValueOrDefault(noteId));
+        => Task.FromResult(_notes.TryGetValue(noteId, out var note) && note.TenantId == CurrentTenantId ? note : null);
 
     public Task SaveNoteAsync(Note note, CancellationToken ct = default)
     {
+        if (note.TenantId == Guid.Empty) note.TenantId = CurrentTenantId;
         _notes[note.Id] = note;
         return Task.CompletedTask;
     }
 
     public Task<bool> DeleteNoteAsync(Guid noteId, CancellationToken ct = default)
-        => Task.FromResult(_notes.TryRemove(noteId, out _));
+    {
+        if (!_notes.TryGetValue(noteId, out var note) || note.TenantId != CurrentTenantId)
+            return Task.FromResult(false);
+        return Task.FromResult(_notes.TryRemove(noteId, out _));
+    }
 
     public Task<IReadOnlyList<RetrievalResult>> HybridSearchAsync(
         string query,
@@ -139,7 +255,7 @@ public sealed class InMemoryDocumentStore : IDocumentStore
     {
         var candidateLimit = Math.Max(topK * 3, 15);
         var docs = _documents.Values
-            .Where(d => d.Status == DocumentStatus.Indexed)
+            .Where(d => d.TenantId == CurrentTenantId && d.Status == DocumentStatus.Indexed)
             .Where(d => !notebookId.HasValue || d.NotebookId == notebookId.Value);
 
         if (documentIds is { Count: > 0 })

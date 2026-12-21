@@ -2,9 +2,11 @@ using System.ClientModel;
 using DocMind.Application.Abstractions;
 using DocMind.Application.Services;
 using DocMind.Infrastructure.AI;
+using DocMind.Infrastructure.Auth;
 using DocMind.Infrastructure.Options;
 using DocMind.Infrastructure.Parsing;
 using DocMind.Infrastructure.Persistence;
+using DocMind.Infrastructure.Services;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.AI;
 using Microsoft.Extensions.Configuration;
@@ -22,11 +24,23 @@ public static class DependencyInjection
         var aiOptions = new AiOptions();
         configuration.GetSection(AiOptions.SectionName).Bind(aiOptions);
         services.Configure<AiOptions>(configuration.GetSection(AiOptions.SectionName));
+        services.Configure<AuthOptions>(configuration.GetSection(AuthOptions.SectionName));
+        services.Configure<IngestionOptions>(configuration.GetSection(IngestionOptions.SectionName));
+
+        var ingestionOptions = new IngestionOptions();
+        configuration.GetSection(IngestionOptions.SectionName).Bind(ingestionOptions);
+
+        services.AddHttpContextAccessor();
+        services.AddScoped<MutableTenantContext>();
+        services.AddScoped<ITenantContext, HttpTenantContext>();
+        services.AddSingleton<AuthTokenService>();
+        services.AddScoped<IQuotaService, DbQuotaService>();
 
         var useInMemory = configuration.GetValue<bool>("Persistence:UseInMemoryStore");
         if (useInMemory)
         {
-            services.AddSingleton<IDocumentStore, InMemoryDocumentStore>();
+            services.AddScoped<IDocumentStore, InMemoryDocumentStore>();
+            services.AddSingleton<InMemoryStoreState>();
         }
         else
         {
@@ -37,6 +51,9 @@ public static class DependencyInjection
                 options.UseNpgsql(connStr, npgsql => npgsql.UseVector()));
             services.AddScoped<IDocumentStore, PostgresDocumentStore>();
         }
+
+        services.AddSingleton(new IngestionQueue(ingestionOptions.ChannelCapacity));
+        services.AddHostedService<IngestionBackgroundService>();
 
         services.AddSingleton<IDocumentParser, MarkdownAndTextParser>();
         services.AddSingleton<IDocumentParser, PdfDocumentParser>();

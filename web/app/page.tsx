@@ -1,6 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
+import Link from "next/link";
 import {
   BookmarkPlus,
   BookOpen,
@@ -13,6 +14,7 @@ import {
   Pin,
   Play,
   Send,
+  ShieldCheck,
   Sparkles,
   Square,
   StickyNote,
@@ -119,6 +121,15 @@ export default function Home() {
 
   const [docs, setDocs] = useState<DocItem[]>([]);
   const [health, setHealth] = useState<HealthInfo | null>(null);
+  const [quota, setQuota] = useState<{
+    role: string;
+    label: string;
+    requestsUsedToday: number;
+    maxRequestsPerDay: number;
+    expiresAtUtc: string;
+    isBypass: boolean;
+  } | null>(null);
+  const [authRequired, setAuthRequired] = useState(false);
   const [messages, setMessages] = useState<Message[]>([]);
   const [query, setQuery] = useState("");
   const [isStreaming, setIsStreaming] = useState(false);
@@ -143,9 +154,9 @@ export default function Home() {
   const loadNotebookData = useCallback(async (nbId: string) => {
     if (!nbId) return;
     const [dRes, aRes, nRes] = await Promise.all([
-      fetch(`${API_URL}/api/documents?notebookId=${nbId}`),
-      fetch(`${API_URL}/api/notebooks/${nbId}/studio`),
-      fetch(`${API_URL}/api/notebooks/${nbId}/notes`),
+      fetch(`${API_URL}/api/documents?notebookId=${nbId}`, { credentials: "include" }),
+      fetch(`${API_URL}/api/notebooks/${nbId}/studio`, { credentials: "include" }),
+      fetch(`${API_URL}/api/notebooks/${nbId}/notes`, { credentials: "include" }),
     ]);
     if (dRes.ok) setDocs(await dRes.json());
     if (aRes.ok) {
@@ -160,12 +171,20 @@ export default function Home() {
     let active = true;
     async function init() {
       try {
-        const [hRes, nbRes] = await Promise.all([
+        const [hRes, meRes, nbRes] = await Promise.all([
           fetch(`${API_URL}/api/health`),
-          fetch(`${API_URL}/api/notebooks`),
+          fetch(`${API_URL}/api/auth/me`, { credentials: "include" }),
+          fetch(`${API_URL}/api/notebooks`, { credentials: "include" }),
         ]);
         if (!active) return;
         if (hRes.ok) setHealth(await hRes.json());
+        if (meRes.ok) {
+          const meJson = await meRes.json();
+          setQuota(meJson.quota);
+          setAuthRequired(false);
+        } else if (meRes.status === 401) {
+          setAuthRequired(true);
+        }
         if (nbRes.ok) {
           const list: Notebook[] = await nbRes.json();
           setNotebooks(list);
@@ -226,13 +245,29 @@ export default function Home() {
       form.append("file", file);
       const res = await fetch(`${API_URL}/api/documents?notebookId=${activeNotebookId}`, {
         method: "POST",
+        credentials: "include",
         body: form,
       });
       if (!res.ok) {
         const body = await res.json().catch(() => ({}));
         throw new Error(body.error ?? "Upload failed");
       }
+      const uploadJson = await res.json();
       await loadNotebookData(activeNotebookId);
+
+      if (res.status === 202 && uploadJson.jobId) {
+        for (let i = 0; i < 60; i++) {
+          await new Promise((r) => setTimeout(r, 400));
+          const jobRes = await fetch(`${API_URL}/api/jobs/${uploadJson.jobId}`, { credentials: "include" });
+          if (!jobRes.ok) break;
+          const jobJson = await jobRes.json();
+          if (jobJson.status === "Ready") break;
+          if (jobJson.status === "Failed") {
+            throw new Error(jobJson.errorMessage ?? "Background ingestion failed");
+          }
+        }
+        await loadNotebookData(activeNotebookId);
+      }
     } catch (e) {
       setError(e instanceof Error ? e.message : "Upload failed");
     } finally {
@@ -513,6 +548,26 @@ export default function Home() {
 
         {health && (
           <div className="flex items-center gap-2 text-xs">
+            {quota && !quota.isBypass && (
+              <span className="inline-flex items-center gap-1.5 rounded-full border border-indigo-500/40 bg-indigo-500/10 px-2.5 py-0.5 font-medium text-indigo-300">
+                <ShieldCheck className="h-3.5 w-3.5" />
+                {quota.role} · {Math.max(0, quota.maxRequestsPerDay - quota.requestsUsedToday)}/{quota.maxRequestsPerDay} left
+              </span>
+            )}
+            {(!quota || quota.role === "Admin") && (
+              <Link
+                href="/admin"
+                className="rounded-lg border border-zinc-700 bg-zinc-800/70 px-2.5 py-1 text-zinc-200 transition hover:bg-zinc-800"
+              >
+                Admin
+              </Link>
+            )}
+            <Link
+              href="/invite"
+              className="rounded-lg border border-zinc-700 px-2.5 py-1 text-zinc-400 transition hover:bg-zinc-800 hover:text-zinc-200"
+            >
+              Invite Gate
+            </Link>
             <span className="flex items-center gap-1 text-zinc-400">
               <Database className="h-3.5 w-3.5" />
               {health.store}
@@ -523,6 +578,15 @@ export default function Home() {
           </div>
         )}
       </header>
+
+      {authRequired && (
+        <div className="flex items-center justify-between border-b border-amber-500/30 bg-amber-500/10 px-4 py-2 text-xs text-amber-200">
+          <span>Authentication required. Redeem an admin-issued recruiter invite token to access this workspace.</span>
+          <Link href="/invite" className="rounded bg-indigo-600 px-2.5 py-1 font-medium text-white hover:bg-indigo-500">
+            Open Invite Gate
+          </Link>
+        </div>
+      )}
 
       {error && (
         <div className="flex items-center justify-between bg-rose-500/10 px-4 py-2 text-xs text-rose-300">
@@ -592,7 +656,20 @@ export default function Home() {
                   <FileText className="h-3.5 w-3.5 shrink-0 text-indigo-400" />
                   <div className="min-w-0 flex-1">
                     <p className="truncate font-medium text-zinc-200">{doc.fileName}</p>
-                    <p className="text-[11px] text-zinc-500">{doc.chunkCount} chunks</p>
+                    <div className="mt-0.5 flex items-center gap-1.5 text-[11px] text-zinc-500">
+                      <span>{doc.chunkCount} chunks</span>
+                      <span
+                        className={`rounded px-1.5 py-0.2 text-[10px] font-medium ${
+                          doc.status === "Indexed"
+                            ? "bg-emerald-500/15 text-emerald-300"
+                            : doc.status === "Failed"
+                              ? "bg-rose-500/15 text-rose-300"
+                              : "bg-indigo-500/15 text-indigo-300"
+                        }`}
+                      >
+                        {doc.status}
+                      </span>
+                    </div>
                   </div>
                   <button
                     type="button"

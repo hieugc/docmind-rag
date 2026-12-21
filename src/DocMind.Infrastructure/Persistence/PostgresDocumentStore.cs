@@ -8,7 +8,9 @@ using Pgvector.EntityFrameworkCore;
 
 namespace DocMind.Infrastructure.Persistence;
 
-public sealed class PostgresDocumentStore(DocMindDbContext db) : IDocumentStore
+public sealed class PostgresDocumentStore(
+    DocMindDbContext db,
+    ITenantContext tenantContext) : IDocumentStore
 {
     public async Task<Notebook> EnsureDefaultNotebookAsync(CancellationToken ct = default)
     {
@@ -17,6 +19,7 @@ public sealed class PostgresDocumentStore(DocMindDbContext db) : IDocumentStore
 
         var notebook = new Notebook
         {
+            TenantId = tenantContext.TenantId,
             Title = "General Knowledge Base",
             Description = "Default enterprise notebook"
         };
@@ -33,6 +36,7 @@ public sealed class PostgresDocumentStore(DocMindDbContext db) : IDocumentStore
 
     public async Task SaveNotebookAsync(Notebook notebook, CancellationToken ct = default)
     {
+        notebook.TenantId = tenantContext.TenantId;
         db.Notebooks.Add(notebook);
         await db.SaveChangesAsync(ct);
     }
@@ -55,7 +59,14 @@ public sealed class PostgresDocumentStore(DocMindDbContext db) : IDocumentStore
 
     public async Task SaveAsync(KnowledgeDocument document, CancellationToken ct = default)
     {
-        db.Documents.Add(document);
+        if (document.TenantId == Guid.Empty)
+            document.TenantId = tenantContext.TenantId;
+
+        var exists = await db.Documents.AnyAsync(d => d.Id == document.Id, ct);
+        if (!exists)
+        {
+            db.Documents.Add(document);
+        }
 
         foreach (var chunk in document.Chunks)
         {
@@ -73,6 +84,15 @@ public sealed class PostgresDocumentStore(DocMindDbContext db) : IDocumentStore
         }
 
         await db.SaveChangesAsync(ct);
+    }
+
+    public async Task UpdateDocumentStatusAsync(Guid documentId, DocumentStatus status, int chunkCount, string? errorMessage = null, CancellationToken ct = default)
+    {
+        await db.Documents.Where(d => d.Id == documentId)
+            .ExecuteUpdateAsync(s => s
+                .SetProperty(d => d.Status, status)
+                .SetProperty(d => d.ChunkCount, chunkCount)
+                .SetProperty(d => d.ErrorMessage, errorMessage), ct);
     }
 
     public async Task<bool> SetSelectedAsync(Guid id, bool isSelected, CancellationToken ct = default)
@@ -115,6 +135,76 @@ public sealed class PostgresDocumentStore(DocMindDbContext db) : IDocumentStore
             .ToListAsync(ct);
     }
 
+    public async Task SaveJobAsync(IngestionJob job, CancellationToken ct = default)
+    {
+        if (job.TenantId == Guid.Empty)
+            job.TenantId = tenantContext.TenantId;
+
+        var exists = await db.IngestionJobs.IgnoreQueryFilters().AnyAsync(j => j.Id == job.Id, ct);
+        if (!exists) db.IngestionJobs.Add(job);
+        else db.IngestionJobs.Update(job);
+        await db.SaveChangesAsync(ct);
+    }
+
+    public Task<IngestionJob?> GetJobAsync(Guid jobId, CancellationToken ct = default)
+        => db.IngestionJobs.AsNoTracking().FirstOrDefaultAsync(j => j.Id == jobId, ct);
+
+    public async Task<IReadOnlyList<IngestionJob>> ListPendingJobsAsync(CancellationToken ct = default)
+        => await db.IngestionJobs
+            .IgnoreQueryFilters()
+            .AsNoTracking()
+            .Where(j => j.Status == IngestionJobStatus.Queued || j.Status == IngestionJobStatus.Processing)
+            .OrderBy(j => j.CreatedAtUtc)
+            .ToListAsync(ct);
+
+    public async Task SaveAccountAsync(ProvisionedAccount account, CancellationToken ct = default)
+    {
+        var exists = await db.ProvisionedAccounts.AnyAsync(a => a.Id == account.Id, ct);
+        if (!exists) db.ProvisionedAccounts.Add(account);
+        else db.ProvisionedAccounts.Update(account);
+        await db.SaveChangesAsync(ct);
+    }
+
+    public Task<ProvisionedAccount?> GetAccountByIdAsync(Guid accountId, CancellationToken ct = default)
+        => db.ProvisionedAccounts.AsNoTracking().FirstOrDefaultAsync(a => a.Id == accountId, ct);
+
+    public Task<ProvisionedAccount?> GetAccountByTokenHashAsync(string tokenHash, CancellationToken ct = default)
+        => db.ProvisionedAccounts.FirstOrDefaultAsync(a => a.InviteTokenHash == tokenHash, ct);
+
+    public async Task<IReadOnlyList<ProvisionedAccount>> ListAccountsAsync(CancellationToken ct = default)
+        => await db.ProvisionedAccounts.AsNoTracking().OrderByDescending(a => a.CreatedAtUtc).ToListAsync(ct);
+
+    public async Task<QuotaCheckResult> TryConsumeAccountRequestAsync(Guid accountId, CancellationToken ct = default)
+    {
+        var now = DateTimeOffset.UtcNow;
+        var nextReset = now.Date.AddDays(1);
+
+        await db.ProvisionedAccounts
+            .Where(a => a.Id == accountId && a.QuotaResetAtUtc <= now)
+            .ExecuteUpdateAsync(s => s
+                .SetProperty(a => a.RequestsUsedToday, 0)
+                .SetProperty(a => a.QuotaResetAtUtc, nextReset), ct);
+
+        var updated = await db.ProvisionedAccounts
+            .Where(a => a.Id == accountId && !a.IsRevoked && a.ExpiresAtUtc > now && a.RequestsUsedToday < a.MaxRequestsPerDay)
+            .ExecuteUpdateAsync(s => s.SetProperty(a => a.RequestsUsedToday, a => a.RequestsUsedToday + 1), ct);
+
+        var acct = await db.ProvisionedAccounts.AsNoTracking().FirstOrDefaultAsync(a => a.Id == accountId, ct);
+        if (acct is null || acct.IsRevoked)
+            return new QuotaCheckResult(false, "account_revoked");
+        if (acct.ExpiresAtUtc <= now)
+            return new QuotaCheckResult(false, "account_expired", ExpiresAtUtc: acct.ExpiresAtUtc);
+        if (updated == 0)
+            return new QuotaCheckResult(false, "quota_exceeded", 0, acct.MaxRequestsPerDay, acct.QuotaResetAtUtc, acct.ExpiresAtUtc);
+
+        return new QuotaCheckResult(
+            true,
+            RemainingToday: Math.Max(0, acct.MaxRequestsPerDay - acct.RequestsUsedToday),
+            MaxRequestsPerDay: acct.MaxRequestsPerDay,
+            ResetAtUtc: acct.QuotaResetAtUtc,
+            ExpiresAtUtc: acct.ExpiresAtUtc);
+    }
+
     public async Task<IReadOnlyList<StudioArtifact>> ListArtifactsAsync(Guid notebookId, CancellationToken ct = default)
         => await db.StudioArtifacts.AsNoTracking()
             .Where(a => a.NotebookId == notebookId)
@@ -123,6 +213,7 @@ public sealed class PostgresDocumentStore(DocMindDbContext db) : IDocumentStore
 
     public async Task SaveArtifactAsync(StudioArtifact artifact, CancellationToken ct = default)
     {
+        artifact.TenantId = tenantContext.TenantId;
         db.StudioArtifacts.Add(artifact);
         await db.SaveChangesAsync(ct);
     }
@@ -138,6 +229,7 @@ public sealed class PostgresDocumentStore(DocMindDbContext db) : IDocumentStore
 
     public async Task SaveNoteAsync(Note note, CancellationToken ct = default)
     {
+        note.TenantId = tenantContext.TenantId;
         var exists = await db.Notes.AnyAsync(n => n.Id == note.Id, ct);
         if (!exists) db.Notes.Add(note);
         else db.Notes.Update(note);

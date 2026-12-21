@@ -65,6 +65,17 @@ public sealed record AudioOverviewResult(
 public sealed record CreateNoteRequest(string Title, string Content);
 public sealed record CreateNotebookRequest(string Title, string? Description = null);
 
+public sealed record CreateAccountRequest(
+    string Label,
+    int MaxNotebooks = 3,
+    int MaxDocuments = 10,
+    long MaxFileSizeBytes = 10 * 1024 * 1024,
+    int MaxRequestsPerDay = 50,
+    int TtlHours = 72,
+    bool SeedSampleDocs = true);
+
+public sealed record RedeemInviteRequest(string InviteToken);
+
 public sealed record EvalQuery(
     string Query,
     string ExpectedSourceFile,
