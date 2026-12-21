@@ -150,7 +150,7 @@ export default function Home() {
   const [isStreaming, setIsStreaming] = useState(false);
   const [isUploading, setIsUploading] = useState(false);
 
-  const [rightTab, setRightTab] = useState<"studio" | "notes" | "inspector">("studio");
+  const [rightTab, setRightTab] = useState<"studio" | "notes" | "inspector">("inspector");
   const [artifacts, setArtifacts] = useState<StudioArtifact[]>([]);
   const [activeArtifact, setActiveArtifact] = useState<StudioArtifact | null>(null);
   const [isGeneratingStudio, setIsGeneratingStudio] = useState(false);
@@ -836,7 +836,7 @@ export default function Home() {
                   Ask across {selectedDocIds.length} selected source{selectedDocIds.length === 1 ? "" : "s"}
                 </h1>
                 <p className="mt-1.5 text-xs text-zinc-400">
-                  Toggle sources on the left, generate Studio Briefings or Podcasts on the right, or ask a question below.
+                  Toggle sources on the left, ask a question below, and click any citation to inspect or edit OCR chunks on the right.
                 </p>
                 <div className="mt-5 flex flex-col gap-2">
                   {SAMPLE_PROMPTS.map((prompt) => (
@@ -888,36 +888,24 @@ export default function Home() {
                         </div>
                       )}
 
-                      {msg.role === "assistant" && msg.content && (
+                      {msg.role === "assistant" && msg.content && msg.metrics && (
                         <div className="mt-2 flex items-center justify-between gap-2 text-[11px] text-zinc-500">
-                          {msg.metrics ? (
-                            <span className="flex items-center gap-1.5">
-                              <span>
-                                {msg.metrics.retrievalMs}ms retrieval · {msg.metrics.candidateCount} chunks ·{" "}
-                                {msg.metrics.provider}
-                              </span>
-                              {msg.metrics.reranked && (
-                                <span className="rounded bg-indigo-500/15 px-1.5 py-0.2 text-[10px] font-medium text-indigo-300">
-                                  Reranked ({msg.metrics.rerankMs ?? 0}ms)
-                                </span>
-                              )}
-                              {msg.metrics.rerankFallback && (
-                                <span className="rounded bg-amber-500/15 px-1.5 py-0.2 text-[10px] font-medium text-amber-300">
-                                  RRF Fallback
-                                </span>
-                              )}
+                          <span className="flex items-center gap-1.5">
+                            <span>
+                              {msg.metrics.retrievalMs}ms retrieval · {msg.metrics.candidateCount} chunks ·{" "}
+                              {msg.metrics.provider}
                             </span>
-                          ) : (
-                            <span />
-                          )}
-                          <button
-                            type="button"
-                            onClick={() => void handleSaveNote(msg.content)}
-                            className="flex items-center gap-1 rounded px-1.5 py-0.5 text-zinc-400 hover:bg-zinc-800 hover:text-indigo-300"
-                          >
-                            <BookmarkPlus className="h-3.5 w-3.5" />
-                            Save to Note
-                          </button>
+                            {msg.metrics.reranked && (
+                              <span className="rounded bg-indigo-500/15 px-1.5 py-0.2 text-[10px] font-medium text-indigo-300">
+                                Reranked ({msg.metrics.rerankMs ?? 0}ms)
+                              </span>
+                            )}
+                            {msg.metrics.rerankFallback && (
+                              <span className="rounded bg-amber-500/15 px-1.5 py-0.2 text-[10px] font-medium text-amber-300">
+                                RRF Fallback
+                              </span>
+                            )}
+                          </span>
                         </div>
                       )}
                     </div>
@@ -955,23 +943,10 @@ export default function Home() {
           </form>
         </main>
 
-        {/* Right Panel: Studio / Notes / Source Inspector */}
+        {/* Right Panel: Citations & OCR Source Inspector */}
         <aside className="flex w-96 flex-col border-l border-zinc-800 bg-zinc-900/40">
-          <div className="flex border-b border-zinc-800 text-xs font-medium">
-            {(["studio", "notes", "inspector"] as const).map((tab) => (
-              <button
-                key={tab}
-                type="button"
-                onClick={() => setRightTab(tab)}
-                className={`flex-1 py-2.5 capitalize transition ${
-                  rightTab === tab
-                    ? "border-b-2 border-indigo-500 text-indigo-300"
-                    : "text-zinc-500 hover:text-zinc-300"
-                }`}
-              >
-                {tab === "inspector" ? "Citations" : tab}
-              </button>
-            ))}
+          <div className="flex border-b border-zinc-800 px-4 py-2.5 text-xs font-medium text-indigo-300">
+            Citations &amp; OCR Inspector
           </div>
 
           <div className="flex-1 overflow-y-auto p-4">
