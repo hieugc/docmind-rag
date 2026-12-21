@@ -8,16 +8,10 @@ import {
   Database,
   FileText,
   FolderPlus,
-  Headphones,
   Loader2,
-  Network,
-  Pin,
-  Play,
   Send,
   ShieldCheck,
   Sparkles,
-  Square,
-  StickyNote,
   Trash2,
   Upload,
   X,
@@ -81,38 +75,6 @@ interface Message {
   metrics?: RetrievalMetrics;
 }
 
-interface StudioArtifact {
-  id: string;
-  notebookId: string;
-  type: string;
-  title: string;
-  content: string;
-  createdAtUtc: string;
-}
-
-interface AudioTurn {
-  speaker: string;
-  text: string;
-}
-
-interface AudioOverview {
-  id: string;
-  notebookId: string;
-  title: string;
-  mode: string;
-  audioUrl?: string | null;
-  script: AudioTurn[];
-}
-
-interface NoteItem {
-  id: string;
-  notebookId: string;
-  title: string;
-  content: string;
-  isPinnedAsSource: boolean;
-  sourceDocumentId?: string | null;
-}
-
 interface HealthInfo {
   status: string;
   provider: string;
@@ -150,20 +112,7 @@ export default function Home() {
   const [isStreaming, setIsStreaming] = useState(false);
   const [isUploading, setIsUploading] = useState(false);
 
-  const [rightTab, setRightTab] = useState<"studio" | "notes" | "inspector">("inspector");
-  const [artifacts, setArtifacts] = useState<StudioArtifact[]>([]);
-  const [activeArtifact, setActiveArtifact] = useState<StudioArtifact | null>(null);
-  const [isGeneratingStudio, setIsGeneratingStudio] = useState(false);
-
-  const [audioOverview, setAudioOverview] = useState<AudioOverview | null>(null);
-  const [isGeneratingAudio, setIsGeneratingAudio] = useState(false);
-  const [activeSpeechTurn, setActiveSpeechTurn] = useState<number | null>(null);
-
-  const [notes, setNotes] = useState<NoteItem[]>([]);
   const [activeCitation, setActiveCitation] = useState<Citation | null>(null);
-  const [editingChunkContent, setEditingChunkContent] = useState("");
-  const [isSavingChunk, setIsSavingChunk] = useState(false);
-  const [chunkSaveMsg, setChunkSaveMsg] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -171,19 +120,11 @@ export default function Home() {
 
   const loadNotebookData = useCallback(async (nbId: string) => {
     if (!nbId) return;
-    const [dRes, aRes, nRes, sRes] = await Promise.all([
+    const [dRes, sRes] = await Promise.all([
       fetch(`${API_URL}/api/documents?notebookId=${nbId}`, { credentials: "include" }),
-      fetch(`${API_URL}/api/notebooks/${nbId}/studio`, { credentials: "include" }),
-      fetch(`${API_URL}/api/notebooks/${nbId}/notes`, { credentials: "include" }),
       fetch(`${API_URL}/api/notebooks/${nbId}/sessions`, { credentials: "include" }),
     ]);
     if (dRes.ok) setDocs(await dRes.json());
-    if (aRes.ok) {
-      const list: StudioArtifact[] = await aRes.json();
-      setArtifacts(list);
-      if (list.length > 0) setActiveArtifact(list[0]);
-    }
-    if (nRes.ok) setNotes(await nRes.json());
     if (sRes.ok) setSessions(await sRes.json());
   }, []);
 
@@ -234,8 +175,6 @@ export default function Home() {
     setActiveNotebookId(nbId);
     setActiveSessionId("");
     setMessages([]);
-    setActiveArtifact(null);
-    setAudioOverview(null);
     setActiveCitation(null);
     await loadNotebookData(nbId);
   };
@@ -436,143 +375,15 @@ export default function Home() {
     }
   };
 
-  const handleGenerateStudio = async (type: "Summary" | "Faq" | "StudyGuide" | "Mindmap") => {
-    if (!activeNotebookId) return;
-    setError(null);
-    setIsGeneratingStudio(true);
-    setRightTab("studio");
-    try {
-      const res = await fetch(`${API_URL}/api/notebooks/${activeNotebookId}/studio`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ type, documentIds: selectedDocIds }),
-      });
-      if (!res.ok) {
-        const body = await res.json().catch(() => ({}));
-        throw new Error(body.error ?? "Studio generation failed");
-      }
-      const artifact: StudioArtifact = await res.json();
-      setArtifacts((prev) => [artifact, ...prev]);
-      setActiveArtifact(artifact);
-    } catch (e) {
-      setError(e instanceof Error ? e.message : "Studio generation failed");
-    } finally {
-      setIsGeneratingStudio(false);
-    }
-  };
-
-  const handleGenerateAudio = async () => {
-    if (!activeNotebookId) return;
-    setError(null);
-    setIsGeneratingAudio(true);
-    setRightTab("studio");
-    try {
-      const res = await fetch(`${API_URL}/api/notebooks/${activeNotebookId}/audio-overview`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(selectedDocIds),
-      });
-      if (!res.ok) {
-        const body = await res.json().catch(() => ({}));
-        throw new Error(body.error ?? "Audio generation failed");
-      }
-      const result: AudioOverview = await res.json();
-      setAudioOverview(result);
-    } catch (e) {
-      setError(e instanceof Error ? e.message : "Audio generation failed");
-    } finally {
-      setIsGeneratingAudio(false);
-    }
-  };
-
-  const playWebSpeech = (script: AudioTurn[]) => {
-    if (!("speechSynthesis" in window)) return;
-    window.speechSynthesis.cancel();
-    let idx = 0;
-
-    const speakNext = () => {
-      if (idx >= script.length) {
-        setActiveSpeechTurn(null);
-        return;
-      }
-      const turn = script[idx];
-      setActiveSpeechTurn(idx);
-      const utterance = new SpeechSynthesisUtterance(turn.text);
-      utterance.pitch = turn.speaker.toLowerCase().includes("maya") ? 1.12 : 0.95;
-      utterance.rate = 1.02;
-      utterance.onend = () => {
-        idx += 1;
-        speakNext();
-      };
-      window.speechSynthesis.speak(utterance);
-    };
-
-    speakNext();
-  };
-
-  const stopWebSpeech = () => {
-    if ("speechSynthesis" in window) window.speechSynthesis.cancel();
-    setActiveSpeechTurn(null);
-  };
-
   const handleSaveNote = async (content: string) => {
     if (!activeNotebookId || !content.trim()) return;
     const title = content.trim().split(/\s+/).slice(0, 6).join(" ") + "...";
-    const res = await fetch(`${API_URL}/api/notebooks/${activeNotebookId}/notes`, {
+    await fetch(`${API_URL}/api/notebooks/${activeNotebookId}/notes`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
+      credentials: "include",
       body: JSON.stringify({ title, content }),
     });
-    if (res.ok) {
-      const created: NoteItem = await res.json();
-      setNotes((prev) => [created, ...prev]);
-      setRightTab("notes");
-    }
-  };
-
-  const handlePinNote = async (noteId: string) => {
-    const res = await fetch(`${API_URL}/api/notes/${noteId}/pin`, { method: "POST" });
-    if (res.ok && activeNotebookId) {
-      await loadNotebookData(activeNotebookId);
-    }
-  };
-
-  const handleDeleteNote = async (noteId: string) => {
-    const res = await fetch(`${API_URL}/api/notes/${noteId}`, { method: "DELETE", credentials: "include" });
-    if (res.ok) setNotes((prev) => prev.filter((n) => n.id !== noteId));
-  };
-
-  const handleSelectCitation = (c: Citation) => {
-    setActiveCitation(c);
-    setEditingChunkContent(c.snippet);
-    setChunkSaveMsg(null);
-    setRightTab("inspector");
-  };
-
-  const handleSaveAndReembedChunk = async () => {
-    if (!activeCitation || !editingChunkContent.trim()) return;
-    setIsSavingChunk(true);
-    setChunkSaveMsg(null);
-    try {
-      const res = await fetch(`${API_URL}/api/chunks/${activeCitation.chunkId}`, {
-        method: "PATCH",
-        headers: { "Content-Type": "application/json" },
-        credentials: "include",
-        body: JSON.stringify({ content: editingChunkContent.trim(), markReviewed: true }),
-      });
-      if (!res.ok) throw new Error("Failed to re-embed chunk");
-      const updated = await res.json();
-      setActiveCitation({
-        ...activeCitation,
-        snippet: updated.content,
-        needsReview: updated.needsReview,
-      });
-      setChunkSaveMsg("Saved & re-embedded chunk.");
-    } catch (e) {
-      setError(e instanceof Error ? e.message : "Failed to save chunk");
-    } finally {
-      setIsSavingChunk(false);
-    }
   };
 
   return (
@@ -865,7 +676,7 @@ export default function Home() {
                             <button
                               key={c.chunkId}
                               type="button"
-                              onClick={() => handleSelectCitation(c)}
+                              onClick={() => setActiveCitation(c)}
                               className={`rounded-md px-2 py-0.5 text-xs font-medium transition ${
                                 activeCitation?.chunkId === c.chunkId
                                   ? "bg-indigo-500/30 text-indigo-200 ring-1 ring-indigo-400"

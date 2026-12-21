@@ -14,8 +14,8 @@ web/.env*.local
 
 # Environment & local DB
 .env
-appsettings.Local.json
-**/appsettings.Local.json
+.env.local
+*.env.local
 *.db
 *.sqlite
 

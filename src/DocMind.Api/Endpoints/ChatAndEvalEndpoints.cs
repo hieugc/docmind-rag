@@ -1,0 +1,172 @@
+using System.Text.Json;
+using DocMind.Application.Abstractions;
+using DocMind.Application.Services;
+using DocMind.Domain.Entities;
+using DocMind.Domain.Models;
+using DocMind.Infrastructure.Options;
+using Microsoft.Extensions.Options;
+
+namespace DocMind.Api.Endpoints;
+
+public static class ChatAndEvalEndpoints
+{
+    public static void MapChatAndEvalEndpoints(this IEndpointRouteBuilder app)
+    {
+        app.MapPost("/api/chat/stream", async (
+            ChatRequest request,
+            RagChatService chatService,
+            IQuotaService quotaService,
+            IOptions<AiOptions> ai,
+            HttpResponse response,
+            CancellationToken ct) =>
+        {
+            var check = await quotaService.TryConsumeRequestAsync(ct);
+            if (!check.Allowed)
+            {
+                response.StatusCode = check.ErrorCode == "quota_exceeded" ? StatusCodes.Status429TooManyRequests : StatusCodes.Status401Unauthorized;
+                await response.WriteAsJsonAsync(new { error = "Quota or session limit reached.", code = check.ErrorCode, check.ResetAtUtc }, ct);
+                return;
+            }
+
+            response.Headers.ContentType = "text/event-stream";
+            response.Headers.CacheControl = "no-cache";
+            response.Headers.Connection = "keep-alive";
+
+            var provider = string.IsNullOrWhiteSpace(ai.Value.ApiKey) ? "Mock" : ai.Value.Provider;
+            var jsonOptions = new JsonSerializerOptions(JsonSerializerDefaults.Web);
+
+            await foreach (var evt in chatService.StreamAnswerAsync(request, provider, ct))
+            {
+                var payload = JsonSerializer.Serialize(evt, jsonOptions);
+                await response.WriteAsync($"data: {payload}\n\n", ct);
+                await response.Body.FlushAsync(ct);
+            }
+        }).RequireRateLimiting("rag-api");
+
+        app.MapGet("/api/notebooks/{notebookId:guid}/sessions", async (
+            Guid notebookId,
+            IDocumentStore store,
+            CancellationToken ct) =>
+        {
+            var sessions = await store.ListChatSessionsAsync(notebookId, ct);
+            return Results.Ok(sessions);
+        });
+
+        app.MapGet("/api/sessions/{sessionId:guid}/messages", async (
+            Guid sessionId,
+            IDocumentStore store,
+            CancellationToken ct) =>
+        {
+            var session = await store.GetChatSessionAsync(sessionId, ct);
+            if (session is null) return Results.NotFound();
+
+            var msgs = await store.ListChatMessagesAsync(sessionId, ct);
+            var jsonOpts = new JsonSerializerOptions(JsonSerializerDefaults.Web);
+            return Results.Ok(msgs.Select(m => new
+            {
+                m.Id,
+                m.SessionId,
+                m.Role,
+                m.Content,
+                citations = string.IsNullOrWhiteSpace(m.CitationsJson)
+                    ? null
+                    : JsonSerializer.Deserialize<IReadOnlyList<Citation>>(m.CitationsJson, jsonOpts),
+                metrics = string.IsNullOrWhiteSpace(m.MetricsJson)
+                    ? null
+                    : JsonSerializer.Deserialize<RetrievalMetrics>(m.MetricsJson, jsonOpts),
+                m.CreatedAtUtc
+            }));
+        });
+
+        app.MapDelete("/api/sessions/{sessionId:guid}", async (
+            Guid sessionId,
+            IDocumentStore store,
+            CancellationToken ct) =>
+        {
+            var deleted = await store.DeleteChatSessionAsync(sessionId, ct);
+            return deleted ? Results.NoContent() : Results.NotFound();
+        });
+
+        app.MapPost("/api/demo/seed", async (
+            Guid? notebookId,
+            DocumentIngestionService ingestion,
+            IDocumentStore store,
+            IQuotaService quotaService,
+            IWebHostEnvironment env,
+            CancellationToken ct) =>
+        {
+            var check = await quotaService.TryConsumeRequestAsync(ct);
+            if (!check.Allowed) return EndpointHelpers.MapQuotaFailure(check);
+
+            var targetNotebookId = notebookId ?? (await store.EnsureDefaultNotebookAsync(ct)).Id;
+            var sampleDir = Path.GetFullPath(Path.Combine(env.ContentRootPath, "..", "..", "docs", "sample-docs"));
+            if (!Directory.Exists(sampleDir))
+                return Results.NotFound(new { error = $"Sample directory not found at {sampleDir}" });
+
+            var seeded = new List<object>();
+            foreach (var path in Directory.GetFiles(sampleDir, "*.md"))
+            {
+                await using var fs = File.OpenRead(path);
+                var outcome = await ingestion.IngestAsync(fs, Path.GetFileName(path), "text/markdown", fs.Length, targetNotebookId, ct);
+                seeded.Add(new { outcome.Document.Id, outcome.Document.FileName, outcome.Document.ChunkCount, outcome.Deduplicated });
+            }
+
+            return Results.Ok(new { notebookId = targetNotebookId, seeded });
+        });
+
+        app.MapGet("/api/eval/runs", async (IDocumentStore store, CancellationToken ct) =>
+        {
+            var runs = await store.ListEvalRunsAsync(20, ct);
+            var jsonOpts = new JsonSerializerOptions(JsonSerializerDefaults.Web);
+            return Results.Ok(runs.Select(r => new
+            {
+                r.Id,
+                r.Provider,
+                r.RerankEnabled,
+                r.TopK,
+                r.RecallAtK,
+                r.MeanReciprocalRank,
+                r.AvgRetrievalMs,
+                report = JsonSerializer.Deserialize<EvalReport>(r.ReportJson, jsonOpts),
+                r.CreatedAtUtc
+            }));
+        });
+
+        app.MapPost("/api/eval/run", async (
+            RetrievalEvaluator evaluator,
+            IDocumentStore store,
+            IReranker reranker,
+            IQuotaService quotaService,
+            IOptions<AiOptions> ai,
+            IReadOnlyList<EvalQuery>? queries,
+            CancellationToken ct) =>
+        {
+            var check = await quotaService.TryConsumeRequestAsync(ct);
+            if (!check.Allowed) return EndpointHelpers.MapQuotaFailure(check);
+
+            var evalSet = queries is { Count: > 0 }
+                ? queries
+                : [
+                    new EvalQuery("What is the remote work and core collaboration hours policy?", "engineering-handbook.md", ["10:00", "15:00"]),
+                    new EvalQuery("How are production incidents escalated and what is the P1 SLA?", "incident-runbook.md", ["15 minutes", "P1"]),
+                    new EvalQuery("What database and vector index does DocMind use?", "engineering-handbook.md", ["pgvector", "HNSW"])
+                ];
+
+            var report = await evaluator.EvaluateAsync(evalSet, topK: 5, ct);
+            var provider = string.IsNullOrWhiteSpace(ai.Value.ApiKey) ? "Mock" : ai.Value.Provider;
+            var jsonOpts = new JsonSerializerOptions(JsonSerializerDefaults.Web);
+            await store.SaveEvalRunAsync(new EvalRun
+            {
+                Provider = provider,
+                RerankEnabled = reranker.IsEnabled,
+                TopK = report.TopK,
+                RecallAtK = report.RecallAtK,
+                MeanReciprocalRank = report.MeanReciprocalRank,
+                AvgRetrievalMs = report.AvgRetrievalMs,
+                ReportJson = JsonSerializer.Serialize(report, jsonOpts)
+            }, ct);
+
+            return Results.Ok(report);
+        });
+    }
+}

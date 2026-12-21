@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { Fragment, useEffect, useState } from "react";
 import { CheckCircle2, ChevronDown, ChevronRight, Play, Sparkles, XCircle } from "lucide-react";
 
 const API_URL = process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:5080";
@@ -185,9 +185,8 @@ export function EvalPanel() {
             {runs.map((run) => {
               const isExpanded = expandedRunId === run.id;
               return (
-                <>
+                <Fragment key={run.id}>
                   <tr
-                    key={run.id}
                     onClick={() => setExpandedRunId(isExpanded ? null : run.id)}
                     className="cursor-pointer hover:bg-zinc-800/40"
                   >
@@ -241,7 +240,7 @@ export function EvalPanel() {
                       </td>
                     </tr>
                   )}
-                </>
+                </Fragment>
               );
             })}
             {runs.length === 0 && (

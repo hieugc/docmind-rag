@@ -1,0 +1,230 @@
+using DocMind.Api.Security;
+using DocMind.Application.Abstractions;
+using DocMind.Application.Services;
+using DocMind.Domain.Entities;
+using DocMind.Domain.Models;
+using DocMind.Infrastructure.Options;
+using Microsoft.Extensions.Options;
+
+namespace DocMind.Api.Endpoints;
+
+public static class NotebookAndDocumentEndpoints
+{
+    public static void MapNotebookAndDocumentEndpoints(this IEndpointRouteBuilder app)
+    {
+        app.MapGet("/api/notebooks", async (IDocumentStore store, CancellationToken ct) =>
+        {
+            await store.EnsureDefaultNotebookAsync(ct);
+            var notebooks = await store.ListNotebooksAsync(ct);
+            return Results.Ok(notebooks);
+        });
+
+        app.MapPost("/api/notebooks", async (
+            CreateNotebookRequest req,
+            IDocumentStore store,
+            IQuotaService quotaService,
+            CancellationToken ct) =>
+        {
+            if (string.IsNullOrWhiteSpace(req.Title))
+                return Results.BadRequest(new { error = "Notebook title is required." });
+
+            var quota = await quotaService.GetCurrentQuotaAsync(ct);
+            if (quota is not null && !quota.IsBypass)
+            {
+                var existing = await store.ListNotebooksAsync(ct);
+                if (existing.Count >= quota.MaxNotebooks)
+                    return Results.Json(new { error = $"Notebook limit ({quota.MaxNotebooks}) reached.", code = "notebook_limit_exceeded" }, statusCode: 429);
+            }
+
+            var notebook = new Notebook { Title = req.Title.Trim(), Description = req.Description?.Trim() };
+            await store.SaveNotebookAsync(notebook, ct);
+            return Results.Created($"/api/notebooks/{notebook.Id}", notebook);
+        });
+
+        app.MapDelete("/api/notebooks/{id:guid}", async (Guid id, IDocumentStore store, CancellationToken ct) =>
+        {
+            var deleted = await store.DeleteNotebookAsync(id, ct);
+            return deleted ? Results.NoContent() : Results.NotFound();
+        });
+
+        app.MapGet("/api/documents", async (Guid? notebookId, IDocumentStore store, CancellationToken ct) =>
+        {
+            var docs = await store.ListAsync(notebookId, ct);
+            return Results.Ok(docs.Select(d => new
+            {
+                d.Id,
+                d.NotebookId,
+                d.FileName,
+                d.ContentType,
+                d.FileSizeBytes,
+                status = d.Status.ToString(),
+                d.IsSelected,
+                d.ChunkCount,
+                d.ErrorMessage,
+                d.CreatedAtUtc
+            }));
+        });
+
+        app.MapPost("/api/documents", async (
+            IFormFile file,
+            Guid? notebookId,
+            DocumentIngestionService ingestion,
+            IDocumentStore store,
+            IQuotaService quotaService,
+            IOptions<IngestionOptions> ingestionOpts,
+            CancellationToken ct) =>
+        {
+            if (file.Length == 0)
+                return Results.BadRequest(new { error = "Uploaded file is empty." });
+
+            var (validSig, sigError) = await UploadValidator.ValidateAsync(file, ct);
+            if (!validSig)
+                return Results.BadRequest(new { error = sigError, code = "invalid_file_signature" });
+
+            var quota = await quotaService.GetCurrentQuotaAsync(ct);
+            var maxBytes = quota is not null && !quota.IsBypass ? quota.MaxFileSizeBytes : ingestionOpts.Value.MaxFileSizeBytes;
+            if (file.Length > maxBytes)
+                return Results.BadRequest(new { error = $"File exceeds max size limit ({maxBytes / (1024 * 1024)} MB).", code = "file_too_large" });
+
+            if (quota is not null && !quota.IsBypass)
+            {
+                var docs = await store.ListAsync(null, ct);
+                if (docs.Count >= quota.MaxDocuments)
+                    return Results.Json(new { error = $"Document limit ({quota.MaxDocuments}) reached.", code = "document_limit_exceeded" }, statusCode: 429);
+            }
+
+            var check = await quotaService.TryConsumeRequestAsync(ct);
+            if (!check.Allowed)
+                return EndpointHelpers.MapQuotaFailure(check);
+
+            await using var stream = file.OpenReadStream();
+            var outcome = await ingestion.EnqueueAsync(
+                stream,
+                file.FileName,
+                file.ContentType ?? "application/octet-stream",
+                file.Length,
+                ingestionOpts.Value.StagingPath,
+                notebookId,
+                ct);
+
+            var d = outcome.Document;
+            if (outcome.Deduplicated)
+            {
+                return Results.Ok(new
+                {
+                    d.Id,
+                    d.NotebookId,
+                    d.FileName,
+                    d.IsSelected,
+                    d.ChunkCount,
+                    status = d.Status.ToString(),
+                    deduplicated = true,
+                    jobId = (Guid?)null
+                });
+            }
+
+            return Results.Accepted($"/api/jobs/{outcome.Job!.Id}", new
+            {
+                d.Id,
+                d.NotebookId,
+                d.FileName,
+                d.IsSelected,
+                d.ChunkCount,
+                status = outcome.Job.Status.ToString(),
+                deduplicated = false,
+                jobId = outcome.Job.Id
+            });
+        }).DisableAntiforgery().RequireRateLimiting("rag-api");
+
+        app.MapGet("/api/jobs/{id:guid}", async (Guid id, IDocumentStore store, CancellationToken ct) =>
+        {
+            var job = await store.GetJobAsync(id, ct);
+            if (job is null) return Results.NotFound();
+
+            return Results.Ok(new
+            {
+                job.Id,
+                job.DocumentId,
+                job.NotebookId,
+                job.FileName,
+                status = job.Status.ToString(),
+                job.Attempts,
+                job.ErrorMessage,
+                job.CreatedAtUtc,
+                job.CompletedAtUtc
+            });
+        });
+
+        app.MapPatch("/api/documents/{id:guid}/toggle", async (
+            Guid id,
+            bool isSelected,
+            IDocumentStore store,
+            CancellationToken ct) =>
+        {
+            var updated = await store.SetSelectedAsync(id, isSelected, ct);
+            return updated ? Results.Ok(new { id, isSelected }) : Results.NotFound();
+        });
+
+        app.MapDelete("/api/documents/{id:guid}", async (Guid id, IDocumentStore store, CancellationToken ct) =>
+        {
+            var removed = await store.DeleteAsync(id, ct);
+            return removed ? Results.NoContent() : Results.NotFound();
+        });
+
+        app.MapGet("/api/documents/{documentId:guid}/chunks", async (
+            Guid documentId,
+            IDocumentStore store,
+            CancellationToken ct) =>
+        {
+            var chunks = await store.ListChunksByDocumentAsync(documentId, ct);
+            return Results.Ok(chunks.Select(c => new
+            {
+                c.Id,
+                c.DocumentId,
+                c.ChunkIndex,
+                c.Content,
+                c.SectionTitle,
+                c.PageNumber,
+                c.TokenEstimate,
+                c.IsOcr,
+                c.OcrConfidence,
+                c.NeedsReview
+            }));
+        });
+
+        app.MapPatch("/api/chunks/{chunkId:guid}", async (
+            Guid chunkId,
+            UpdateChunkRequest req,
+            DocumentIngestionService ingestion,
+            IQuotaService quotaService,
+            CancellationToken ct) =>
+        {
+            var check = await quotaService.TryConsumeRequestAsync(ct);
+            if (!check.Allowed) return EndpointHelpers.MapQuotaFailure(check);
+
+            try
+            {
+                var updated = await ingestion.ReindexChunkAsync(chunkId, req.Content, req.MarkReviewed, ct);
+                if (updated is null) return Results.NotFound();
+
+                return Results.Ok(new
+                {
+                    updated.Id,
+                    updated.DocumentId,
+                    updated.ChunkIndex,
+                    updated.Content,
+                    updated.SectionTitle,
+                    updated.PageNumber,
+                    updated.TokenEstimate,
+                    updated.IsOcr,
+                    updated.OcrConfidence,
+                    updated.NeedsReview
+                });
+            }
+            catch (InvalidOperationException ex)
+            {
+                return Results.BadRequest(new { error = ex.Message });
+            }
+        });
+    }
+}

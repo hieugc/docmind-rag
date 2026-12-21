@@ -1,0 +1,91 @@
+using System.Security.Cryptography;
+using System.Text;
+using DocMind.Application.Abstractions;
+using DocMind.Infrastructure.Auth;
+using DocMind.Infrastructure.Options;
+using Microsoft.Extensions.Options;
+
+namespace DocMind.Api.Middleware;
+
+public static class TenantAuthMiddlewareExtensions
+{
+    public static IApplicationBuilder UseTenantAuth(this IApplicationBuilder app)
+    {
+        return app.Use(async (context, next) =>
+        {
+            var authOpts = context.RequestServices.GetRequiredService<IOptions<AuthOptions>>().Value;
+            var tokenSvc = context.RequestServices.GetRequiredService<AuthTokenService>();
+            var store = context.RequestServices.GetRequiredService<IDocumentStore>();
+
+            AuthClaimPayload? claims = null;
+
+            if (context.Request.Headers.TryGetValue("X-Admin-Key", out var adminKeyHeader)
+                && !string.IsNullOrWhiteSpace(authOpts.AdminApiKey)
+                && CryptographicOperations.FixedTimeEquals(
+                    Encoding.UTF8.GetBytes(adminKeyHeader.ToString()),
+                    Encoding.UTF8.GetBytes(authOpts.AdminApiKey)))
+            {
+                claims = new AuthClaimPayload(null, authOpts.DemoTenantId, "Admin", "Admin", DateTimeOffset.UtcNow.AddDays(1));
+            }
+            else
+            {
+                string? rawToken = null;
+                if (context.Request.Headers.Authorization.FirstOrDefault() is { } authHeader
+                    && authHeader.StartsWith("Bearer ", StringComparison.OrdinalIgnoreCase))
+                {
+                    rawToken = authHeader["Bearer ".Length..].Trim();
+                }
+                else if (context.Request.Cookies.TryGetValue(AuthItemKeys.CookieName, out var cookieToken))
+                {
+                    rawToken = cookieToken;
+                }
+
+                if (!string.IsNullOrWhiteSpace(rawToken))
+                {
+                    var parsed = tokenSvc.ValidateToken(rawToken);
+                    if (parsed is not null)
+                    {
+                        if (parsed.AccountId is { } acctId)
+                        {
+                            var acct = await store.GetAccountByIdAsync(acctId, context.RequestAborted);
+                            if (acct is not null && !acct.IsRevoked && acct.ExpiresAtUtc > DateTimeOffset.UtcNow)
+                                claims = parsed;
+                        }
+                        else
+                        {
+                            claims = parsed;
+                        }
+                    }
+                }
+            }
+
+            if (claims is not null)
+            {
+                context.Items[AuthItemKeys.Claims] = claims;
+            }
+
+            var path = context.Request.Path.Value ?? string.Empty;
+            var isEnforced = authOpts.Mode.Equals("Enforced", StringComparison.OrdinalIgnoreCase);
+            var isPublic = path.Equals("/api/health", StringComparison.OrdinalIgnoreCase)
+                || path.Equals("/api/auth/redeem", StringComparison.OrdinalIgnoreCase)
+                || path.Equals("/api/auth/logout", StringComparison.OrdinalIgnoreCase)
+                || !path.StartsWith("/api/", StringComparison.OrdinalIgnoreCase);
+
+            if (isEnforced && !isPublic && claims is null)
+            {
+                context.Response.StatusCode = StatusCodes.Status401Unauthorized;
+                await context.Response.WriteAsJsonAsync(new { error = "Authentication required.", code = "auth_required" });
+                return;
+            }
+
+            if (path.StartsWith("/api/admin/", StringComparison.OrdinalIgnoreCase) && isEnforced && claims?.Role != "Admin")
+            {
+                context.Response.StatusCode = StatusCodes.Status403Forbidden;
+                await context.Response.WriteAsJsonAsync(new { error = "Admin role required.", code = "admin_required" });
+                return;
+            }
+
+            await next();
+        });
+    }
+}

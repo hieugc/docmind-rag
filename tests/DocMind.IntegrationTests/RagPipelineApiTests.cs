@@ -220,6 +220,16 @@ public sealed class RagPipelineApiTests : IClassFixture<DocMindWebFactory>
     }
 
     [Fact]
+    public async Task Upload_SpoofedPdfSignature_ReturnsBadRequest()
+    {
+        using var form = CreateFileForm("fake.pdf", "not-a-pdf-header", "application/pdf");
+        var resp = await _client.PostAsync("/api/documents", form);
+        Assert.Equal(HttpStatusCode.BadRequest, resp.StatusCode);
+        var body = await resp.Content.ReadAsStringAsync();
+        Assert.Contains("invalid_file_signature", body);
+    }
+
+    [Fact]
     public async Task EnforcedAuth_AdminProvisionsRecruiter_WithQuotaAndTenantIsolation()
     {
         using var factory = new EnforcedAuthWebFactory();
