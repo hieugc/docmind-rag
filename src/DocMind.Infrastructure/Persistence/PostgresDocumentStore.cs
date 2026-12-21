@@ -10,7 +10,7 @@ namespace DocMind.Infrastructure.Persistence;
 
 public sealed class PostgresDocumentStore(
     DocMindDbContext db,
-    ITenantContext tenantContext) : IDocumentStore
+    ITenantContext tenantContext) : IDocumentStore, IOcrCacheStore, IPageChunkStore
 {
     public async Task<Notebook> EnsureDefaultNotebookAsync(CancellationToken ct = default)
     {
@@ -194,6 +194,90 @@ public sealed class PostgresDocumentStore(
             OcrConfidence = entity.OcrConfidence,
             NeedsReview = entity.NeedsReview
         };
+    }
+
+    public async Task<IReadOnlyList<DocumentChunk>?> ReplacePageChunksAsync(
+        Guid documentId,
+        int pageNumber,
+        IReadOnlyList<DocumentChunk> newPageChunks,
+        CancellationToken ct = default)
+    {
+        var doc = await db.Documents.FirstOrDefaultAsync(d => d.Id == documentId, ct);
+        if (doc is null) return null;
+
+        var existingChunks = await db.Chunks
+            .Where(c => c.DocumentId == documentId)
+            .OrderBy(c => c.ChunkIndex)
+            .ToListAsync(ct);
+
+        var toRemove = existingChunks.Where(c => c.PageNumber == pageNumber).ToList();
+        var insertAt = toRemove.Count > 0
+            ? existingChunks.IndexOf(toRemove[0])
+            : existingChunks.Count(c => (c.PageNumber ?? int.MaxValue) < pageNumber);
+
+        foreach (var oldChunk in toRemove)
+            db.Chunks.Remove(oldChunk);
+
+        var remaining = existingChunks.Where(c => c.PageNumber != pageNumber).ToList();
+        var newEntities = newPageChunks.Select(c => new DocumentChunkEntity
+        {
+            Id = c.Id,
+            DocumentId = documentId,
+            ChunkIndex = c.ChunkIndex,
+            Content = c.Content,
+            SectionTitle = c.SectionTitle,
+            PageNumber = pageNumber,
+            TokenEstimate = c.TokenEstimate,
+            IsOcr = c.IsOcr,
+            OcrConfidence = c.OcrConfidence,
+            NeedsReview = c.NeedsReview,
+            Embedding = c.Embedding is null ? null : new Vector(c.Embedding)
+        }).ToList();
+
+        remaining.InsertRange(Math.Clamp(insertAt, 0, remaining.Count), newEntities);
+        for (var i = 0; i < remaining.Count; i++)
+            remaining[i].ChunkIndex = i;
+
+        foreach (var entity in newEntities)
+            db.Chunks.Add(entity);
+
+        doc.ChunkCount = remaining.Count;
+        await db.SaveChangesAsync(ct);
+
+        return newEntities.Select(e => new DocumentChunk
+        {
+            Id = e.Id,
+            DocumentId = e.DocumentId,
+            ChunkIndex = e.ChunkIndex,
+            Content = e.Content,
+            SectionTitle = e.SectionTitle,
+            PageNumber = e.PageNumber,
+            TokenEstimate = e.TokenEstimate,
+            IsOcr = e.IsOcr,
+            OcrConfidence = e.OcrConfidence,
+            NeedsReview = e.NeedsReview
+        }).ToList();
+    }
+
+    Task<OcrCacheEntry?> IOcrCacheStore.GetAsync(string imageHash, string provider, string model, CancellationToken ct)
+        => db.OcrCacheEntries.AsNoTracking()
+            .FirstOrDefaultAsync(x => x.ImageHash == imageHash && x.Provider == provider && x.Model == model, ct);
+
+    async Task IOcrCacheStore.SetAsync(OcrCacheEntry entry, CancellationToken ct)
+    {
+        var existing = await db.OcrCacheEntries
+            .FirstOrDefaultAsync(x => x.ImageHash == entry.ImageHash && x.Provider == entry.Provider && x.Model == entry.Model, ct);
+        if (existing is null)
+        {
+            db.OcrCacheEntries.Add(entry);
+        }
+        else
+        {
+            existing.MarkdownText = entry.MarkdownText;
+            existing.Confidence = entry.Confidence;
+            existing.Warning = entry.Warning;
+        }
+        await db.SaveChangesAsync(ct);
     }
 
     public async Task SaveJobAsync(IngestionJob job, CancellationToken ct = default)

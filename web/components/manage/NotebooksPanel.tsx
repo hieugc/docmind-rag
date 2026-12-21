@@ -1,7 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
-import { FileText, FolderPlus, Loader2, Trash2, Upload } from "lucide-react";
+import { FileText, FolderPlus, Loader2, RefreshCw, Trash2, Upload } from "lucide-react";
 
 const API_URL = process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:5080";
 
@@ -48,9 +48,11 @@ export function NotebooksPanel() {
   const [isUploading, setIsUploading] = useState(false);
 
   const [chunks, setChunks] = useState<ChunkItem[]>([]);
+  const [ocrPages, setOcrPages] = useState<number[]>([]);
   const [activeChunkId, setActiveChunkId] = useState("");
   const [editContent, setEditContent] = useState("");
   const [isSavingChunk, setIsSavingChunk] = useState(false);
+  const [isReOcring, setIsReOcring] = useState(false);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -58,11 +60,21 @@ export function NotebooksPanel() {
   const loadChunks = useCallback(async (docId: string) => {
     if (!docId) {
       setChunks([]);
+      setOcrPages([]);
       setActiveChunkId("");
       setEditContent("");
       return;
     }
-    const res = await fetch(`${API_URL}/api/documents/${docId}/chunks`, { credentials: "include" });
+    const [res, pagesRes] = await Promise.all([
+      fetch(`${API_URL}/api/documents/${docId}/chunks`, { credentials: "include" }),
+      fetch(`${API_URL}/api/documents/${docId}/ocr-pages`, { credentials: "include" }),
+    ]);
+    if (pagesRes.ok) {
+      const pData: { pages?: number[] } = await pagesRes.json();
+      setOcrPages(pData.pages ?? []);
+    } else {
+      setOcrPages([]);
+    }
     if (res.ok) {
       const list: ChunkItem[] = await res.json();
       setChunks(list);
@@ -110,7 +122,14 @@ export function NotebooksPanel() {
             setDocs(docList);
             if (docList.length > 0) {
               setActiveDocId(docList[0].id);
-              const cRes = await fetch(`${API_URL}/api/documents/${docList[0].id}/chunks`, { credentials: "include" });
+              const [cRes, pRes] = await Promise.all([
+                fetch(`${API_URL}/api/documents/${docList[0].id}/chunks`, { credentials: "include" }),
+                fetch(`${API_URL}/api/documents/${docList[0].id}/ocr-pages`, { credentials: "include" }),
+              ]);
+              if (active && pRes.ok) {
+                const pData: { pages?: number[] } = await pRes.json();
+                setOcrPages(pData.pages ?? []);
+              }
               if (active && cRes.ok) {
                 const chunkList: ChunkItem[] = await cRes.json();
                 setChunks(chunkList);
@@ -271,7 +290,36 @@ export function NotebooksPanel() {
     }
   };
 
+  const handleReOcrPage = async (pageNumber: number) => {
+    if (!activeDocId) return;
+    setIsReOcring(true);
+    setStatusMsg(null);
+    setError(null);
+    try {
+      const res = await fetch(`${API_URL}/api/documents/${activeDocId}/pages/${pageNumber}/re-ocr`, {
+        method: "POST",
+        credentials: "include",
+      });
+      if (!res.ok) {
+        const errJson = await res.json().catch(() => ({}));
+        throw new Error(errJson.error ?? "Failed to Re-OCR page");
+      }
+      const data: { confidence: number; chunks: ChunkItem[] } = await res.json();
+      await loadChunks(activeDocId);
+      if (data.chunks.length > 0) {
+        setActiveChunkId(data.chunks[0].id);
+        setEditContent(data.chunks[0].content);
+      }
+      setStatusMsg(`Re-OCR Page ${pageNumber} completed (${Math.round(data.confidence * 100)}% confidence).`);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Failed to Re-OCR page");
+    } finally {
+      setIsReOcring(false);
+    }
+  };
+
   const activeChunk = chunks.find((c) => c.id === activeChunkId) ?? null;
+  const canReOcrActivePage = activeChunk?.pageNumber != null && ocrPages.includes(activeChunk.pageNumber);
 
   return (
     <div className="flex flex-1 flex-col overflow-hidden">
@@ -498,14 +546,27 @@ export function NotebooksPanel() {
                 className="flex-1 rounded-lg border border-zinc-800 bg-zinc-950 p-3 font-mono text-xs leading-relaxed text-zinc-200 focus:border-indigo-500 focus:outline-none"
               />
               {statusMsg && <p className="text-[11px] text-emerald-400">{statusMsg}</p>}
-              <button
-                type="button"
-                disabled={isSavingChunk || !editContent.trim()}
-                onClick={() => void handleSaveAndReembedChunk()}
-                className="w-full rounded-lg bg-indigo-600 px-3 py-2 text-xs font-medium text-white hover:bg-indigo-500 disabled:opacity-50"
-              >
-                {isSavingChunk ? "Re-embedding..." : "Save & Re-embed Chunk"}
-              </button>
+              <div className="flex gap-2">
+                <button
+                  type="button"
+                  disabled={isSavingChunk || isReOcring || !editContent.trim()}
+                  onClick={() => void handleSaveAndReembedChunk()}
+                  className="flex-1 rounded-lg bg-indigo-600 px-3 py-2 text-xs font-medium text-white hover:bg-indigo-500 disabled:opacity-50"
+                >
+                  {isSavingChunk ? "Re-embedding..." : "Save & Re-embed Chunk"}
+                </button>
+                {canReOcrActivePage && activeChunk?.pageNumber && (
+                  <button
+                    type="button"
+                    disabled={isReOcring || isSavingChunk}
+                    onClick={() => void handleReOcrPage(activeChunk.pageNumber!)}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs font-medium text-amber-300 hover:bg-amber-500/20 disabled:opacity-50"
+                  >
+                    <RefreshCw className={`h-3.5 w-3.5 ${isReOcring ? "animate-spin" : ""}`} />
+                    {isReOcring ? "Re-OCR..." : `Re-OCR Page ${activeChunk.pageNumber}`}
+                  </button>
+                )}
+              </div>
             </div>
           ) : (
             <div className="rounded-xl border border-dashed border-zinc-800 p-6 text-center text-xs text-zinc-500">

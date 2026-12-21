@@ -1,9 +1,12 @@
 using DocMind.Application.Abstractions;
 using DocMind.Application.Services;
+using DocMind.Domain.Models;
 
 namespace DocMind.Infrastructure.Parsing;
 
-public sealed class ImageDocumentParser(IOcrService ocrService) : IDocumentParser
+public sealed class ImageDocumentParser(
+    IOcrService ocrService,
+    IOcrPageStorage? pageStorage = null) : IDocumentParser
 {
     private const double ReviewThreshold = 0.75;
 
@@ -34,6 +37,11 @@ public sealed class ImageDocumentParser(IOcrService ocrService) : IDocumentParse
 
         var ext = Path.GetExtension(fileName);
         var mime = ExtensionMimeMap.GetValueOrDefault(ext, "image/png");
+        if (pageStorage is not null && OcrIngestionScope.CurrentDocumentId is Guid activeDocId)
+        {
+            await pageStorage.SavePageImagesAsync(activeDocId, 1, [new OcrPageImageData(bytes, mime)], ct);
+        }
+
         var ocr = await ocrService.ExtractMarkdownAsync(bytes, mime, fileName, ct);
 
         if (string.IsNullOrWhiteSpace(ocr.MarkdownText)) return [];

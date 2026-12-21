@@ -3,6 +3,7 @@ using DocMind.Application.Abstractions;
 using DocMind.Application.Services;
 using DocMind.Infrastructure.AI;
 using DocMind.Infrastructure.Auth;
+using DocMind.Infrastructure.Ocr;
 using DocMind.Infrastructure.Options;
 using DocMind.Infrastructure.Parsing;
 using DocMind.Infrastructure.Persistence;
@@ -26,6 +27,7 @@ public static class DependencyInjection
         services.Configure<AiOptions>(configuration.GetSection(AiOptions.SectionName));
         services.Configure<AuthOptions>(configuration.GetSection(AuthOptions.SectionName));
         services.Configure<IngestionOptions>(configuration.GetSection(IngestionOptions.SectionName));
+        services.Configure<OcrStorageOptions>(configuration.GetSection(OcrStorageOptions.SectionName));
 
         var ingestionOptions = new IngestionOptions();
         configuration.GetSection(IngestionOptions.SectionName).Bind(ingestionOptions);
@@ -40,6 +42,8 @@ public static class DependencyInjection
         if (useInMemory)
         {
             services.AddScoped<IDocumentStore, InMemoryDocumentStore>();
+            services.AddScoped<IOcrCacheStore>(sp => (InMemoryDocumentStore)sp.GetRequiredService<IDocumentStore>());
+            services.AddScoped<IPageChunkStore>(sp => (InMemoryDocumentStore)sp.GetRequiredService<IDocumentStore>());
             services.AddSingleton<InMemoryStoreState>();
         }
         else
@@ -50,7 +54,11 @@ public static class DependencyInjection
             services.AddDbContext<DocMindDbContext>(options =>
                 options.UseNpgsql(connStr, npgsql => npgsql.UseVector()));
             services.AddScoped<IDocumentStore, PostgresDocumentStore>();
+            services.AddScoped<IOcrCacheStore>(sp => (PostgresDocumentStore)sp.GetRequiredService<IDocumentStore>());
+            services.AddScoped<IPageChunkStore>(sp => (PostgresDocumentStore)sp.GetRequiredService<IDocumentStore>());
         }
+
+        services.AddSingleton<IOcrPageStorage, FileSystemOcrPageStorage>();
 
         services.AddSingleton(new IngestionQueue(ingestionOptions.ChannelCapacity));
         services.AddHostedService<IngestionBackgroundService>();

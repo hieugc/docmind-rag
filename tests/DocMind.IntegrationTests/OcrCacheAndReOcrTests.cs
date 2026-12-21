@@ -1,0 +1,170 @@
+using System.Net;
+using System.Text;
+using DocMind.Application.Abstractions;
+using DocMind.Application.Services;
+using DocMind.Domain.Entities;
+using DocMind.Domain.Models;
+using DocMind.Infrastructure.AI;
+using DocMind.Infrastructure.Auth;
+using DocMind.Infrastructure.Ocr;
+using DocMind.Infrastructure.Options;
+using DocMind.Infrastructure.Parsing;
+using DocMind.Infrastructure.Persistence;
+using Microsoft.Extensions.AI;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Options;
+
+namespace DocMind.IntegrationTests;
+
+public sealed class OcrCacheAndReOcrTests
+{
+    [Fact]
+    public async Task VisionLlmOcrService_CachesByImageHash_AndBypassesWhenRequested()
+    {
+        var fakeChat = new CountingChatClient(
+            """{"markdown":"Initial OCR text","confidence":0.91}""",
+            """{"markdown":"Refreshed OCR text","confidence":0.98}""");
+
+        var services = new ServiceCollection();
+        services.AddSingleton<ITenantContext>(new TestTenantContext());
+        services.AddSingleton(new InMemoryStoreState());
+        services.AddScoped<InMemoryDocumentStore>();
+        services.AddScoped<IOcrCacheStore>(sp => sp.GetRequiredService<InMemoryDocumentStore>());
+        services.Configure<AiOptions>(o =>
+        {
+            o.Provider = "Gemini";
+            o.ChatModel = "gemini-3.8-flash";
+        });
+        services.AddSingleton<IChatClient>(fakeChat);
+        services.AddSingleton<VisionLlmOcrService>();
+
+        await using var sp = services.BuildServiceProvider();
+        var ocr = sp.GetRequiredService<VisionLlmOcrService>();
+        var imgBytes = Encoding.UTF8.GetBytes("fake-png-bytes-page-1");
+
+        // 1. First call: cache miss -> calls LLM
+        var first = await ocr.ExtractMarkdownAsync(imgBytes, "image/png", "doc.pdf Page 1", bypassCache: false);
+        Assert.Equal("Initial OCR text", first.MarkdownText);
+        Assert.Equal(1, fakeChat.Calls);
+
+        // 2. Second call with same image: cache hit -> does NOT call LLM
+        var second = await ocr.ExtractMarkdownAsync(imgBytes, "image/png", "doc2.pdf Page 1", bypassCache: false);
+        Assert.Equal("Initial OCR text", second.MarkdownText);
+        Assert.Equal(1, fakeChat.Calls);
+
+        // 3. Re-OCR with bypassCache: true -> calls LLM again & updates cache
+        var third = await ocr.ExtractMarkdownAsync(imgBytes, "image/png", "doc.pdf Page 1", bypassCache: true);
+        Assert.Equal("Refreshed OCR text", third.MarkdownText);
+        Assert.Equal(0.98, third.Confidence);
+        Assert.Equal(2, fakeChat.Calls);
+
+        // 4. Subsequent cached call reflects updated cache entry
+        var fourth = await ocr.ExtractMarkdownAsync(imgBytes, "image/png", "doc.pdf Page 1", bypassCache: false);
+        Assert.Equal("Refreshed OCR text", fourth.MarkdownText);
+        Assert.Equal(2, fakeChat.Calls);
+    }
+
+    [Fact]
+    public async Task ReOcrPageAsync_ReplacesOnlyTargetPageChunks_AndCleansUpOnDelete()
+    {
+        var tempDir = Path.Combine(Path.GetTempPath(), $"docmind-ocr-test-{Guid.NewGuid():N}");
+        try
+        {
+            var fakeChat = new CountingChatClient(
+                """{"markdown":"Initial scanned page content","confidence":0.60}""",
+                """{"markdown":"Improved scanned page content with high clarity","confidence":0.95}""");
+
+            var services = new ServiceCollection();
+            services.AddSingleton<ITenantContext>(new TestTenantContext());
+            services.AddSingleton(new InMemoryStoreState());
+            services.AddScoped<InMemoryDocumentStore>();
+            services.AddScoped<IDocumentStore>(sp => sp.GetRequiredService<InMemoryDocumentStore>());
+            services.AddScoped<IOcrCacheStore>(sp => sp.GetRequiredService<InMemoryDocumentStore>());
+            services.AddScoped<IPageChunkStore>(sp => sp.GetRequiredService<InMemoryDocumentStore>());
+            services.Configure<AiOptions>(o =>
+            {
+                o.Provider = "Gemini";
+                o.ChatModel = "gemini-3.8-flash";
+            });
+            services.Configure<OcrStorageOptions>(o => o.PageStorePath = tempDir);
+            services.AddSingleton<IOcrPageStorage, FileSystemOcrPageStorage>();
+            services.AddSingleton<IChatClient>(fakeChat);
+            services.AddSingleton<IOcrService, VisionLlmOcrService>();
+            services.AddSingleton<IDocumentParser, ImageDocumentParser>();
+            services.AddSingleton<ITextChunker, RecursiveTextChunker>();
+            services.AddSingleton<IEmbeddingGenerator<string, Embedding<float>>>(new MockEmbeddingGenerator(1536));
+            services.AddSingleton(new IngestionQueue(16));
+            services.AddScoped<DocumentIngestionService>();
+
+            await using var sp = services.BuildServiceProvider();
+            using var scope = sp.CreateScope();
+            var ingestion = scope.ServiceProvider.GetRequiredService<DocumentIngestionService>();
+            var pageStorage = scope.ServiceProvider.GetRequiredService<IOcrPageStorage>();
+            var store = scope.ServiceProvider.GetRequiredService<IDocumentStore>();
+
+            await using var imgStream = new MemoryStream(Encoding.UTF8.GetBytes("scanned-invoice-page-bytes"));
+            var outcome = await ingestion.IngestAsync(imgStream, "invoice.png", "image/png", 26);
+
+            Assert.False(outcome.Deduplicated);
+            var storedPages = await pageStorage.ListStoredPageNumbersAsync(outcome.Document.Id);
+            Assert.Equal([1], storedPages);
+
+            var initialChunks = await store.ListChunksByDocumentAsync(outcome.Document.Id);
+            Assert.Single(initialChunks);
+            Assert.True(initialChunks[0].NeedsReview);
+            Assert.Contains("Initial scanned page content", initialChunks[0].Content);
+
+            var reOcr = await ingestion.ReOcrPageAsync(outcome.Document.Id, 1);
+            Assert.NotNull(reOcr);
+            Assert.False(reOcr!.NeedsReview);
+            Assert.Equal(0.95, reOcr.Confidence);
+
+            var updatedChunks = await store.ListChunksByDocumentAsync(outcome.Document.Id);
+            Assert.Single(updatedChunks);
+            Assert.False(updatedChunks[0].NeedsReview);
+            Assert.Contains("Improved scanned page content", updatedChunks[0].Content);
+
+            await pageStorage.DeleteDocumentPagesAsync(outcome.Document.Id);
+            Assert.Empty(await pageStorage.ListStoredPageNumbersAsync(outcome.Document.Id));
+        }
+        finally
+        {
+            if (Directory.Exists(tempDir))
+                Directory.Delete(tempDir, recursive: true);
+        }
+    }
+
+    private sealed class TestTenantContext : ITenantContext
+    {
+        public Guid TenantId => Guid.Parse("11111111-1111-1111-1111-111111111111");
+        public Guid? AccountId => null;
+        public string Role => "Admin";
+        public bool IsAdmin => true;
+        public bool IsAuthenticated => true;
+    }
+
+    private sealed class CountingChatClient(params string[] responses) : IChatClient
+    {
+        private int _index;
+        public int Calls => _index;
+
+        public Task<ChatResponse> GetResponseAsync(
+            IEnumerable<ChatMessage> messages,
+            ChatOptions? options = null,
+            CancellationToken cancellationToken = default)
+        {
+            var text = responses[Math.Min(_index, responses.Length - 1)];
+            _index++;
+            return Task.FromResult(new ChatResponse(new ChatMessage(ChatRole.Assistant, text)));
+        }
+
+        public IAsyncEnumerable<ChatResponseUpdate> GetStreamingResponseAsync(
+            IEnumerable<ChatMessage> messages,
+            ChatOptions? options = null,
+            CancellationToken cancellationToken = default)
+            => throw new NotSupportedException();
+
+        public object? GetService(Type serviceType, object? serviceKey = null) => null;
+        public void Dispose() { }
+    }
+}

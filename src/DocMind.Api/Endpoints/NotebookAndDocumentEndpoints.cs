@@ -41,10 +41,16 @@ public static class NotebookAndDocumentEndpoints
             return Results.Created($"/api/notebooks/{notebook.Id}", notebook);
         });
 
-        app.MapDelete("/api/notebooks/{id:guid}", async (Guid id, IDocumentStore store, CancellationToken ct) =>
+        app.MapDelete("/api/notebooks/{id:guid}", async (Guid id, IDocumentStore store, IOcrPageStorage pageStorage, CancellationToken ct) =>
         {
+            var docs = await store.ListAsync(id, ct);
             var deleted = await store.DeleteNotebookAsync(id, ct);
-            return deleted ? Results.NoContent() : Results.NotFound();
+            if (!deleted) return Results.NotFound();
+
+            foreach (var doc in docs)
+                await pageStorage.DeleteDocumentPagesAsync(doc.Id, ct);
+
+            return Results.NoContent();
         });
 
         app.MapGet("/api/documents", async (Guid? notebookId, IDocumentStore store, CancellationToken ct) =>
@@ -165,10 +171,12 @@ public static class NotebookAndDocumentEndpoints
             return updated ? Results.Ok(new { id, isSelected }) : Results.NotFound();
         });
 
-        app.MapDelete("/api/documents/{id:guid}", async (Guid id, IDocumentStore store, CancellationToken ct) =>
+        app.MapDelete("/api/documents/{id:guid}", async (Guid id, IDocumentStore store, IOcrPageStorage pageStorage, CancellationToken ct) =>
         {
             var removed = await store.DeleteAsync(id, ct);
-            return removed ? Results.NoContent() : Results.NotFound();
+            if (!removed) return Results.NotFound();
+            await pageStorage.DeleteDocumentPagesAsync(id, ct);
+            return Results.NoContent();
         });
 
         app.MapGet("/api/documents/{documentId:guid}/chunks", async (
@@ -226,5 +234,64 @@ public static class NotebookAndDocumentEndpoints
                 return Results.BadRequest(new { error = ex.Message });
             }
         });
+
+        app.MapGet("/api/documents/{documentId:guid}/ocr-pages", async (
+            Guid documentId,
+            IDocumentStore store,
+            IOcrPageStorage pageStorage,
+            CancellationToken ct) =>
+        {
+            var doc = await store.GetAsync(documentId, ct);
+            if (doc is null) return Results.NotFound();
+
+            var pages = await pageStorage.ListStoredPageNumbersAsync(documentId, ct);
+            return Results.Ok(new { documentId, pages });
+        });
+
+        app.MapPost("/api/documents/{documentId:guid}/pages/{pageNumber:int}/re-ocr", async (
+            Guid documentId,
+            int pageNumber,
+            DocumentIngestionService ingestion,
+            IQuotaService quotaService,
+            CancellationToken ct) =>
+        {
+            if (pageNumber < 1)
+                return Results.BadRequest(new { error = "Page number must be >= 1." });
+
+            var check = await quotaService.TryConsumeRequestAsync(ct);
+            if (!check.Allowed) return EndpointHelpers.MapQuotaFailure(check);
+
+            try
+            {
+                var result = await ingestion.ReOcrPageAsync(documentId, pageNumber, ct);
+                if (result is null)
+                    return Results.NotFound(new { error = $"No stored OCR images found for document {documentId} page {pageNumber}." });
+
+                return Results.Ok(new
+                {
+                    result.DocumentId,
+                    result.PageNumber,
+                    result.Confidence,
+                    result.NeedsReview,
+                    chunks = result.UpdatedChunks.Select(c => new
+                    {
+                        c.Id,
+                        c.DocumentId,
+                        c.ChunkIndex,
+                        c.Content,
+                        c.SectionTitle,
+                        c.PageNumber,
+                        c.TokenEstimate,
+                        c.IsOcr,
+                        c.OcrConfidence,
+                        c.NeedsReview
+                    })
+                });
+            }
+            catch (InvalidOperationException ex)
+            {
+                return Results.BadRequest(new { error = ex.Message });
+            }
+        }).RequireRateLimiting("rag-api");
     }
 }

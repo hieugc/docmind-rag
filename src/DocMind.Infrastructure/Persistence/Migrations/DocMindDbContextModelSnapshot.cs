@@ -412,6 +412,49 @@ namespace DocMind.Infrastructure.Persistence.Migrations
                     b.ToTable("studio_artifacts", (string)null);
                 });
 
+            modelBuilder.Entity("DocMind.Domain.Entities.OcrCacheEntry", b =>
+                {
+                    b.Property<Guid>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("uuid");
+
+                    b.Property<double>("Confidence")
+                        .HasColumnType("double precision");
+
+                    b.Property<DateTimeOffset>("CreatedAtUtc")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<string>("ImageHash")
+                        .IsRequired()
+                        .HasMaxLength(128)
+                        .HasColumnType("character varying(128)");
+
+                    b.Property<string>("MarkdownText")
+                        .IsRequired()
+                        .HasColumnType("text");
+
+                    b.Property<string>("Model")
+                        .IsRequired()
+                        .HasMaxLength(128)
+                        .HasColumnType("character varying(128)");
+
+                    b.Property<string>("Provider")
+                        .IsRequired()
+                        .HasMaxLength(64)
+                        .HasColumnType("character varying(64)");
+
+                    b.Property<string>("Warning")
+                        .HasMaxLength(512)
+                        .HasColumnType("character varying(512)");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("ImageHash", "Provider", "Model")
+                        .IsUnique();
+
+                    b.ToTable("ocr_cache_entries", (string)null);
+                });
+
             modelBuilder.Entity("DocMind.Infrastructure.Persistence.DocumentChunkEntity", b =>
                 {
                     b.Property<Guid>("Id")
@@ -455,6 +498,49 @@ namespace DocMind.Infrastructure.Persistence.Migrations
                     b.HasIndex("DocumentId");
 
                     b.ToTable("document_chunks", (string)null);
+                });
+
+            modelBuilder.Entity("DocMind.Domain.Entities.OcrCacheEntry", b =>
+                {
+                    b.Property<Guid>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("uuid");
+
+                    b.Property<double>("Confidence")
+                        .HasColumnType("double precision");
+
+                    b.Property<DateTimeOffset>("CreatedAtUtc")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<string>("ImageHash")
+                        .IsRequired()
+                        .HasMaxLength(128)
+                        .HasColumnType("character varying(128)");
+
+                    b.Property<string>("MarkdownText")
+                        .IsRequired()
+                        .HasColumnType("text");
+
+                    b.Property<string>("Model")
+                        .IsRequired()
+                        .HasMaxLength(128)
+                        .HasColumnType("character varying(128)");
+
+                    b.Property<string>("Provider")
+                        .IsRequired()
+                        .HasMaxLength(64)
+                        .HasColumnType("character varying(64)");
+
+                    b.Property<string>("Warning")
+                        .HasMaxLength(512)
+                        .HasColumnType("character varying(512)");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("ImageHash", "Provider", "Model")
+                        .IsUnique();
+
+                    b.ToTable("ocr_cache_entries", (string)null);
                 });
 
             modelBuilder.Entity("DocMind.Infrastructure.Persistence.DocumentChunkEntity", b =>

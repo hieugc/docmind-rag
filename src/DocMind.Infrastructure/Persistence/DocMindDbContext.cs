@@ -20,6 +20,7 @@ public sealed class DocMindDbContext(
     public DbSet<ChatSession> ChatSessions => Set<ChatSession>();
     public DbSet<StoredChatMessage> ChatMessages => Set<StoredChatMessage>();
     public DbSet<EvalRun> EvalRuns => Set<EvalRun>();
+    public DbSet<OcrCacheEntry> OcrCacheEntries => Set<OcrCacheEntry>();
 
     protected override void OnModelCreating(ModelBuilder modelBuilder)
     {
@@ -133,6 +134,18 @@ public sealed class DocMindDbContext(
             entity.Property(x => x.ReportJson).HasColumnType("jsonb").IsRequired();
             entity.HasIndex(x => new { x.TenantId, x.CreatedAtUtc });
             entity.HasQueryFilter(x => x.TenantId == tenantContext.TenantId);
+        });
+
+        modelBuilder.Entity<OcrCacheEntry>(entity =>
+        {
+            entity.ToTable("ocr_cache_entries");
+            entity.HasKey(x => x.Id);
+            entity.Property(x => x.ImageHash).HasMaxLength(128).IsRequired();
+            entity.Property(x => x.Provider).HasMaxLength(64).IsRequired();
+            entity.Property(x => x.Model).HasMaxLength(128).IsRequired();
+            entity.Property(x => x.MarkdownText).IsRequired();
+            entity.Property(x => x.Warning).HasMaxLength(512);
+            entity.HasIndex(x => new { x.ImageHash, x.Provider, x.Model }).IsUnique();
         });
     }
 }

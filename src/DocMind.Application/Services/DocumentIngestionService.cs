@@ -1,6 +1,8 @@
 using System.Security.Cryptography;
+using System.Text;
 using DocMind.Application.Abstractions;
 using DocMind.Domain.Entities;
+using DocMind.Domain.Models;
 using Microsoft.Extensions.AI;
 
 namespace DocMind.Application.Services;
@@ -11,7 +13,10 @@ public sealed class DocumentIngestionService(
     IEmbeddingGenerator<string, Embedding<float>> embeddingGenerator,
     IDocumentStore store,
     ITenantContext tenantContext,
-    IngestionQueue queue)
+    IngestionQueue queue,
+    IOcrService? ocrService = null,
+    IOcrPageStorage? pageStorage = null,
+    IPageChunkStore? pageChunkStore = null)
 {
     public async Task<IngestionOutcome> IngestAsync(
         Stream content,
@@ -165,7 +170,11 @@ public sealed class DocumentIngestionService(
         Guid documentId,
         CancellationToken ct)
     {
-        var segments = await parser.ParseAsync(stream, fileName, ct);
+        IReadOnlyList<ParsedSegment> segments;
+        using (OcrIngestionScope.Begin(documentId))
+        {
+            segments = await parser.ParseAsync(stream, fileName, ct);
+        }
         var drafts = chunker.Chunk(segments);
 
         if (drafts.Count == 0)
@@ -223,6 +232,85 @@ public sealed class DocumentIngestionService(
         var embedding = await embeddingGenerator.GenerateVectorAsync(normalized, cancellationToken: ct);
         var tokenEstimate = Math.Max(1, (int)Math.Ceiling(normalized.Length / 4.0));
         return await store.UpdateChunkAsync(chunkId, normalized, embedding.ToArray(), tokenEstimate, !markReviewed, ct);
+    }
+
+    public async Task<ReOcrPageResult?> ReOcrPageAsync(
+        Guid documentId,
+        int pageNumber,
+        CancellationToken ct = default)
+    {
+        if (ocrService is null || pageStorage is null || pageChunkStore is null)
+            throw new InvalidOperationException("Per-page Re-OCR services are not configured.");
+
+        var doc = await store.GetAsync(documentId, ct);
+        if (doc is null) return null;
+
+        var images = await pageStorage.GetPageImagesAsync(documentId, pageNumber, ct);
+        if (images.Count == 0) return null;
+
+        var pageBuilder = new StringBuilder();
+        var minConfidence = 1.0;
+
+        foreach (var img in images)
+        {
+            ct.ThrowIfCancellationRequested();
+            var ocr = ocrService is ICacheableOcrService cacheable
+                ? await cacheable.ExtractMarkdownAsync(img.Bytes, img.MimeType, $"{doc.FileName} Page {pageNumber}", bypassCache: true, ct)
+                : await ocrService.ExtractMarkdownAsync(img.Bytes, img.MimeType, $"{doc.FileName} Page {pageNumber}", ct);
+
+            if (!string.IsNullOrWhiteSpace(ocr.MarkdownText))
+            {
+                pageBuilder.AppendLine(ocr.MarkdownText);
+                pageBuilder.AppendLine();
+                minConfidence = Math.Min(minConfidence, ocr.Confidence);
+            }
+        }
+
+        var combined = TextNormalizer.Normalize(pageBuilder.ToString());
+        if (string.IsNullOrWhiteSpace(combined))
+            throw new InvalidOperationException($"Re-OCR produced empty text for '{doc.FileName}' page {pageNumber}.");
+
+        const double reviewThreshold = 0.75;
+        var needsReview = minConfidence < reviewThreshold;
+        var segment = new ParsedSegment(
+            combined,
+            PageNumber: pageNumber,
+            SectionTitle: $"Page {pageNumber} (OCR)",
+            IsOcr: true,
+            OcrConfidence: minConfidence,
+            NeedsReview: needsReview);
+
+        var drafts = chunker.Chunk([segment]);
+        if (drafts.Count == 0)
+            throw new InvalidOperationException($"No chunks generated after Re-OCR for page {pageNumber}.");
+
+        var embeddings = await embeddingGenerator.GenerateAsync(
+            drafts.Select(d => d.Content),
+            cancellationToken: ct);
+
+        var newChunks = new List<DocumentChunk>(drafts.Count);
+        for (var i = 0; i < drafts.Count; i++)
+        {
+            var draft = drafts[i];
+            newChunks.Add(new DocumentChunk
+            {
+                DocumentId = documentId,
+                ChunkIndex = draft.Index,
+                Content = draft.Content,
+                SectionTitle = draft.SectionTitle,
+                PageNumber = pageNumber,
+                TokenEstimate = draft.TokenEstimate,
+                IsOcr = true,
+                OcrConfidence = minConfidence,
+                NeedsReview = needsReview,
+                Embedding = embeddings[i].Vector.ToArray()
+            });
+        }
+
+        var replaced = await pageChunkStore.ReplacePageChunksAsync(documentId, pageNumber, newChunks, ct);
+        if (replaced is null) return null;
+
+        return new ReOcrPageResult(documentId, pageNumber, minConfidence, needsReview, replaced);
     }
 
     private static void TryDeleteFile(string path)

@@ -17,10 +17,11 @@ public sealed class InMemoryStoreState
     public ConcurrentDictionary<Guid, ChatSession> ChatSessions { get; } = new();
     public ConcurrentDictionary<Guid, StoredChatMessage> ChatMessages { get; } = new();
     public ConcurrentDictionary<Guid, EvalRun> EvalRuns { get; } = new();
+    public ConcurrentDictionary<string, OcrCacheEntry> OcrCache { get; } = new(StringComparer.Ordinal);
     public object QuotaLock { get; } = new();
 }
 
-public sealed class InMemoryDocumentStore(ITenantContext tenantContext, InMemoryStoreState state) : IDocumentStore
+public sealed class InMemoryDocumentStore(ITenantContext tenantContext, InMemoryStoreState state) : IDocumentStore, IOcrCacheStore, IPageChunkStore
 {
     private ConcurrentDictionary<Guid, Notebook> _notebooks => state.Notebooks;
     private ConcurrentDictionary<Guid, KnowledgeDocument> _documents => state.Documents;
@@ -181,6 +182,61 @@ public sealed class InMemoryDocumentStore(ITenantContext tenantContext, InMemory
         }
 
         return Task.FromResult<DocumentChunk?>(null);
+    }
+
+    public Task<IReadOnlyList<DocumentChunk>?> ReplacePageChunksAsync(
+        Guid documentId,
+        int pageNumber,
+        IReadOnlyList<DocumentChunk> newPageChunks,
+        CancellationToken ct = default)
+    {
+        if (!_documents.TryGetValue(documentId, out var doc) || doc.TenantId != CurrentTenantId)
+            return Task.FromResult<IReadOnlyList<DocumentChunk>?>(null);
+
+        var ordered = doc.Chunks.OrderBy(c => c.ChunkIndex).ToList();
+        var firstOldIdx = ordered.FindIndex(c => c.PageNumber == pageNumber);
+        var insertAt = firstOldIdx >= 0
+            ? firstOldIdx
+            : ordered.Count(c => (c.PageNumber ?? int.MaxValue) < pageNumber);
+
+        ordered.RemoveAll(c => c.PageNumber == pageNumber);
+        var inserted = newPageChunks.Select(c => new DocumentChunk
+        {
+            Id = c.Id,
+            DocumentId = documentId,
+            ChunkIndex = c.ChunkIndex,
+            Content = c.Content,
+            SectionTitle = c.SectionTitle,
+            PageNumber = pageNumber,
+            TokenEstimate = c.TokenEstimate,
+            IsOcr = c.IsOcr,
+            OcrConfidence = c.OcrConfidence,
+            NeedsReview = c.NeedsReview,
+            Embedding = c.Embedding
+        }).ToList();
+
+        ordered.InsertRange(Math.Clamp(insertAt, 0, ordered.Count), inserted);
+        for (var i = 0; i < ordered.Count; i++)
+            ordered[i].ChunkIndex = i;
+
+        doc.Chunks.Clear();
+        doc.Chunks.AddRange(ordered);
+        doc.ChunkCount = doc.Chunks.Count;
+
+        return Task.FromResult<IReadOnlyList<DocumentChunk>?>(inserted);
+    }
+
+    Task<OcrCacheEntry?> IOcrCacheStore.GetAsync(string imageHash, string provider, string model, CancellationToken ct)
+    {
+        var key = $"{imageHash}|{provider}|{model}";
+        return Task.FromResult(state.OcrCache.TryGetValue(key, out var entry) ? entry : null);
+    }
+
+    Task IOcrCacheStore.SetAsync(OcrCacheEntry entry, CancellationToken ct)
+    {
+        var key = $"{entry.ImageHash}|{entry.Provider}|{entry.Model}";
+        state.OcrCache[key] = entry;
+        return Task.CompletedTask;
     }
 
     public Task SaveJobAsync(IngestionJob job, CancellationToken ct = default)

@@ -1,11 +1,14 @@
 using System.Text;
 using DocMind.Application.Abstractions;
 using DocMind.Application.Services;
+using DocMind.Domain.Models;
 using UglyToad.PdfPig;
 
 namespace DocMind.Infrastructure.Parsing;
 
-public sealed class PdfDocumentParser(IOcrService ocrService) : IDocumentParser
+public sealed class PdfDocumentParser(
+    IOcrService ocrService,
+    IOcrPageStorage? pageStorage = null) : IDocumentParser
 {
     private const int MinTextLayerChars = 40;
     private const double ReviewThreshold = 0.75;
@@ -46,6 +49,7 @@ public sealed class PdfDocumentParser(IOcrService ocrService) : IDocumentParser
             var pageBuilder = new StringBuilder();
             var minConfidence = 1.0;
             var hadOcr = false;
+            var storedImages = new List<OcrPageImageData>();
 
             foreach (var img in page.GetImages())
             {
@@ -65,6 +69,8 @@ public sealed class PdfDocumentParser(IOcrService ocrService) : IDocumentParser
 
                 if (imgBytes is null || imgBytes.Length == 0) continue;
 
+                storedImages.Add(new OcrPageImageData(imgBytes, mime));
+
                 var ocr = await ocrService.ExtractMarkdownAsync(
                     imgBytes, mime, $"{fileName} Page {page.Number}", ct);
                 if (!string.IsNullOrWhiteSpace(ocr.MarkdownText))
@@ -74,6 +80,11 @@ public sealed class PdfDocumentParser(IOcrService ocrService) : IDocumentParser
                     minConfidence = Math.Min(minConfidence, ocr.Confidence);
                     hadOcr = true;
                 }
+            }
+
+            if (pageStorage is not null && OcrIngestionScope.CurrentDocumentId is Guid activeDocId && storedImages.Count > 0)
+            {
+                await pageStorage.SavePageImagesAsync(activeDocId, page.Number, storedImages, ct);
             }
 
             var combined = TextNormalizer.Normalize(pageBuilder.ToString());
