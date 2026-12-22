@@ -32,6 +32,7 @@ services:
       Auth__Mode: ${DOCMIND_AUTH_MODE:-DemoBypass}
       Auth__SigningKey: ${DOCMIND_SIGNING_KEY:-}
       Auth__AdminApiKey: ${DOCMIND_ADMIN_API_KEY:-}
+      OpenApi__Enabled: ${DOCMIND_OPENAPI_ENABLED:-false}
       Ai__Provider: ${DOCMIND_AI_PROVIDER:-Mock}
       Ai__ApiKey: ${DOCMIND_AI_API_KEY:-}
       Ai__BaseUrl: ${DOCMIND_AI_BASE_URL:-}

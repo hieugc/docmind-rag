@@ -142,27 +142,41 @@ public sealed class RagChatService(
         var useTree = treeStore is not null && pipeline is EvaluationPipeline.Default or EvaluationPipeline.TreeRerank;
         var useReranker = reranker.IsEnabled && pipeline is EvaluationPipeline.Default or EvaluationPipeline.TreeRerank;
         var candidatePool = useReranker ? Math.Max(topK * 4, 20) : topK;
+        var vector = queryEmbedding.ToArray();
         var retrievalSw = Stopwatch.StartNew();
         IReadOnlyList<RetrievalResult> rawHits;
         using (DocMindTelemetry.ActivitySource.StartActivity("retrieval.hybrid_rrf"))
         {
-            rawHits = useTree && IsBroadQuery(query)
-                ? await treeStore!.SearchSummariesAsync(queryEmbedding.ToArray(), scope, topK, ct)
-                : [];
-            if (rawHits.Count == 0)
-            {
-                rawHits = await store.HybridSearchAsync(query, queryEmbedding.ToArray(), candidatePool,
-                    scope.DocumentId, scope.NotebookId, scope.DocumentIds, ct, scope.NodeIds,
-                    vectorOnly: pipeline == EvaluationPipeline.VectorOnly);
-            }
+            rawHits = await store.HybridSearchAsync(query, vector, candidatePool,
+                scope.DocumentId, scope.NotebookId, scope.DocumentIds, ct, scope.NodeIds,
+                vectorOnly: pipeline == EvaluationPipeline.VectorOnly);
         }
 
         var reranked = useReranker
             ? await reranker.RerankAsync(query, rawHits, topK, ct)
             : new RerankOutcome(rawHits.Take(topK).ToArray(), 0, false, false);
+        var evidence = reranked.Results;
+        if (useTree && IsBroadQuery(query))
+        {
+            using var summaryActivity = DocMindTelemetry.ActivitySource.StartActivity("retrieval.tree_summaries");
+            var summaries = await treeStore!.SearchSummariesAsync(vector, scope, Math.Min(topK, 2), ct);
+            if (summaries.Count > 0)
+            {
+                var merged = evidence.ToList();
+                foreach (var summary in summaries)
+                {
+                    var index = merged.FindIndex(hit => hit.ChunkId == summary.ChunkId);
+                    if (index < 0) merged.Add(summary);
+                    else merged[index] = merged[index] with { ContextExcerpt = summary.ContextExcerpt };
+                }
+
+                evidence = merged;
+            }
+        }
+
         var hits = useTree
-            ? await treeStore!.ExpandContextAsync(reranked.Results, scope, Math.Min(topK, 4), ct)
-            : reranked.Results;
+            ? await treeStore!.ExpandContextAsync(evidence, scope, Math.Min(topK, 4), ct)
+            : evidence;
         retrievalSw.Stop();
         DocMindTelemetry.RetrievalDurationMs.Record(retrievalSw.ElapsedMilliseconds);
         return (hits, new RetrievalMetrics(retrievalSw.ElapsedMilliseconds, embedSw.ElapsedMilliseconds,

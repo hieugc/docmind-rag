@@ -22,16 +22,23 @@ public static class OperationalProbes
         deadline.CancelAfter(TimeSpan.FromSeconds(3));
         try
         {
-            var connection = db.Database.GetDbConnection();
-            await connection.OpenAsync(deadline.Token);
-            await using var command = connection.CreateCommand();
-            command.CommandText = "SELECT EXISTS (SELECT 1 FROM pg_extension WHERE extname = 'vector')";
-            command.CommandTimeout = 3;
-            return await command.ExecuteScalarAsync(deadline.Token) is true
-                ? Results.Ok()
-                : Results.StatusCode(StatusCodes.Status503ServiceUnavailable);
+            await db.Database.OpenConnectionAsync(deadline.Token);
+            try
+            {
+                await using var command = db.Database.GetDbConnection().CreateCommand();
+                command.CommandText = "SELECT EXISTS (SELECT 1 FROM pg_extension WHERE extname = 'vector')";
+                command.CommandTimeout = 3;
+                return await command.ExecuteScalarAsync(deadline.Token) is true
+                    ? Results.Ok()
+                    : Results.StatusCode(StatusCodes.Status503ServiceUnavailable);
+            }
+            finally
+            {
+                await db.Database.CloseConnectionAsync();
+            }
         }
         catch (Exception ex) when (ex is DbException or TimeoutException
+            || ex is InvalidOperationException { InnerException: DbException or TimeoutException }
             || ex is OperationCanceledException && !context.RequestAborted.IsCancellationRequested)
         {
             return Results.StatusCode(StatusCodes.Status503ServiceUnavailable);

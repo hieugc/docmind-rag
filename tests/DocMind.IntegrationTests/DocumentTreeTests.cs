@@ -24,6 +24,9 @@ namespace DocMind.IntegrationTests;
 
 public sealed class DocumentTreeTests
 {
+    private const string BroadOffersQuery = "Give an overview of Offers Friday";
+    private const string BroadInterviewQuery = "Summarize Interview Wednesday";
+
     private const string Source = """
         # Hiring
         Applicant policy and job descriptions are guidance.
@@ -173,7 +176,7 @@ public sealed class DocumentTreeTests
 
             var postgres = new PostgresDocumentStore(db, tenant);
             var memory = new InMemoryDocumentStore(tenant, new InMemoryStoreState());
-            var document = BuildDocument(tenant.TenantId, notebook);
+            var document = await BuildDocumentAsync(tenant.TenantId, notebook);
             await memory.SaveAsync(document);
             await postgres.SaveAsync(document);
             var scope = new RetrievalScope(notebook, null, null, [document.Nodes[1].Id]);
@@ -189,6 +192,7 @@ public sealed class DocumentTreeTests
                 Assert.Empty(await store.HybridSearchAsync("Wednesday", vector, 5, selectedNodeIds: []));
                 Assert.Empty(await treeStore.SearchSummariesAsync(vector, scope, 5));
                 Assert.NotEmpty(await treeStore.SearchSummariesAsync(vector, scope with { NodeIds = null }, 5));
+                await VerifyBroadQueryEvidenceAsync(store, treeStore, tenant, document);
             }
 
             db.ChangeTracker.Clear();
@@ -215,7 +219,74 @@ public sealed class DocumentTreeTests
         }
     }
 
-    private static KnowledgeDocument BuildDocument(Guid tenant, Guid notebook)
+    [Fact]
+    public async Task BroadQueryUsesRankedLeafEvidenceAndScopedSummaries()
+    {
+        var tenant = new MutableTenantContext();
+        tenant.Set(Guid.NewGuid(), null, "Admin", true);
+        var store = new InMemoryDocumentStore(tenant, new InMemoryStoreState());
+        var notebook = await store.EnsureDefaultNotebookAsync();
+        var document = await BuildDocumentAsync(tenant.TenantId, notebook.Id);
+        await store.SaveAsync(document);
+
+        await VerifyBroadQueryEvidenceAsync(store, store, tenant, document);
+    }
+
+    private static async Task VerifyBroadQueryEvidenceAsync(IDocumentStore store, IDocumentTreeStore treeStore,
+        ITenantContext tenant, KnowledgeDocument document)
+    {
+        using var chat = new EvidenceClient();
+        var service = new RagChatService(new MockEmbeddingGenerator(1536), chat, store, new NoOpReranker(), tenant, treeStore);
+        var interview = document.Chunks[0];
+        var offers = document.Chunks[1];
+
+        async Task<IReadOnlyList<Citation>> AnswerAsync(string query, IReadOnlyList<Guid>? nodes = null)
+        {
+            var request = new ChatRequest(query, NotebookId: document.NotebookId, TopK: 1,
+                DocumentIds: [document.Id], SelectedNodeIds: nodes);
+            IReadOnlyList<Citation> citations = [];
+            await foreach (var step in service.StreamAnswerAsync(request, "Mock"))
+            {
+                if (step.Citations is { } found) citations = found;
+            }
+            return citations;
+        }
+
+        var broad = await AnswerAsync(BroadOffersQuery);
+        Assert.Equal(offers.Id, broad[0].ChunkId);
+        Assert.Contains(broad, hit => hit.ChunkId == interview.Id);
+        Assert.Contains(chat.Evidence.EnumerateArray(), item => item.GetProperty("contextExcerpt").GetString() == document.FileName);
+
+        var repeated = await AnswerAsync(BroadInterviewQuery);
+        Assert.Equal(interview.Id, repeated[0].ChunkId);
+        Assert.Single(repeated, hit => hit.ChunkId == interview.Id);
+        Assert.Equal(document.FileName, chat.Evidence[0].GetProperty("contextExcerpt").GetString());
+
+        var scoped = await AnswerAsync(BroadOffersQuery, [offers.NodeId!.Value]);
+        Assert.Equal(offers.Id, Assert.Single(scoped).ChunkId);
+        Assert.Equal(JsonValueKind.Null, chat.Evidence[0].GetProperty("contextExcerpt").ValueKind);
+    }
+
+    private sealed class EvidenceClient : DelegatingChatClient
+    {
+        public EvidenceClient() : base(new MockChatClient()) { }
+
+        public JsonElement Evidence { get; private set; }
+
+        public override IAsyncEnumerable<ChatResponseUpdate> GetStreamingResponseAsync(IEnumerable<ChatMessage> messages,
+            ChatOptions? options = null, CancellationToken cancellationToken = default)
+        {
+            var input = messages.ToArray();
+            const string opening = "<reference_data>\n";
+            const string closing = "\n</reference_data>";
+            var reference = Assert.Single(input, message => message.Text?.StartsWith(opening, StringComparison.Ordinal) == true).Text!;
+            using var json = JsonDocument.Parse(reference[opening.Length..^closing.Length]);
+            Evidence = json.RootElement.Clone();
+            return base.GetStreamingResponseAsync(input, options, cancellationToken);
+        }
+    }
+
+    private static async Task<KnowledgeDocument> BuildDocumentAsync(Guid tenant, Guid notebook)
     {
         var document = new KnowledgeDocument
         {
@@ -225,6 +296,7 @@ public sealed class DocumentTreeTests
         var tree = new DocumentTreeBuilder(document);
         var vector = new float[1536];
         vector[0] = 1;
+        using var embedding = new MockEmbeddingGenerator(1536);
         foreach (var title in new[] { "Interview", "Offers" })
         {
             var content = title == "Interview" ? "Interview Wednesday" : "Offers Friday";
@@ -232,7 +304,8 @@ public sealed class DocumentTreeTests
             document.Chunks.Add(new DocumentChunk
             {
                 DocumentId = document.Id, ChunkIndex = document.Chunks.Count, NodeId = nodeId,
-                Content = content, SectionTitle = title, Embedding = vector
+                Content = content, SectionTitle = title,
+                Embedding = (await embedding.GenerateVectorAsync(title == "Interview" ? BroadInterviewQuery : BroadOffersQuery)).ToArray()
             });
         }
         document.Nodes.AddRange(tree.Build().Select(node => node with { SummaryText = node.Title, SummaryEmbedding = vector }));

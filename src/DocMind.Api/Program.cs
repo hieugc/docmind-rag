@@ -95,8 +95,11 @@ app.UseCors();
 app.UseTenantAuth();
 app.UseRateLimiter();
 
-app.MapOpenApi();
-app.MapScalarApiReference();
+if (app.Environment.IsDevelopment() || app.Configuration.GetValue<bool>("OpenApi:Enabled"))
+{
+    app.MapOpenApi();
+    app.MapScalarApiReference();
+}
 
 app.MapAuthAndAdminEndpoints();
 app.MapOperationalProbes();

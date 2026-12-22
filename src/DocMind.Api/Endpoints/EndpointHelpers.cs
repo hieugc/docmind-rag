@@ -4,6 +4,12 @@ namespace DocMind.Api.Endpoints;
 
 public static class EndpointHelpers
 {
+    public static void SetPrivateContentHeaders(HttpResponse response)
+    {
+        response.Headers.XContentTypeOptions = "nosniff";
+        response.Headers.CacheControl = "private, no-store";
+    }
+
     public static IResult MapQuotaFailure(QuotaCheckResult check)
     {
         var status = check.ErrorCode == "quota_exceeded"

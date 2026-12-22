@@ -16,6 +16,7 @@ using DocumentFormat.OpenXml.Spreadsheet;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Infrastructure;
 using Microsoft.EntityFrameworkCore.Migrations;
+using Microsoft.Extensions.AI;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging.Abstractions;
 using Npgsql;
@@ -133,6 +134,43 @@ public sealed class RetrievalQualityTests
         var runs = await api.GetFromJsonAsync<JsonElement>("/api/eval/runs");
         Assert.Equal(report.FaithfulnessScore, runs[0].GetProperty("faithfulnessScore").GetDouble());
         Assert.Equal(report.CitationAccuracy, runs[0].GetProperty("citationAccuracy").GetDouble());
+    }
+
+    [Theory]
+    [InlineData("{\"support\":[[1]]}", "unused", true, 1)]
+    [InlineData("invalid-json", "{\"support\":[[1]]}", true, 2)]
+    [InlineData("{\"support\":[]}", "{\"support\":[[1]]}", true, 2)]
+    [InlineData("{\"support\":[[2]]}", "{\"support\":[[1]]}", true, 2)]
+    [InlineData("{\"support\":[null]}", "{\"support\":[]}", false, 2)]
+    public async Task LiveGroundingJudgeRetriesInvalidJudgmentOnce(string first, string second, bool scored, int attempts)
+    {
+        using var chat = new JudgeResponseClient(first, second);
+        var judge = new GroundingJudge(chat, NullLogger<GroundingJudge>.Instance, useMock: false);
+        var evidence = new RetrievalResult(Guid.NewGuid(), Guid.NewGuid(), "guide.md", 0,
+            "The reset runs daily.", null, null, 0, 0, 0);
+
+        var result = await judge.JudgeAsync("How often?", "The reset runs daily. [1]", [evidence]);
+
+        Assert.Equal(attempts, chat.Requests.Count);
+        if (attempts == 2)
+        {
+            Assert.Contains("exactly 1 lists", chat.Requests[1][0].Text);
+            Assert.Equal(chat.Requests[0][1].Text, chat.Requests[1][1].Text);
+        }
+        Assert.Equal(scored ? new GroundingScores(1, 1) : null, result);
+    }
+
+    private sealed class JudgeResponseClient(params string[] replies) : DelegatingChatClient(new MockChatClient())
+    {
+        public List<ChatMessage[]> Requests { get; } = [];
+
+        public override Task<ChatResponse> GetResponseAsync(IEnumerable<ChatMessage> messages,
+            ChatOptions? options = null, CancellationToken cancellationToken = default)
+        {
+            var text = replies[Requests.Count];
+            Requests.Add(messages.ToArray());
+            return Task.FromResult(new ChatResponse(new ChatMessage(ChatRole.Assistant, text)));
+        }
     }
 
     [PostgresFact]

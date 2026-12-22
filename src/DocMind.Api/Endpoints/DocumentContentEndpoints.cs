@@ -77,8 +77,7 @@ public static class DocumentContentEndpoints
     {
         response.ContentType = mime;
         response.ContentLength = read.Length;
-        response.Headers.XContentTypeOptions = "nosniff";
-        response.Headers.CacheControl = "private, no-store";
+        EndpointHelpers.SetPrivateContentHeaders(response);
         await read.Stream.CopyToAsync(response.Body, ct);
     }
 

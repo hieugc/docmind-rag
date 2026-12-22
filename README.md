@@ -20,6 +20,7 @@ Open [the workspace](http://localhost:3000). Use **Load sample documents** or dr
 - **Legacy Word and full-page Vision** — Set `DOCMIND_INSTALL_LIBREOFFICE=true` to enable `.doc` conversion. Set `DOCMIND_INSTALL_POPPLER=true` and `DOCMIND_PDF_LAYOUT_MODE=FullPageVision` for the optional Poppler renderer. Set a Vision-capable provider for live OCR.
 - **Ports and API origin** — Set `DOCMIND_DB_PORT`, `DOCMIND_API_PORT`, or `DOCMIND_WEB_PORT` as needed. `DOCMIND_PUBLIC_API_URL` is the browser-visible address and is baked into the web image at build time.
 - **Deployment** — Use `DOCMIND_ENVIRONMENT=Production`, `DOCMIND_AUTH_MODE=Enforced`, and supply database, signing, and admin secrets through the environment. Deploy the web and API behind HTTPS with the deployed web origin in `Cors:AllowedOrigins`. Give worker replicas shared S3 storage or a shared volume. Set `DOCMIND_AUTO_MIGRATE=false` when migrations run as a separate deployment step.
+- **API reference** — OpenAPI and Scalar are available in Development. Outside Development, set `OpenApi__Enabled=true` on the API or `DOCMIND_OPENAPI_ENABLED=true` in Compose to expose `/openapi/v1.json` and `/scalar/v1`.
 
 </details>
 
@@ -63,13 +64,13 @@ flowchart LR
 ```
 
 - **Ingestion** combines native PDF text and figure OCR, XML with namespace-aware XPath, DOCX, legacy Word via optional LibreOffice, spreadsheets, Markdown, text, and images. Upload signatures, package expansion limits, and OCR quotas apply before provider dispatch.
-- **Retrieval** combines vector cosine similarity with Vietnamese accent-insensitive full-text search via Reciprocal Rank Fusion. Tree summaries handle broad questions, and parent-child expansion adds context to scoped results. Multi-turn queries are rewritten for retrieval. Spreadsheet queries support deterministic aggregation and source-row citations.
+- **Retrieval** combines vector cosine similarity with Vietnamese accent-insensitive full-text search via Reciprocal Rank Fusion. Broad questions retain ranked passages and receive up to two scoped tree summaries. Parent-child expansion adds context, and multi-turn queries are rewritten for retrieval. Spreadsheet queries support deterministic aggregation and source-row citations.
 - **Persistence** keeps original and figure assets under tenant-scoped keys. A replacement becomes active after indexing, and retrieval excludes archived versions. PostgreSQL uses `FOR UPDATE SKIP LOCKED` and renewable leases for concurrent worker claims.
 - **Isolation** uses tenant-scoped database queries and content streaming, invite-based sessions, per-account quotas, and separate liveness and readiness checks.
 
 ## Reproducible benchmark
 
-Eight frozen questions over the two bundled Markdown files, with top K = 3, one warm-up case per pipeline, and real Ollama models `qwen2.5:1.5b` and `qwen3-embedding:4b` on PostgreSQL. Retrieval time covers search, reranking, and expansion when applicable.
+The v3.0 release baseline uses eight frozen questions over the two bundled Markdown files, with top K = 3, one warm-up case per pipeline, and real Ollama models `qwen2.5:1.5b` and `qwen3-embedding:4b` on PostgreSQL. Retrieval time covers search, reranking, and expansion when applicable.
 
 | Pipeline | Recall@3 | MRR | Avg retrieval | Faithfulness | Citation accuracy | Judge coverage | Reranked / fallback |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -78,6 +79,8 @@ Eight frozen questions over the two bundled Markdown files, with top K = 3, one 
 | Tree + Hybrid RRF + LlmReranker | 75% | 0.4583 | 732.12 ms | 100% | 33.3% | 3/8 | 8/8 · 0/8 |
 
 On these short documents, Vector-Only and Hybrid RRF ranked the labelled passage first for every question. The tree pipeline was slower and ranked the labelled passage less reliably. Grounding averages include only the cases the judge could score. [Raw runs and corpus hashes](docs/benchmarks/v3.0-ollama.json)
+
+The audit follow-up recovered both missed broad questions. Overall TreeRerank Recall@3 stayed at 62.5% in the fresh before-and-after comparison, and MRR fell from 0.3958 to 0.3333. [Follow-up evidence and scored-case coverage](docs/walkthrough.md#v30-audit-fixes)
 
 To reproduce, pull both models into Ollama and run the API against a disposable PostgreSQL database with the Ollama settings in [`.env.example`](.env.example). Set `Rerank__Enabled=true` and `Rerank__TimeoutMs=20000`. Start the API in Development with `Auth__Mode=DemoBypass`, then run:
 

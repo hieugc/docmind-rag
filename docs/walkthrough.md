@@ -50,3 +50,20 @@ Phase v3.0a adds hybrid PDF OCR, XML and legacy Word ingestion, bounded OpenXML 
 - `docker compose config` passed for DB-only, full, and full with MinIO. Both full stacks built and reached healthy PostgreSQL, API readiness HTTP 200, and web HTTP 200. Ingested a hybrid PDF and opened both its original byte range and figure from Local and MinIO storage. The MinIO stack also converted and indexed a benign legacy Word file with the LibreOffice variant.
 - Ran eight frozen cases on PostgreSQL and Ollama with a warm-up for each pipeline. The benchmark verified all three records through `GET /api/eval/runs`. Both baseline pipelines ranked the labelled passage first for every case. The tree pipeline reranked 8/8 cases with zero fallback, and produced lower Recall@3 and MRR on the bundled corpus. The model judge returned valid scores for 5/8 Vector-Only, 4/8 Hybrid RRF, and 3/8 tree pipeline cases. [Raw results](benchmarks/v3.0-ollama.json) · [Reproduction steps](../README.md#reproducible-benchmark)
 - The release gate passed 47 tests, including PostgreSQL and MinIO tests and real LibreOffice and Poppler fixtures. It also passed the .NET Release build with zero warnings, Next.js build and lint with zero warnings, and Modern Web Guidance legacy scan with zero findings. EF Core reported no pending model changes.
+
+# v3.0 audit fixes
+
+- Broad questions now retain the same scoped Hybrid RRF leaf retrieval as detailed questions. Up to two document or chapter summaries supplement the ranked passages. A summary tied to an existing citation only adds its excerpt. InMemory and PostgreSQL regressions cover the matching leaf, duplicate citations, and summaries outside the selected branch.
+- OpenAPI and Scalar are enabled in Development. An explicit `OpenApi:Enabled=true` is required elsewhere. The legacy PDF image route checks notebook ownership and applies the same private cache and content-sniffing headers as current assets. The readiness probe uses EF Core to acquire and release its connection and reports unavailable PostgreSQL as HTTP 503.
+- The grounding judge retries invalid JSON, claim counts, or passage numbers once in the original time budget. Unavailable judgments remain unscored. The existing Mock scoring is deterministic.
+- Repeated the eight-question Ollama benchmark with the same corpus hashes, model IDs, top K, and warm-up. All six reports were verified against persisted evaluation history. Grounding averages cover only scored cases. [Raw before and after runs](benchmarks/v3.0-audit-ollama.json)
+
+| Pipeline | Recall@3 before → after | MRR before → after | Avg retrieval ms before → after | Judge coverage before → after |
+| --- | ---: | ---: | ---: | ---: |
+| Vector-Only | 100% → 100% | 1.0000 → 1.0000 | 7.50 → 8.62 | 1/8 → 3/8 |
+| Hybrid RRF | 100% → 100% | 1.0000 → 1.0000 | 12.75 → 14.62 | 5/8 → 0/8 |
+| Tree + Hybrid RRF + LlmReranker | 62.5% → 62.5% | 0.3958 → 0.3333 | 483.62 → 591.25 | 1/8 → 1/8 |
+
+The tree pipeline retrieved relevant passages for both formerly missed broad questions. It missed two additional detailed questions, leaving overall Recall@3 at 62.5%, and MRR fell. The run reranked all eight queries with zero fallback after the change. These results demonstrate the broad-routing fix on the sample and leave overall reranking and judge quality measurable for a separate comparison.
+
+`bash scripts/verify.sh` passed all 56 tests, including disposable PostgreSQL, MinIO, LibreOffice, and Poppler fixtures. Release build and frontend lint completed with zero warnings, and the legacy scan returned zero findings. Compose configuration passed for the DB-only, full, and MinIO variants.

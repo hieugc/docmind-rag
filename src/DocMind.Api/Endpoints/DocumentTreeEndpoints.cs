@@ -76,13 +76,22 @@ public static class DocumentTreeEndpoints
         }).DisableAntiforgery().RequireRateLimiting("rag-api");
 
         routes.MapGet("/api/documents/{id:guid}/pages/{pageNumber:int}/images/{index:int}", async (
-            Guid id, int pageNumber, int index, IDocumentStore store, IOcrPageStorage storage, CancellationToken ct) =>
+            Guid id, int pageNumber, int index, HttpResponse response, IDocumentStore store,
+            IOcrPageStorage storage, CancellationToken ct) =>
         {
-            if (pageNumber < 1 || index < 1 || await store.GetAsync(id, ct) is not { Status: DocumentStatus.Indexed })
+            if (pageNumber < 1 || index < 1
+                || await store.GetAsync(id, ct) is not { Status: DocumentStatus.Indexed } document
+                || await store.GetNotebookAsync(document.NotebookId, ct) is null)
+            {
                 return Results.NotFound();
+            }
+
             var images = await storage.GetPageImagesAsync(id, pageNumber, ct);
             var image = images.FirstOrDefault(image => image.SourceMeta?.FigureIndex == index);
-            return image is null ? Results.NotFound() : Results.File(image.Bytes, image.MimeType);
+            if (image is null) return Results.NotFound();
+
+            EndpointHelpers.SetPrivateContentHeaders(response);
+            return Results.File(image.Bytes, image.MimeType);
         });
     }
 

@@ -19,6 +19,26 @@ public sealed class RagPipelineApiTests : IClassFixture<DocMindWebFactory>
         _client = factory.CreateClient();
     }
 
+    [Theory]
+    [InlineData("Development", null, HttpStatusCode.OK)]
+    [InlineData("Production", null, HttpStatusCode.NotFound)]
+    [InlineData("Production", "true", HttpStatusCode.OK)]
+    public async Task ApiReferenceIsOptInOutsideDevelopment(string environment, string? enabled, HttpStatusCode expected)
+    {
+        using var factory = new EnforcedAuthWebFactory().WithWebHostBuilder(builder =>
+        {
+            builder.UseEnvironment(environment)
+                .UseSetting("Auth:SigningKey", "api-reference-integration-test-signing-key");
+            if (enabled is not null) builder.UseSetting("OpenApi:Enabled", enabled);
+        });
+        using var client = factory.CreateClient();
+        using var schema = await client.GetAsync("/openapi/v1.json");
+        using var scalar = await client.GetAsync("/scalar/v1");
+
+        Assert.Equal(expected, schema.StatusCode);
+        Assert.Equal(expected, scalar.StatusCode);
+    }
+
     [Fact]
     public async Task Health_ReturnsHealthyMockInMemory()
     {

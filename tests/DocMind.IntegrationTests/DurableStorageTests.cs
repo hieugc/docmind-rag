@@ -323,9 +323,19 @@ public sealed class DurableStorageTests
         Assert.Equal(HttpStatusCode.NotFound, (await outsider.GetAsync(assetUrl)).StatusCode);
         Assert.Equal(HttpStatusCode.NotFound, (await owner.GetAsync($"/api/documents/{upload.Id}/assets/placeholder.png")).StatusCode);
 
+        var legacyImageUrl = $"/api/documents/{upload.Id}/pages/1/images/1";
+        using var legacyImage = await owner.GetAsync(legacyImageUrl);
+        Assert.Equal(HttpStatusCode.OK, legacyImage.StatusCode);
+        Assert.Equal("image/png", legacyImage.Content.Headers.ContentType?.MediaType);
+        Assert.Equal("nosniff", Assert.Single(legacyImage.Headers.GetValues("X-Content-Type-Options")));
+        Assert.True(legacyImage.Headers.CacheControl is { Private: true, NoStore: true });
+        Assert.Equal(await image.Content.ReadAsByteArrayAsync(), await legacyImage.Content.ReadAsByteArrayAsync());
+        Assert.Equal(HttpStatusCode.NotFound, (await outsider.GetAsync(legacyImageUrl)).StatusCode);
+
         Assert.Equal(HttpStatusCode.NoContent, (await owner.DeleteAsync($"/api/documents/{upload.Id}")).StatusCode);
         Assert.Equal(HttpStatusCode.NotFound, (await owner.GetAsync(path)).StatusCode);
         Assert.Equal(HttpStatusCode.NotFound, (await owner.GetAsync(assetUrl)).StatusCode);
+        Assert.Equal(HttpStatusCode.NotFound, (await owner.GetAsync(legacyImageUrl)).StatusCode);
     }
 
     private static async Task<(KnowledgeDocument Doc, IngestionJob Job)> ReserveAsync(IDurableIngestionStore store,
