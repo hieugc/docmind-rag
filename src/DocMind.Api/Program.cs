@@ -15,7 +15,7 @@ using Scalar.AspNetCore;
 DotEnvLoader.LoadEnvLocal(Directory.GetCurrentDirectory());
 
 var builder = WebApplication.CreateBuilder(args);
-builder.Logging.AddProvider(new DocMind.Api.RetryFileLoggerProvider(builder.Configuration["RetryLog:Path"] ?? Path.Combine(builder.Environment.ContentRootPath, "logs", "retry.jsonl")));
+builder.Logging.AddProvider(new DocMind.Api.RetryFileLoggerProvider(string.IsNullOrWhiteSpace(builder.Configuration["RetryLog:Path"]) ? Path.Combine(builder.Environment.ContentRootPath, "logs", "retry.jsonl") : builder.Configuration["RetryLog:Path"]!));
 
 const long maxUploadBytes = 50L * 1024 * 1024;
 builder.WebHost.ConfigureKestrel(k => k.Limits.MaxRequestBodySize = maxUploadBytes);

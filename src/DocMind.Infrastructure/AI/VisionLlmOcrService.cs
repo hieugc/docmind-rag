@@ -132,8 +132,11 @@ public sealed class VisionLlmOcrService(
                     var reset = new DateTimeOffset(today.AddDays(1).ToDateTime(TimeOnly.MinValue), TimeSpan.Zero);
                     throw new OcrQuotaExceededException($"OCR daily limit of {limit} pages exceeded.", reset);
                 }
+                using var callTimeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                callTimeout.CancelAfter(TimeSpan.FromSeconds(Math.Clamp(options.VisionOcrTimeoutSeconds, 1, 300)));
                 var response = await chatClient.GetResponseAsync(
-                    [new ChatMessage(ChatRole.User, messages)], cancellationToken: ct);
+                    [new ChatMessage(ChatRole.User, messages)], cancellationToken: callTimeout.Token);
+                ct.ThrowIfCancellationRequested();
                 extracted = ParseResponse(response.Text ?? string.Empty, pending.Count);
                 if (!extracted.Any(result => result.Warning == "Unstructured Vision OCR response"))
                 {
@@ -142,13 +145,21 @@ public sealed class VisionLlmOcrService(
                 }
                 logger?.LogWarning(new EventId(42701, "Retry"), "Vision OCR {OperationId} attempt {Attempt} {Outcome} ({FailureType})", operationId, attempt, attempt == 2 ? "exhausted" : "retry", "InvalidData");
             }
-            catch (Exception ex) when (ex is InvalidDataException || ex is HttpRequestException http && RetryPolicy.IsTransient(http))
+            catch (OperationCanceledException ex) when (!ct.IsCancellationRequested)
+            {
+                logger?.LogWarning(new EventId(42701, "Retry"), "Vision OCR {OperationId} attempt {Attempt} {Outcome} ({FailureType})", operationId, attempt, attempt == 2 ? "exhausted" : "retry", "Timeout");
+                if (attempt == 2) throw new TimeoutException("Vision OCR call timed out.", ex);
+                await RetryPolicy.DelayAsync(ct);
+            }
+            catch (Exception ex) when (!ct.IsCancellationRequested && (ex is InvalidDataException || RetryPolicy.IsTransient(ex)))
             {
                 logger?.LogWarning(new EventId(42701, "Retry"), "Vision OCR {OperationId} attempt {Attempt} {Outcome} ({FailureType})", operationId, attempt, attempt == 2 ? "exhausted" : "retry", ex.GetType().Name);
                 if (attempt == 2) throw;
+                if (RetryPolicy.IsTransient(ex)) await RetryPolicy.DelayAsync(ct);
             }
             catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested)
             {
+                ct.ThrowIfCancellationRequested();
                 logger?.LogWarning(new EventId(42701, "Retry"), "Vision OCR {OperationId} attempt {Attempt} {Outcome} ({FailureType})", operationId, attempt, "failed", ex.GetType().Name);
                 throw;
             }
@@ -179,15 +190,16 @@ public sealed class VisionLlmOcrService(
         {
             if (count == 1)
             {
-                if (LlmJsonExtractor.TryExtractObject(raw) is { } json
-                    && JsonSerializer.Deserialize<OcrJsonPayload>(json, JsonOptions) is { } item)
+                if (LlmJsonExtractor.TryExtractObject(raw) is { } json)
                 {
-                    return [ToResult(item)];
+                    if (JsonSerializer.Deserialize<OcrJsonPayload>(json, JsonOptions) is { Markdown: not null } item)
+                        return [ToResult(item)];
+                    throw new InvalidDataException("Vision OCR response is missing markdown.");
                 }
             }
             else if (LlmJsonExtractor.TryExtractArray(raw) is { } json
                 && JsonSerializer.Deserialize<OcrJsonPayload[]>(json, JsonOptions) is { } batch && batch.Length == count
-                && batch.All(item => item is not null))
+                && batch.All(item => item is not null && item.Markdown is not null))
             {
                 var ordered = batch.OrderBy(item => item.Image).ToArray();
                 if (ordered.Select(item => item.Image).SequenceEqual(Enumerable.Range(1, count)))
@@ -196,9 +208,9 @@ public sealed class VisionLlmOcrService(
                 }
             }
         }
-        catch (JsonException)
+        catch (JsonException ex)
         {
-            // Fall back only when a response can be attributed to one image.
+            throw new InvalidDataException("Vision OCR response has an invalid schema.", ex);
         }
 
         if (count == 1)

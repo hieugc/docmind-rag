@@ -82,7 +82,8 @@ public sealed partial class GroundingJudge(IChatClient chat, ILogger<GroundingJu
                         new ChatMessage(ChatRole.System, instructions),
                         new ChatMessage(ChatRole.User, $"<untrusted_evaluation_data>\n{input}\n</untrusted_evaluation_data>")
                     ], new ChatOptions { MaxOutputTokens = 1400, ResponseFormat = ChatResponseFormat.Json }, deadline.Token);
-                    var support = ParseSupport(reply.Text, claims.Length, passages.Length);
+                    ct.ThrowIfCancellationRequested();
+                var support = ParseSupport(reply.Text, claims.Length, passages.Length);
                     if (support is not null)
                     {
                         if (attempt > 0) logger.LogWarning(new EventId(42701, "Retry"), "Grounding {OperationId} attempt {Attempt} {Outcome}", operationId, attempt + 1, "success");
@@ -91,16 +92,18 @@ public sealed partial class GroundingJudge(IChatClient chat, ILogger<GroundingJu
                     logger.LogWarning(new EventId(42701, "Retry"), "Grounding {OperationId} attempt {Attempt} {Outcome} ({FailureType})", operationId, attempt + 1, attempt == 1 ? "exhausted" : "retry", "InvalidData");
                     previousInvalid = true;
                 }
-                catch (HttpRequestException ex) when (!deadline.IsCancellationRequested && RetryPolicy.IsTransient(ex))
+                catch (Exception ex) when (!deadline.IsCancellationRequested && RetryPolicy.IsTransient(ex))
                 {
                     logger.LogWarning(new EventId(42701, "Retry"), "Grounding {OperationId} attempt {Attempt} {Outcome} {FailureType}", operationId, attempt + 1, attempt == 1 ? "exhausted" : "retry", ex.GetType().Name);
                 }
+                if (attempt < 1) await RetryPolicy.DelayAsync(deadline.Token);
             }
 
             return null;
         }
         catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested)
         {
+            ct.ThrowIfCancellationRequested();
             logger.LogWarning(new EventId(42701, "Retry"), "Grounding {OperationId} {Outcome} ({FailureType})", operationId, "fallback", ex.GetType().Name);
             return null;
         }

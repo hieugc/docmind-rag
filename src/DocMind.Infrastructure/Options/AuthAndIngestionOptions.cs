@@ -29,6 +29,7 @@ public sealed class IngestionOptions
     public double MaxArchiveCompressionRatio { get; set; } = 200;
     public int MaxOcrPagesPerFile { get; set; } = 30;
     public int MaxOcrPagesPerDay { get; set; } = 100;
+    public int VisionOcrTimeoutSeconds { get; set; } = 45;
 }
 
 public enum PdfLayoutMode { HybridPdfPig, LayoutSidecar, FullPageVision }

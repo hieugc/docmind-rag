@@ -23,7 +23,7 @@ internal sealed class DocumentTreeSummaryWorker(
                 foreach (var item in pending)
                     await RefreshAsync(item, stoppingToken);
             }
-            catch (Exception ex) when (ex is not OperationCanceledException)
+            catch (Exception ex) when (ex is not OperationCanceledException || !stoppingToken.IsCancellationRequested)
             {
                 logger.LogWarning(ex, "Unable to scan pending document summaries.");
             }
@@ -44,7 +44,7 @@ internal sealed class DocumentTreeSummaryWorker(
             var nodes = await summaryService.SummarizeAsync(snapshot.Nodes, snapshot.Chunks, ct);
             await store.PublishSummariesAsync(item.DocumentId, snapshot.Document.TreeRevision, nodes, ct);
         }
-        catch (Exception ex) when (ex is not OperationCanceledException)
+        catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested)
         {
             logger.LogWarning(ex, "Unable to refresh summaries for document {DocumentId}.", item.DocumentId);
         }

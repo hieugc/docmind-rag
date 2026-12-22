@@ -100,7 +100,8 @@ public sealed class LlmReranker(
                         new ChatMessage(ChatRole.System, systemPrompt),
                         new ChatMessage(ChatRole.User, prompt)
                     ], cancellationToken: timeoutCts.Token);
-                    indices = ParseIndices(response.Text, candidates.Count);
+                    ct.ThrowIfCancellationRequested();
+                indices = ParseIndices(response.Text, candidates.Count);
                     if (indices.Count > 0)
                     {
                         if (attempt > 1) logger?.LogWarning(new EventId(42701, "Retry"), "Rerank {OperationId} attempt {Attempt} {Outcome}", operationId, attempt, "success");
@@ -108,10 +109,11 @@ public sealed class LlmReranker(
                     }
                     logger?.LogWarning(new EventId(42701, "Retry"), "Rerank {OperationId} attempt {Attempt} {Outcome} ({FailureType})", operationId, attempt, attempt == 2 ? "exhausted" : "retry", "InvalidData");
                 }
-                catch (HttpRequestException ex) when (!timeoutCts.IsCancellationRequested && RetryPolicy.IsTransient(ex))
+                catch (Exception ex) when (!timeoutCts.IsCancellationRequested && RetryPolicy.IsTransient(ex))
                 {
                     logger?.LogWarning(new EventId(42701, "Retry"), "Rerank {OperationId} attempt {Attempt} {Outcome} ({FailureType})", operationId, attempt, attempt == 2 ? "exhausted" : "retry", ex.GetType().Name);
                 }
+                if (attempt < 2) await RetryPolicy.DelayAsync(timeoutCts.Token);
             }
             if (indices.Count == 0)
             {
@@ -138,6 +140,7 @@ public sealed class LlmReranker(
         }
         catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested)
         {
+            ct.ThrowIfCancellationRequested();
             logger?.LogWarning(new EventId(42701, "Retry"), "Rerank {OperationId} {Outcome} ({FailureType})", operationId, "fallback", ex.GetType().Name);
             sw.Stop();
             return new RerankOutcome(candidates.Take(topK).ToList(), sw.ElapsedMilliseconds, false, true);

@@ -143,6 +143,32 @@ public sealed class OcrCacheAndReOcrTests
     }
 
     [Fact]
+    public async Task VisionOcrRetriesJsonMissingMarkdown()
+    {
+        var fakeChat = new CountingChatClient("""{"confidence":0.9}""", """{"markdown":"retry ok","confidence":0.9}""");
+        var services = new ServiceCollection();
+        services.AddScoped<MutableTenantContext>();
+        services.AddScoped<ITenantContext>(sp => sp.GetRequiredService<MutableTenantContext>());
+        services.AddSingleton(TimeProvider.System);
+        services.AddSingleton(new InMemoryStoreState());
+        services.AddScoped<InMemoryDocumentStore>();
+        services.AddScoped<IOcrCacheStore>(sp => sp.GetRequiredService<InMemoryDocumentStore>());
+        services.AddScoped<IOcrUsageStore>(sp => sp.GetRequiredService<InMemoryDocumentStore>());
+        services.Configure<AiOptions>(o => { o.Provider = "Gemini"; o.ChatModel = "gemini-3.8-flash"; });
+        services.Configure<AuthOptions>(_ => { });
+        services.AddSingleton<IChatClient>(fakeChat);
+        services.AddSingleton<VisionLlmOcrService>();
+        await using var sp = services.BuildServiceProvider();
+        var ocr = sp.GetRequiredService<VisionLlmOcrService>();
+        using (OcrIngestionScope.Begin(Guid.NewGuid(), Guid.NewGuid()))
+        {
+            var result = await ocr.ExtractMarkdownAsync(Encoding.UTF8.GetBytes("fake-png"), "image/png", "page", bypassCache: true);
+            Assert.Equal("retry ok", result.MarkdownText);
+            Assert.Equal(2, fakeChat.Calls);
+        }
+    }
+
+    [Fact]
     public async Task VisionOcrRetryHonorsDailyQuota()
     {
         var fakeChat = new CountingChatClient("not-json", """{"markdown":"retry ok","confidence":0.9}""");

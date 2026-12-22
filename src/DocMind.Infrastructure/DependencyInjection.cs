@@ -129,9 +129,9 @@ public static class DependencyInjection
 
         var isMockAi = aiOptions.Provider.Equals("Mock", StringComparison.OrdinalIgnoreCase)
             || string.IsNullOrWhiteSpace(aiOptions.ApiKey);
-        services.AddScoped<IQueryRewriter>(sp => new QueryRewriter(sp.GetRequiredService<IChatClient>(),
+        services.AddScoped<IQueryRewriter>(sp => new QueryRewriter(sp.GetRequiredKeyedService<IChatClient>("bounded-retry"),
             sp.GetRequiredService<Microsoft.Extensions.Logging.ILogger<QueryRewriter>>(), isMockAi));
-        services.AddScoped<IGroundingJudge>(sp => new GroundingJudge(sp.GetRequiredService<IChatClient>(),
+        services.AddScoped<IGroundingJudge>(sp => new GroundingJudge(sp.GetRequiredKeyedService<IChatClient>("bounded-retry"),
             sp.GetRequiredService<Microsoft.Extensions.Logging.ILogger<GroundingJudge>>(), isMockAi));
         services.AddScoped(sp => new DocumentTreeSummaryService(sp.GetRequiredService<IChatClient>(),
             sp.GetRequiredService<IEmbeddingGenerator<string, Embedding<float>>>(), isMockAi));
@@ -141,14 +141,14 @@ public static class DependencyInjection
         }
         else
         {
-            services.AddSingleton<IOcrService, VisionLlmOcrService>();
+            services.AddSingleton<IOcrService>(sp => ActivatorUtilities.CreateInstance<VisionLlmOcrService>(sp, sp.GetRequiredKeyedService<IChatClient>("bounded-retry")));
         }
 
         var rerankEnabled = configuration.GetValue<bool>("Rerank:Enabled");
         if (rerankEnabled && !isMockAi)
         {
             var timeoutMs = Math.Clamp(configuration.GetValue("Rerank:TimeoutMs", 2000), 100, 60000);
-            services.AddSingleton<IReranker>(sp => new LlmReranker(sp.GetRequiredService<IChatClient>(), timeoutMs, logger: sp.GetService<Microsoft.Extensions.Logging.ILogger<LlmReranker>>()));
+            services.AddSingleton<IReranker>(sp => new LlmReranker(sp.GetRequiredKeyedService<IChatClient>("bounded-retry"), timeoutMs, logger: sp.GetService<Microsoft.Extensions.Logging.ILogger<LlmReranker>>()));
         }
         else
         {
@@ -166,6 +166,7 @@ public static class DependencyInjection
             services.AddSingleton<IEmbeddingGenerator<string, Embedding<float>>>(
                 new MockEmbeddingGenerator(ai.EmbeddingDimensions));
             services.AddSingleton<IChatClient>(new MockChatClient());
+            services.AddKeyedSingleton<IChatClient>("bounded-retry", (sp, _) => sp.GetRequiredService<IChatClient>());
             services.AddSingleton<IAudioSpeechSynthesizer>(new OpenAiAudioSynthesizer(null));
             return;
         }
@@ -188,6 +189,10 @@ public static class DependencyInjection
         }
 
         var openAiClient = new OpenAIClient(new ApiKeyCredential(ai.ApiKey), clientOptions);
+        // The four bounded application retries use a separate client with SDK retries disabled.
+        var retryOptions = new OpenAIClientOptions { Endpoint = clientOptions.Endpoint, RetryPolicy = new System.ClientModel.Primitives.ClientRetryPolicy(0) };
+        var retryClient = new OpenAIClient(new ApiKeyCredential(ai.ApiKey), retryOptions);
+        services.AddKeyedSingleton<IChatClient>("bounded-retry", (_, _) => retryClient.GetChatClient(ai.ChatModel).AsIChatClient());
 
         services.AddSingleton<IChatClient>(
             openAiClient.GetChatClient(ai.ChatModel).AsIChatClient());

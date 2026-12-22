@@ -15,8 +15,8 @@ public sealed partial class QueryRewriter(IChatClient chat, ILogger<QueryRewrite
 
     public async Task<string> RewriteAsync(string query, IReadOnlyList<ChatTurn> history, CancellationToken ct = default)
     {
-        if (history.Count == 0 || query.Length > MaxQueryChars) return query;
         ct.ThrowIfCancellationRequested();
+        if (history.Count == 0 || query.Length > MaxQueryChars) return query;
         var bounded = history.TakeLast(8).Select(turn => new
         {
             role = turn.Role == "assistant" ? "assistant" : "user",
@@ -46,6 +46,7 @@ public sealed partial class QueryRewriter(IChatClient chat, ILogger<QueryRewrite
                 """;
             for (var attempt = 1; attempt <= 2; attempt++)
             {
+                ct.ThrowIfCancellationRequested();
                 try
                 {
                     var response = await chat.GetResponseAsync(
@@ -57,6 +58,7 @@ public sealed partial class QueryRewriter(IChatClient chat, ILogger<QueryRewrite
                             """),
                         new ChatMessage(ChatRole.User, prompt)
                     ], new ChatOptions { MaxOutputTokens = 250, ResponseFormat = ChatResponseFormat.Json }, deadline.Token);
+                    ct.ThrowIfCancellationRequested();
                     if (LlmJsonExtractor.TryExtractObject(response.Text) is { } json)
                     {
                         var rewritten = JsonSerializer.Deserialize<Rewrite>(json, JsonOptions)?.Query?.Trim();
@@ -72,16 +74,19 @@ public sealed partial class QueryRewriter(IChatClient chat, ILogger<QueryRewrite
                 {
                     logger.LogWarning(new EventId(42701, "Retry"), "Query rewrite {OperationId} attempt {Attempt} {Outcome} ({FailureType})", operationId, attempt, attempt == 2 ? "exhausted" : "retry", "JsonException");
                 }
-                catch (HttpRequestException ex) when (!deadline.IsCancellationRequested && RetryPolicy.IsTransient(ex))
+                catch (Exception ex) when (!deadline.IsCancellationRequested && RetryPolicy.IsTransient(ex))
                 {
                     logger.LogWarning(new EventId(42701, "Retry"), "Query rewrite {OperationId} attempt {Attempt} {Outcome} ({FailureType})", operationId, attempt, attempt == 2 ? "exhausted" : "retry", ex.GetType().Name);
+                    if (attempt < 2) await RetryPolicy.DelayAsync(deadline.Token);
                 }
+                ct.ThrowIfCancellationRequested();
                 if (deadline.IsCancellationRequested) break;
             }
             return query;
         }
         catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested)
         {
+            ct.ThrowIfCancellationRequested();
             logger.LogWarning(new EventId(42701, "Retry"), "Query rewrite {OperationId} {Outcome} ({FailureType})", operationId, "fallback", ex.GetType().Name);
             return query;
         }

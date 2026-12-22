@@ -35,9 +35,23 @@ public static class ChatAndEvalEndpoints
             var provider = string.IsNullOrWhiteSpace(ai.Value.ApiKey) ? "Mock" : ai.Value.Provider;
             var jsonOptions = new JsonSerializerOptions(JsonSerializerDefaults.Web);
 
-            await foreach (var evt in chatService.StreamAnswerAsync(request, provider, ct))
+            await using var events = chatService.StreamAnswerAsync(request, provider, ct).GetAsyncEnumerator(ct);
+            while (true)
             {
-                var payload = JsonSerializer.Serialize(evt, jsonOptions);
+                bool hasNext;
+                try { hasNext = await events.MoveNextAsync(); }
+                catch (Exception ex) when (!ct.IsCancellationRequested)
+                {
+                    response.HttpContext.RequestServices.GetRequiredService<ILoggerFactory>()
+                        .CreateLogger("DocMind.Api.ChatStream")
+                        .LogWarning("Chat stream failed ({FailureType})", ex.GetType().Name);
+                    var error = JsonSerializer.Serialize(new ChatStreamEvent("error", Error: "Answer generation failed. Please try again."), jsonOptions);
+                    await response.WriteAsync($"data: {error}\n\n", ct);
+                    await response.Body.FlushAsync(ct);
+                    break;
+                }
+                if (!hasNext) break;
+                var payload = JsonSerializer.Serialize(events.Current, jsonOptions);
                 await response.WriteAsync($"data: {payload}\n\n", ct);
                 await response.Body.FlushAsync(ct);
             }

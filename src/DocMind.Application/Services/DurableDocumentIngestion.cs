@@ -97,8 +97,17 @@ public sealed partial class DocumentIngestionService
         }
         catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested)
         {
+            ct.ThrowIfCancellationRequested();
+            // Never expose provider or storage exception text through the job API.
+            var safeError = ex switch
+            {
+                OcrQuotaExceededException { ResetAtUtc: null } => "OCR file limit exceeded.",
+                OcrQuotaExceededException => "OCR daily limit exceeded.",
+                System.Xml.XmlException => "Invalid XML or DTD is prohibited.",
+                _ => "Document processing failed."
+            };
             // Delete this attempt only when ownership was conclusively failed in the database.
-            if (await durableStore.FailAsync(lease, ex.Message, ct))
+            if (await durableStore.FailAsync(lease, safeError, ct))
                 await objectStorage.DeletePrefixAsync(attemptPrefix, ct);
         }
     }
