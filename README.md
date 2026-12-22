@@ -90,10 +90,59 @@ python3 scripts/benchmark.py --api http://localhost:5080 --out /tmp/docmind-benc
 
 The script creates a fresh notebook, seeds the same files, waits for tree summaries, runs each pipeline, and checks all three reports against persisted `EvalRun` records. [Benchmark script](scripts/benchmark.py)
 
+### Multi-format suite
+
+`--suite smoke` is the default and runs the eight original Markdown questions. `--suite multiformat` uploads five synthetic files through normal ingestion. It compares the same three pipelines at top K = 3 on a five-chapter manual, a hybrid PDF with an image, a 36-row workbook, namespaced XML, and accented Vietnamese text. It also checks the exact spreadsheet results and row citations, PDF figure provenance, XML XPath, and Vietnamese citations through the chat API. [Fixtures](docs/sample-docs/benchmark-v3)
+
+To reproduce the live run, start Ollama on port 11434. Run these commands from the repository root using a disposable PostgreSQL instance:
+
+```bash
+ollama pull qwen2.5vl:3b
+ollama pull qwen3-embedding:4b
+cat > /tmp/docmind-benchmark.Modelfile <<'EOF'
+FROM qwen2.5vl:3b
+PARAMETER num_ctx 3072
+PARAMETER num_batch 64
+PARAMETER num_gpu 0
+PARAMETER temperature 0
+EOF
+ollama create docmind-benchmark-vision:cpu -f /tmp/docmind-benchmark.Modelfile
+DOCMIND_DB_PORT=55435 docker compose -p docmind-multiformat up -d db
+ASPNETCORE_ENVIRONMENT=Development ASPNETCORE_URLS=http://127.0.0.1:15086 \
+  ConnectionStrings__DefaultConnection='Host=127.0.0.1;Port=55435;Database=docmind;Username=docmind;Password=docmind_dev_password' \
+  Auth__Mode=DemoBypass Persistence__UseInMemoryStore=false Persistence__AutoMigrateOnStartup=true \
+  Storage__Provider=Local Storage__LocalRoot="$(mktemp -d)" Ingestion__PdfLayoutMode=HybridPdfPig \
+  Ai__Provider=Ollama Ai__ApiKey=ollama Ai__BaseUrl=http://127.0.0.1:11434/v1 \
+  Ai__ChatModel=docmind-benchmark-vision:cpu Ai__EmbeddingModel=qwen3-embedding:4b \
+  Ai__EmbeddingDimensions=1536 Ai__RequestEmbeddingDimensions=true \
+  Rerank__Enabled=true Rerank__TimeoutMs=20000 \
+  dotnet run --project src/DocMind.Api --configuration Release --no-launch-profile
+```
+
+Once `/health/ready` returns `200`, run the suite in a second terminal:
+
+```bash
+python3 scripts/benchmark.py --suite multiformat --api http://127.0.0.1:15086 \
+  --out /tmp/docmind-multiformat.json
+```
+
+The report includes provider/model names, fixture hashes, and judge coverage. Unscored judgments appear as `null`.
+
+The 13-question live Ollama run used `docmind-benchmark-vision:cpu` (Qwen2.5-VL 3B) and `qwen3-embedding:4b`. All six functional checks passed.
+
+| Pipeline | Recall@3 | MRR | Avg retrieval | Judge coverage | Reranker fallback |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Vector-Only | 76.9% | 0.6795 | 18.38 ms | 1/13 | Disabled |
+| Hybrid RRF | 92.3% | 0.8462 | 18.77 ms | 2/13 | Disabled |
+| Tree + Hybrid RRF + LlmReranker | 92.3% | 0.8846 | 19,451.15 ms | 1/13 | 11/13 |
+
+Retrieval latency includes reranking when enabled. Most reranker calls fell back in the CPU run, and judge coverage was low across all three pipelines. [Raw multi-format results](docs/benchmarks/v3.0.1-multiformat-ollama.json)
+
 ## Documentation and verification
 
 - [Specification](docs/SPEC.md)
 - [Release walkthrough](docs/walkthrough.md)
+- [v3.0.0 release notes](docs/RELEASE-NOTES-v3.0.0.md)
 - [Technical summary and CV highlights](docs/CV-HIGHLIGHTS.md)
 - [Repository workflow](AGENTS.md) and [Stitch and agent setup](docs/AGENT-SETUP.md)
 - [MIT License](LICENSE)

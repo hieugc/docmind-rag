@@ -1,6 +1,7 @@
 using System.Text.Json;
 using System.Text.RegularExpressions;
 using DocMind.Application.Abstractions;
+using DocMind.Application.Services;
 using DocMind.Domain.Models;
 using Microsoft.Extensions.AI;
 using Microsoft.Extensions.Logging;
@@ -52,7 +53,8 @@ public sealed partial class QueryRewriter(IChatClient chat, ILogger<QueryRewrite
                     """),
                 new ChatMessage(ChatRole.User, prompt)
             ], new ChatOptions { MaxOutputTokens = 250, ResponseFormat = ChatResponseFormat.Json }, deadline.Token);
-            var rewritten = JsonSerializer.Deserialize<Rewrite>(response.Text ?? "", JsonOptions)?.Query?.Trim();
+            if (LlmJsonExtractor.TryExtractObject(response.Text) is not { } json) return query;
+            var rewritten = JsonSerializer.Deserialize<Rewrite>(json, JsonOptions)?.Query?.Trim();
             return rewritten is { Length: > 0 and <= MaxQueryChars } ? rewritten : query;
         }
         catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested)

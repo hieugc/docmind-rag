@@ -22,8 +22,20 @@ public sealed class OcrCacheAndReOcrTests
     public async Task VisionBatchesFiguresAndEnforcesFileAndDailyLimitsBeforeProviderCalls()
     {
         var fakeChat = new CountingChatClient(
-            """[{"image":2,"markdown":"Second","confidence":0.91},{"image":1,"markdown":"First","confidence":0.90}]""",
-            """{"markdown":"Next day","confidence":0.98}""");
+            """
+            Results:
+            ```json
+            [{"image":2,"markdown":"Second","confidence":0.91},{"image":1,"markdown":"First","confidence":0.90}]
+            ```
+            End of transcription. ]
+            """,
+            """
+            Result:
+            ```json
+            {"markdown":"Next day","confidence":0.98}
+            ```
+            End of transcription. }
+            """);
         var clock = new TestClock(new DateTimeOffset(2026, 12, 22, 23, 59, 0, TimeSpan.Zero));
         var services = new ServiceCollection();
         services.AddScoped<MutableTenantContext>();

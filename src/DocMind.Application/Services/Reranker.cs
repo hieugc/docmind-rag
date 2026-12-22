@@ -126,17 +126,14 @@ public sealed class LlmReranker(
 
     private static List<int> ParseIndices(string? text, int count)
     {
-        if (string.IsNullOrWhiteSpace(text)) return [];
-        var start = text.IndexOf('[');
-        var end = text.LastIndexOf(']');
-        if (start < 0 || end <= start) return [];
+        if (LlmJsonExtractor.TryExtractArray(text) is not { } json) return [];
 
         try
         {
-            var arr = JsonSerializer.Deserialize<int[]>(text[start..(end + 1)]);
+            var arr = JsonSerializer.Deserialize<int[]>(json);
             return arr?.Where(i => i >= 0 && i < count).ToList() ?? [];
         }
-        catch
+        catch (JsonException)
         {
             return [];
         }

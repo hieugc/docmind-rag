@@ -93,11 +93,11 @@ public sealed partial class GroundingJudge(IChatClient chat, ILogger<GroundingJu
 
     private static int[][]? ParseSupport(string? response, int claimCount, int passageCount)
     {
-        if (string.IsNullOrWhiteSpace(response)) return null;
+        if (LlmJsonExtractor.TryExtractObject(response) is not { } json) return null;
 
         try
         {
-            var support = JsonSerializer.Deserialize<Judgment>(response, JsonOptions)?.Support;
+            var support = JsonSerializer.Deserialize<Judgment>(json, JsonOptions)?.Support;
             return support is not null && support.Length == claimCount
                 && support.All(ids => ids is not null && ids.All(id => id >= 1 && id <= passageCount))
                 ? support

@@ -149,20 +149,22 @@ public sealed class VisionLlmOcrService(
     {
         try
         {
-            var open = raw.IndexOf(count == 1 ? '{' : '[');
-            var close = raw.LastIndexOf(count == 1 ? '}' : ']');
-            if (open >= 0 && close > open)
+            if (count == 1)
             {
-                var json = raw[open..(close + 1)];
-                if (count == 1 && JsonSerializer.Deserialize<OcrJsonPayload>(json, JsonOptions) is { } item)
-                    return [ToResult(item)];
-
-                var batch = JsonSerializer.Deserialize<OcrJsonPayload[]>(json, JsonOptions);
-                if (batch is not null && batch.Length == count)
+                if (LlmJsonExtractor.TryExtractObject(raw) is { } json
+                    && JsonSerializer.Deserialize<OcrJsonPayload>(json, JsonOptions) is { } item)
                 {
-                    var ordered = batch.OrderBy(item => item.Image).ToArray();
-                    if (ordered.Select(item => item.Image).SequenceEqual(Enumerable.Range(1, count)))
-                        return ordered.Select(ToResult).ToArray();
+                    return [ToResult(item)];
+                }
+            }
+            else if (LlmJsonExtractor.TryExtractArray(raw) is { } json
+                && JsonSerializer.Deserialize<OcrJsonPayload[]>(json, JsonOptions) is { } batch && batch.Length == count
+                && batch.All(item => item is not null))
+            {
+                var ordered = batch.OrderBy(item => item.Image).ToArray();
+                if (ordered.Select(item => item.Image).SequenceEqual(Enumerable.Range(1, count)))
+                {
+                    return ordered.Select(ToResult).ToArray();
                 }
             }
         }

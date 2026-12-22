@@ -138,13 +138,14 @@ public sealed class RetrievalQualityTests
 
     [Theory]
     [InlineData("{\"support\":[[1]]}", "unused", true, 1)]
+    [InlineData("Result:\n```json\n{\"support\":[[1]]}\n```\nDone }", "unused", true, 1)]
     [InlineData("invalid-json", "{\"support\":[[1]]}", true, 2)]
     [InlineData("{\"support\":[]}", "{\"support\":[[1]]}", true, 2)]
     [InlineData("{\"support\":[[2]]}", "{\"support\":[[1]]}", true, 2)]
     [InlineData("{\"support\":[null]}", "{\"support\":[]}", false, 2)]
     public async Task LiveGroundingJudgeRetriesInvalidJudgmentOnce(string first, string second, bool scored, int attempts)
     {
-        using var chat = new JudgeResponseClient(first, second);
+        using var chat = new ScriptedResponseClient(first, second);
         var judge = new GroundingJudge(chat, NullLogger<GroundingJudge>.Instance, useMock: false);
         var evidence = new RetrievalResult(Guid.NewGuid(), Guid.NewGuid(), "guide.md", 0,
             "The reset runs daily.", null, null, 0, 0, 0);
@@ -160,7 +161,36 @@ public sealed class RetrievalQualityTests
         Assert.Equal(scored ? new GroundingScores(1, 1) : null, result);
     }
 
-    private sealed class JudgeResponseClient(params string[] replies) : DelegatingChatClient(new MockChatClient())
+    [Fact]
+    public async Task LiveQueryRewriterAcceptsFencedJsonAndFallsBackForMalformedJson()
+    {
+        using var chat = new ScriptedResponseClient(
+            "Standalone query:\n```json\n{\"query\":\"What is the incident retention policy?\"}\n```\nDone }",
+            "```json\n{\"query\":\"incomplete}\n```");
+        var rewriter = new QueryRewriter(chat, NullLogger<QueryRewriter>.Instance, useMock: false);
+        const string followUp = "What about that policy?";
+        ChatTurn[] history = [new("user", "Tell me about incident retention.")];
+
+        Assert.Equal("What is the incident retention policy?", await rewriter.RewriteAsync(followUp, history));
+        Assert.Equal(followUp, await rewriter.RewriteAsync(followUp, history));
+        Assert.Contains("<untrusted_history>", chat.Requests[0][1].Text);
+    }
+
+    [Fact]
+    public async Task LiveRerankerAcceptsFencedArrayWithTrailingProse()
+    {
+        using var chat = new ScriptedResponseClient("Ranked candidates:\n```json\n[1,0]\n```\nDone ]");
+        var reranker = new LlmReranker(chat);
+        var first = new RetrievalResult(Guid.NewGuid(), Guid.NewGuid(), "old.md", 0, "Older procedure", null, null, 0, 0, 0);
+        var second = new RetrievalResult(Guid.NewGuid(), Guid.NewGuid(), "new.md", 0, "Current procedure", null, null, 0, 0, 0);
+
+        var result = await reranker.RerankAsync("What is the current procedure?", [first, second], topK: 1);
+
+        Assert.True(result.Reranked);
+        Assert.Equal(second, Assert.Single(result.Results));
+    }
+
+    private sealed class ScriptedResponseClient(params string[] replies) : DelegatingChatClient(new MockChatClient())
     {
         public List<ChatMessage[]> Requests { get; } = [];
 

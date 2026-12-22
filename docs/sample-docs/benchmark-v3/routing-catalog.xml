@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<r:RoutingCatalog xmlns:r="urn:docmind:benchmark:routing:v1" xmlns:a="urn:docmind:benchmark:audit:v1">
+  <r:Rule key="Blue">
+    <r:Queue>Blue queue</r:Queue>
+    <r:Channel>Harbor desk</r:Channel>
+    <a:Owner>Intake operations</a:Owner>
+  </r:Rule>
+  <r:Rule key="Amber">
+    <r:Queue>Amber queue</r:Queue>
+    <r:Channel>Meridian approval desk</r:Channel>
+    <a:Owner>Regional assurance</a:Owner>
+  </r:Rule>
+  <r:Rule key="Green">
+    <r:Queue>Green queue</r:Queue>
+    <r:Channel>Willow review board</r:Channel>
+    <a:Owner>Archive services</a:Owner>
+  </r:Rule>
+</r:RoutingCatalog>

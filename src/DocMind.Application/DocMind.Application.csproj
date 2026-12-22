@@ -2,6 +2,8 @@
 
   <ItemGroup>
     <ProjectReference Include="..\DocMind.Domain\DocMind.Domain.csproj" />
+    <InternalsVisibleTo Include="DocMind.Infrastructure" />
+    <InternalsVisibleTo Include="DocMind.UnitTests" />
   </ItemGroup>
 
   <ItemGroup>
