@@ -1,4 +1,5 @@
 using System.Text;
+using System.Text.Json;
 using DocMind.Application.Abstractions;
 using DocMind.Application.Services;
 using DocMind.Domain.Entities;
@@ -58,7 +59,7 @@ public static class StudioAndNotesEndpoints
 
         app.MapPost("/api/notebooks/{notebookId:guid}/audio-overview", async (
             Guid notebookId,
-            IReadOnlyList<Guid>? documentIds,
+            JsonElement? selection,
             StudioService studio,
             IQuotaService quotaService,
             CancellationToken ct) =>
@@ -68,10 +69,18 @@ public static class StudioAndNotesEndpoints
 
             try
             {
-                var result = await studio.GenerateAudioOverviewAsync(notebookId, documentIds, ct);
+                var options = new JsonSerializerOptions(JsonSerializerDefaults.Web);
+                var request = selection?.ValueKind switch
+                {
+                    JsonValueKind.Array => new AudioOverviewRequest(selection.Value.Deserialize<Guid[]>(options)),
+                    JsonValueKind.Object => selection.Value.Deserialize<AudioOverviewRequest>(options) ?? new(),
+                    null or JsonValueKind.Null => new AudioOverviewRequest(),
+                    _ => throw new InvalidOperationException("Audio source selection must contain document or node identifiers.")
+                };
+                var result = await studio.GenerateAudioOverviewAsync(notebookId, request, ct);
                 return Results.Ok(result);
             }
-            catch (InvalidOperationException ex)
+            catch (Exception ex) when (ex is InvalidOperationException or JsonException)
             {
                 return Results.BadRequest(new { error = ex.Message });
             }
@@ -80,7 +89,7 @@ public static class StudioAndNotesEndpoints
         app.MapGet("/api/audio/{id:guid}.mp3", (Guid id, StudioService studio) =>
         {
             var bytes = studio.GetAudioBytes(id);
-            return bytes is null ? Results.NotFound() : Results.File(bytes, "audio/mpeg");
+            return bytes is null ? Results.NotFound() : Results.File(bytes, "audio/mpeg", enableRangeProcessing: true);
         });
 
         app.MapGet("/api/notebooks/{notebookId:guid}/notes", async (
@@ -111,6 +120,20 @@ public static class StudioAndNotesEndpoints
             return Results.Created($"/api/notebooks/{notebookId}/notes/{note.Id}", note);
         });
 
+        app.MapPatch("/api/notes/{noteId:guid}", async (
+            Guid noteId, CreateNoteRequest request, IDocumentStore store, CancellationToken ct) =>
+        {
+            var note = await store.GetNoteAsync(noteId, ct);
+            if (note is null) return Results.NotFound();
+            if (string.IsNullOrWhiteSpace(request.Content))
+                return Results.BadRequest(new { error = "Note content cannot be empty." });
+
+            note.Title = string.IsNullOrWhiteSpace(request.Title) ? "Saved Note" : request.Title.Trim();
+            note.Content = request.Content.Trim();
+            await store.SaveNoteAsync(note, ct);
+            return Results.Ok(note);
+        });
+
         app.MapPost("/api/notes/{noteId:guid}/pin", async (
             Guid noteId,
             IDocumentStore store,
@@ -121,9 +144,6 @@ public static class StudioAndNotesEndpoints
             var note = await store.GetNoteAsync(noteId, ct);
             if (note is null) return Results.NotFound();
 
-            if (note.IsPinnedAsSource && note.SourceDocumentId.HasValue)
-                return Results.Ok(new { note, alreadyPinned = true });
-
             var check = await quotaService.TryConsumeRequestAsync(ct);
             if (!check.Allowed) return EndpointHelpers.MapQuotaFailure(check);
 
@@ -133,11 +153,12 @@ public static class StudioAndNotesEndpoints
             var fileName = $"note-{note.Id.ToString()[..8]}.md";
 
             var outcome = await ingestion.IngestAsync(stream, fileName, "text/markdown", bytes.Length, note.NotebookId, ct);
+            var alreadyPinned = note.IsPinnedAsSource && note.SourceDocumentId == outcome.Document.Id;
             note.IsPinnedAsSource = true;
             note.SourceDocumentId = outcome.Document.Id;
             await store.SaveNoteAsync(note, ct);
 
-            return Results.Ok(new { note, documentId = outcome.Document.Id, alreadyPinned = false });
+            return Results.Ok(new { note, documentId = outcome.Document.Id, alreadyPinned });
         });
 
         app.MapDelete("/api/notes/{noteId:guid}", async (Guid noteId, IDocumentStore store, CancellationToken ct) =>

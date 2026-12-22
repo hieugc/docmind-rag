@@ -69,9 +69,12 @@ public sealed record ChatStreamEvent(
 
 public sealed record StudioGenerateRequest(
     StudioArtifactType Type,
-    IReadOnlyList<Guid>? DocumentIds = null);
+    IReadOnlyList<Guid>? DocumentIds = null,
+    IReadOnlyList<Guid>? SelectedNodeIds = null);
 
-public sealed record AudioDialogueTurn(string Speaker, string Text);
+public sealed record AudioOverviewRequest(IReadOnlyList<Guid>? DocumentIds = null, IReadOnlyList<Guid>? SelectedNodeIds = null);
+
+public sealed record AudioDialogueTurn(string Speaker, string Text, string? AudioUrl = null);
 
 public sealed record AudioOverviewResult(
     Guid Id,
@@ -103,6 +106,14 @@ public sealed record EvalQuery(
     string ExpectedSourceFile,
     IReadOnlyList<string> ExpectedKeywords);
 
+public enum EvaluationPipeline
+{
+    Default,
+    VectorOnly,
+    HybridRrf,
+    TreeRerank
+}
+
 public sealed record EvalCaseResult(
     string Query,
     string ExpectedSourceFile,
@@ -111,7 +122,9 @@ public sealed record EvalCaseResult(
     long RetrievalMs,
     IReadOnlyList<string> TopSources,
     double? FaithfulnessScore = null,
-    double? CitationAccuracy = null);
+    double? CitationAccuracy = null,
+    bool Reranked = false,
+    bool RerankFallback = false);
 
 public sealed record EvalReport(
     int TotalQueries,
@@ -121,4 +134,11 @@ public sealed record EvalReport(
     double AvgRetrievalMs,
     IReadOnlyList<EvalCaseResult> Cases,
     double? FaithfulnessScore = null,
-    double? CitationAccuracy = null);
+    double? CitationAccuracy = null,
+    string? Pipeline = null,
+    int RerankedCases = 0,
+    int RerankFallbackCases = 0,
+    string? Provider = null,
+    string? ChatModel = null,
+    string? EmbeddingModel = null,
+    Guid? RunId = null);

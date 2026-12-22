@@ -114,7 +114,7 @@ public static class AuthAndAdminEndpoints
             CreateAccountRequest req,
             IDocumentStore store,
             DocumentIngestionService ingestion,
-            MutableTenantContext mutableTenant,
+            HttpContext httpContext,
             IWebHostEnvironment env,
             CancellationToken ct) =>
         {
@@ -145,11 +145,9 @@ public static class AuthAndAdminEndpoints
                 var sampleDir = Path.GetFullPath(Path.Combine(env.ContentRootPath, "..", "..", "docs", "sample-docs"));
                 if (Directory.Exists(sampleDir))
                 {
-                    var prevTenant = mutableTenant.TenantId;
-                    var prevAccountId = mutableTenant.AccountId;
-                    var prevRole = mutableTenant.Role;
-                    var prevAuth = mutableTenant.IsAuthenticated;
-                    mutableTenant.Set(account.TenantId, account.Id, "Recruiter", true);
+                    var hadClaims = httpContext.Items.TryGetValue(AuthItemKeys.Claims, out var originalClaims);
+                    httpContext.Items[AuthItemKeys.Claims] = new AuthClaimPayload(account.Id, account.TenantId,
+                        account.Role.ToString(), account.Label, account.ExpiresAtUtc);
                     try
                     {
                         var nb = await store.EnsureDefaultNotebookAsync(ct);
@@ -161,7 +159,8 @@ public static class AuthAndAdminEndpoints
                     }
                     finally
                     {
-                        mutableTenant.Set(prevTenant, prevAccountId, prevRole, prevAuth);
+                        if (hadClaims) httpContext.Items[AuthItemKeys.Claims] = originalClaims;
+                        else httpContext.Items.Remove(AuthItemKeys.Claims);
                     }
                 }
             }

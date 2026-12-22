@@ -172,17 +172,10 @@ public sealed partial class PostgresDocumentStore(
         Guid notebookId,
         IReadOnlyList<Guid>? documentIds = null,
         int limit = 24,
-        CancellationToken ct = default)
+        CancellationToken ct = default,
+        IReadOnlyList<Guid>? selectedNodeIds = null)
     {
-        var query = db.Chunks
-            .AsNoTracking()
-            .Include(c => c.Document)
-            .Where(c => c.Document != null && c.Document.NotebookId == notebookId && c.Document.Status == DocumentStatus.Indexed && c.Document.IsActive);
-
-        if (documentIds is { Count: > 0 })
-            query = query.Where(c => documentIds.Contains(c.DocumentId));
-        else
-            query = query.Where(c => c.Document!.IsSelected);
+        var query = ScopedChunks(new RetrievalScope(notebookId, null, documentIds, selectedNodeIds));
 
         return await query
             .OrderBy(c => c.DocumentId)
@@ -534,7 +527,8 @@ public sealed partial class PostgresDocumentStore(
         Guid? notebookId = null,
         IReadOnlyList<Guid>? documentIds = null,
         CancellationToken ct = default,
-        IReadOnlyList<Guid>? selectedNodeIds = null)
+        IReadOnlyList<Guid>? selectedNodeIds = null,
+        bool vectorOnly = false)
     {
         var candidateLimit = Math.Max(topK * 3, 15);
         var queryVector = new Vector(queryEmbedding);
@@ -582,6 +576,8 @@ public sealed partial class PostgresDocumentStore(
                 NodeId: x.NodeId,
                 SourceMeta: DocumentSourceMeta.Deserialize(x.SourceMetaJson)))
             .ToList();
+
+        if (vectorOnly) return vectorResults.Take(topK).ToArray();
 
         var lexicalHits = await baseQuery
             .Where(c => EF.Functions.ToTsVector("simple", DocMindDbContext.ImmutableUnaccent(c.Content))

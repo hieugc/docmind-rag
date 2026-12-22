@@ -5,6 +5,7 @@ using DocMind.Infrastructure.Options;
 using DocMind.Infrastructure.Ocr;
 using Microsoft.Extensions.Options;
 using UglyToad.PdfPig;
+using UglyToad.PdfPig.DocumentLayoutAnalysis.TextExtractor;
 
 namespace DocMind.Infrastructure.Parsing;
 
@@ -44,7 +45,7 @@ public sealed class PdfDocumentParser(
         foreach (var page in pdf.GetPages())
         {
             ct.ThrowIfCancellationRequested();
-            var rawText = TextNormalizer.Normalize(page.Text);
+            var rawText = TextNormalizer.Normalize(ContentOrderTextExtractor.GetText(page));
             var images = new List<OcrPageImageData>();
             long totalBytes = 0;
 

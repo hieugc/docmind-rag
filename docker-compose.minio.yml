@@ -1,0 +1,49 @@
+services:
+  api:
+    environment:
+      Storage__Provider: S3
+      Storage__ServiceUrl: http://minio:9000
+      Storage__ForcePathStyle: "true"
+      Storage__Bucket: ${DOCMIND_STORAGE_BUCKET:-docmind}
+      AWS_ACCESS_KEY_ID: ${DOCMIND_MINIO_USER:-docmind-local}
+      AWS_SECRET_ACCESS_KEY: ${DOCMIND_MINIO_PASSWORD:-docmind-local-password}
+    depends_on:
+      minio-init:
+        condition: service_completed_successfully
+
+  minio:
+    profiles: [full]
+    build:
+      context: .
+      dockerfile: docker/Minio.Dockerfile
+    command: ["server", "/data"]
+    environment:
+      MINIO_ROOT_USER: ${DOCMIND_MINIO_USER:-docmind-local}
+      MINIO_ROOT_PASSWORD: ${DOCMIND_MINIO_PASSWORD:-docmind-local-password}
+    volumes:
+      - docmind_minio:/data
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "--silent", "http://localhost:9000/minio/health/ready"]
+      interval: 3s
+      timeout: 3s
+      retries: 15
+
+  minio-init:
+    profiles: [full]
+    image: amazon/aws-cli:2.32.0
+    entrypoint: ["/bin/sh", "-ec"]
+    command:
+      - |
+        aws --endpoint-url http://minio:9000 s3api head-bucket --bucket "$${DOCMIND_BUCKET}" 2>/dev/null ||
+        aws --endpoint-url http://minio:9000 s3api create-bucket --bucket "$${DOCMIND_BUCKET}"
+    environment:
+      DOCMIND_BUCKET: ${DOCMIND_STORAGE_BUCKET:-docmind}
+      AWS_ACCESS_KEY_ID: ${DOCMIND_MINIO_USER:-docmind-local}
+      AWS_SECRET_ACCESS_KEY: ${DOCMIND_MINIO_PASSWORD:-docmind-local-password}
+      AWS_DEFAULT_REGION: us-east-1
+    depends_on:
+      minio:
+        condition: service_healthy
+
+volumes:
+  docmind_minio:

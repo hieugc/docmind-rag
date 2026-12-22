@@ -21,8 +21,27 @@ public sealed record TableSheetEvidence(
 
 public sealed record TableSelection(bool HasSpreadsheets, bool ExceedsBudget, IReadOnlyList<TableSheetEvidence> Sheets);
 
+public sealed record SheetPreview(string Sheet, int HeaderRow, IReadOnlyList<string> Columns,
+    IReadOnlyList<ParsedTableRow> Rows, bool HasMoreRows, bool HasMoreColumns)
+{
+    public static SheetPreview Create(SpreadsheetSheet profile, IReadOnlyList<SpreadsheetRow> rows, int rowLimit)
+    {
+        var columns = DocMind.Application.Services.SpreadsheetProfiles.ReadColumns(profile);
+        const int columnLimit = 120;
+        return new SheetPreview(profile.Name, profile.HeaderRow,
+            columns.Take(columnLimit).Select(column => column.Name).ToArray(),
+            rows.Take(rowLimit).Select(row => new ParsedTableRow(row.RowNumber,
+                DocMind.Application.Services.SpreadsheetProfiles.ReadCells(row).Take(columnLimit)
+                    .Select(cell => cell.Text is { Length: > 512 } text ? text[..512] + "…" : cell.Text ?? "").ToArray())).ToArray(),
+            rows.Count > rowLimit, columns.Length > columnLimit);
+    }
+}
+
 public interface IStructuredTableStore
 {
+    Task<SheetPreview?> ReadSheetPreviewAsync(Guid documentId, string? sheet, int firstRow, int rowLimit,
+        CancellationToken ct = default);
+
     Task<TableSelection> ReadTablesAsync(RetrievalScope scope, int rowBudget, CancellationToken ct = default);
 }
 

@@ -89,6 +89,11 @@ public sealed class RagPipelineApiTests : IClassFixture<DocMindWebFactory>
         var jobId = docJson.GetProperty("jobId").GetGuid();
         await WaitForJobReadyAsync(_client, jobId);
 
+        var preview = await _client.GetFromJsonAsync<JsonElement>($"/api/documents/{docId}/table-preview?firstRow=3");
+        var previewRow = Assert.Single(preview.GetProperty("rows").EnumerateArray());
+        Assert.Equal(3, previewRow.GetProperty("rowNumber").GetInt32());
+        Assert.Equal("Enterprise", previewRow.GetProperty("cells")[0].GetString());
+
         var toggleOff = await _client.PatchAsync($"/api/documents/{docId}/toggle?isSelected=false", null);
         toggleOff.EnsureSuccessStatusCode();
         var toggleOn = await _client.PatchAsync($"/api/documents/{docId}/toggle?isSelected=true", null);
@@ -100,6 +105,14 @@ public sealed class RagPipelineApiTests : IClassFixture<DocMindWebFactory>
         studioResp.EnsureSuccessStatusCode();
         var studioJson = await studioResp.Content.ReadFromJsonAsync<JsonElement>();
         Assert.Equal("Summary", studioJson.GetProperty("type").GetString());
+
+        var tree = await _client.GetFromJsonAsync<JsonElement>($"/api/documents/{docId}/tree");
+        var sheetId = tree.GetProperty("nodes").EnumerateArray().Single(node => node.GetProperty("nodeType").GetString() == "Sheet").GetProperty("id").GetGuid();
+        var mindmapResponse = await _client.PostAsJsonAsync($"/api/notebooks/{notebook.Id}/studio",
+            new StudioGenerateRequest(StudioArtifactType.Mindmap, [docId], [sheetId]));
+        mindmapResponse.EnsureSuccessStatusCode();
+        var mindmap = await mindmapResponse.Content.ReadFromJsonAsync<JsonElement>();
+        Assert.StartsWith("mindmap\n", mindmap.GetProperty("content").GetString());
 
         var audioResp = await _client.PostAsJsonAsync<IReadOnlyList<Guid>?>(
             $"/api/notebooks/{notebook.Id}/audio-overview", null);
@@ -119,6 +132,14 @@ public sealed class RagPipelineApiTests : IClassFixture<DocMindWebFactory>
         pinResp.EnsureSuccessStatusCode();
         var pinJson = await pinResp.Content.ReadFromJsonAsync<JsonElement>();
         Assert.True(pinJson.GetProperty("note").GetProperty("isPinnedAsSource").GetBoolean());
+
+        var edited = await _client.PatchAsJsonAsync($"/api/notes/{note.Id}",
+            new CreateNoteRequest("Pricing Summary", "Enterprise now costs 349 USD."));
+        edited.EnsureSuccessStatusCode();
+        var repinned = await _client.PostAsync($"/api/notes/{note.Id}/pin", null);
+        repinned.EnsureSuccessStatusCode();
+        var updatedPin = await repinned.Content.ReadFromJsonAsync<JsonElement>();
+        Assert.NotEqual(pinJson.GetProperty("documentId").GetGuid(), updatedPin.GetProperty("documentId").GetGuid());
     }
 
     [Fact]
@@ -252,7 +273,7 @@ public sealed class RagPipelineApiTests : IClassFixture<DocMindWebFactory>
         admin.DefaultRequestHeaders.Add("X-Admin-Key", "test-admin-key");
 
         var createA = await admin.PostAsJsonAsync("/api/admin/accounts",
-            new CreateAccountRequest("Recruiter A", MaxNotebooks: 2, MaxDocuments: 5, MaxRequestsPerDay: 2, TtlHours: 24, SeedSampleDocs: false));
+            new CreateAccountRequest("Recruiter A", MaxNotebooks: 2, MaxDocuments: 5, MaxRequestsPerDay: 2, TtlHours: 24, SeedSampleDocs: true));
         createA.EnsureSuccessStatusCode();
         var acctA = await createA.Content.ReadFromJsonAsync<JsonElement>();
         var idA = acctA.GetProperty("id").GetGuid();
@@ -276,6 +297,11 @@ public sealed class RagPipelineApiTests : IClassFixture<DocMindWebFactory>
         redeemB.EnsureSuccessStatusCode();
         var tokenB = (await redeemB.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("token").GetString()!;
         clientB.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", tokenB);
+
+        var seededA = await clientA.GetFromJsonAsync<JsonElement[]>("/api/documents");
+        Assert.Contains(seededA!, doc => doc.GetProperty("fileName").GetString() == "engineering-handbook.md");
+        Assert.Empty((await clientB.GetFromJsonAsync<JsonElement[]>("/api/documents"))!);
+        Assert.Empty((await admin.GetFromJsonAsync<JsonElement[]>("/api/documents"))!);
 
         // 4. Recruiter A uploads a document (uses 1 of 2 daily requests)
         using var formA = CreateFileForm("secret-a.md", "# Recruiter A\nConfidential notes.", "text/markdown");

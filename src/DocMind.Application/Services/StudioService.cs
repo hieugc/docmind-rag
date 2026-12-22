@@ -107,7 +107,7 @@ public sealed partial class StudioService(
         StudioGenerateRequest request,
         CancellationToken ct = default)
     {
-        var chunks = await store.GetChunksByNotebookAsync(notebookId, request.DocumentIds, limit: 20, ct);
+        var chunks = await store.GetChunksByNotebookAsync(notebookId, request.DocumentIds, limit: 20, ct, request.SelectedNodeIds);
         if (chunks.Count == 0)
         {
             throw new InvalidOperationException("No selected source chunks found in this notebook.");
@@ -146,7 +146,15 @@ public sealed partial class StudioService(
             cancellationToken: ct);
 
         var content = response.Text;
-        if (string.IsNullOrWhiteSpace(content))
+        if (request.Type == StudioArtifactType.Mindmap && (content is null || !Regex.IsMatch(content, @"(?m)^\s*mindmap\s*$")))
+        {
+            var topics = chunks.Select(chunk => chunk.SectionTitle ?? "Source")
+                .Select(title => Regex.Replace(title, @"[^\p{L}\p{N} ]", " ").Trim())
+                .Where(title => title.Length > 0)
+                .Distinct().Take(8);
+            content = "mindmap\n  root(Notebook)\n" + string.Join("\n", topics.Select(topic => $"    {topic}"));
+        }
+        else if (string.IsNullOrWhiteSpace(content))
         {
             content = $"## {title}\n\n{chunks[0].Content}";
         }
@@ -165,10 +173,10 @@ public sealed partial class StudioService(
 
     public async Task<AudioOverviewResult> GenerateAudioOverviewAsync(
         Guid notebookId,
-        IReadOnlyList<Guid>? documentIds,
+        AudioOverviewRequest request,
         CancellationToken ct = default)
     {
-        var chunks = await store.GetChunksByNotebookAsync(notebookId, documentIds, limit: 16, ct);
+        var chunks = await store.GetChunksByNotebookAsync(notebookId, request.DocumentIds, limit: 16, ct, request.SelectedNodeIds);
         if (chunks.Count == 0)
         {
             throw new InvalidOperationException("No selected source chunks found in this notebook.");
@@ -203,10 +211,20 @@ public sealed partial class StudioService(
 
         if (audioSynthesizer.IsEnabled)
         {
-            var mp3 = await audioSynthesizer.SynthesizeDialogueAsync(script, ct);
-            if (mp3 is { Length: > 0 })
+            var clips = await audioSynthesizer.SynthesizeDialogueAsync(script, ct);
+            if (clips is not null && clips.Count == script.Count && clips.All(clip => clip.Length > 0))
             {
-                audioCache.Set(tenantContext.TenantId, id, mp3);
+                using var combined = new MemoryStream();
+                var withAudio = new AudioDialogueTurn[script.Count];
+                for (var index = 0; index < script.Count; index++)
+                {
+                    var clipId = Guid.NewGuid();
+                    audioCache.Set(tenantContext.TenantId, clipId, clips[index]);
+                    withAudio[index] = script[index] with { AudioUrl = $"/api/audio/{clipId}.mp3" };
+                    await combined.WriteAsync(clips[index], ct);
+                }
+                audioCache.Set(tenantContext.TenantId, id, combined.ToArray());
+                script = withAudio;
                 audioUrl = $"/api/audio/{id}.mp3";
                 mode = "OpenAITts";
             }

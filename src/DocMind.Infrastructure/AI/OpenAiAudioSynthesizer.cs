@@ -10,14 +10,14 @@ public sealed class OpenAiAudioSynthesizer(OpenAIClient? client) : IAudioSpeechS
 {
     public bool IsEnabled => client is not null;
 
-    public async Task<byte[]?> SynthesizeDialogueAsync(
+    public async Task<IReadOnlyList<byte[]>?> SynthesizeDialogueAsync(
         IReadOnlyList<AudioDialogueTurn> script,
         CancellationToken ct = default)
     {
         if (client is null || script.Count == 0) return null;
 
         var audioClient = client.GetAudioClient("tts-1");
-        await using var combined = new MemoryStream();
+        var clips = new List<byte[]>(script.Count);
 
         foreach (var turn in script)
         {
@@ -31,10 +31,9 @@ public sealed class OpenAiAudioSynthesizer(OpenAIClient? client) : IAudioSpeechS
                 new SpeechGenerationOptions { ResponseFormat = GeneratedSpeechFormat.Mp3 },
                 ct);
 
-            var bytes = audioData.ToArray();
-            await combined.WriteAsync(bytes, ct);
+            clips.Add(audioData.ToArray());
         }
 
-        return combined.ToArray();
+        return clips;
     }
 }

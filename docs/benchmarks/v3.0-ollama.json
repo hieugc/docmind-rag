@@ -1,0 +1,477 @@
+{
+  "recordedAtUtc": "2026-12-22T01:36:47.346198+00:00",
+  "executionHost": "macOS-26.6.2-arm64-arm-64bit",
+  "topK": 3,
+  "warmupCasesPerPipeline": 1,
+  "corpus": [
+    {
+      "file": "engineering-handbook.md",
+      "sha256": "982a2d0c7cfd013ed4bb849cfa568614aa9ba21bd3890908c85ad5eac69a5a4b"
+    },
+    {
+      "file": "incident-runbook.md",
+      "sha256": "970cac72fb2bc2f3b820f043885704b133283eb93c259d8db9566a444a7fe509"
+    }
+  ],
+  "queries": [
+    {
+      "query": "When do engineers overlap for synchronous collaboration?",
+      "expectedSourceFile": "engineering-handbook.md",
+      "expectedKeywords": [
+        "10:00 to 15:00"
+      ]
+    },
+    {
+      "query": "What index and similarity measure are used for document vectors?",
+      "expectedSourceFile": "engineering-handbook.md",
+      "expectedKeywords": [
+        "HNSW cosine"
+      ]
+    },
+    {
+      "query": "What must be true before a pull request can go through?",
+      "expectedSourceFile": "engineering-handbook.md",
+      "expectedKeywords": [
+        "peer approval"
+      ]
+    },
+    {
+      "query": "Summarize the handbook guidance on asynchronous architecture decisions.",
+      "expectedSourceFile": "engineering-handbook.md",
+      "expectedKeywords": [
+        "RFCs"
+      ]
+    },
+    {
+      "query": "What is the first acknowledgment deadline for a critical outage?",
+      "expectedSourceFile": "incident-runbook.md",
+      "expectedKeywords": [
+        "15 minutes"
+      ]
+    },
+    {
+      "query": "Who gets paged if a P1 is still unmitigated after 20 minutes?",
+      "expectedSourceFile": "incident-runbook.md",
+      "expectedKeywords": [
+        "Infrastructure Lead"
+      ]
+    },
+    {
+      "query": "When must a post-mortem be published?",
+      "expectedSourceFile": "incident-runbook.md",
+      "expectedKeywords": [
+        "48 hours"
+      ]
+    },
+    {
+      "query": "Give an overview of the P2 degraded performance definition and SLA.",
+      "expectedSourceFile": "incident-runbook.md",
+      "expectedKeywords": [
+        "1 hour",
+        "2000ms"
+      ]
+    }
+  ],
+  "reports": [
+    {
+      "totalQueries": 8,
+      "topK": 3,
+      "recallAtK": 1,
+      "meanReciprocalRank": 1,
+      "avgRetrievalMs": 13.75,
+      "cases": [
+        {
+          "query": "When do engineers overlap for synchronous collaboration?",
+          "expectedSourceFile": "engineering-handbook.md",
+          "hitAtK": true,
+          "reciprocalRank": 1,
+          "retrievalMs": 7,
+          "topSources": [
+            "engineering-handbook.md"
+          ],
+          "faithfulnessScore": null,
+          "citationAccuracy": null,
+          "reranked": false,
+          "rerankFallback": false
+        },
+        {
+          "query": "What index and similarity measure are used for document vectors?",
+          "expectedSourceFile": "engineering-handbook.md",
+          "hitAtK": true,
+          "reciprocalRank": 1,
+          "retrievalMs": 26,
+          "topSources": [
+            "engineering-handbook.md"
+          ],
+          "faithfulnessScore": 1,
+          "citationAccuracy": 1,
+          "reranked": false,
+          "rerankFallback": false
+        },
+        {
+          "query": "What must be true before a pull request can go through?",
+          "expectedSourceFile": "engineering-handbook.md",
+          "hitAtK": true,
+          "reciprocalRank": 1,
+          "retrievalMs": 11,
+          "topSources": [
+            "engineering-handbook.md",
+            "incident-runbook.md"
+          ],
+          "faithfulnessScore": 1,
+          "citationAccuracy": 0,
+          "reranked": false,
+          "rerankFallback": false
+        },
+        {
+          "query": "Summarize the handbook guidance on asynchronous architecture decisions.",
+          "expectedSourceFile": "engineering-handbook.md",
+          "hitAtK": true,
+          "reciprocalRank": 1,
+          "retrievalMs": 10,
+          "topSources": [
+            "engineering-handbook.md"
+          ],
+          "faithfulnessScore": null,
+          "citationAccuracy": null,
+          "reranked": false,
+          "rerankFallback": false
+        },
+        {
+          "query": "What is the first acknowledgment deadline for a critical outage?",
+          "expectedSourceFile": "incident-runbook.md",
+          "hitAtK": true,
+          "reciprocalRank": 1,
+          "retrievalMs": 13,
+          "topSources": [
+            "incident-runbook.md"
+          ],
+          "faithfulnessScore": 1,
+          "citationAccuracy": 1,
+          "reranked": false,
+          "rerankFallback": false
+        },
+        {
+          "query": "Who gets paged if a P1 is still unmitigated after 20 minutes?",
+          "expectedSourceFile": "incident-runbook.md",
+          "hitAtK": true,
+          "reciprocalRank": 1,
+          "retrievalMs": 23,
+          "topSources": [
+            "incident-runbook.md"
+          ],
+          "faithfulnessScore": 1,
+          "citationAccuracy": 0,
+          "reranked": false,
+          "rerankFallback": false
+        },
+        {
+          "query": "When must a post-mortem be published?",
+          "expectedSourceFile": "incident-runbook.md",
+          "hitAtK": true,
+          "reciprocalRank": 1,
+          "retrievalMs": 13,
+          "topSources": [
+            "incident-runbook.md",
+            "engineering-handbook.md"
+          ],
+          "faithfulnessScore": 1,
+          "citationAccuracy": 1,
+          "reranked": false,
+          "rerankFallback": false
+        },
+        {
+          "query": "Give an overview of the P2 degraded performance definition and SLA.",
+          "expectedSourceFile": "incident-runbook.md",
+          "hitAtK": true,
+          "reciprocalRank": 1,
+          "retrievalMs": 7,
+          "topSources": [
+            "incident-runbook.md"
+          ],
+          "faithfulnessScore": null,
+          "citationAccuracy": null,
+          "reranked": false,
+          "rerankFallback": false
+        }
+      ],
+      "faithfulnessScore": 1,
+      "citationAccuracy": 0.6,
+      "pipeline": "VectorOnly",
+      "rerankedCases": 0,
+      "rerankFallbackCases": 0,
+      "provider": "Ollama",
+      "chatModel": "qwen2.5:1.5b",
+      "embeddingModel": "qwen3-embedding:4b",
+      "runId": "b553c835-9cde-425d-bdc8-09e31d23056a"
+    },
+    {
+      "totalQueries": 8,
+      "topK": 3,
+      "recallAtK": 1,
+      "meanReciprocalRank": 1,
+      "avgRetrievalMs": 17.62,
+      "cases": [
+        {
+          "query": "When do engineers overlap for synchronous collaboration?",
+          "expectedSourceFile": "engineering-handbook.md",
+          "hitAtK": true,
+          "reciprocalRank": 1,
+          "retrievalMs": 18,
+          "topSources": [
+            "engineering-handbook.md"
+          ],
+          "faithfulnessScore": null,
+          "citationAccuracy": null,
+          "reranked": false,
+          "rerankFallback": false
+        },
+        {
+          "query": "What index and similarity measure are used for document vectors?",
+          "expectedSourceFile": "engineering-handbook.md",
+          "hitAtK": true,
+          "reciprocalRank": 1,
+          "retrievalMs": 14,
+          "topSources": [
+            "engineering-handbook.md"
+          ],
+          "faithfulnessScore": 1,
+          "citationAccuracy": 1,
+          "reranked": false,
+          "rerankFallback": false
+        },
+        {
+          "query": "What must be true before a pull request can go through?",
+          "expectedSourceFile": "engineering-handbook.md",
+          "hitAtK": true,
+          "reciprocalRank": 1,
+          "retrievalMs": 17,
+          "topSources": [
+            "engineering-handbook.md",
+            "incident-runbook.md"
+          ],
+          "faithfulnessScore": 1,
+          "citationAccuracy": 1,
+          "reranked": false,
+          "rerankFallback": false
+        },
+        {
+          "query": "Summarize the handbook guidance on asynchronous architecture decisions.",
+          "expectedSourceFile": "engineering-handbook.md",
+          "hitAtK": true,
+          "reciprocalRank": 1,
+          "retrievalMs": 18,
+          "topSources": [
+            "engineering-handbook.md"
+          ],
+          "faithfulnessScore": 0.5,
+          "citationAccuracy": 0,
+          "reranked": false,
+          "rerankFallback": false
+        },
+        {
+          "query": "What is the first acknowledgment deadline for a critical outage?",
+          "expectedSourceFile": "incident-runbook.md",
+          "hitAtK": true,
+          "reciprocalRank": 1,
+          "retrievalMs": 10,
+          "topSources": [
+            "incident-runbook.md"
+          ],
+          "faithfulnessScore": null,
+          "citationAccuracy": null,
+          "reranked": false,
+          "rerankFallback": false
+        },
+        {
+          "query": "Who gets paged if a P1 is still unmitigated after 20 minutes?",
+          "expectedSourceFile": "incident-runbook.md",
+          "hitAtK": true,
+          "reciprocalRank": 1,
+          "retrievalMs": 18,
+          "topSources": [
+            "incident-runbook.md"
+          ],
+          "faithfulnessScore": null,
+          "citationAccuracy": null,
+          "reranked": false,
+          "rerankFallback": false
+        },
+        {
+          "query": "When must a post-mortem be published?",
+          "expectedSourceFile": "incident-runbook.md",
+          "hitAtK": true,
+          "reciprocalRank": 1,
+          "retrievalMs": 35,
+          "topSources": [
+            "incident-runbook.md",
+            "engineering-handbook.md"
+          ],
+          "faithfulnessScore": 1,
+          "citationAccuracy": 0,
+          "reranked": false,
+          "rerankFallback": false
+        },
+        {
+          "query": "Give an overview of the P2 degraded performance definition and SLA.",
+          "expectedSourceFile": "incident-runbook.md",
+          "hitAtK": true,
+          "reciprocalRank": 1,
+          "retrievalMs": 11,
+          "topSources": [
+            "incident-runbook.md"
+          ],
+          "faithfulnessScore": null,
+          "citationAccuracy": null,
+          "reranked": false,
+          "rerankFallback": false
+        }
+      ],
+      "faithfulnessScore": 0.875,
+      "citationAccuracy": 0.5,
+      "pipeline": "HybridRrf",
+      "rerankedCases": 0,
+      "rerankFallbackCases": 0,
+      "provider": "Ollama",
+      "chatModel": "qwen2.5:1.5b",
+      "embeddingModel": "qwen3-embedding:4b",
+      "runId": "1b23e3f6-1c31-4cde-9a9f-d899d04e2161"
+    },
+    {
+      "totalQueries": 8,
+      "topK": 3,
+      "recallAtK": 0.75,
+      "meanReciprocalRank": 0.4583,
+      "avgRetrievalMs": 732.12,
+      "cases": [
+        {
+          "query": "When do engineers overlap for synchronous collaboration?",
+          "expectedSourceFile": "engineering-handbook.md",
+          "hitAtK": true,
+          "reciprocalRank": 0.5,
+          "retrievalMs": 666,
+          "topSources": [
+            "engineering-handbook.md"
+          ],
+          "faithfulnessScore": 1,
+          "citationAccuracy": 0,
+          "reranked": true,
+          "rerankFallback": false
+        },
+        {
+          "query": "What index and similarity measure are used for document vectors?",
+          "expectedSourceFile": "engineering-handbook.md",
+          "hitAtK": true,
+          "reciprocalRank": 0.3333,
+          "retrievalMs": 908,
+          "topSources": [
+            "incident-runbook.md",
+            "engineering-handbook.md"
+          ],
+          "faithfulnessScore": null,
+          "citationAccuracy": null,
+          "reranked": true,
+          "rerankFallback": false
+        },
+        {
+          "query": "What must be true before a pull request can go through?",
+          "expectedSourceFile": "engineering-handbook.md",
+          "hitAtK": true,
+          "reciprocalRank": 0.3333,
+          "retrievalMs": 876,
+          "topSources": [
+            "incident-runbook.md",
+            "engineering-handbook.md"
+          ],
+          "faithfulnessScore": null,
+          "citationAccuracy": null,
+          "reranked": true,
+          "rerankFallback": false
+        },
+        {
+          "query": "Summarize the handbook guidance on asynchronous architecture decisions.",
+          "expectedSourceFile": "engineering-handbook.md",
+          "hitAtK": false,
+          "reciprocalRank": 0,
+          "retrievalMs": 651,
+          "topSources": [
+            "engineering-handbook.md",
+            "incident-runbook.md"
+          ],
+          "faithfulnessScore": null,
+          "citationAccuracy": null,
+          "reranked": true,
+          "rerankFallback": false
+        },
+        {
+          "query": "What is the first acknowledgment deadline for a critical outage?",
+          "expectedSourceFile": "incident-runbook.md",
+          "hitAtK": true,
+          "reciprocalRank": 1,
+          "retrievalMs": 604,
+          "topSources": [
+            "incident-runbook.md"
+          ],
+          "faithfulnessScore": 1,
+          "citationAccuracy": 1,
+          "reranked": true,
+          "rerankFallback": false
+        },
+        {
+          "query": "Who gets paged if a P1 is still unmitigated after 20 minutes?",
+          "expectedSourceFile": "incident-runbook.md",
+          "hitAtK": true,
+          "reciprocalRank": 1,
+          "retrievalMs": 767,
+          "topSources": [
+            "incident-runbook.md",
+            "engineering-handbook.md"
+          ],
+          "faithfulnessScore": 1,
+          "citationAccuracy": 0,
+          "reranked": true,
+          "rerankFallback": false
+        },
+        {
+          "query": "When must a post-mortem be published?",
+          "expectedSourceFile": "incident-runbook.md",
+          "hitAtK": true,
+          "reciprocalRank": 0.5,
+          "retrievalMs": 811,
+          "topSources": [
+            "engineering-handbook.md",
+            "incident-runbook.md"
+          ],
+          "faithfulnessScore": null,
+          "citationAccuracy": null,
+          "reranked": true,
+          "rerankFallback": false
+        },
+        {
+          "query": "Give an overview of the P2 degraded performance definition and SLA.",
+          "expectedSourceFile": "incident-runbook.md",
+          "hitAtK": false,
+          "reciprocalRank": 0,
+          "retrievalMs": 574,
+          "topSources": [
+            "incident-runbook.md",
+            "engineering-handbook.md"
+          ],
+          "faithfulnessScore": null,
+          "citationAccuracy": null,
+          "reranked": true,
+          "rerankFallback": false
+        }
+      ],
+      "faithfulnessScore": 1,
+      "citationAccuracy": 0.3333333333333333,
+      "pipeline": "TreeRerank",
+      "rerankedCases": 8,
+      "rerankFallbackCases": 0,
+      "provider": "Ollama",
+      "chatModel": "qwen2.5:1.5b",
+      "embeddingModel": "qwen3-embedding:4b",
+      "runId": "980a924b-4c0e-46ce-8abb-2804937dbe92"
+    }
+  ]
+}

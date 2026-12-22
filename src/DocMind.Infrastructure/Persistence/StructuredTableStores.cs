@@ -7,6 +7,18 @@ namespace DocMind.Infrastructure.Persistence;
 
 public sealed partial class PostgresDocumentStore
 {
+    public async Task<SheetPreview?> ReadSheetPreviewAsync(Guid documentId, string? sheet, int firstRow, int rowLimit,
+        CancellationToken ct = default)
+    {
+        var profile = await db.Sheets.AsNoTracking()
+            .Where(item => item.DocumentId == documentId && (sheet == null || item.Name == sheet))
+            .OrderBy(item => item.Name).FirstOrDefaultAsync(ct);
+        if (profile is null) return null;
+        var rows = await db.SheetRows.AsNoTracking().Where(row => row.SheetId == profile.Id && row.RowNumber >= firstRow)
+            .OrderBy(row => row.RowNumber).Take(rowLimit + 1).ToListAsync(ct);
+        return SheetPreview.Create(profile, rows, rowLimit);
+    }
+
     public async Task<TableSelection> ReadTablesAsync(RetrievalScope scope, int rowBudget, CancellationToken ct = default)
     {
         var documents = ScopedDocuments(scope);
@@ -38,6 +50,23 @@ public sealed partial class PostgresDocumentStore
 
 public sealed partial class InMemoryDocumentStore
 {
+    public Task<SheetPreview?> ReadSheetPreviewAsync(Guid documentId, string? sheet, int firstRow, int rowLimit,
+        CancellationToken ct = default)
+    {
+        ct.ThrowIfCancellationRequested();
+        lock (state.TreeLock)
+        {
+            if (!_documents.TryGetValue(documentId, out var document) || document.TenantId != CurrentTenantId)
+                return Task.FromResult<SheetPreview?>(null);
+            var profile = document.Sheets.Where(item => sheet is null || item.Name == sheet)
+                .OrderBy(item => item.Name, StringComparer.Ordinal).FirstOrDefault();
+            if (profile is null) return Task.FromResult<SheetPreview?>(null);
+            var rows = profile.Rows.Where(row => row.RowNumber >= firstRow).OrderBy(row => row.RowNumber)
+                .Take(rowLimit + 1).ToArray();
+            return Task.FromResult<SheetPreview?>(SheetPreview.Create(profile, rows, rowLimit));
+        }
+    }
+
     public Task<TableSelection> ReadTablesAsync(RetrievalScope scope, int rowBudget, CancellationToken ct = default)
     {
         ct.ThrowIfCancellationRequested();

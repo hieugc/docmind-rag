@@ -11,6 +11,12 @@ public static class DocumentContentEndpoints
     {
         app.MapGet("/api/documents/{id:guid}/content", StreamOriginalAsync);
         app.MapGet("/api/documents/{id:guid}/assets/{assetName}", StreamAssetAsync);
+        app.MapGet("/api/documents/{id:guid}/table-preview", async (
+            Guid id, string? sheet, int? firstRow, IStructuredTableStore tables, CancellationToken ct) =>
+        {
+            var preview = await tables.ReadSheetPreviewAsync(id, sheet, Math.Max(1, firstRow ?? 1), 100, ct);
+            return preview is null ? Results.NotFound() : Results.Ok(preview);
+        });
     }
 
     private static async Task StreamOriginalAsync(Guid id, HttpContext http, IDocumentStore store, IObjectStorage objects,

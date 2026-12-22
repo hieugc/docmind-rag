@@ -130,7 +130,8 @@ public sealed class RagChatService(
     }
 
     internal async Task<(IReadOnlyList<RetrievalResult> Hits, RetrievalMetrics Metrics, IReadOnlyList<RetrievalResult> Ranked)>
-        RetrieveAsync(string query, RetrievalScope scope, int topK, CancellationToken ct)
+        RetrieveAsync(string query, RetrievalScope scope, int topK, CancellationToken ct,
+            EvaluationPipeline pipeline = EvaluationPipeline.Default)
     {
         var embedSw = Stopwatch.StartNew();
         ReadOnlyMemory<float> queryEmbedding;
@@ -138,25 +139,31 @@ public sealed class RagChatService(
             queryEmbedding = await embeddingGenerator.GenerateVectorAsync(query, cancellationToken: ct);
         embedSw.Stop();
 
-        var candidatePool = reranker.IsEnabled ? Math.Max(topK * 4, 20) : topK;
+        var useTree = treeStore is not null && pipeline is EvaluationPipeline.Default or EvaluationPipeline.TreeRerank;
+        var useReranker = reranker.IsEnabled && pipeline is EvaluationPipeline.Default or EvaluationPipeline.TreeRerank;
+        var candidatePool = useReranker ? Math.Max(topK * 4, 20) : topK;
         var retrievalSw = Stopwatch.StartNew();
         IReadOnlyList<RetrievalResult> rawHits;
         using (DocMindTelemetry.ActivitySource.StartActivity("retrieval.hybrid_rrf"))
         {
-            rawHits = treeStore is not null && IsBroadQuery(query)
-                ? await treeStore.SearchSummariesAsync(queryEmbedding.ToArray(), scope, topK, ct)
+            rawHits = useTree && IsBroadQuery(query)
+                ? await treeStore!.SearchSummariesAsync(queryEmbedding.ToArray(), scope, topK, ct)
                 : [];
             if (rawHits.Count == 0)
             {
                 rawHits = await store.HybridSearchAsync(query, queryEmbedding.ToArray(), candidatePool,
-                    scope.DocumentId, scope.NotebookId, scope.DocumentIds, ct, scope.NodeIds);
+                    scope.DocumentId, scope.NotebookId, scope.DocumentIds, ct, scope.NodeIds,
+                    vectorOnly: pipeline == EvaluationPipeline.VectorOnly);
             }
         }
 
-        var reranked = await reranker.RerankAsync(query, rawHits, topK, ct);
+        var reranked = useReranker
+            ? await reranker.RerankAsync(query, rawHits, topK, ct)
+            : new RerankOutcome(rawHits.Take(topK).ToArray(), 0, false, false);
+        var hits = useTree
+            ? await treeStore!.ExpandContextAsync(reranked.Results, scope, Math.Min(topK, 4), ct)
+            : reranked.Results;
         retrievalSw.Stop();
-        var hits = treeStore is null ? reranked.Results
-            : await treeStore.ExpandContextAsync(reranked.Results, scope, Math.Min(topK, 4), ct);
         DocMindTelemetry.RetrievalDurationMs.Record(retrievalSw.ElapsedMilliseconds);
         return (hits, new RetrievalMetrics(retrievalSw.ElapsedMilliseconds, embedSw.ElapsedMilliseconds,
             hits.Count, "", reranked.RerankMs, reranked.Reranked, reranked.FallbackUsed), reranked.Results);

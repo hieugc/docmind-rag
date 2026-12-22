@@ -100,3 +100,37 @@ body {
     @apply inline-flex size-8 shrink-0 items-center justify-center rounded-md border border-indigo-500/30 bg-indigo-500/15 text-indigo-300;
   }
 }
+
+:root {
+  --workspace-rail: light-dark(#fafafa, #111114);
+  --workspace-card: light-dark(#ffffff, #18181b);
+  --workspace-line: light-dark(#dedee4, #2b2b30);
+  --workspace-hover: light-dark(#efeff6, #222226);
+  --workspace-muted: light-dark(#575761, #a1a1aa);
+}
+
+@theme inline {
+  --color-ws-rail: var(--workspace-rail);
+  --color-ws-card: var(--workspace-card);
+  --color-ws-line: var(--workspace-line);
+  --color-ws-hover: var(--workspace-hover);
+  --color-ws-muted: var(--workspace-muted);
+}
+
+@layer components {
+  .ws-button {
+    @apply inline-flex min-h-8 items-center justify-center gap-1.5 rounded-lg border border-ws-line bg-ws-hover px-3 py-1.5 text-xs font-medium text-foreground hover:border-indigo-500/60 disabled:cursor-not-allowed disabled:opacity-50;
+  }
+
+  .ws-primary {
+    @apply border-transparent bg-primary text-white hover:bg-primary-hover;
+  }
+
+  .ws-card {
+    @apply rounded-xl border border-ws-line bg-ws-card;
+  }
+
+  .ws-field {
+    @apply min-w-0 rounded-lg border border-ws-line bg-background px-3 py-2 text-sm text-foreground placeholder:text-ws-muted;
+  }
+}

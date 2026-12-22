@@ -147,7 +147,8 @@ public static class DependencyInjection
         var rerankEnabled = configuration.GetValue<bool>("Rerank:Enabled");
         if (rerankEnabled && !isMockAi)
         {
-            services.AddSingleton<IReranker, LlmReranker>();
+            var timeoutMs = Math.Clamp(configuration.GetValue("Rerank:TimeoutMs", 2000), 100, 60000);
+            services.AddSingleton<IReranker>(sp => new LlmReranker(sp.GetRequiredService<IChatClient>(), timeoutMs));
         }
         else
         {
@@ -190,8 +191,11 @@ public static class DependencyInjection
 
         services.AddSingleton<IChatClient>(
             openAiClient.GetChatClient(ai.ChatModel).AsIChatClient());
-        services.AddSingleton<IEmbeddingGenerator<string, Embedding<float>>>(
-            openAiClient.GetEmbeddingClient(ai.EmbeddingModel).AsIEmbeddingGenerator());
+        var embeddings = openAiClient.GetEmbeddingClient(ai.EmbeddingModel).AsIEmbeddingGenerator();
+        services.AddSingleton(ai.RequestEmbeddingDimensions
+            ? new EmbeddingGeneratorBuilder<string, Embedding<float>>(embeddings)
+                .ConfigureOptions(options => options.Dimensions ??= ai.EmbeddingDimensions).Build()
+            : embeddings);
         services.AddSingleton<IAudioSpeechSynthesizer>(
             new OpenAiAudioSynthesizer(isOpenAiNative ? openAiClient : null));
     }

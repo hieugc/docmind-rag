@@ -174,16 +174,15 @@ public sealed partial class InMemoryDocumentStore(ITenantContext tenantContext, 
         Guid notebookId,
         IReadOnlyList<Guid>? documentIds = null,
         int limit = 24,
-        CancellationToken ct = default)
+        CancellationToken ct = default,
+        IReadOnlyList<Guid>? selectedNodeIds = null)
     {
         lock (state.TreeLock)
         {
-            var docs = _documents.Values
-                .Where(d => d.TenantId == CurrentTenantId && d.NotebookId == notebookId && d.Status == DocumentStatus.Indexed && d.IsActive)
-                .Where(d => documentIds is { Count: > 0 } ? documentIds.Contains(d.Id) : d.IsSelected);
-
-            IReadOnlyList<DocumentChunk> chunks = docs
-                .SelectMany(d => d.Chunks)
+            var scope = new RetrievalScope(notebookId, null, documentIds, selectedNodeIds);
+            IReadOnlyList<DocumentChunk> chunks = _documents.Values.Where(doc => doc.TenantId == CurrentTenantId && scope.Allows(doc))
+                .OrderBy(doc => doc.Id)
+                .SelectMany(doc => ScopedChunks(doc, selectedNodeIds).OrderBy(chunk => chunk.ChunkIndex))
                 .Take(limit)
                 .ToList();
             return Task.FromResult(chunks);
@@ -486,7 +485,8 @@ public sealed partial class InMemoryDocumentStore(ITenantContext tenantContext, 
         Guid? notebookId = null,
         IReadOnlyList<Guid>? documentIds = null,
         CancellationToken ct = default,
-        IReadOnlyList<Guid>? selectedNodeIds = null)
+        IReadOnlyList<Guid>? selectedNodeIds = null,
+        bool vectorOnly = false)
     {
         lock (state.TreeLock)
         {
@@ -524,6 +524,8 @@ public sealed partial class InMemoryDocumentStore(ITenantContext tenantContext, 
                     NodeId: x.Chunk.NodeId,
                     SourceMeta: DocumentSourceMeta.Deserialize(x.Chunk.SourceMetaJson)))
                 .ToList();
+
+            if (vectorOnly) return Task.FromResult<IReadOnlyList<RetrievalResult>>(vectorResults.Take(topK).ToArray());
 
             var queryTerms = AccentInsensitiveText.Terms(query).Distinct(StringComparer.Ordinal).ToArray();
 

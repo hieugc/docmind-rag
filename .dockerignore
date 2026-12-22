@@ -1,0 +1,14 @@
+.git
+**/.git
+**/.env
+**/.env.*
+**/*.env.local
+**/bin
+**/obj
+**/TestResults
+**/node_modules
+**/.next
+**/.DS_Store
+docs/images
+docs/plans
+implementation_plan.md

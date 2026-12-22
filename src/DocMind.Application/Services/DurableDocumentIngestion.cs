@@ -95,7 +95,7 @@ public sealed partial class DocumentIngestionService
                 await objectStorage.DeletePrefixAsync(attemptPrefix, ct);
             }
         }
-        catch (Exception ex) when (ex is not OperationCanceledException)
+        catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested)
         {
             // Delete this attempt only when ownership was conclusively failed in the database.
             if (await durableStore.FailAsync(lease, ex.Message, ct))

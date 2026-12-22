@@ -1,29 +1,33 @@
 "use client";
 
-import { Fragment, useEffect, useState } from "react";
-import { CheckCircle2, ChevronDown, ChevronRight, Play, Sparkles, XCircle } from "lucide-react";
+import { useEffect, useState } from "react";
+import { Activity, ChevronDown, Play } from "lucide-react";
+import { apiJson, failureFrom, jsonBody } from "@/components/workspace/api";
 
-const API_URL = process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:5080";
-
-interface EvalCaseResult {
+interface EvalCase {
   query: string;
   expectedSourceFile: string;
   hitAtK: boolean;
   reciprocalRank: number;
   retrievalMs: number;
   topSources: string[];
+  faithfulnessScore?: number | null;
+  citationAccuracy?: number | null;
+  reranked?: boolean;
+  rerankFallback?: boolean;
 }
 
 interface EvalReport {
   totalQueries: number;
-  topK: number;
-  recallAtK: number;
-  meanReciprocalRank: number;
-  avgRetrievalMs: number;
-  cases: EvalCaseResult[];
+  cases: EvalCase[];
+  pipeline?: string | null;
+  rerankedCases?: number;
+  rerankFallbackCases?: number;
+  chatModel?: string | null;
+  embeddingModel?: string | null;
 }
 
-interface EvalRunItem {
+interface EvalRun {
   id: string;
   provider: string;
   rerankEnabled: boolean;
@@ -31,237 +35,181 @@ interface EvalRunItem {
   recallAtK: number;
   meanReciprocalRank: number;
   avgRetrievalMs: number;
-  report: EvalReport;
+  faithfulnessScore?: number | null;
+  citationAccuracy?: number | null;
+  report: EvalReport | null;
   createdAtUtc: string;
 }
 
-function PipelineComparison({ title, run, empty }: { title: string; run: EvalRunItem | null; empty: string }) {
-  return (
-    <div className="rounded-md border border-zinc-800 bg-panel-low p-4">
-      <h4 className="text-sm font-semibold">{title}</h4>
-      {run ? (
-        <dl className="mt-4 grid gap-3 text-xs tabular-nums">
-          {[
-            { label: `Recall@${run.topK}`, value: run.recallAtK, text: `${(run.recallAtK * 100).toFixed(1)}%` },
-            { label: "Mean reciprocal rank", value: run.meanReciprocalRank, text: run.meanReciprocalRank.toFixed(3) },
-          ].map((metric) => (
-            <div key={metric.label} className="relative flex justify-between gap-3 pb-3">
-              <dt className="text-zinc-400">{metric.label}</dt>
-              <dd className="font-medium">
-                {metric.text}
-                <span aria-hidden="true" className="absolute inset-x-0 bottom-0 h-1.5 overflow-hidden rounded-full bg-zinc-800">
-                  <span className="block h-full rounded-full bg-indigo-400" style={{ width: `${Math.min(1, Math.max(0, metric.value)) * 100}%` }} />
-                </span>
-              </dd>
-            </div>
-          ))}
-          <div className="flex justify-between gap-3 border-t border-zinc-800 pt-2">
-            <dt className="text-zinc-400">Average retrieval latency</dt>
-            <dd className="font-medium">{run.avgRetrievalMs} ms</dd>
-          </div>
-        </dl>
-      ) : <p className="mt-3 text-xs text-zinc-400">{empty}</p>}
-    </div>
-  );
+const PIPELINES = [
+  { id: "VectorOnly", label: "Vector-Only", detail: "Cosine similarity over chunk embeddings." },
+  { id: "HybridRrf", label: "Hybrid RRF", detail: "Vector and accent-insensitive full-text retrieval." },
+  { id: "TreeRerank", label: "Tree + Hybrid RRF + LlmReranker", detail: "Tree summaries, scoped evidence and LLM relevance ranking." },
+] as const;
+
+const percent = (value?: number | null) => value == null ? "—" : `${(value * 100).toFixed(1)}%`;
+const fixed = (value?: number | null) => value == null ? "—" : value.toFixed(3);
+const latency = (value?: number | null) => value == null ? "—" : `${value.toLocaleString(undefined, { maximumFractionDigits: 1 })} ms`;
+
+function runLabel(run: EvalRun) {
+  const pipeline = PIPELINES.find((item) => item.id === run.report?.pipeline);
+  if (pipeline) return pipeline.label;
+  return run.rerankEnabled ? "Default · reranker enabled" : "Default";
+}
+
+function corpus(run: EvalRun) {
+  return JSON.stringify([run.topK, run.report?.cases.map((item) => [item.query, item.expectedSourceFile])]);
+}
+
+function comparableProviders(runs: EvalRun[], reference: EvalRun) {
+  const matched = runs.filter((run) => run.report?.pipeline === reference.report?.pipeline && corpus(run) === corpus(reference));
+  return matched.filter((run, index) => matched.findIndex((other) => other.provider === run.provider
+    && other.report?.chatModel === run.report?.chatModel && other.report?.embeddingModel === run.report?.embeddingModel) === index);
 }
 
 export function EvalPanel() {
-  const [runs, setRuns] = useState<EvalRunItem[]>([]);
-  const [expandedRunId, setExpandedRunId] = useState<string | null>(null);
-  const [isRunning, setIsRunning] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-
+  const [runs, setRuns] = useState<EvalRun[]>([]);
+  const [expanded, setExpanded] = useState<string>();
+  const [running, setRunning] = useState(false);
+  const [pipeline, setPipeline] = useState("Default");
+  const [error, setError] = useState<string>();
   useEffect(() => {
-    let active = true;
-    fetch(`${API_URL}/api/eval/runs`, { credentials: "include" })
-      .then(async (res) => {
-        if (!active) return;
-        if (!res.ok) throw new Error(`Failed to load eval runs (${res.status})`);
-        const data: EvalRunItem[] = await res.json();
-        setRuns(data);
-        if (data.length > 0) setExpandedRunId(data[0].id);
-      })
-      .catch((e: unknown) => {
-        if (active) setError(e instanceof Error ? e.message : "Failed to load evaluation runs");
-      });
-    return () => {
-      active = false;
-    };
+    const request = new AbortController();
+    void apiJson<EvalRun[]>("/api/eval/runs", { signal: request.signal }).then((data) => {
+      setRuns(data);
+      setExpanded(data[0]?.id);
+    }).catch((failure) => { if (!request.signal.aborted) setError(failureFrom(failure).message); });
+    return () => request.abort();
   }, []);
 
-  const handleRunEval = async () => {
-    setIsRunning(true);
-    setError(null);
+  async function evaluate() {
+    setRunning(true);
+    setError(undefined);
     try {
-      const res = await fetch(`${API_URL}/api/eval/run`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        credentials: "include",
-        body: "null",
-      });
-      if (!res.ok) throw new Error(`Evaluation run failed (${res.status})`);
-      const runsRes = await fetch(`${API_URL}/api/eval/runs`, { credentials: "include" });
-      if (runsRes.ok) {
-        const data: EvalRunItem[] = await runsRes.json();
-        setRuns(data);
-        if (data.length > 0) setExpandedRunId(data[0].id);
-      }
-    } catch (e) {
-      setError(e instanceof Error ? e.message : "Evaluation failed");
+      await apiJson(`/api/eval/run?pipeline=${pipeline}`, jsonBody(null));
+      const data = await apiJson<EvalRun[]>("/api/eval/runs");
+      setRuns(data);
+      setExpanded(data[0]?.id);
+    } catch (failure) {
+      setError(failureFrom(failure).message);
     } finally {
-      setIsRunning(false);
+      setRunning(false);
     }
-  };
+  }
 
-  const latest = runs[0] ?? null;
-  const latestRrf = runs.find((r) => !r.rerankEnabled) ?? null;
-  const latestRerank = runs.find((r) => r.rerankEnabled) ?? null;
+  const latest = runs[0];
+  const benchmark = runs.find((run) => PIPELINES.some((type) => type.id === run.report?.pipeline));
+  const total = latest?.report?.totalQueries ?? 0;
+  const providers = latest ? comparableProviders(runs, latest) : [];
+  const active = latest?.report?.rerankedCases;
+  const fallback = latest?.report?.rerankFallbackCases;
+  const cards = [
+    { label: `Recall@${latest?.topK ?? 5}`, value: percent(latest?.recallAtK) },
+    { label: "MRR", value: fixed(latest?.meanReciprocalRank) },
+    { label: "Faithfulness (LLM-as-Judge)", value: percent(latest?.faithfulnessScore), scored: latest?.report?.cases.filter((item) => item.faithfulnessScore != null).length },
+    { label: "Citation Accuracy", value: percent(latest?.citationAccuracy), scored: latest?.report?.cases.filter((item) => item.citationAccuracy != null).length },
+    { label: "Avg Retrieval Latency", value: latency(latest?.avgRetrievalMs) },
+    { label: "Reranker Active / Fallback", value: total && active != null && fallback != null ? `${percent(active / total)} / ${percent(fallback / total)}` : "—" },
+  ];
 
   return (
-    <div className="mx-auto flex w-full min-w-0 max-w-7xl flex-1 flex-col gap-5 px-4 py-6 sm:px-6 lg:py-8">
-      <div className="flex flex-wrap items-end justify-between gap-3">
-        <div>
-          <h2 className="text-2xl font-semibold tracking-tight">Retrieval &amp; Reranker Evaluation</h2>
-          <p className="mt-1 text-sm text-zinc-400">Compare retrieval accuracy and latency with and without reranking.</p>
+    <div className="mx-auto flex w-full min-w-0 max-w-7xl flex-col gap-4 bg-background px-3 py-4 text-foreground sm:gap-6 sm:px-6 sm:py-6">
+      <div className="flex min-w-0 flex-wrap items-center justify-between gap-2">
+        <span className="inline-flex items-center gap-1.5 font-mono text-xs text-ws-muted"><Activity size={14} className="text-indigo-400" />
+          {latest ? `${latest.provider} · ${total} cases` : "Evaluation"}
+        </span>
+        <div className="flex flex-wrap gap-2">
+          <select className="ws-field max-w-48 py-1.5 text-xs" aria-label="Evaluation pipeline" value={pipeline}
+            onChange={(event) => setPipeline(event.target.value)}>
+            <option value="Default">Default pipeline</option>
+            {PIPELINES.map((item) => <option value={item.id} key={item.id}>{item.label}</option>)}
+          </select>
+          <button type="button" className="ws-button ws-primary" disabled={running} onClick={() => void evaluate()}>
+            <Play size={13} /> {running ? "Running Evaluation…" : "Run Evaluation"}
+          </button>
         </div>
-        <button
-          type="button"
-          disabled={isRunning}
-          onClick={() => void handleRunEval()}
-          className="dm-button dm-primary"
-        >
-          <Play className="h-3.5 w-3.5" />
-          {isRunning ? "Running Evaluation..." : "Run Evaluation"}
-        </button>
       </div>
+      {error && <p className="rounded-lg border border-rose-500/50 bg-rose-500/10 p-3 text-xs text-rose-400" role="alert">{error}</p>}
+      <section aria-label="Latest evaluation metrics" className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+        {cards.map((metric) => (
+          <article className="ws-card p-4" key={metric.label}>
+            <p className="text-xs text-ws-muted">{metric.label}</p>
+            <p className="mt-3 text-2xl font-semibold tracking-tight tabular-nums sm:text-3xl">{metric.value}</p>
+            {metric.scored != null && total > 0 && metric.scored < total && <p className="mt-1 text-[11px] text-ws-muted">{metric.scored} of {total} cases scored</p>}
+          </article>
+        ))}
+      </section>
 
-      {error && (
-        <div role="alert" className="rounded-lg border border-rose-500/30 bg-rose-500/10 px-4 py-2.5 text-xs text-rose-300">
-          {error}
-        </div>
-      )}
-
-      <section aria-label="Latest evaluation metrics" className="grid grid-cols-2 gap-3 lg:grid-cols-4">
-        <div className="dm-card p-4">
-          <p className="text-xs text-zinc-400">Latest Recall@{latest?.topK ?? 5}</p>
-          <p className="mt-1 text-2xl font-semibold tabular-nums">
-            {latest ? `${(latest.recallAtK * 100).toFixed(1)}%` : "—"}
-          </p>
-        </div>
-        <div className="dm-card p-4">
-          <p className="text-xs text-zinc-400">Mean Reciprocal Rank (MRR)</p>
-          <p className="mt-1 text-2xl font-semibold tabular-nums">
-            {latest ? latest.meanReciprocalRank.toFixed(3) : "—"}
-          </p>
-        </div>
-        <div className="dm-card p-4">
-          <p className="text-xs text-zinc-400">Avg Retrieval Latency</p>
-          <p className="mt-1 text-2xl font-semibold tabular-nums">
-            {latest ? `${latest.avgRetrievalMs} ms` : "—"}
-          </p>
-        </div>
-        <div className="dm-card p-4">
-          <p className="text-xs text-zinc-400">Reranker Mode</p>
-          <p className="mt-1 flex flex-wrap items-center gap-1.5 text-base font-semibold">
-            <Sparkles className="size-4 shrink-0 text-indigo-400" />
-            {latest ? (latest.rerankEnabled ? "RRF + Reranker" : "RRF Baseline") : "—"}
-          </p>
+      <section className="ws-card p-4">
+        <h2 className="text-base font-semibold">Retrieval &amp; Reranking Pipeline Comparison</h2>
+        <div className="mt-3 grid gap-3 lg:grid-cols-3">
+          {PIPELINES.map((item) => {
+            const matched = benchmark ? runs.find((run) => run.report?.pipeline === item.id && corpus(run) === corpus(benchmark)) : undefined;
+            return <article key={item.id} className={`min-w-0 rounded-xl border bg-ws-rail p-3 ${item.id === "TreeRerank" ? "border-indigo-500/70" : "border-ws-line"}`}>
+              <h3 className="text-sm font-medium">{item.label}</h3>
+              <p className="mt-1 text-xs leading-relaxed text-ws-muted">{item.detail}</p>
+              {matched ? <>
+                <p className="mt-2 break-words font-mono text-[11px] text-indigo-400">{matched.provider}{matched.report?.chatModel ? ` · ${matched.report.chatModel}` : ""}</p>
+                <dl className="mt-3 grid grid-cols-2 gap-2 border-t border-ws-line pt-2 text-xs tabular-nums">
+                  {[
+                    [`Recall@${matched.topK}`, percent(matched.recallAtK)],
+                    ["MRR", fixed(matched.meanReciprocalRank)],
+                    ["Faithfulness", percent(matched.faithfulnessScore)],
+                    ["Avg Latency", latency(matched.avgRetrievalMs)],
+                  ].map(([name, value]) => <div key={name}><dt className="text-ws-muted">{name}</dt><dd className="mt-0.5 font-mono">{value}</dd></div>)}
+                </dl>
+              </> : <p className="mt-3 text-xs text-ws-muted">No comparable run yet.</p>}
+            </article>;
+          })}
         </div>
       </section>
 
-      <section className="dm-card p-4 sm:p-5">
-        <h3 className="mb-3 text-sm font-semibold">Pipeline Comparison</h3>
-        <div className="grid gap-4 md:grid-cols-2">
-          <PipelineComparison title="RRF Baseline (k = 60)" run={latestRrf} empty="No RRF-only run recorded yet." />
-          <PipelineComparison title="RRF + Post-Retrieval Reranker" run={latestRerank} empty="Enable reranking with a live AI key to benchmark this pipeline." />
+      {providers.length > 1 && <section className="ws-card p-4">
+        <h2 className="text-base font-semibold">Provider comparison · {runLabel(latest!)}</h2>
+        <div className="mt-3 grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+          {providers.map((run) => <article key={run.id} className="min-w-0 rounded-xl border border-ws-line bg-ws-rail p-3 text-xs">
+            <h3 className="break-words font-medium">{run.provider}{run.report?.chatModel ? ` · ${run.report.chatModel}` : ""}</h3>
+            {run.report?.embeddingModel && <p className="mt-1 break-words font-mono text-ws-muted">{run.report.embeddingModel}</p>}
+            <p className="mt-2 tabular-nums">Recall {percent(run.recallAtK)} · MRR {fixed(run.meanReciprocalRank)} · {latency(run.avgRetrievalMs)}</p>
+          </article>)}
         </div>
-      </section>
+      </section>}
 
-      <section className="dm-card min-w-0">
-        <div className="border-b border-zinc-800 px-4 py-3">
-          <h3 className="text-sm font-semibold">Evaluation Run History</h3>
-        </div>
-        <div className="overflow-x-auto" tabIndex={0} role="region" aria-label="Evaluation run history table">
-          <table className="w-full min-w-[42rem] border-collapse text-left text-xs">
-            <thead className="border-b border-zinc-800 bg-zinc-950/60 text-zinc-400">
-              <tr>
-                <th className="px-4 py-3 font-medium">Timestamp</th>
-                <th className="px-4 py-3 font-medium">Provider</th>
-                <th className="px-4 py-3 font-medium">Rerank</th>
-                <th className="px-4 py-3 font-medium">Recall@K</th>
-                <th className="px-4 py-3 font-medium">MRR</th>
-                <th className="px-4 py-3 font-medium">Avg ms</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-zinc-800">
-              {runs.map((run) => {
-                const isExpanded = expandedRunId === run.id;
-                return (
-                  <Fragment key={run.id}>
-                    <tr className="hover:bg-zinc-800/40">
-                      <td className="px-4 py-3">
-                        <button type="button" aria-expanded={isExpanded} onClick={() => setExpandedRunId(isExpanded ? null : run.id)} className="inline-flex items-center gap-1.5 rounded px-1 py-0.5 hover:text-indigo-300">
-                          {isExpanded ? <ChevronDown className="h-3.5 w-3.5" /> : <ChevronRight className="h-3.5 w-3.5" />}
-                          {new Date(run.createdAtUtc).toLocaleString()}
-                        </button>
-                      </td>
-                      <td className="px-4 py-3 text-zinc-300">{run.provider}</td>
-                      <td className="px-4 py-3">
-                        <span
-                          className={`rounded px-2 py-0.5 text-[11px] ${
-                            run.rerankEnabled
-                              ? "bg-indigo-500/15 text-indigo-300"
-                              : "bg-zinc-800 text-zinc-400"
-                          }`}
-                        >
-                          {run.rerankEnabled ? "Enabled" : "Off"}
-                        </span>
-                      </td>
-                      <td className="px-4 py-3 tabular-nums">{(run.recallAtK * 100).toFixed(1)}%</td>
-                      <td className="px-4 py-3 tabular-nums">{run.meanReciprocalRank.toFixed(3)}</td>
-                      <td className="px-4 py-3 tabular-nums">{run.avgRetrievalMs} ms</td>
-                    </tr>
-                    {isExpanded && run.report?.cases && (
-                      <tr key={`${run.id}-cases`} className="bg-zinc-950/60">
-                        <td colSpan={6} className="px-6 py-4">
-                          <div className="space-y-2">
-                            {run.report.cases.map((c, idx) => (
-                              <div key={idx} className="flex items-center justify-between rounded-lg border border-zinc-800 bg-zinc-900 px-3 py-2">
-                                <div className="flex items-center gap-2">
-                                  {c.hitAtK ? (
-                                    <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-400" />
-                                  ) : (
-                                    <XCircle className="h-4 w-4 shrink-0 text-rose-400" />
-                                  )}
-                                  <div>
-                                    <p className="font-medium text-zinc-200">{c.query}</p>
-                                    <p className="text-[11px] text-zinc-500">
-                                      Expected: {c.expectedSourceFile} · Top: {c.topSources.join(", ") || "none"}
-                                    </p>
-                                  </div>
-                                </div>
-                                <div className="text-right text-[11px] tabular-nums text-zinc-400">
-                                  <span>RR: {c.reciprocalRank}</span> · <span>{c.retrievalMs} ms</span>
-                                </div>
-                              </div>
-                            ))}
-                          </div>
-                        </td>
-                      </tr>
-                    )}
-                  </Fragment>
-                );
-              })}
-              {runs.length === 0 && (
-                <tr>
-                  <td colSpan={6} className="px-4 py-8 text-center text-zinc-500">
-                    No evaluation runs yet. Click &quot;Run Evaluation&quot; (after seeding sample docs) to benchmark retrieval.
-                  </td>
-                </tr>
-              )}
-            </tbody>
-          </table>
-        </div>
+      <section className="ws-card min-w-0 overflow-hidden">
+        <header className="flex flex-wrap justify-between gap-2 border-b border-ws-line p-4">
+          <h2 className="text-base font-semibold">Historical EvalRuns</h2>
+          <span className="text-xs text-ws-muted">{runs.length} recent runs</span>
+        </header>
+        {runs.length === 0 && <p className="p-4 text-sm text-ws-muted">Run an evaluation after loading notebook sources.</p>}
+        {runs.map((run) => (
+          <article className="border-b border-ws-line last:border-b-0" key={run.id}>
+            <button type="button" aria-expanded={expanded === run.id} className="flex w-full min-w-0 flex-wrap items-center justify-between gap-2 bg-ws-rail p-3 text-left text-xs hover:bg-ws-hover"
+              onClick={() => setExpanded((current) => current === run.id ? undefined : run.id)}>
+              <span className="flex min-w-0 items-center gap-1.5">
+                <ChevronDown size={14} className={expanded === run.id ? "text-indigo-400" : "-rotate-90 text-ws-muted"} />
+                <span>{new Date(run.createdAtUtc).toLocaleString()}</span>
+              </span>
+              <span className="min-w-0 break-words font-mono">{run.provider}{run.report?.chatModel ? ` · ${run.report.chatModel}` : ""}</span>
+              <span>{runLabel(run)}</span>
+              <span className="font-mono tabular-nums">Recall {percent(run.recallAtK)} · MRR {fixed(run.meanReciprocalRank)} · {latency(run.avgRetrievalMs)}</span>
+            </button>
+            {expanded === run.id && <div className="grid gap-2 px-3 py-3 md:grid-cols-2">
+              <p className="col-span-full text-xs text-ws-muted">Case-Level Breakdown · Faithfulness {percent(run.faithfulnessScore)} · Citation Accuracy {percent(run.citationAccuracy)}</p>
+              {run.report?.cases.map((item, index) => (
+                <div key={index} className="rounded-lg border border-ws-line p-3 text-xs">
+                  <p className="break-words font-medium">{item.query}</p>
+                  <div className="mt-2 flex flex-wrap gap-x-3 gap-y-1 text-ws-muted tabular-nums">
+                    <span className={item.hitAtK ? "text-emerald-500" : "text-rose-400"}>{item.hitAtK ? "Hit" : "Miss"}</span>
+                    <span>Faithfulness {percent(item.faithfulnessScore)}</span><span>Citation {percent(item.citationAccuracy)}</span>
+                    <span>{latency(item.retrievalMs)}</span>
+                    {(item.reranked || item.rerankFallback) && <span>{item.rerankFallback ? "Reranker fallback" : "Reranked"}</span>}
+                  </div>
+                  <p className="mt-1 break-words text-[11px] text-ws-muted">Expected {item.expectedSourceFile} · Retrieved {item.topSources.join(", ") || "—"}</p>
+                </div>
+              ))}
+            </div>}
+          </article>
+        ))}
       </section>
     </div>
   );

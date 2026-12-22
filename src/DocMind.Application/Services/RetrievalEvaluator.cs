@@ -16,32 +16,43 @@ public sealed class RetrievalEvaluator(
     public async Task<EvalReport> EvaluateAsync(
         IReadOnlyList<EvalQuery> queries,
         int topK = 5,
-        CancellationToken ct = default)
+        CancellationToken ct = default,
+        EvaluationPipeline pipeline = EvaluationPipeline.Default,
+        Guid? notebookId = null)
     {
         var cases = new List<EvalCaseResult>(queries.Count);
         var candidatePool = reranker.IsEnabled ? Math.Max(topK * 4, 20) : topK;
 
         foreach (var item in queries)
         {
-            var scope = new RetrievalScope(null, null, null, null);
+            var scope = new RetrievalScope(notebookId, null, null, null);
             IReadOnlyList<RetrievalResult> evidence;
             IReadOnlyList<RetrievalResult> hits;
             long retrievalMs;
+            bool rerankedCase;
+            bool fallbackCase;
             if (rag is not null)
             {
-                var retrieved = await rag.RetrieveAsync(item.Query, scope, topK, ct);
+                var retrieved = await rag.RetrieveAsync(item.Query, scope, topK, ct, pipeline);
                 evidence = retrieved.Hits;
                 hits = retrieved.Ranked;
                 retrievalMs = retrieved.Metrics.RetrievalMs;
+                rerankedCase = retrieved.Metrics.Reranked;
+                fallbackCase = retrieved.Metrics.RerankFallback;
             }
             else
             {
                 var queryEmbedding = await embeddingGenerator.GenerateVectorAsync(item.Query, cancellationToken: ct);
                 var sw = Stopwatch.StartNew();
-                var rawHits = await store.HybridSearchAsync(item.Query, queryEmbedding.ToArray(), candidatePool, ct: ct);
-                var reranked = await reranker.RerankAsync(item.Query, rawHits, topK, ct);
+                var rawHits = await store.HybridSearchAsync(item.Query, queryEmbedding.ToArray(), candidatePool, notebookId: notebookId,
+                    ct: ct, vectorOnly: pipeline == EvaluationPipeline.VectorOnly);
+                var reranked = pipeline is EvaluationPipeline.Default or EvaluationPipeline.TreeRerank
+                    ? await reranker.RerankAsync(item.Query, rawHits, topK, ct)
+                    : new RerankOutcome(rawHits.Take(topK).ToArray(), 0, false, false);
                 hits = evidence = reranked.Results;
                 retrievalMs = sw.ElapsedMilliseconds;
+                rerankedCase = reranked.Reranked;
+                fallbackCase = reranked.FallbackUsed;
             }
             var rank = FindFirstMatchingRank(hits, item.ExpectedSourceFile, item.ExpectedKeywords);
             var hitAtK = rank > 0;
@@ -71,7 +82,8 @@ public sealed class RetrievalEvaluator(
                 ReciprocalRank: Math.Round(rr, 4),
                 RetrievalMs: retrievalMs,
                 TopSources: hits.Select(h => h.FileName).Distinct().ToList(),
-                FaithfulnessScore: scores?.FaithfulnessScore, CitationAccuracy: scores?.CitationAccuracy));
+                FaithfulnessScore: scores?.FaithfulnessScore, CitationAccuracy: scores?.CitationAccuracy,
+                Reranked: rerankedCase, RerankFallback: fallbackCase));
         }
 
         var recall = cases.Count == 0 ? 0 : cases.Count(c => c.HitAtK) / (double)cases.Count;
@@ -86,7 +98,10 @@ public sealed class RetrievalEvaluator(
             AvgRetrievalMs: Math.Round(avgMs, 2),
             Cases: cases,
             FaithfulnessScore: cases.Average(c => c.FaithfulnessScore),
-            CitationAccuracy: cases.Average(c => c.CitationAccuracy));
+            CitationAccuracy: cases.Average(c => c.CitationAccuracy),
+            Pipeline: pipeline.ToString(),
+            RerankedCases: cases.Count(c => c.Reranked),
+            RerankFallbackCases: cases.Count(c => c.RerankFallback));
     }
 
     private static int FindFirstMatchingRank(

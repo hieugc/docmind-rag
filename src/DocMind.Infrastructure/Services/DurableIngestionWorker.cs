@@ -30,7 +30,7 @@ internal sealed class DurableIngestionWorker(IServiceScopeFactory scopes, IInges
                 }
                 while (lease is not null && !ct.IsCancellationRequested);
             }
-            catch (Exception ex) when (ex is not OperationCanceledException)
+            catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested)
             {
                 logger.LogWarning(ex, "Unable to process the durable ingestion queue.");
             }
@@ -65,7 +65,7 @@ internal sealed class DurableIngestionWorker(IServiceScopeFactory scopes, IInges
                         .MarkObjectDeletionCompleteAsync(deletion.DocumentId, ct);
                 }
             }
-            catch (Exception ex) when (ex is not OperationCanceledException)
+            catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested)
             {
                 logger.LogWarning(ex, "Unable to reconcile ingestion objects.");
             }

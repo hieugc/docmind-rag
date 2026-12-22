@@ -91,7 +91,7 @@ public sealed record ChunkDraft(
 public interface IAudioSpeechSynthesizer
 {
     bool IsEnabled { get; }
-    Task<byte[]?> SynthesizeDialogueAsync(IReadOnlyList<AudioDialogueTurn> script, CancellationToken ct = default);
+    Task<IReadOnlyList<byte[]>?> SynthesizeDialogueAsync(IReadOnlyList<AudioDialogueTurn> script, CancellationToken ct = default);
 }
 
 public interface IDocumentStore
@@ -113,7 +113,8 @@ public interface IDocumentStore
         Guid notebookId,
         IReadOnlyList<Guid>? documentIds = null,
         int limit = 24,
-        CancellationToken ct = default);
+        CancellationToken ct = default,
+        IReadOnlyList<Guid>? selectedNodeIds = null);
     Task<IReadOnlyList<DocumentChunk>> ListChunksByDocumentAsync(Guid documentId, CancellationToken ct = default);
     Task<DocumentChunk?> UpdateChunkAsync(
         Guid chunkId,
@@ -159,5 +160,6 @@ public interface IDocumentStore
         Guid? notebookId = null,
         IReadOnlyList<Guid>? documentIds = null,
         CancellationToken ct = default,
-        IReadOnlyList<Guid>? selectedNodeIds = null);
+        IReadOnlyList<Guid>? selectedNodeIds = null,
+        bool vectorOnly = false);
 }

@@ -1,14 +1,13 @@
 services:
   db:
     image: pgvector/pgvector:pg17
-    container_name: docmind-pgvector
     restart: unless-stopped
     environment:
       POSTGRES_DB: docmind
       POSTGRES_USER: docmind
-      POSTGRES_PASSWORD: docmind_dev_password
+      POSTGRES_PASSWORD: ${DOCMIND_DB_PASSWORD:-docmind_dev_password}
     ports:
-      - "5433:5432"
+      - "127.0.0.1:${DOCMIND_DB_PORT:-5433}:5432"
     volumes:
       - docmind_pgdata:/var/lib/postgresql/data
     healthcheck:
@@ -17,5 +16,67 @@ services:
       timeout: 5s
       retries: 10
 
+  api:
+    profiles: [full]
+    build:
+      context: .
+      dockerfile: src/DocMind.Api/Dockerfile
+      args:
+        INSTALL_LIBREOFFICE: ${DOCMIND_INSTALL_LIBREOFFICE:-false}
+        INSTALL_POPPLER: ${DOCMIND_INSTALL_POPPLER:-false}
+    environment:
+      ASPNETCORE_ENVIRONMENT: ${DOCMIND_ENVIRONMENT:-Development}
+      ConnectionStrings__DefaultConnection: "Host=db;Port=5432;Database=docmind;Username=docmind;Password=${DOCMIND_DB_PASSWORD:-docmind_dev_password}"
+      Persistence__UseInMemoryStore: "false"
+      Persistence__AutoMigrateOnStartup: ${DOCMIND_AUTO_MIGRATE:-true}
+      Auth__Mode: ${DOCMIND_AUTH_MODE:-DemoBypass}
+      Auth__SigningKey: ${DOCMIND_SIGNING_KEY:-}
+      Auth__AdminApiKey: ${DOCMIND_ADMIN_API_KEY:-}
+      Ai__Provider: ${DOCMIND_AI_PROVIDER:-Mock}
+      Ai__ApiKey: ${DOCMIND_AI_API_KEY:-}
+      Ai__BaseUrl: ${DOCMIND_AI_BASE_URL:-}
+      Ai__ChatModel: ${DOCMIND_AI_CHAT_MODEL:-gpt-4o-mini}
+      Ai__EmbeddingModel: ${DOCMIND_AI_EMBEDDING_MODEL:-text-embedding-3-small}
+      Ai__RequestEmbeddingDimensions: ${DOCMIND_AI_REQUEST_EMBEDDING_DIMENSIONS:-false}
+      Rerank__Enabled: ${DOCMIND_RERANK_ENABLED:-false}
+      Rerank__TimeoutMs: ${DOCMIND_RERANK_TIMEOUT_MS:-2000}
+      Cors__AllowedOrigins__0: http://localhost:${DOCMIND_WEB_PORT:-3000}
+      Cors__AllowedOrigins__1: http://127.0.0.1:${DOCMIND_WEB_PORT:-3000}
+      Storage__Provider: ${DOCMIND_STORAGE_PROVIDER:-Local}
+      Storage__Bucket: ${DOCMIND_STORAGE_BUCKET:-}
+      Storage__Region: ${DOCMIND_STORAGE_REGION:-us-east-1}
+      Ingestion__PdfLayoutMode: ${DOCMIND_PDF_LAYOUT_MODE:-HybridPdfPig}
+    ports:
+      - "127.0.0.1:${DOCMIND_API_PORT:-5080}:8080"
+    volumes:
+      - docmind_uploads:/var/lib/docmind
+    depends_on:
+      db:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "--silent", "http://localhost:8080/health/ready"]
+      interval: 3s
+      timeout: 3s
+      retries: 15
+      start_period: 5s
+
+  web:
+    profiles: [full]
+    build:
+      context: web
+      args:
+        NEXT_PUBLIC_API_URL: ${DOCMIND_PUBLIC_API_URL:-http://localhost:${DOCMIND_API_PORT:-5080}}
+    ports:
+      - "127.0.0.1:${DOCMIND_WEB_PORT:-3000}:3000"
+    depends_on:
+      api:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/').then(r=>process.exit(r.ok?0:1),()=>process.exit(1))"]
+      interval: 3s
+      timeout: 3s
+      retries: 12
+
 volumes:
   docmind_pgdata:
+  docmind_uploads:

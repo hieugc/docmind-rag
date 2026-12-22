@@ -1,0 +1,116 @@
+export interface Notebook {
+  id: string;
+  title: string;
+  description?: string | null;
+}
+
+export interface SourceDocument {
+  id: string;
+  notebookId: string;
+  fileName: string;
+  fileSizeBytes: number;
+  contentType: string;
+  status: string;
+  isSelected: boolean;
+  isActive: boolean;
+  version: number;
+  chunkCount: number;
+  errorMessage?: string | null;
+}
+
+export interface SourceMeta {
+  page?: number | null;
+  bbox?: number[] | null;
+  figureIndex?: number | null;
+  figureUrl?: string | null;
+  sheet?: string | null;
+  rowStart?: number | null;
+  rowEnd?: number | null;
+  xpath?: string | null;
+}
+
+export interface TreeNode {
+  id: string;
+  parentId: string | null;
+  path: string;
+  nodeType: string;
+  title: string;
+  sourceMeta?: SourceMeta | null;
+}
+
+export interface SourceTree {
+  nodes: TreeNode[];
+  documentId: string;
+}
+
+export interface Citation {
+  index: number;
+  chunkId: string;
+  documentId: string;
+  fileName: string;
+  pageNumber?: number | null;
+  sectionTitle?: string | null;
+  snippet: string;
+  score: number;
+  isOcr?: boolean;
+  ocrConfidence?: number | null;
+  needsReview?: boolean;
+  sourceMeta?: SourceMeta | null;
+}
+
+export interface RetrievalMetrics {
+  retrievalMs: number;
+  candidateCount: number;
+  provider: string;
+  rerankMs?: number;
+  reranked?: boolean;
+  rerankFallback?: boolean;
+  rewrittenQuery?: string | null;
+}
+
+export interface Message {
+  id: string;
+  role: "user" | "assistant";
+  content: string;
+  citations?: Citation[];
+  metrics?: RetrievalMetrics;
+}
+
+export interface ChatSession {
+  id: string;
+  title: string;
+}
+
+export interface Quota {
+  role: string;
+  label: string;
+  requestsUsedToday: number;
+  maxRequestsPerDay: number;
+  expiresAtUtc: string;
+  isBypass: boolean;
+}
+
+export interface WorkspaceNote {
+  id: string;
+  title: string;
+  content: string;
+  isPinnedAsSource: boolean;
+}
+
+export interface StudioArtifact {
+  id: string;
+  type: string;
+  title: string;
+  content: string;
+  createdAtUtc: string;
+}
+
+export interface AudioOverview {
+  title: string;
+  mode: string;
+  audioUrl?: string | null;
+  script: { speaker: string; text: string; audioUrl?: string | null }[];
+}
+
+export type SourceScope = { documentIds: string[]; selectedNodeIds?: string[] };
+export type WorkspaceFailure = { status?: number; message: string; resetAtUtc?: string };
