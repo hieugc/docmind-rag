@@ -21,3 +21,6 @@ web/.env*.local
 
 # OS
 .DS_Store
+
+# Local retry logs
+logs/

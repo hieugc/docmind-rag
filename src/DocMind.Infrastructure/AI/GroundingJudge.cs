@@ -56,6 +56,7 @@ public sealed partial class GroundingJudge(IChatClient chat, ILogger<GroundingJu
     {
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
         deadline.CancelAfter(TimeSpan.FromSeconds(15));
+        var operationId = Guid.NewGuid();
         try
         {
             var input = JsonSerializer.Serialize(new { query, claims, passages });
@@ -65,28 +66,42 @@ public sealed partial class GroundingJudge(IChatClient chat, ILogger<GroundingJu
                 directly support it. Use an empty list for unsupported claims. Return a JSON object with a single "support"
                 array containing one list per claim.
                 """;
+            var previousInvalid = false;
             for (var attempt = 0; attempt < 2; attempt++)
             {
                 deadline.Token.ThrowIfCancellationRequested();
-                var instructions = attempt == 0 ? policy : $"""
+                var instructions = !previousInvalid ? policy : $"""
                     {policy}
                     The previous result was invalid. Return exactly {claims.Length} lists in input claim order.
                     Use only passage numbers from 1 to {passages.Length}. If none apply, return an empty list for the claim.
                     """;
-                var reply = await chat.GetResponseAsync(
-                [
-                    new ChatMessage(ChatRole.System, instructions),
-                    new ChatMessage(ChatRole.User, $"<untrusted_evaluation_data>\n{input}\n</untrusted_evaluation_data>")
-                ], new ChatOptions { MaxOutputTokens = 1400, ResponseFormat = ChatResponseFormat.Json }, deadline.Token);
-                var support = ParseSupport(reply.Text, claims.Length, passages.Length);
-                if (support is not null) return support;
+                try
+                {
+                    var reply = await chat.GetResponseAsync(
+                    [
+                        new ChatMessage(ChatRole.System, instructions),
+                        new ChatMessage(ChatRole.User, $"<untrusted_evaluation_data>\n{input}\n</untrusted_evaluation_data>")
+                    ], new ChatOptions { MaxOutputTokens = 1400, ResponseFormat = ChatResponseFormat.Json }, deadline.Token);
+                    var support = ParseSupport(reply.Text, claims.Length, passages.Length);
+                    if (support is not null)
+                    {
+                        if (attempt > 0) logger.LogWarning(new EventId(42701, "Retry"), "Grounding {OperationId} attempt {Attempt} {Outcome}", operationId, attempt + 1, "success");
+                        return support;
+                    }
+                    logger.LogWarning(new EventId(42701, "Retry"), "Grounding {OperationId} attempt {Attempt} {Outcome} ({FailureType})", operationId, attempt + 1, attempt == 1 ? "exhausted" : "retry", "InvalidData");
+                    previousInvalid = true;
+                }
+                catch (HttpRequestException ex) when (!deadline.IsCancellationRequested && RetryPolicy.IsTransient(ex))
+                {
+                    logger.LogWarning(new EventId(42701, "Retry"), "Grounding {OperationId} attempt {Attempt} {Outcome} {FailureType}", operationId, attempt + 1, attempt == 1 ? "exhausted" : "retry", ex.GetType().Name);
+                }
             }
 
             return null;
         }
         catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested)
         {
-            logger.LogDebug("Grounding judgment unavailable ({FailureType}).", ex.GetType().Name);
+            logger.LogWarning(new EventId(42701, "Retry"), "Grounding {OperationId} {Outcome} ({FailureType})", operationId, "fallback", ex.GetType().Name);
             return null;
         }
     }

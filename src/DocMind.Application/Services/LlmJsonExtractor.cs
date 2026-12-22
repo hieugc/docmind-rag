@@ -29,6 +29,8 @@ internal static partial class LlmJsonExtractor
     {
         var remaining = text.Span;
         var offset = 0;
+        var recoveryAttempts = 0;
+        var scanBudget = (long)remaining.Length * 8;
         while (offset < remaining.Length)
         {
             var opener = remaining[offset..].IndexOfAny('{', '[');
@@ -44,7 +46,12 @@ internal static partial class LlmJsonExtractor
                 continue;
             }
 
-            var length = ReadBalancedValue(remaining[offset..], out var balanced);
+            var available = remaining.Length - offset;
+            var limit = (int)Math.Min(scanBudget, available);
+            if (limit <= 0) return null;
+            var length = ReadBalancedValue(remaining.Slice(offset, limit), out var balanced, out var recoverable);
+            scanBudget -= length;
+            if (!balanced && length == limit && limit < available) return null;
             if (balanced && root == expectedRoot)
             {
                 var candidate = text.Slice(offset, length);
@@ -59,6 +66,18 @@ internal static partial class LlmJsonExtractor
                 }
             }
 
+            if (!balanced && recoverable)
+            {
+                if (scanBudget < length) return null;
+                scanBudget -= length;
+                var recovery = FindRecoveryOffset(remaining.Slice(offset, length));
+                if (recovery > 0)
+                {
+                    if (++recoveryAttempts > 32) return null;
+                    offset += recovery;
+                    continue;
+                }
+            }
             offset += length;
         }
 
@@ -69,12 +88,32 @@ internal static partial class LlmJsonExtractor
         ? first is '"' or '}'
         : first is '"' or '[' or '{' or ']' or '-' or 't' or 'f' or 'n' or (>= '0' and <= '9');
 
-    private static int ReadBalancedValue(ReadOnlySpan<char> text, out bool balanced)
+    // Recovery is ambiguous: only retry an opener outside strings after whitespace.
+    private static int FindRecoveryOffset(ReadOnlySpan<char> text)
+    {
+        var quoted = false;
+        for (var index = 1; index < text.Length; index++)
+        {
+            var character = text[index];
+            if (quoted)
+            {
+                if (character == '\\') index++;
+                else if (character == '"') quoted = false;
+                continue;
+            }
+            if (character == '"') quoted = true;
+            else if ((character == '{' || character == '[') && char.IsWhiteSpace(text[index - 1])) return index;
+        }
+        return -1;
+    }
+
+    private static int ReadBalancedValue(ReadOnlySpan<char> text, out bool balanced, out bool recoverable)
     {
         Span<char> closers = stackalloc char[MaxJsonDepth];
         var depth = 0;
         var quoted = false;
         balanced = false;
+        recoverable = false;
         for (var index = 0; index < text.Length; index++)
         {
             var character = text[index];
@@ -95,13 +134,14 @@ internal static partial class LlmJsonExtractor
                     closers[depth++] = character == '{' ? '}' : ']';
                     break;
                 case '}' or ']':
-                    if (character != closers[--depth]) return index + 1;
+                    if (character != closers[--depth]) { recoverable = true; return index + 1; }
                     if (depth != 0) break;
                     balanced = true;
                     return index + 1;
             }
         }
 
+        recoverable = !quoted;
         return text.Length;
     }
 

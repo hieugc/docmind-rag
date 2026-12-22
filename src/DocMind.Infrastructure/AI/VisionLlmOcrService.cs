@@ -8,6 +8,7 @@ using DocMind.Infrastructure.Auth;
 using DocMind.Infrastructure.Options;
 using Microsoft.Extensions.AI;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 
 namespace DocMind.Infrastructure.AI;
@@ -46,7 +47,8 @@ public sealed class VisionLlmOcrService(
     IOptions<AiOptions> aiOptions,
     IOptions<AuthOptions> authOptions,
     IOptions<IngestionOptions> ingestionOptions,
-    TimeProvider timeProvider) : ICacheableOcrService, IPageOcrService
+    TimeProvider timeProvider,
+    ILogger<VisionLlmOcrService>? logger = null) : ICacheableOcrService, IPageOcrService
 {
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web);
 
@@ -103,11 +105,6 @@ public sealed class VisionLlmOcrService(
 
         var today = DateOnly.FromDateTime(now.UtcDateTime);
         var limit = Math.Min(options.MaxOcrPagesPerDay, account?.MaxOcrPagesPerDay ?? int.MaxValue);
-        if (!await services.GetRequiredService<IOcrUsageStore>().TryReservePageAsync(today, limit, ct))
-        {
-            var reset = new DateTimeOffset(today.AddDays(1).ToDateTime(TimeOnly.MinValue), TimeSpan.Zero);
-            throw new OcrQuotaExceededException($"OCR daily limit of {limit} pages exceeded.", reset);
-        }
 
         var messages = new List<AIContent>
         {
@@ -123,13 +120,44 @@ public sealed class VisionLlmOcrService(
             messages.Add(new DataContent(pending[i].Image.Bytes, pending[i].Image.MimeType));
         }
 
-        var response = await chatClient.GetResponseAsync(
-            [new ChatMessage(ChatRole.User, messages)], cancellationToken: ct);
-        var extracted = ParseResponse(response.Text ?? string.Empty, pending.Count);
+        IReadOnlyList<OcrResult>? extracted = null;
+        var operationId = Guid.NewGuid();
+        for (var attempt = 1; attempt <= 2; attempt++)
+        {
+            ct.ThrowIfCancellationRequested();
+            try
+            {
+                if (!await services.GetRequiredService<IOcrUsageStore>().TryReservePageAsync(today, limit, ct))
+                {
+                    var reset = new DateTimeOffset(today.AddDays(1).ToDateTime(TimeOnly.MinValue), TimeSpan.Zero);
+                    throw new OcrQuotaExceededException($"OCR daily limit of {limit} pages exceeded.", reset);
+                }
+                var response = await chatClient.GetResponseAsync(
+                    [new ChatMessage(ChatRole.User, messages)], cancellationToken: ct);
+                extracted = ParseResponse(response.Text ?? string.Empty, pending.Count);
+                if (!extracted.Any(result => result.Warning == "Unstructured Vision OCR response"))
+                {
+                    if (attempt > 1) logger?.LogWarning(new EventId(42701, "Retry"), "Vision OCR {OperationId} attempt {Attempt} {Outcome}", operationId, attempt, "success");
+                    break;
+                }
+                logger?.LogWarning(new EventId(42701, "Retry"), "Vision OCR {OperationId} attempt {Attempt} {Outcome} ({FailureType})", operationId, attempt, attempt == 2 ? "exhausted" : "retry", "InvalidData");
+            }
+            catch (Exception ex) when (ex is InvalidDataException || ex is HttpRequestException http && RetryPolicy.IsTransient(http))
+            {
+                logger?.LogWarning(new EventId(42701, "Retry"), "Vision OCR {OperationId} attempt {Attempt} {Outcome} ({FailureType})", operationId, attempt, attempt == 2 ? "exhausted" : "retry", ex.GetType().Name);
+                if (attempt == 2) throw;
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested)
+            {
+                logger?.LogWarning(new EventId(42701, "Retry"), "Vision OCR {OperationId} attempt {Attempt} {Outcome} ({FailureType})", operationId, attempt, "failed", ex.GetType().Name);
+                throw;
+            }
+        }
+        if (extracted is null) throw new InvalidDataException("Vision OCR did not produce a result.");
         for (var i = 0; i < pending.Count; i++)
         {
             var result = results[pending[i].Index] = extracted[i];
-            if (string.IsNullOrWhiteSpace(result.MarkdownText)) continue;
+            if (string.IsNullOrWhiteSpace(result.MarkdownText) || result.Warning == "Unstructured Vision OCR response") continue;
             await cache.SetAsync(new OcrCacheEntry
             {
                 TenantId = tenantId,

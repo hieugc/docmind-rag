@@ -1,3 +1,4 @@
+using Microsoft.Extensions.Logging;
 using System.Diagnostics;
 using System.Text;
 using System.Text.Json;
@@ -41,7 +42,8 @@ public sealed class NoOpReranker : IReranker
 public sealed class LlmReranker(
     IChatClient chatClient,
     int timeoutMs = 2000,
-    int maxCandidateChars = 600) : IReranker
+    int maxCandidateChars = 600,
+    ILogger<LlmReranker>? logger = null) : IReranker
 {
     public bool IsEnabled => true;
 
@@ -59,6 +61,7 @@ public sealed class LlmReranker(
 
         using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
         timeoutCts.CancelAfter(timeoutMs);
+        var operationId = Guid.NewGuid();
 
         try
         {
@@ -86,14 +89,30 @@ public sealed class LlmReranker(
                 </passages>
                 """;
 
-            var response = await chatClient.GetResponseAsync(
-                [
-                    new ChatMessage(ChatRole.System, systemPrompt),
-                    new ChatMessage(ChatRole.User, prompt)
-                ],
-                cancellationToken: timeoutCts.Token);
-
-            var indices = ParseIndices(response.Text, candidates.Count);
+            List<int> indices = [];
+            for (var attempt = 1; attempt <= 2; attempt++)
+            {
+                timeoutCts.Token.ThrowIfCancellationRequested();
+                try
+                {
+                    var response = await chatClient.GetResponseAsync(
+                    [
+                        new ChatMessage(ChatRole.System, systemPrompt),
+                        new ChatMessage(ChatRole.User, prompt)
+                    ], cancellationToken: timeoutCts.Token);
+                    indices = ParseIndices(response.Text, candidates.Count);
+                    if (indices.Count > 0)
+                    {
+                        if (attempt > 1) logger?.LogWarning(new EventId(42701, "Retry"), "Rerank {OperationId} attempt {Attempt} {Outcome}", operationId, attempt, "success");
+                        break;
+                    }
+                    logger?.LogWarning(new EventId(42701, "Retry"), "Rerank {OperationId} attempt {Attempt} {Outcome} ({FailureType})", operationId, attempt, attempt == 2 ? "exhausted" : "retry", "InvalidData");
+                }
+                catch (HttpRequestException ex) when (!timeoutCts.IsCancellationRequested && RetryPolicy.IsTransient(ex))
+                {
+                    logger?.LogWarning(new EventId(42701, "Retry"), "Rerank {OperationId} attempt {Attempt} {Outcome} ({FailureType})", operationId, attempt, attempt == 2 ? "exhausted" : "retry", ex.GetType().Name);
+                }
+            }
             if (indices.Count == 0)
             {
                 sw.Stop();
@@ -119,6 +138,7 @@ public sealed class LlmReranker(
         }
         catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested)
         {
+            logger?.LogWarning(new EventId(42701, "Retry"), "Rerank {OperationId} {Outcome} ({FailureType})", operationId, "fallback", ex.GetType().Name);
             sw.Stop();
             return new RerankOutcome(candidates.Take(topK).ToList(), sw.ElapsedMilliseconds, false, true);
         }

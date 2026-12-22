@@ -190,6 +190,96 @@ public sealed class RetrievalQualityTests
         Assert.Equal(second, Assert.Single(result.Results));
     }
 
+    [Fact]
+    public async Task QueryRewriterRecoversAndFallsBackOnAmbiguousString()
+    {
+        using var chat = new ScriptedResponseClient("{\"broken\":1\n{\"query\":\"Recovered question\"}", "{\"broken\":\"unfinished\n{\"query\":\"wrong\"}");
+        var rewriter = new QueryRewriter(chat, NullLogger<QueryRewriter>.Instance, useMock: false);
+        ChatTurn[] history = [new("user", "Context")];
+        Assert.Equal("Recovered question", await rewriter.RewriteAsync("Follow-up?", history));
+        Assert.Equal("Follow-up?", await rewriter.RewriteAsync("Follow-up?", history));
+    }
+
+    [Fact]
+    public async Task RerankerRecoversAndFallsBackOnAmbiguousString()
+    {
+        using var chat = new ScriptedResponseClient("[0,\n[1,0]", "[\"unfinished\n[1,0]");
+        var reranker = new LlmReranker(chat);
+        var first = new RetrievalResult(Guid.NewGuid(), Guid.NewGuid(), "old.md", 0, "Older", null, null, 0, 0, 0);
+        var second = new RetrievalResult(Guid.NewGuid(), Guid.NewGuid(), "new.md", 0, "Current", null, null, 0, 0, 0);
+        var recovered = await reranker.RerankAsync("Which?", [first, second], topK: 1);
+        Assert.True(recovered.Reranked);
+        Assert.Equal(second, Assert.Single(recovered.Results));
+        var fallback = await reranker.RerankAsync("Which?", [first, second], topK: 1);
+        Assert.False(fallback.Reranked);
+        Assert.Equal(first, Assert.Single(fallback.Results));
+    }
+
+    [Fact]
+    public async Task GroundingJudgeRecoversAndFallsBackOnAmbiguousString()
+    {
+        using var chat = new ScriptedResponseClient("{\"broken\":1\n{\"support\":[[1]]}", "{\"broken\":\"unfinished\n{\"support\":[[1]]}", "{\"broken\":\"unfinished\n{\"support\":[[1]]}");
+        var judge = new GroundingJudge(chat, NullLogger<GroundingJudge>.Instance, useMock: false);
+        var evidence = new RetrievalResult(Guid.NewGuid(), Guid.NewGuid(), "guide.md", 0, "The reset runs daily.", null, null, 0, 0, 0);
+        Assert.Equal(new GroundingScores(1, 1), await judge.JudgeAsync("How often?", "The reset runs daily. [1]", [evidence]));
+        Assert.Null(await judge.JudgeAsync("How often?", "The reset runs daily. [1]", [evidence]));
+    }
+
+    [Fact]
+    public async Task QueryRewriterRetriesInvalidResponseOnce()
+    {
+        using var chat = new ScriptedResponseClient("not JSON", "{\"query\":\"Recovered\"}");
+        var rewriter = new QueryRewriter(chat, NullLogger<QueryRewriter>.Instance, useMock: false);
+        ChatTurn[] history = [new("user", "Context")];
+        Assert.Equal("Recovered", await rewriter.RewriteAsync("Follow-up?", history));
+        Assert.Equal(2, chat.Requests.Count);
+    }
+
+    [Fact]
+    public async Task QueryRewriterStopsAfterTwoInvalidResponses()
+    {
+        using var chat = new ScriptedResponseClient("not JSON", "still not JSON");
+        var rewriter = new QueryRewriter(chat, NullLogger<QueryRewriter>.Instance, useMock: false);
+        ChatTurn[] history = [new("user", "Context")];
+        Assert.Equal("Follow-up?", await rewriter.RewriteAsync("Follow-up?", history));
+        Assert.Equal(2, chat.Requests.Count);
+    }
+
+    [Fact]
+    public async Task QueryRewriterPropagatesCallerCancellation()
+    {
+        using var chat = new ScriptedResponseClient("not JSON");
+        var rewriter = new QueryRewriter(chat, NullLogger<QueryRewriter>.Instance, useMock: false);
+        using var cts = new CancellationTokenSource();
+        cts.Cancel();
+        ChatTurn[] history = [new("user", "Context")];
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => rewriter.RewriteAsync("Follow-up?", history, cts.Token));
+        Assert.Empty(chat.Requests);
+    }
+
+    [Fact]
+    public async Task GroundingRetriesTransientHttpFailureOnce()
+    {
+        using var chat = new TransientGroundingClient();
+        var judge = new GroundingJudge(chat, NullLogger<GroundingJudge>.Instance, useMock: false);
+        var evidence = new RetrievalResult(Guid.NewGuid(), Guid.NewGuid(), "guide.md", 0, "The reset runs daily.", null, null, 0, 0, 0);
+        var result = await judge.JudgeAsync("How often?", "The reset runs daily. [1]", [evidence]);
+        Assert.Equal(new GroundingScores(1, 1), result);
+        Assert.Equal(2, chat.Requests.Count);
+        Assert.Equal(chat.Requests[0][0].Text, chat.Requests[1][0].Text);
+    }
+
+    private sealed class TransientGroundingClient() : DelegatingChatClient(new MockChatClient())
+    {
+        public List<ChatMessage[]> Requests { get; } = [];
+        public override Task<ChatResponse> GetResponseAsync(IEnumerable<ChatMessage> messages, ChatOptions? options = null, CancellationToken cancellationToken = default)
+        {
+            Requests.Add(messages.ToArray());
+            if (Requests.Count == 1) return Task.FromException<ChatResponse>(new HttpRequestException("temporary", null, System.Net.HttpStatusCode.ServiceUnavailable));
+            return Task.FromResult(new ChatResponse(new ChatMessage(ChatRole.Assistant, "{\"support\":[[1]]}")));
+        }
+    }
+
     private sealed class ScriptedResponseClient(params string[] replies) : DelegatingChatClient(new MockChatClient())
     {
         public List<ChatMessage[]> Requests { get; } = [];

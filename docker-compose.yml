@@ -26,6 +26,7 @@ services:
         INSTALL_POPPLER: ${DOCMIND_INSTALL_POPPLER:-false}
     environment:
       ASPNETCORE_ENVIRONMENT: ${DOCMIND_ENVIRONMENT:-Development}
+      RetryLog__Path: /var/lib/docmind/logs/retry.jsonl
       ConnectionStrings__DefaultConnection: "Host=db;Port=5432;Database=docmind;Username=docmind;Password=${DOCMIND_DB_PASSWORD:-docmind_dev_password}"
       Persistence__UseInMemoryStore: "false"
       Persistence__AutoMigrateOnStartup: ${DOCMIND_AUTO_MIGRATE:-true}
@@ -51,6 +52,7 @@ services:
       - "127.0.0.1:${DOCMIND_API_PORT:-5080}:8080"
     volumes:
       - docmind_uploads:/var/lib/docmind
+      - docmind_retry_logs:/var/lib/docmind/logs
     depends_on:
       db:
         condition: service_healthy
@@ -81,3 +83,4 @@ services:
 volumes:
   docmind_pgdata:
   docmind_uploads:
+  docmind_retry_logs:

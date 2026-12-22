@@ -148,7 +148,7 @@ public static class DependencyInjection
         if (rerankEnabled && !isMockAi)
         {
             var timeoutMs = Math.Clamp(configuration.GetValue("Rerank:TimeoutMs", 2000), 100, 60000);
-            services.AddSingleton<IReranker>(sp => new LlmReranker(sp.GetRequiredService<IChatClient>(), timeoutMs));
+            services.AddSingleton<IReranker>(sp => new LlmReranker(sp.GetRequiredService<IChatClient>(), timeoutMs, logger: sp.GetService<Microsoft.Extensions.Logging.ILogger<LlmReranker>>()));
         }
         else
         {

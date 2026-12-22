@@ -20,7 +20,7 @@ RUN set -eu; \
     if [ "$INSTALL_POPPLER" = "true" ]; then set -- "$@" poppler-utils; fi; \
     apt-get install --yes --no-install-recommends "$@"; \
     rm -rf /var/lib/apt/lists/*; \
-    install -d -o "$APP_UID" /var/lib/docmind/objects /var/lib/docmind/staging /var/lib/docmind/ocr
+    install -d -o "$APP_UID" /var/lib/docmind/objects /var/lib/docmind/staging /var/lib/docmind/ocr /var/lib/docmind/logs
 
 WORKDIR /opt/docmind/src/DocMind.Api
 COPY --from=build /publish/ ./

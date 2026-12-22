@@ -151,3 +151,7 @@ Retrieval latency includes reranking when enabled. Most reranker calls fell back
 git config core.hooksPath .githooks
 bash scripts/verify.sh
 ```
+
+## Retry diagnostics
+
+OCR, query rewriting, reranking and grounding retry selected transient or invalid model responses at most once within their existing cancellation/deadline limits. OCR retries reserve quota again. The API writes sanitized retry events to `logs/retry.jsonl` under its content root; configure `RetryLog:Path` to change this (Compose uses a named volume at `/var/lib/docmind/logs`). Events contain operation/trace IDs, attempt, outcome and failure type, not prompts, images or exception messages. File write failures are reported to stderr. This is an operational diagnostic log, not a durable replay queue: it does not contain the inputs needed to retry after a restart. Manage log retention externally.
