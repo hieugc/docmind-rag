@@ -236,7 +236,7 @@ public sealed class DocumentTreeTests
         ITenantContext tenant, KnowledgeDocument document)
     {
         using var chat = new EvidenceClient();
-        var service = new RagChatService(new MockEmbeddingGenerator(1536), chat, store, new NoOpReranker(), tenant, treeStore);
+        var service = new RagChatService(new MockEmbeddingGenerator(1536), chat, store, new NoOpReranker(), tenant, PromptBaselineTests.Session(), treeStore);
         var interview = document.Chunks[0];
         var offers = document.Chunks[1];
 

@@ -20,6 +20,16 @@ public static class ChatAndEvalEndpoints
             HttpResponse response,
             CancellationToken ct) =>
         {
+            var provider = string.IsNullOrWhiteSpace(ai.Value.ApiKey) ? "Mock" : ai.Value.Provider;
+            var (stream, failure) = await chatService.PrepareAnswerAsync(request, provider, ct);
+            if (failure is not null)
+            {
+                response.StatusCode = failure.Code == "session_notebook_mismatch"
+                    ? StatusCodes.Status409Conflict : StatusCodes.Status404NotFound;
+                await response.WriteAsJsonAsync(new { error = failure.Message, code = failure.Code }, ct);
+                return;
+            }
+
             var check = await quotaService.TryConsumeRequestAsync(ct);
             if (!check.Allowed)
             {
@@ -32,10 +42,9 @@ public static class ChatAndEvalEndpoints
             response.Headers.CacheControl = "no-cache";
             response.Headers.Connection = "keep-alive";
 
-            var provider = string.IsNullOrWhiteSpace(ai.Value.ApiKey) ? "Mock" : ai.Value.Provider;
             var jsonOptions = new JsonSerializerOptions(JsonSerializerDefaults.Web);
 
-            await using var events = chatService.StreamAnswerAsync(request, provider, ct).GetAsyncEnumerator(ct);
+            await using var events = stream!.GetAsyncEnumerator(ct);
             while (true)
             {
                 bool hasNext;

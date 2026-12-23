@@ -29,7 +29,8 @@ services:
       RetryLog__Path: /var/lib/docmind/logs/retry.jsonl
       ConnectionStrings__DefaultConnection: "Host=db;Port=5432;Database=docmind;Username=docmind;Password=${DOCMIND_DB_PASSWORD:-docmind_dev_password}"
       Persistence__UseInMemoryStore: "false"
-      Persistence__AutoMigrateOnStartup: ${DOCMIND_AUTO_MIGRATE:-true}
+      # An empty override lets the API choose the environment default.
+      Persistence__AutoMigrateOnStartup: "${DOCMIND_AUTO_MIGRATE:-}"
       Auth__Mode: ${DOCMIND_AUTH_MODE:-DemoBypass}
       Auth__SigningKey: ${DOCMIND_SIGNING_KEY:-}
       Auth__AdminApiKey: ${DOCMIND_ADMIN_API_KEY:-}

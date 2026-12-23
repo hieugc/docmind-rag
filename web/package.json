@@ -6,7 +6,9 @@
     "dev": "next dev",
     "build": "next build",
     "start": "next start",
-    "lint": "eslint"
+    "lint": "eslint --max-warnings 0",
+    "typecheck": "next typegen && tsc --noEmit",
+    "test:contracts": "node --experimental-transform-types --test tests/*.test.mjs"
   },
   "dependencies": {
     "lucide-react": "^1.94.0",

@@ -9,6 +9,7 @@ public sealed class RetrievalEvaluator(
     IEmbeddingGenerator<string, Embedding<float>> embeddingGenerator,
     IDocumentStore store,
     IReranker reranker,
+    PromptSession prompts,
     IChatClient? chat = null,
     IGroundingJudge? groundingJudge = null,
     RagChatService? rag = null)
@@ -65,7 +66,8 @@ public sealed class RetrievalEvaluator(
                 deadline.CancelAfter(TimeSpan.FromSeconds(30));
                 try
                 {
-                    var response = await chat.GetResponseAsync(RagChatService.BuildMessages(item.Query, [], evidence),
+                    var prompt = await prompts.GetAsync("chat.answer", deadline.Token);
+                    var response = await chat.GetResponseAsync(RagChatService.BuildMessages(prompt.Body, item.Query, [], evidence),
                         new ChatOptions { MaxOutputTokens = 1200 }, deadline.Token);
                     scores = await groundingJudge.JudgeAsync(item.Query, response.Text ?? "", evidence, deadline.Token);
                 }

@@ -54,12 +54,16 @@ public static class DependencyInjection
             services.AddScoped<IDurableIngestionStore>(sp => (InMemoryDocumentStore)sp.GetRequiredService<IDocumentStore>());
             services.AddScoped<IStructuredTableStore>(sp => (InMemoryDocumentStore)sp.GetRequiredService<IDocumentStore>());
             services.AddSingleton<InMemoryStoreState>();
+            services.AddSingleton<IPromptSource>(FixedPromptSource.InMemory());
         }
         else
         {
             var connStr = configuration.GetConnectionString("DefaultConnection")
                 ?? throw new InvalidOperationException("ConnectionStrings:DefaultConnection is required when UseInMemoryStore is false.");
 
+            services.AddSingleton<IPromptSource>(sp => new PostgresPromptSource(connStr,
+                sp.GetRequiredService<TimeProvider>(), configuration.GetValue("Prompts:RefreshSeconds", 30),
+                sp.GetRequiredService<Microsoft.Extensions.Logging.ILogger<PostgresPromptSource>>()));
             services.AddDbContext<DocMindDbContext>(options =>
                 options.UseNpgsql(connStr, npgsql => npgsql.UseVector()));
             services.AddScoped<IDocumentStore, PostgresDocumentStore>();
@@ -129,12 +133,15 @@ public static class DependencyInjection
 
         var isMockAi = aiOptions.Provider.Equals("Mock", StringComparison.OrdinalIgnoreCase)
             || string.IsNullOrWhiteSpace(aiOptions.ApiKey);
+        services.AddScoped(sp => new PromptSession(sp.GetRequiredService<IPromptSource>(),
+            sp.GetRequiredService<Microsoft.Extensions.Logging.ILogger<PromptSession>>(),
+            isMockAi ? "Mock" : aiOptions.Provider, isMockAi ? "Mock" : aiOptions.ChatModel));
         services.AddScoped<IQueryRewriter>(sp => new QueryRewriter(sp.GetRequiredKeyedService<IChatClient>("bounded-retry"),
-            sp.GetRequiredService<Microsoft.Extensions.Logging.ILogger<QueryRewriter>>(), isMockAi));
+            sp.GetRequiredService<Microsoft.Extensions.Logging.ILogger<QueryRewriter>>(), isMockAi, sp.GetRequiredService<PromptSession>()));
         services.AddScoped<IGroundingJudge>(sp => new GroundingJudge(sp.GetRequiredKeyedService<IChatClient>("bounded-retry"),
-            sp.GetRequiredService<Microsoft.Extensions.Logging.ILogger<GroundingJudge>>(), isMockAi));
+            sp.GetRequiredService<Microsoft.Extensions.Logging.ILogger<GroundingJudge>>(), isMockAi, sp.GetRequiredService<PromptSession>()));
         services.AddScoped(sp => new DocumentTreeSummaryService(sp.GetRequiredService<IChatClient>(),
-            sp.GetRequiredService<IEmbeddingGenerator<string, Embedding<float>>>(), isMockAi));
+            sp.GetRequiredService<IEmbeddingGenerator<string, Embedding<float>>>(), isMockAi, sp.GetRequiredService<PromptSession>()));
         if (isMockAi)
         {
             services.AddSingleton<IOcrService, MockOcrService>();
@@ -148,7 +155,8 @@ public static class DependencyInjection
         if (rerankEnabled && !isMockAi)
         {
             var timeoutMs = Math.Clamp(configuration.GetValue("Rerank:TimeoutMs", 2000), 100, 60000);
-            services.AddSingleton<IReranker>(sp => new LlmReranker(sp.GetRequiredKeyedService<IChatClient>("bounded-retry"), timeoutMs, logger: sp.GetService<Microsoft.Extensions.Logging.ILogger<LlmReranker>>()));
+            services.AddScoped<IReranker>(sp => new LlmReranker(sp.GetRequiredKeyedService<IChatClient>("bounded-retry"),
+                sp.GetRequiredService<PromptSession>(), timeoutMs, logger: sp.GetService<Microsoft.Extensions.Logging.ILogger<LlmReranker>>()));
         }
         else
         {
@@ -158,7 +166,7 @@ public static class DependencyInjection
         return services;
     }
 
-    private static void RegisterAiClients(IServiceCollection services, AiOptions ai)
+    internal static void RegisterAiClients(IServiceCollection services, AiOptions ai)
     {
         if (ai.Provider.Equals("Mock", StringComparison.OrdinalIgnoreCase) ||
             string.IsNullOrWhiteSpace(ai.ApiKey))

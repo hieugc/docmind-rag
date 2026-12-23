@@ -6,6 +6,9 @@ DocMind is a document research workspace with scoped retrieval, verifiable citat
 
 ## Run the demo
 
+For the PostgreSQL prompt registry, see the [operator runbook](docs/prompt-operations.md).
+It covers initial grants, runtime secret injection, comparison and rollback with the deployed binary.
+
 ```bash
 docker compose --profile full up --build
 ```
@@ -19,7 +22,7 @@ Open [the workspace](http://localhost:3000). Use **Load sample documents** or dr
 - **MinIO** — `docker compose -f docker-compose.yml -f docker-compose.minio.yml --profile full up --build`. The override builds the pinned upstream MinIO release and initializes the demo bucket.
 - **Legacy Word and full-page Vision** — Set `DOCMIND_INSTALL_LIBREOFFICE=true` to enable `.doc` conversion. Set `DOCMIND_INSTALL_POPPLER=true` and `DOCMIND_PDF_LAYOUT_MODE=FullPageVision` for the optional Poppler renderer. Set a Vision-capable provider for live OCR.
 - **Ports and API origin** — Set `DOCMIND_DB_PORT`, `DOCMIND_API_PORT`, or `DOCMIND_WEB_PORT` as needed. `DOCMIND_PUBLIC_API_URL` is the browser-visible address and is baked into the web image at build time.
-- **Deployment** — Use `DOCMIND_ENVIRONMENT=Production`, `DOCMIND_AUTH_MODE=Enforced`, and supply database, signing, and admin secrets through the environment. Deploy the web and API behind HTTPS with the deployed web origin in `Cors:AllowedOrigins`. Give worker replicas shared S3 storage or a shared volume. Set `DOCMIND_AUTO_MIGRATE=false` when migrations run as a separate deployment step.
+- **Deployment** — Use `DOCMIND_ENVIRONMENT=Production`, `DOCMIND_AUTH_MODE=Enforced`, and supply database, signing, and admin secrets through the environment. Deploy the web and API behind HTTPS with the deployed web origin in `Cors:AllowedOrigins`. Give worker replicas shared S3 storage or a shared volume. Follow the [migration steps](#postgresql-migrations) before starting replicas.
 - **API reference** — OpenAPI and Scalar are available in Development. Outside Development, set `OpenApi__Enabled=true` on the API or `DOCMIND_OPENAPI_ENABLED=true` in Compose to expose `/openapi/v1.json` and `/scalar/v1`.
 
 </details>
@@ -137,6 +140,29 @@ The 13-question live Ollama run used `docmind-benchmark-vision:cpu` (Qwen2.5-VL 
 | Tree + Hybrid RRF + LlmReranker | 92.3% | 0.8846 | 19,451.15 ms | 1/13 | 11/13 |
 
 Retrieval latency includes reranking when enabled. Most reranker calls fell back in the CPU run, and judge coverage was low across all three pipelines. [Raw multi-format results](docs/benchmarks/v3.0.1-multiformat-ollama.json)
+
+## PostgreSQL migrations
+
+Only Development migrates on startup by default. A missing or empty override
+uses that environment default. Set `Persistence__AutoMigrateOnStartup` directly
+or `DOCMIND_AUTO_MIGRATE` in Compose to `true` for an intentional single-instance
+startup migration or `false` to disable it. The API cannot infer replica count.
+Review any existing explicit `true` before scaling out.
+
+For Production, back up the target and generate the SQL from the release build.
+
+```sh
+dotnet ef migrations script --idempotent --output "$migration_sql" \
+  --project src/DocMind.Infrastructure --startup-project src/DocMind.Infrastructure \
+  --context DocMindDbContext --configuration Release --no-build
+```
+
+Set `migration_sql` to a protected file path. Review the script and apply it once
+in a separate job with the migration identity and a protected PostgreSQL service
+configuration, for example `psql -X -v ON_ERROR_STOP=1 -f "$migration_sql"`.
+Check the target database and migration history, apply the [registry grants](docs/prompt-operations.md#minimum-prompt-privileges),
+then roll out replicas with startup migration disabled. Readiness checks
+connectivity and vector availability only. It cannot confirm schema currency.
 
 ## Documentation and verification
 

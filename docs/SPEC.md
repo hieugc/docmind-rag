@@ -1,12 +1,13 @@
 # DocMind RAG — Software Specification
 
 > **Document Scope:**
-> - **Part 1 — Current Shipped Architecture (v2.x Baseline):** Implemented in the repository (`DocMind.Domain`, `DocMind.Application`, `DocMind.Infrastructure`, `DocMind.Api`, `web/`).
-> - **Part 2 — v3.0 Target Design:** Proposed architecture to evolve DocMind RAG into a hierarchical, multi-format, NotebookLM-style knowledge platform across 4 engineering pillars and 3 delivery phases.
+> - **Part 1** records the historical v2.x baseline.
+> - **Part 2** records the original v3.0 design across seven pillars and four phases. “Current Gap” describes the starting point for each phase.
+> - **Part 3** gives acceptance checks for v3.x and lists open decisions. See the [walkthrough](walkthrough.md) for verification results.
 
 ---
 
-## Part 1 — Current Shipped Architecture (v2.x Baseline)
+## Part 1 — Historical Architecture (v2.x Baseline)
 
 ### 1.1 Solution Structure & Layering
 - **`DocMind.Domain`**: Entities (`Notebook`, `KnowledgeDocument`, `DocumentChunk`, `IngestionJob`, `ProvisionedAccount`, `StudioArtifact`, `Note`, `ChatSession`, `StoredChatMessage`, `EvalRun`, `OcrCacheEntry`) and contracts (`RetrievalResult`, `Citation`, `ChatRequest`, `RetrievalMetrics`, `ChatStreamEvent`, `EvalReport`, `OcrPageImageData`, `ReOcrPageResult`).
@@ -199,7 +200,7 @@ Refactor `/` from 2-column to a collapsible **3-column NotebookLM layout**:
 
 #### 3. Health Checks & Deployment Migration Control
 - **Liveness & Readiness Probes:** Expose `/health/live` (process alive) and `/health/ready` (verifies PostgreSQL connectivity, `vector` extension, and optional `IObjectStorage` reachability).
-- **Controlled Migrations:** Add `Persistence:AutoMigrateOnStartup` (default `true` for local dev, `false` in multi-replica production) so `db.Database.MigrateAsync()` can run as a dedicated CI/CD init container or CLI step before rolling out API replicas.
+- **Controlled migrations** — With PostgreSQL, absent or empty `Persistence:AutoMigrateOnStartup` enables startup migration only in Development. All other environments default to off. Explicit true enables a single instance to migrate and explicit false disables it. Reject invalid boolean values. InMemory never runs migrations. For multiple replicas, apply the reviewed EF script once before rollout with a dedicated migration identity. Compose forwards the optional `DOCMIND_AUTO_MIGRATE` override.
 
 ---
 
@@ -221,3 +222,99 @@ Refactor `/` from 2-column to a collapsible **3-column NotebookLM layout**:
 | **v3.0b — Knowledge Tree & Retrieval** | Pillars 1 & 4 | `document_nodes` (`parent_id` + `ltree`) migration; bottom-up summaries; Parent-Child expansion; `IQueryRewriter`; `immutable_unaccent` GIN FTS; `Faithfulness` + `CitationAccuracy` in `EvalRun` | Subtree `ltree` filtering works; multi-turn follow-ups rewrite accurately; unaccented Vietnamese FTS hits accented docs |
 | **v3.0c — NotebookLM 3-Column UX & Versioning** | Pillars 3 & 6 (part) | `IObjectStorage` (local/MinIO); `source_meta` (`page`, `bbox`, `sheet`, `row`, `xpath`); Document Versioning (`IsActive`); `SKIP LOCKED` worker claiming; `@stitch:` 3-column `/` UI (`Tree Sources` + `Chat` + `Source Viewer`) + `Chat → Note → Source` | Clicking `[1]` opens Source Viewer at exact page/sheet/xpath; ticking tree nodes scopes chat; v2 upload supersedes v1 cleanly |
 | **v3.0d — Public Repo & Docker Demo** | Pillar 7 | `Dockerfile` (`api` & `web`) + full-stack `docker-compose.yml`; `LICENSE` (MIT); `README.md` screenshots/GIF + real `EvalRun` benchmark table + CI badge | Fresh machine runs full demo via `docker compose up`; README displays live CI status & benchmark comparison |
+
+## Part 3 — v3.x acceptance checks
+
+### Source selection and evidence (§§2.1, 2.3, 2.4, 2.6)
+
+- With two selected branches and one excluded branch, chat and Studio use only eligible chunks from the selected branches. Check both stores with another tenant and an archived version present. A stale or foreign node in chat yields an SSE `error` before citations. A legacy document without nodes remains searchable through its synthetic root.
+- On a broad question, keep ranked leaf evidence and add up to two scoped summaries. Merge evidence sharing a chunk ID into one citation. After a chunk edit or page re-OCR, invalidate affected summaries and reject publication from an older tree revision.
+- A follow-up can use supplied or persisted history. Save the original question and report a changed retrieval query in `rewrittenQuery`. A failed rewrite falls back to the original. Accented and unaccented Vietnamese terms must find the same relevant source in the accent-folding fixture.
+- Look up a supplied chat session in the authenticated tenant before consuming account quota, reading history, validating selection, retrieving, calling a model or writing. A different explicit notebook returns HTTP 409 with JSON code `session_notebook_mismatch` even within the same tenant. Unknown, deleted and inaccessible sessions return the same HTTP 404 with code `session_unavailable`. Neither response opens an SSE stream or creates a replacement. Show the error, discard both rejected optimistic turns and keep previous messages intact. Do not retry automatically.
+- An omitted notebook on an existing session inherits its notebook for every retrieval path. Matching follow-ups keep the same session. A request without a session ID retains the new-chat behavior. Exercise these paths on InMemory and PostgreSQL and verify the rejected request cannot change saved messages, quota or session state.
+- A completed stream ends with `done`. On generation failure after a partial token, emit a safe `error` without provider details or a subsequent `done`. Previously saved citation snapshots remain readable through `GET /api/sessions/{id}/messages` after source deletion.
+- If the chat stream ends before a complete `done` event, the workspace shows an interruption and preserves any partial answer already displayed. It reloads the notebook's saved state after a completed stream.
+
+### Exact spreadsheet answers (§2.2)
+
+Use the [structured query syntax](walkthrough.md#phase-v30b-2-backend-walkthrough) on selected CSV and XLSX rows. Check the answer and the cited sheet and contributing row ranges together.
+
+- For a header `Region,Amount` and data rows `Travel from North,7`, `North,10`, `North,4`, the filter `WHERE Region = 'Travel from North'` gives `SUM(Amount) = 7` and cites row 2 only. Quoted values and identifiers retain literal `FROM`, `WHERE` and `GROUP BY` text.
+- On the same data, `WHERE Region = 'North' AND Amount >= 5` gives 10 and cites row 3 only. A repeated or empty `FROM`, `WHERE` or `GROUP BY` clause in an aggregate query must produce a query diagnostic with no calculated value or citations. Silently dropping a condition would change the result.
+- Numeric aggregates skip blanks and nonnumeric cells. `COUNT(column)` skips blanks and `COUNT(*)` includes all matching stored rows. Split noncontiguous evidence into separate ranges. Use the exact calculation path without asking a model to perform arithmetic.
+
+### Model inputs and evaluation (§§2.4–2.5)
+
+- Keep document text, OCR output, headings, filenames and summaries out of system instructions. Frame the selected evidence as untrusted data. A test client must be able to recover the original fields from the serialized payload even when a field contains a closing delimiter or instruction-like text. Check Studio artifacts, Audio Overview and the reranker as well as chat.
+- With usable selected evidence, Mock Studio Summary must return source content. A sibling branch excluded by the selection must be absent from the model input. Reranking must preserve zero-based candidate identity and the existing snippet limit. Chat and Studio references use one-based indices.
+- For OCR, query rewriting, reranking and grounding, allow at most one retry for eligible failures within the existing deadline. Respect caller cancellation and reserve quota again before a paid OCR retry. Check the [retry diagnostics](../README.md#retry-diagnostics) for operational fields only.
+- Keep Recall@K, MRR and retrieval latency per pipeline. Preserve unavailable judge scores as null, average scored cases only and report coverage and reranking fallbacks. Compare each persisted report with the response from the evaluation API. Historical benchmark values are measurements.
+
+### Ingestion, storage and operations (§§2.2, 2.5–2.7)
+
+- On a hybrid PDF, retain native text and qualifying OCR figures on the same page. Re-OCR bypasses the cache and preserves native chunk IDs. Check page, figure index, bounds and authorized asset access. Reject DTDs and over-budget Office archives before indexing. Check conversion with real LibreOffice and rasterization with Poppler separately from Mock OCR.
+- While a replacement is processing or after it fails, the last indexed version remains active. After successful replacement, only the new version contributes to retrieval. Two PostgreSQL workers cannot publish the same job. After lease recovery, the stale owner cannot publish. Verify original byte ranges and tenant isolation on Local and MinIO.
+- Liveness stays available during a database outage. PostgreSQL readiness returns 503 for an unavailable database or missing vector extension, and 200 when both checks succeed. Explicitly disabling startup migration must skip migration execution.
+- Use the [documented full profile](../README.md#run-the-demo) for the demo and the MinIO override for S3. Verify web startup after API readiness. In the rendered workspace, follow citations to PDF bounds, highlighted sheet rows and XML XPath, save a cited answer to Notes, pin it as a source and retrieve it. Verify evaluation scorecards with scored and unscored cases.
+
+### Open decisions and outstanding work
+
+- **Caching and readiness** — The embedding cache in §2.5 remains outstanding. Its lifetime and storage policy are unspecified. Query caching, BM25 evaluation and an object-storage readiness check remain optional.
+
+## Part 4 — Versioned system prompts
+
+### 4.1 Scope and baseline
+
+After the initial deployment, an authorized internal operator can inspect, refine,
+test, publish and roll back a system prompt without rebuilding or restarting the API
+or workers. Each task has one active version shared across the deployment.
+Tenant data access remains scoped to the caller.
+
+| Task | System message and use | Baseline contract |
+| --- | --- | --- |
+| `chat.answer` | Streaming chat and the answer stage of retrieval evaluation | Same policy, one-based citations, missing-evidence instruction, user history and evidence frames. Exact table answers bypass answer generation. |
+| `query.rewrite` | Follow-up rewriting before retrieval | Bounded history, JSON query, original-query fallback. |
+| `retrieval.rerank` | Enabled chat and evaluation reranking | Trusted integer top K, zero-based candidate indices, bounded snippets, original ordering on fallback. |
+| `tree.summary` | Ingestion and pending tree refresh | Bottom-up evidence, output bound, embedding and tree revision checks. |
+| `studio.summary`, `studio.faq`, `studio.studyGuide`, `studio.mindmap` | Four artifact types at the Studio endpoint | Each version includes its own instruction and the existing grounding rules. Preserve titles, selected sources, user request and format fallbacks. |
+| `studio.audio` | Two-host script generation | Preserve speakers, transcript parsing and existing fallback. Speech synthesis consumes the resulting script. |
+| `eval.grounding` | Evaluation judge | Version the base policy and invalid-result correction together. Add the correction only on the existing invalid-output retry, with trusted claim and passage counts. |
+
+Compare the rendered first versions against the current working tree, including
+the Studio and reranking changes. Check exact system text, role order, data frames,
+output options, deadlines and retry paths. OCR currently sends a multimodal user
+message. Embeddings and speech synthesis have no system message. Preserve those
+paths and the intentional Mock and disabled-provider bypasses.
+
+### 4.2 Storage, authorization and transitions
+
+- PostgreSQL holds immutable per-task versions, the active pointer and a monotonically increasing activation revision. Each refinement creates a new draft. A saved draft cannot affect normal requests, workers or the public evaluation API.
+- Migration on a clean or populated database seeds the ten original policies once. Reapplying initialization preserves existing versions, active choices, reports and history. An existing task with a missing active pointer requires explicit repair. Runtime reads must never reseed it or select a packaged prompt.
+- Only an authenticated internal operator may inspect drafts, create versions, run comparisons, publish or roll back. The runtime can read the active set. Public requests, tenant roles, DemoBypass and the application admin key grant no prompt management or override capability.
+- Validate task, template structure, required fields, size and allowed substitutions before saving, comparing, activating and using a version. Only typed numeric inputs defined by the task may be substituted. Reject unknown, malformed, missing or duplicate placeholders. Keep user questions, document fields, OCR, model output, history and credentials outside the system role. Code enforces tenant scope, quotas, message roles, output checks, retry limits and tool permissions.
+- Publish requires passing template checks and contract tests, a completed draft-versus-active fixture report and explicit operator review of that report. Bind approval to task, candidate and active versions and hashes, activation revision, fixture digest and contract revision. A changed input requires a fresh comparison. Quality judgment belongs to the operator. Live inference is opt-in.
+- In one transaction, verify the expected activation revision, validate eligibility, switch the task pointer, advance the revision and append the operator audit event. A stale writer or partial failure leaves the active state and audit trail consistent. Repeating the same operation ID and arguments returns the original outcome. Reject reuse with different arguments.
+- Rollback selects a previously active, valid version of the same task using the same atomic transition and audit guarantees. Preserve all versions and the original approval history. A rollback advances the activation revision even when returning to an earlier hash.
+
+The [operator runbook](prompt-operations.md) defines separate runtime, author, evaluator and publisher grants. Test actual DB logins. Runtime and author must both fail to insert reports, call `record_report`, call `activate` even with a valid report, or update the pointer. The evaluator cannot activate and the publisher cannot record results. Keep schema ownership separate.
+
+The CLI resolves only `ConnectionStrings:PromptOperator` through .NET configuration. Ship an empty placeholder. Runtime environment overrides bundled settings. An absent or blank value must stop the command with a safe error, even when `DefaultConnection` is valid. Scope credentials to the authorized operator process. Keep secrets out of application files, job logs, images and artifacts. CI secrets require explicit injection into a trusted step and do not provision deployed processes.
+
+The evaluator is trusted. It supplies success and details to PostgreSQL and can assert success without running the suite. The publisher attests review by submitting a report ID. PostgreSQL enforces grants, record binding and transactional consistency. It cannot establish that tests ran or that a human read the report. Protect the runner, credentials, operator sessions and migration owner accordingly. Exercise this trust boundary with a caller-supplied result in an isolated database.
+
+### 4.3 Request pinning and failure behavior
+
+- Pin one consistent set of task versions and content hashes per request or worker attempt before its first prompt-dependent operation. Keep the set for the entire stream, retries, all evaluation cases and all nodes in one summary job. A later publish or rollback affects subsequent work. Track which versions were actually used.
+- With healthy PostgreSQL, new work on every replica must observe a committed activation within **30 seconds** or the configured shorter interval. A read cannot extend the cache lifetime. Reject stale refresh results, coalesce concurrent refreshes and bound database waits. Test two independent caches against the same database.
+- If the active version is missing, invalid or inconsistent, or an expired cache cannot be refreshed, **stop the affected model call**. Never substitute a packaged baseline, a draft, a different version or expired cache data. A valid snapshot already pinned to running work remains valid for that work. Propagate caller cancellation.
+- Surface a sanitized error or an explicit degraded result. Existing safe outcomes are the original query for rewrite, ranked input order for reranking, an unscored judge result and deferred summary generation. Chat generation failure emits an SSE error without a successful end event or saved assistant turn. Studio and Audio must report unavailability before saving an artifact or invoking speech synthesis. Preserve access controls on every path.
+- Explicit InMemory development and tests may initialize an isolated version store at startup. PostgreSQL mode must never switch to it on failure. A failed comparison or operator write cannot alter active state or count as a successful review.
+
+### 4.4 Fixture comparison and evidence
+
+- Compare the exact draft and current active version against the same fixed synthetic inputs, evidence order, settings and model. Pin all other tasks identically. Run in isolation from tenant notebooks, sessions, persisted artifacts, production caches and quotas. Store a reproducible fixture revision and digest.
+- Include a supported fact with the expected citation, missing evidence, instructions embedded in references and history, delimiter-like text, and task-specific valid and malformed output. Check role separation, citation index bounds, structured schemas, fallback and retry behavior. Record each result and any unscored or unavailable checks.
+- Report contract results separately from quality observations. Mock and scripted clients verify message construction and code behavior. Label all live runs explicitly and require an affirmative operator action before any live provider call. No automatic score threshold or paid run is required.
+- Show the mode, unmeasured fields and interpretation limits in the report itself. Scripted tests use fake replies and cannot establish quality or safety. Live checks use synthetic fixtures and heuristics with limited coverage. They cannot establish general quality. Mark missing cost and usage explicitly.
+- Record task, version, content hash, activation revision, provider, model identity, run mode, fixture ID, outcome, latency, attempts and available usage for each arm. Report cost only with known usage and applicable pricing, otherwise leave it unavailable. Keep raw prompt bodies, inputs, model replies, secrets and exception details out of logs and comparison reports. Store templates only in the protected registry and its migration seed.
+- Prove migration parity, permissions, draft isolation, publication races, rollback, pinned retries, replica convergence, expiry and recovery, and all ten task paths. Report Mock, scripted, PostgreSQL and live evidence independently.

@@ -12,6 +12,30 @@ using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Options;
 using Scalar.AspNetCore;
 
+if (args is ["prompts", .. var command])
+{
+    using var shutdown = new CancellationTokenSource();
+    Console.CancelKeyPress += (_, e) =>
+    {
+        e.Cancel = true;
+        shutdown.Cancel();
+    };
+    try
+    {
+        using var configuration = new ConfigurationManager();
+        configuration.SetBasePath(AppContext.BaseDirectory)
+            .AddJsonFile("appsettings.json", optional: false, reloadOnChange: false)
+            .AddEnvironmentVariables();
+        Environment.ExitCode = await PromptOperator.RunAsync(command, configuration, Console.In, Console.Out, shutdown.Token);
+    }
+    catch (Exception ex) when (ex is IOException or InvalidDataException or FormatException or UnauthorizedAccessException)
+    {
+        Console.WriteLine("configuration_unavailable");
+        Environment.ExitCode = 1;
+    }
+    return;
+}
+
 DotEnvLoader.LoadEnvLocal(Directory.GetCurrentDirectory());
 
 var builder = WebApplication.CreateBuilder(args);
@@ -79,7 +103,7 @@ if (!app.Configuration.GetValue<bool>("Persistence:UseInMemoryStore"))
             postgresEmbeddingDimensions);
     }
 
-    if (app.Configuration.GetValue("Persistence:AutoMigrateOnStartup", true))
+    if (Program.ShouldMigrateOnStartup(app.Configuration, app.Environment))
     {
         using var scope = app.Services.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<DocMindDbContext>();
@@ -114,6 +138,9 @@ app.Run();
 
 public partial class Program
 {
+    public static bool ShouldMigrateOnStartup(IConfiguration configuration, IHostEnvironment environment)
+        => configuration.GetValue<bool?>("Persistence:AutoMigrateOnStartup") ?? environment.IsDevelopment();
+
     public static void ValidateProductionSecurity(IConfiguration configuration, IHostEnvironment environment)
     {
         if (environment.IsDevelopment())

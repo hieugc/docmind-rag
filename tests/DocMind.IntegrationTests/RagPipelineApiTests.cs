@@ -86,10 +86,23 @@ public sealed class RagPipelineApiTests : IClassFixture<DocMindWebFactory>
         chatResp.EnsureSuccessStatusCode();
         var ssePayload = await chatResp.Content.ReadAsStringAsync();
 
-        Assert.Contains("\"type\":\"citations\"", ssePayload);
-        Assert.Contains("leave-policy.md", ssePayload);
-        Assert.Contains("\"type\":\"token\"", ssePayload);
-        Assert.Contains("\"type\":\"done\"", ssePayload);
+        Assert.Equal("text/event-stream", chatResp.Content.Headers.ContentType?.MediaType);
+        Assert.EndsWith("\n\n", ssePayload);
+        var frames = ssePayload.Split("\n\n", StringSplitOptions.RemoveEmptyEntries).Select(frame =>
+        {
+            Assert.StartsWith("data:", frame);
+            return JsonSerializer.Deserialize<JsonElement>(frame["data:".Length..]);
+        }).ToArray();
+        Assert.True(frames.Length >= 3);
+        Assert.Equal("citations", frames[0].GetProperty("type").GetString());
+        Assert.Contains(frames[0].GetProperty("citations").EnumerateArray(),
+            citation => citation.GetProperty("fileName").GetString() == "leave-policy.md");
+        Assert.All(frames[1..^1], token =>
+        {
+            Assert.Equal("token", token.GetProperty("type").GetString());
+            Assert.False(string.IsNullOrEmpty(token.GetProperty("delta").GetString()));
+        });
+        Assert.Equal("done", frames[^1].GetProperty("type").GetString());
     }
 
     [Fact]
@@ -125,6 +138,7 @@ public sealed class RagPipelineApiTests : IClassFixture<DocMindWebFactory>
         studioResp.EnsureSuccessStatusCode();
         var studioJson = await studioResp.Content.ReadFromJsonAsync<JsonElement>();
         Assert.Equal("Summary", studioJson.GetProperty("type").GetString());
+        Assert.Contains("Plan | Price | Users", studioJson.GetProperty("content").GetString());
 
         var tree = await _client.GetFromJsonAsync<JsonElement>($"/api/documents/{docId}/tree");
         var sheetId = tree.GetProperty("nodes").EnumerateArray().Single(node => node.GetProperty("nodeType").GetString() == "Sheet").GetProperty("id").GetGuid();

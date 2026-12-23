@@ -1,10 +1,9 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
-import { apiJson, apiRequest, failureFrom, formatCitation, jsonBody } from "./api";
-import type { ChatSession, Citation, Message, Notebook, Quota, RetrievalMetrics, SourceDocument, SourceScope, WorkspaceFailure } from "./types";
-
-type ChatEvent = { type: string; sessionId?: string; citations?: Citation[]; metrics?: RetrievalMetrics; delta?: string; error?: string };
+import { apiJson, apiRequest, failureFrom, formatCitation, jsonBody, messagesAfterChatError } from "./api";
+import { readChatStream, type ChatEvent } from "./chatStream";
+import type { ChatSession, Citation, Message, Notebook, Quota, SourceDocument, SourceScope, WorkspaceFailure } from "./types";
 
 export function useWorkspace() {
   const [notebooks, setNotebooks] = useState<Notebook[]>([]);
@@ -202,29 +201,11 @@ export function useWorkspace() {
           history: messages.slice(-6).map(({ role, content }) => ({ role, content })),
         }), signal: request.signal,
       });
-      const reader = response.body?.pipeThrough(new TextDecoderStream()).getReader();
-      if (!reader) throw new Error("The server returned an empty stream.");
-      try {
-        let buffer = "";
-        for (;;) {
-          const next = await reader.read();
-          if (next.done) break;
-          buffer += next.value.replace(/\r\n/g, "\n");
-          const frames = buffer.split("\n\n");
-          buffer = frames.pop() ?? "";
-          for (const frame of frames) {
-            const data = frame.split("\n").filter((line) => line.startsWith("data:")).map((line) => line.slice(5).trimStart()).join("\n");
-            if (data) applyEvent(JSON.parse(data));
-          }
-        }
-      } finally {
-        await reader.cancel().catch(() => {});
-        reader.releaseLock();
-      }
+      await readChatStream(response, applyEvent);
       await reload(id, request.signal);
     } catch (error) {
       if (!request.signal.aborted) {
-        setMessages((current) => current.filter((message) => message.id !== assistantId || message.content.length > 0));
+        setMessages((current) => messagesAfterChatError(current, userId, assistantId, error));
         report(error);
       }
     } finally {

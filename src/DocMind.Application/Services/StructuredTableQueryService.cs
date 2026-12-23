@@ -206,11 +206,7 @@ public sealed partial class StructuredTableQueryService(IStructuredTableStore ta
 
     private static TableRequest Parse(string query)
     {
-        var pieces = Clauses().Split(query.Trim().TrimEnd('?', ';'));
-        var expression = pieces[0].Trim();
-        var fields = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-        for (var i = 1; i + 1 < pieces.Length; i += 2)
-            fields[pieces[i].ToUpperInvariant()] = pieces[i + 1].Trim();
+        var (expression, fields) = SplitClauses(query.Trim().TrimEnd('?', ';'));
 
         var match = AggregateExpression().Match(expression);
         var term = match.Success ? match.Groups["operation"].Value.ToLowerInvariant() : "";
@@ -242,11 +238,31 @@ public sealed partial class StructuredTableQueryService(IStructuredTableStore ta
             }
             if (offset != filterText.Length)
                 throw new InvalidDataException("Use filters such as WHERE Region = 'North' AND Amount >= 10.");
-            if (filters.Count == 0) throw new InvalidDataException("The WHERE clause is empty.");
         }
 
         return new TableRequest(operation, Unquote(column), UnquoteOptional(fields.GetValueOrDefault("FROM")),
             UnquoteOptional(fields.GetValueOrDefault("GROUP BY")), filters);
+    }
+
+    private static (string Expression, Dictionary<string, string> Fields) SplitClauses(string query)
+    {
+        // Consume quoted values and identifiers whole so their words stay in the current field.
+        var clauses = ClauseTokens().Matches(query).Where(token => token.Groups["clause"].Success).ToArray();
+        var fields = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        var expression = clauses.Length == 0 ? query : query[..clauses[0].Index].TrimEnd();
+        for (var i = 0; i < clauses.Length; i++)
+        {
+            var token = clauses[i];
+            var clause = token.Value.ToUpperInvariant();
+            var start = token.Index + token.Length;
+            var end = i + 1 < clauses.Length ? clauses[i + 1].Index : query.Length;
+            var value = query[start..end].Trim();
+            if (!fields.TryAdd(clause, value))
+                throw new InvalidDataException($"Use {clause} only once per query.");
+            if (value.Length == 0)
+                throw new InvalidDataException($"The {clause} clause is empty.");
+        }
+        return (expression, fields);
     }
 
     private static string? UnquoteOptional(string? value) => string.IsNullOrWhiteSpace(value) ? null : Unquote(value);
@@ -259,8 +275,9 @@ public sealed partial class StructuredTableQueryService(IStructuredTableStore ta
         RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
     private static partial Regex AnalyticalIntent();
 
-    [GeneratedRegex(@"\s+(GROUP BY|WHERE|FROM)\s+", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
-    private static partial Regex Clauses();
+    [GeneratedRegex("""'[^']*'|"[^"]*"|`[^`]*`|\[[^\]]*\]|(?<=\s)(?<clause>GROUP BY|WHERE|FROM)(?=\s|$)""",
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex ClauseTokens();
 
     [GeneratedRegex(@"\b(?<operation>sum|total|count|how many|avg|average|min|minimum|max|maximum|tổng|đếm|trung bình|nhỏ nhất|lớn nhất)\b\s*(?:\(\s*(?<column>[^)]+)\s*\)|(?:of\s+)?(?<column>.*))",
         RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]

@@ -13,6 +13,19 @@ For every non-trivial feature, refactor, UI change, or architecture task (unless
    - Get explicit approval before pushing migrations, security or auth changes, or multi-file refactors to `main`.
    - After consolidating any existing branches, verify that their commits are reachable from `origin/main` before deleting the merged branch refs.
 
+### Finding and tracing code
+
+- Start from the requested behavior and its entry point, such as a route, UI action, or worker.
+- Use available symbol or LSP tools to find definitions, implementations, references, and callers. If those tools are unavailable or incomplete, search for exact identifiers or route strings with an available text search tool, starting in the relevant module.
+- Read the matching lines and their enclosing function first. Expand to other modules and indirect links such as dependency injection or configuration as needed to verify the impact.
+- Check the relevant tests for coverage and cite file paths and line numbers for findings.
+
+### Before editing and reporting
+
+- Check `git status` and the existing diff. Read the applicable SPEC section, entry point, callers and tests before editing. For work under `web/`, explicitly read [web/AGENTS.md](web/AGENTS.md) even when starting in the repository root.
+- Trace backend requests from `DocMind.Api/Endpoints` through Application services and their ports to registrations in `DocMind.Infrastructure/DependencyInjection.cs`. Keep tenant filters and quota checks on every applicable path. Follow §4 and keep project references pointing inward. Check API changes against both the Domain models and web consumers.
+- Run focused tests, then the matching gate in §5. Report commands, failures, skips and their reasons, relevant file and line evidence, and what remains unverified. Preserve local edits and respect explicit delivery restrictions.
+
 ## 2. Frontend UI Workflow (`/stitch` + Modern Web Guidance)
 
 Whenever creating a new UI screen or modifying an existing UI layout in `web/`:
@@ -34,6 +47,7 @@ Load the general coding skill and the applicable project skills before implement
 
 | Work | Skill |
 | --- | --- |
+| Approved behavior changes and guardrails | [DocMind change](.agents/skills/docmind-change/SKILL.md) |
 | Code, refactors, and reviews | [Google coding practices](.agents/skills/google-coding-best-practices/SKILL.md) |
 | Next.js screens and layout | [Stitch and Next.js](.agents/skills/stitch-nextjs-ui/SKILL.md) |
 | Entities, EF Core, and pgvector migrations | [EF Core and pgvector](.agents/skills/ef-pgvector-migration/SKILL.md) |
@@ -64,3 +78,4 @@ Every push to `origin` is gated by `.githooks/pre-push`, which runs `bash script
   bash scripts/verify.sh
   ```
 - `scripts/verify.sh` must exit `0` (no tracked `.env.local`, passing `dotnet build` & `dotnet test` in `Release`, passing `pnpm lint` & `pnpm build`, and `0` `modern-web-guidance legacy-scan` findings).
+- CI uses the same script with `backend` (including evaluated project references in `ArchitectureTests`) or `frontend` (including typecheck and workspace contracts). Run it without arguments for the full gate. Optional integration fixtures can skip, so report the counts.

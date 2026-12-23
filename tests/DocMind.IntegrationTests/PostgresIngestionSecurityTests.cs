@@ -13,6 +13,43 @@ namespace DocMind.IntegrationTests;
 public sealed class PostgresIngestionSecurityTests
 {
     [PostgresFact]
+    public async Task ProductionStartupLeavesMigrationHistoryToSeparateStep()
+    {
+        var name = $"startup_{Guid.NewGuid():N}";
+        var settings = new NpgsqlConnectionStringBuilder(Environment.GetEnvironmentVariable("DOCMIND_TEST_POSTGRES"))
+            { Pooling = false };
+        await using var admin = new NpgsqlConnection(settings.ConnectionString);
+        await admin.OpenAsync();
+        await new NpgsqlCommand($"CREATE DATABASE {name}", admin).ExecuteNonQueryAsync();
+        try
+        {
+            settings.Database = name;
+            await using var connection = new NpgsqlConnection(settings.ConnectionString);
+            await connection.OpenAsync();
+            using var factory = new EnforcedAuthWebFactory().WithWebHostBuilder(builder => builder
+                .UseEnvironment("Production")
+                .UseSetting("Persistence:UseInMemoryStore", "false")
+                .UseSetting("ConnectionStrings:DefaultConnection", settings.ConnectionString)
+                .UseSetting("Auth:SigningKey", "isolated-integration-test-signing-key"));
+            using var client = factory.CreateClient();
+            Assert.Equal(HttpStatusCode.OK, (await client.GetAsync("/health/live")).StatusCode);
+            const string exists = """SELECT to_regclass('public."__EFMigrationsHistory"') IS NOT NULL""";
+            Assert.Equal(false, await new NpgsqlCommand(exists, connection).ExecuteScalarAsync());
+            var options = new DbContextOptionsBuilder<DocMindDbContext>()
+                .UseNpgsql(settings.ConnectionString, pg => pg.UseVector()).Options;
+            await using var db = new DocMindDbContext(options, new Tenant(Guid.NewGuid()));
+            await db.Database.MigrateAsync();
+            Assert.Equal(true, await new NpgsqlCommand(exists, connection).ExecuteScalarAsync());
+            Assert.Empty(await db.Database.GetPendingMigrationsAsync());
+            Assert.Equal(HttpStatusCode.OK, (await client.GetAsync("/health/ready")).StatusCode);
+        }
+        finally
+        {
+            await new NpgsqlCommand($"DROP DATABASE {name} WITH (FORCE)", admin).ExecuteNonQueryAsync();
+        }
+    }
+
+    [PostgresFact]
     public async Task ProbesTrackVectorAndStartupSwitchAndQuotaReservationIsAtomic()
     {
         var databaseName = $"docmind_ingestion_{Guid.NewGuid():N}";

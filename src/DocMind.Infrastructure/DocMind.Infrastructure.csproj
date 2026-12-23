@@ -6,6 +6,7 @@
   </ItemGroup>
 
   <ItemGroup>
+    <EmbeddedResource Include="Persistence/Migrations/PromptSeedV1.json" />
     <FrameworkReference Include="Microsoft.AspNetCore.App" />
   </ItemGroup>
 

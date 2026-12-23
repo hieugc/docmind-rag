@@ -65,6 +65,31 @@ public sealed class SecurityAndIdempotencyTests
         }
     }
 
+    [Theory]
+    [InlineData("Development", null, true)]
+    [InlineData("Development", "", true)]
+    [InlineData("Development", "false", false)]
+    [InlineData("Production", null, false)]
+    [InlineData("Production", "", false)]
+    [InlineData("Production", "true", true)]
+    [InlineData("Production", "false", false)]
+    [InlineData("Staging", null, false)]
+    public void StartupMigrationPolicy(string environment, string? setting, bool expected)
+    {
+        var configuration = new ConfigurationBuilder().AddInMemoryCollection().Build();
+        if (setting != null) configuration["Persistence:AutoMigrateOnStartup"] = setting;
+        Assert.Equal(expected, Program.ShouldMigrateOnStartup(configuration,
+            new FakeHostEnvironment { EnvironmentName = environment }));
+    }
+
+    [Fact]
+    public void StartupMigrationPolicyRejectsInvalidOverride()
+    {
+        var configuration = new ConfigurationBuilder().AddInMemoryCollection().Build();
+        configuration["Persistence:AutoMigrateOnStartup"] = "typo";
+        Assert.Throws<InvalidOperationException>(() => Program.ShouldMigrateOnStartup(configuration, new FakeHostEnvironment()));
+    }
+
     [Fact]
     public void ValidateProductionSecurity_ThrowsOnDemoBypassOrDefaultSecrets()
     {

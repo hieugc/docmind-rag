@@ -22,6 +22,36 @@ npx --yes skills@1.12.1 list --global --agent codex
 
 The project skills are under `.agents/skills/` and are linked from [AGENTS.md](../AGENTS.md#3-project-skills).
 
+## Use the shared DocMind workflow
+
+Open the repository root as the workspace. The shared
+[docmind-change skill](../.agents/skills/docmind-change/SKILL.md) is repo-local;
+no global installation is needed for this workflow. Keep policy in
+[AGENTS.md](../AGENTS.md) and read [web/AGENTS.md](../web/AGENTS.md) for web edits.
+
+- **Codex:** Select `$docmind-change` if offered, or ask Codex to read the
+  manifest by path. A launch from `web/` has child instructions in addition
+  to root instructions; verify both separately from the skill listing.
+- **Antigravity:** From the repo workspace, look for `docmind-change` in the
+  skills menu or tell the agent to read the same file by path. Do not add a
+  duplicate global skill, rule tree or legacy workflow. Menu visibility
+  proves discovery only; check invocation and behavior separately.
+
+Use the stage names in root §1 as workflow steps even on clients without
+those slash commands. Recheck discovery after upgrades or a workspace change.
+
+- With Codex CLI 0.167.2, inspect `codex debug prompt-input` locally from root
+  and `web/`. Filter in memory for the root and web instruction markers and
+  the skill path. Never save or share raw prompt input. [Skill discovery](https://learn.chatgpt.com/docs/build-skills)
+  searches from the working directory up to the repo root.
+- For Antigravity App 2.42.0 try `/docmind-change` in an empty DocMind composer
+  and dismiss the menu without sending. Check `agy` 1.6.2 separately.
+  [Skills](https://antigravity.google/docs/skills/) support `.agents/skills`
+  and the older `.agent/skills` location. [Workspace rules](https://antigravity.google/docs/rules/)
+  do not automatically cover nested rule files. Open the web instructions
+  explicitly. [IDE workflows](https://antigravity.google/docs/ide/workflows/)
+  are deprecated.
+
 ## Connect Stitch
 
 Create a key in Stitch settings and make it available as `STITCH_API_KEY` in the environment that launches Codex. Back up `~/.codex/config.toml` before adding these tables. Keep the key out of the file and out of Git.

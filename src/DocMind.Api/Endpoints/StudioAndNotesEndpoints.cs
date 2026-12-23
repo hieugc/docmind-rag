@@ -51,6 +51,10 @@ public static class StudioAndNotesEndpoints
                     artifact.CreatedAtUtc
                 });
             }
+            catch (PromptUnavailableException)
+            {
+                return Results.Problem(statusCode: 503, title: "Generation is temporarily unavailable.");
+            }
             catch (InvalidOperationException ex)
             {
                 return Results.BadRequest(new { error = ex.Message });
@@ -79,6 +83,10 @@ public static class StudioAndNotesEndpoints
                 };
                 var result = await studio.GenerateAudioOverviewAsync(notebookId, request, ct);
                 return Results.Ok(result);
+            }
+            catch (PromptUnavailableException)
+            {
+                return Results.Problem(statusCode: 503, title: "Generation is temporarily unavailable.");
             }
             catch (Exception ex) when (ex is InvalidOperationException or JsonException)
             {
