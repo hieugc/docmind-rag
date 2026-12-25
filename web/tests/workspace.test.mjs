@@ -93,3 +93,68 @@ test("checkEngineReadiness returns OCR_ENGINE_UNAVAILABLE when /health/ready ret
   assert.equal(status.code, "OCR_ENGINE_UNAVAILABLE");
   assert.match(status.error, /doclayout_yolo\.onnx/);
 });
+
+test("enqueueFilesInQueue isolates single-file 429 failures and runs polling across queued files", async () => {
+  const { enqueueFilesInQueue } = await import("../components/workspace/uploadQueue.ts");
+  const latestByFile = new Map();
+  const settledFiles = [];
+  const files = [
+    new File(["a"], "one.md", { type: "text/markdown" }),
+    new File(["b"], "two.pdf", { type: "application/pdf" }),
+    new File(["c"], "three.md", { type: "text/markdown" }),
+  ];
+
+  const results = await enqueueFilesInQueue(files, "nb-1", {
+    onUpdate: (item) => latestByFile.set(item.fileName, item),
+    onSettled: (item) => {
+      if (item.status === "ready" || item.status === "failed") settledFiles.push(item.fileName);
+    },
+    enqueueFile: async (file) => {
+      if (file.name === "two.pdf") {
+        const err = new Error("Document quota reached (10/10).");
+        err.status = 429;
+        throw err;
+      }
+      return { id: `doc-${file.name}`, jobId: `job-${file.name}` };
+    },
+    pollJob: async (jobId, onProgress) => {
+      onProgress("Processing Page 1/2");
+      return `Indexed (${jobId})`;
+    },
+  });
+
+  assert.equal(results.length, 3);
+  assert.equal(latestByFile.get("one.md").status, "ready");
+  assert.equal(latestByFile.get("two.pdf").status, "failed");
+  assert.equal(latestByFile.get("two.pdf").statusCode, 429);
+  assert.equal(latestByFile.get("three.md").status, "ready");
+  assert.deepEqual(settledFiles.sort(), ["one.md", "three.md", "two.pdf"]);
+});
+
+test("authClient sanitizes redirect targets and posts admin/user credentials cleanly", async (t) => {
+  const {
+    loginWithAdminKey,
+    loginWithPassword,
+    sanitizeNextPath,
+    sanitizeUserNextPath,
+  } = await import("../lib/authClient.ts");
+
+  assert.equal(sanitizeNextPath("/manage?tab=settings", "/"), "/manage?tab=settings");
+  assert.equal(sanitizeNextPath("//evil.example", "/"), "/");
+  assert.equal(sanitizeNextPath("https://evil.example", "/"), "/");
+  assert.equal(sanitizeUserNextPath("/manage?tab=accounts"), "/");
+  assert.equal(sanitizeUserNextPath("/notes"), "/notes");
+
+  const fetchMock = t.mock.method(globalThis, "fetch", async () =>
+    Response.json({ role: "Admin", label: "Admin Workspace" }));
+  await loginWithAdminKey("secret-key");
+  await loginWithPassword("alice@example.com", "Password123!");
+
+  assert.equal(fetchMock.mock.calls[0].arguments[0], origin + "/api/auth/admin/login");
+  assert.equal(fetchMock.mock.calls[0].arguments[1].credentials, "include");
+  assert.equal(fetchMock.mock.calls[1].arguments[0], origin + "/api/auth/login");
+  assert.deepEqual(JSON.parse(fetchMock.mock.calls[1].arguments[1].body), {
+    email: "alice@example.com",
+    password: "Password123!",
+  });
+});

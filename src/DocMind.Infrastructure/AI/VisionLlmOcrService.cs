@@ -177,7 +177,7 @@ public sealed class VisionLlmOcrService(
             }
             catch (Exception ex) when (!ct.IsCancellationRequested && (ex is InvalidDataException || RetryPolicy.IsTransient(ex)))
             {
-                logger?.LogWarning(new EventId(42701, "Retry"), "Vision OCR {OperationId} attempt {Attempt} {Outcome} ({FailureType})", operationId, attempt, attempt == 2 ? "exhausted" : "retry", ex.GetType().Name);
+                logger?.LogWarning(new EventId(42701, "Retry"), "Vision OCR {OperationId} attempt {Attempt} {Outcome} ({FailureType})", operationId, attempt, attempt == 2 ? "exhausted" : "retry", FormatExceptionType(ex));
                 if (attempt == 2)
                 {
                     RecordBatchFailure(telemetry, pending, attempt, SafeDiagnosticError(ex));
@@ -188,7 +188,7 @@ public sealed class VisionLlmOcrService(
             catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested)
             {
                 ct.ThrowIfCancellationRequested();
-                logger?.LogWarning(new EventId(42701, "Retry"), "Vision OCR {OperationId} attempt {Attempt} {Outcome} ({FailureType})", operationId, attempt, "failed", ex.GetType().Name);
+                logger?.LogWarning(new EventId(42701, "Retry"), "Vision OCR {OperationId} attempt {Attempt} {Outcome} ({FailureType})", operationId, attempt, "failed", FormatExceptionType(ex));
                 RecordBatchFailure(telemetry, pending, attempt, SafeDiagnosticError(ex));
                 throw;
             }
@@ -245,10 +245,19 @@ public sealed class VisionLlmOcrService(
         }
     }
 
+    private static string FormatExceptionType(Exception ex) => ex switch
+    {
+        System.ClientModel.ClientResultException clientEx when clientEx.Status > 0
+            => $"{nameof(System.ClientModel.ClientResultException)} (HTTP {clientEx.Status})",
+        HttpRequestException httpEx when httpEx.StatusCode is { } code
+            => $"{nameof(HttpRequestException)} (HTTP {(int)code})",
+        _ => ex.GetType().Name
+    };
+
     private static string SafeDiagnosticError(Exception ex) => ex switch
     {
         InvalidDataException => ex.Message.Length > 200 ? ex.Message[..200] : ex.Message,
-        _ => $"{ex.GetType().Name}: Vision OCR call failed."
+        _ => $"{FormatExceptionType(ex)}: Vision OCR call failed."
     };
 
     internal static string PromptTaskFor(string? regionType) => regionType switch

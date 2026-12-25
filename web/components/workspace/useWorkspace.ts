@@ -1,9 +1,10 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
-import { apiJson, apiRequest, checkEngineReadiness, failureFrom, formatCitation, jsonBody, messagesAfterChatError, waitForJob } from "./api";
+import { apiJson, apiRequest, checkEngineReadiness, failureFrom, formatCitation, jsonBody, messagesAfterChatError } from "./api";
 import { readChatStream, type ChatEvent } from "./chatStream";
-import type { ChatSession, Citation, EngineStatus, Message, Notebook, Quota, SourceDocument, SourceScope, WorkspaceFailure } from "./types";
+import type { ChatSession, Citation, EngineStatus, Message, Notebook, Quota, SourceDocument, SourceScope, UploadQueueItem, WorkspaceFailure } from "./types";
+import { uploadNotebookFiles } from "./notebookUpload";
 
 export function useWorkspace() {
   const [notebooks, setNotebooks] = useState<Notebook[]>([]);
@@ -16,6 +17,7 @@ export function useWorkspace() {
   const [engineStatus, setEngineStatus] = useState<EngineStatus>();
   const [failure, setFailure] = useState<WorkspaceFailure>();
   const [busy, setBusy] = useState<"upload" | "chat" | null>(null);
+  const [uploadQueue, setUploadQueue] = useState<UploadQueueItem[]>([]);
   const [uploadProgress, setUploadProgress] = useState("");
   const [loading, setLoading] = useState(true);
   const notebookRef = useRef("");
@@ -55,6 +57,7 @@ export function useWorkspace() {
     scopeRequests.current = request;
     notebookRef.current = id;
     setNotebookId(id);
+    setUploadQueue([]);
     setUploadProgress("");
     setDocs([]);
     setSessions([]);
@@ -127,34 +130,41 @@ export function useWorkspace() {
   }
 
   async function upload(files: File[]) {
-    if (!notebookId || busy || !files.length) return;
+    if (!notebookId || !files.length) return;
     const id = notebookId;
     const signal = scopeRequests.current?.signal;
-    setBusy("upload");
     setFailure(undefined);
-    try {
-      for (const file of files) {
-        setUploadProgress("");
-        const body = new FormData();
-        body.append("file", file);
-        const upload = await apiJson<{ jobId?: string }>(`/api/documents?notebookId=${id}`, { method: "POST", body, signal });
-        await reload(id, signal);
-        if (!upload.jobId) continue;
-        await waitForJob(upload.jobId, setUploadProgress, signal);
-        await reload(id, signal);
-      }
-    } catch (error) {
-      if (!signal?.aborted) {
-        report(error);
-        await reload(id, signal).catch(report);
-      }
-    } finally {
-      if (!signal?.aborted && notebookRef.current === id) {
-        setBusy(null);
-        setUploadProgress("");
-      }
-      void refreshQuota();
-    }
+
+    const upsertQueueItem = (nextItem: UploadQueueItem) => {
+      if (signal?.aborted || notebookRef.current !== id) return;
+      setUploadQueue((current) => {
+        const index = current.findIndex((item) => item.id === nextItem.id);
+        const updated = index >= 0
+          ? current.map((item) => (item.id === nextItem.id ? nextItem : item))
+          : [nextItem, ...current];
+        const active = updated.find((item) => item.status === "processing" || item.status === "uploading");
+        setUploadProgress(active ? `${active.fileName}: ${active.detail}` : "");
+        return updated;
+      });
+    };
+
+    await uploadNotebookFiles(files, id, {
+      signal,
+      onUpdate: upsertQueueItem,
+      onSettled: async () => {
+        if (signal?.aborted || notebookRef.current !== id) return;
+        await reload(id, signal).catch(() => {});
+        void refreshQuota();
+      },
+    });
+  }
+
+  function dismissQueueItem(queueId: string) {
+    setUploadQueue((current) => current.filter((item) => item.id !== queueId));
+  }
+
+  function clearSettledQueue() {
+    setUploadQueue((current) => current.filter((item) => item.status !== "ready" && item.status !== "failed"));
   }
 
   async function seedDemo() {
@@ -232,8 +242,8 @@ export function useWorkspace() {
   }
 
   return {
-    notebooks, notebookId, sessionId, sessions, docs, messages, quota, engineStatus, failure, busy, loading, uploadProgress, report, setFailure,
-    refreshQuota, selectNotebook, createNotebook, selectSession, deleteSession, newChat, upload, seedDemo, send,
+    notebooks, notebookId, sessionId, sessions, docs, messages, quota, engineStatus, failure, busy, loading, uploadQueue, uploadProgress, report, setFailure,
+    refreshQuota, selectNotebook, createNotebook, selectSession, deleteSession, newChat, upload, dismissQueueItem, clearSettledQueue, seedDemo, send,
     noteFromAnswer, reload,
   };
 }

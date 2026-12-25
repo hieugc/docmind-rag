@@ -2,10 +2,11 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import Link from "next/link";
-import { FileText, FolderPlus, Loader2, RefreshCw, ScanSearch, ShieldAlert, Trash2, Upload } from "lucide-react";
+import { FileText, FolderPlus, Loader2, RefreshCw, ScanSearch, ShieldAlert, Trash2, Upload, X } from "lucide-react";
 
-import { API_URL, apiRequest, checkEngineReadiness, waitForJob } from "../workspace/api";
-import type { EngineStatus } from "../workspace/types";
+import { API_URL, checkEngineReadiness } from "../workspace/api";
+import type { EngineStatus, UploadQueueItem } from "../workspace/types";
+import { uploadNotebookFiles } from "../workspace/notebookUpload";
 
 interface Notebook {
   id: string;
@@ -48,8 +49,8 @@ export function NotebooksPanel() {
   const [docs, setDocs] = useState<DocItem[]>([]);
   const [activeDocId, setActiveDocId] = useState("");
   const uploadRequest = useRef<AbortController | null>(null);
+  const [uploadQueue, setUploadQueue] = useState<UploadQueueItem[]>([]);
   const [uploadProgress, setUploadProgress] = useState("");
-  const [isUploading, setIsUploading] = useState(false);
 
   const [chunks, setChunks] = useState<ChunkItem[]>([]);
   const [ocrPages, setOcrPages] = useState<number[]>([]);
@@ -162,7 +163,8 @@ export function NotebooksPanel() {
 
   const handleSelectNotebook = async (nbId: string) => {
     uploadRequest.current?.abort();
-    setIsUploading(false);
+    setUploadQueue([]);
+    setUploadProgress("");
     setActiveNotebookId(nbId);
     setStatusMsg(null);
     await loadDocs(nbId);
@@ -210,32 +212,46 @@ export function NotebooksPanel() {
     }
   };
 
-  const handleUpload = async (file: File) => {
-    if (!activeNotebookId) return;
+  const handleUpload = async (files: File[]) => {
+    if (!activeNotebookId || !files.length) return;
     setError(null);
-    const request = new AbortController();
-    uploadRequest.current = request;
-    setUploadProgress("");
+    if (!uploadRequest.current || uploadRequest.current.signal.aborted) {
+      uploadRequest.current = new AbortController();
+    }
+    const signal = uploadRequest.current.signal;
+    const targetNotebookId = activeNotebookId;
     setStatusMsg(null);
-    setIsUploading(true);
-    try {
-      const form = new FormData();
-      form.append("file", file);
-      const res = await apiRequest(`/api/documents?notebookId=${activeNotebookId}`, {
-        method: "POST", body: form, signal: request.signal,
+
+    const upsertQueueItem = (nextItem: UploadQueueItem) => {
+      if (signal.aborted) return;
+      setUploadQueue((prev) => {
+        const idx = prev.findIndex((item) => item.id === nextItem.id);
+        const updated = idx >= 0
+          ? prev.map((item) => (item.id === nextItem.id ? nextItem : item))
+          : [nextItem, ...prev];
+        const active = updated.find((item) => item.status === "processing" || item.status === "uploading");
+        setUploadProgress(active ? `${active.fileName}: ${active.detail}` : "");
+        return updated;
       });
-      const upload = await res.json();
-      if (res.status === 202 && upload.jobId) {
-        const summary = await waitForJob(upload.jobId, setUploadProgress, request.signal);
-        setStatusMsg(summary);
+    };
+
+    const completed = await uploadNotebookFiles(files, targetNotebookId, {
+      signal,
+      onUpdate: upsertQueueItem,
+      onSettled: async () => {
+        if (!signal.aborted) {
+          await loadDocs(targetNotebookId).catch(() => {});
+        }
+      },
+    });
+
+    if (!signal.aborted) {
+      const readyCount = completed.filter((item) => item.status === "ready").length;
+      const failedCount = completed.filter((item) => item.status === "failed").length;
+      if (readyCount > 0 || failedCount > 0) {
+        setStatusMsg(`Queue finished: ${readyCount} indexed, ${failedCount} failed.`);
       }
-    } catch (e) {
-      if (!request.signal.aborted) setError(e instanceof Error ? e.message : "Upload failed");
-    } finally {
-      if (!request.signal.aborted) {
-        setIsUploading(false);
-        await loadDocs(activeNotebookId).catch(() => setError("Could not refresh documents."));
-      }
+      setUploadProgress("");
     }
   };
 
@@ -321,6 +337,7 @@ export function NotebooksPanel() {
 
   const activeChunk = chunks.find((c) => c.id === activeChunkId) ?? null;
   const canReOcrActivePage = activeChunk?.pageNumber != null && ocrPages.includes(activeChunk.pageNumber);
+  const queueBusy = uploadQueue.some((item) => item.status === "queued" || item.status === "uploading" || item.status === "processing");
 
   return (
     <div className="flex min-h-0 min-w-0 flex-1 flex-col">
@@ -378,20 +395,63 @@ export function NotebooksPanel() {
               <input
                 ref={fileInputRef}
                 type="file"
+                multiple
                 accept=".pdf,.docx,.xlsx,.csv,.md,.markdown,.txt,.png,.jpg,.jpeg,.webp"
                 className="hidden"
                 onChange={(e) => {
-                  const file = e.target.files?.[0];
-                  if (file) void handleUpload(file);
+                  const selected = Array.from(e.target.files ?? []);
+                  if (selected.length) void handleUpload(selected);
                   e.target.value = "";
                 }}
               />
-              <button type="button" disabled={isUploading || !activeNotebookId} onClick={() => fileInputRef.current?.click()} className="dm-button">
-                {isUploading ? <Loader2 className="size-3.5 animate-spin" /> : <Upload className="size-3.5" />}
-                <span aria-live="polite" className="font-mono tabular-nums">{isUploading ? uploadProgress || "Uploading…" : "Upload File"}</span>
+              <button type="button" disabled={!activeNotebookId} onClick={() => fileInputRef.current?.click()} className="dm-button">
+                {queueBusy ? <Loader2 className="size-3.5 animate-spin" /> : <Upload className="size-3.5" />}
+                <span aria-live="polite" className="font-mono tabular-nums">{queueBusy ? uploadProgress || "Queueing…" : "Upload Files"}</span>
               </button>
             </div>
           </header>
+
+          {uploadQueue.length > 0 && (
+            <div aria-label="Notebook upload queue" className="mb-4 rounded-lg border border-zinc-800 bg-panel-low p-3 text-xs">
+              <div className="mb-2 flex items-center justify-between gap-2">
+                <span className="font-medium text-zinc-200">Upload Queue ({uploadQueue.length})</span>
+                {uploadQueue.some((q) => q.status === "ready" || q.status === "failed") && (
+                  <button
+                    type="button"
+                    onClick={() => setUploadQueue((prev) => prev.filter((q) => q.status !== "ready" && q.status !== "failed"))}
+                    className="text-[11px] text-indigo-300 hover:text-indigo-200"
+                  >
+                    Clear finished
+                  </button>
+                )}
+              </div>
+              <div className="max-h-36 space-y-1.5 overflow-y-auto">
+                {uploadQueue.map((item) => (
+                  <div key={item.id} className={`flex items-center justify-between gap-2 rounded border px-2.5 py-1.5 ${item.status === "failed" ? "border-rose-500/40 bg-rose-500/10" : "border-zinc-800 bg-zinc-950/70"}`}>
+                    <div className="min-w-0 flex-1">
+                      <p className="truncate font-mono text-[11px] text-zinc-100">{item.fileName}</p>
+                      <p className={`truncate text-[11px] ${item.status === "failed" ? "text-rose-300" : "text-zinc-400"}`}>{item.detail}</p>
+                    </div>
+                    <div className="flex shrink-0 items-center gap-1.5">
+                      <span className={`rounded px-1.5 py-0.5 text-[10px] font-medium ${item.status === "ready" ? "bg-emerald-500/15 text-emerald-300" : item.status === "failed" ? "bg-rose-500/15 text-rose-300" : "bg-indigo-500/15 text-indigo-200"}`}>
+                        {item.status === "ready" ? "Ready" : item.status === "failed" ? "Failed" : item.status === "uploading" ? "Uploading" : item.status === "queued" ? "Queued" : "Processing"}
+                      </span>
+                      {(item.status === "ready" || item.status === "failed") && (
+                        <button
+                          type="button"
+                          aria-label={`Dismiss ${item.fileName}`}
+                          onClick={() => setUploadQueue((prev) => prev.filter((q) => q.id !== item.id))}
+                          className="text-zinc-500 hover:text-zinc-200"
+                        >
+                          <X className="size-3.5" />
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
 
           {docs.length > 0 ? (
             <div className="dm-card relative overflow-x-auto" tabIndex={0} role="region" aria-label="Documents table">

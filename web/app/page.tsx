@@ -1,8 +1,9 @@
 "use client";
 
 import Link from "next/link";
+import { useRouter } from "next/navigation";
 import { useState } from "react";
-import { Activity, BookOpen, FolderPlus, History, Layers3, Settings2, ShieldAlert, StickyNote, Trash2, X } from "lucide-react";
+import { Activity, BookOpen, FolderPlus, History, Layers3, LogIn, LogOut, Settings2, ShieldAlert, StickyNote, Trash2, X } from "lucide-react";
 import { AudioPlayer } from "@/components/workspace/AudioPlayer";
 import { ChatWorkspacePanel } from "@/components/workspace/ChatWorkspacePanel";
 import { NotesDrawer } from "@/components/workspace/NotesDrawer";
@@ -11,14 +12,23 @@ import { sourceScope, TreeSourcesPanel, type TreeSelections } from "@/components
 import { AppTourButton } from "@/components/tour/AppTourButton";
 import type { AudioOverview, Citation, SourceDocument } from "@/components/workspace/types";
 import { useWorkspace } from "@/components/workspace/useWorkspace";
+import { logoutSession } from "@/lib/authClient";
 
 type Workspace = ReturnType<typeof useWorkspace>;
 
 export default function Home() {
+  const router = useRouter();
   const workspace = useWorkspace();
   const [adding, setAdding] = useState(false);
   const [title, setTitle] = useState("");
   const { notebookId, quota, failure, engineStatus } = workspace;
+  const filesUsed = quota?.documentsUsed ?? workspace.docs.length;
+  const maxFiles = quota?.maxDocuments ?? 10;
+
+  async function handleSignOut() {
+    await logoutSession().catch(() => {});
+    router.push("/login?next=/");
+  }
 
   return (
     <div className="flex h-dvh min-w-0 flex-col overflow-hidden bg-background text-foreground">
@@ -51,13 +61,30 @@ export default function Home() {
         <div data-tour="ws-manage" className="flex min-w-0 flex-wrap items-center gap-2">
           {quota && <span title={quota.isBypass ? undefined : `Session expires ${quota.expiresAtUtc}`} className={`rounded-full border px-2.5 py-1 text-[11px] tabular-nums ${failure?.status === 429 ? "border-rose-500/50 text-rose-400" : "border-ws-line text-ws-muted"}`}>
             <span className="mr-1 inline-block size-1.5 rounded-full bg-indigo-500" />
-            {quota.isBypass ? "Demo workspace" : `${quota.role} · ${Math.max(0, quota.maxRequestsPerDay - quota.requestsUsedToday)}/${quota.maxRequestsPerDay} left`}
+            {quota.isBypass
+              ? `Demo workspace · ${filesUsed}/${maxFiles} files`
+              : quota.role === "Admin"
+                ? `Admin · ${filesUsed}/${maxFiles} files`
+                : `${quota.role} · ${filesUsed}/${maxFiles} files · ${Math.max(0, quota.maxRequestsPerDay - quota.requestsUsedToday)}/${quota.maxRequestsPerDay} left`}
           </span>}
           <Link className="ws-button" href="/manage"><Settings2 size={13} /> Manage</Link>
           <Link className="ws-button" href="/manage?tab=eval"><Activity size={13} /> Eval</Link>
+          {quota && !quota.isBypass ? (
+            <button type="button" onClick={() => void handleSignOut()} className="ws-button">
+              <LogOut size={13} /> Sign Out
+            </button>
+          ) : (
+            <Link className="ws-button" href="/login?next=/"><LogIn size={13} /> Sign In</Link>
+          )}
           <AppTourButton surface="workspace" />
         </div>
       </header>
+      {failure?.status === 401 && (
+        <div role="alert" className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-amber-200 sm:px-6">
+          <span>Authentication required — sign in with your provisioned User account, Invite Token, or Admin Key.</span>
+          <Link href="/login?next=/" className="ws-button ws-primary">Go to Sign In</Link>
+        </div>
+      )}
       {engineStatus && !engineStatus.ready && engineStatus.code === "OCR_ENGINE_UNAVAILABLE" && (
         <div role="alert" className="flex shrink-0 flex-wrap items-center gap-2 border-b border-rose-500/40 bg-rose-500/10 px-3 py-2 text-xs text-rose-400 sm:px-6">
           <ShieldAlert size={15} className="shrink-0" />
@@ -140,7 +167,13 @@ function NotebookWorkspace({ workspace }: { workspace: Workspace }) {
               <TreeSourcesPanel documents={docs} choices={choices}
                 onChoice={(id, selection) => setChoices((current) => ({ ...current, [id]: selection }))}
                 onFailure={report} onUpload={(files) => void workspace.upload(files)}
-                onSeed={() => void workspace.seedDemo()} uploading={busy === "upload"} uploadProgress={workspace.uploadProgress} onPreview={preview} />
+                onSeed={() => void workspace.seedDemo()}
+                uploading={workspace.uploadQueue.some((item) => item.status === "queued" || item.status === "uploading" || item.status === "processing")}
+                uploadQueue={workspace.uploadQueue}
+                onDismissQueueItem={workspace.dismissQueueItem}
+                onClearSettledQueue={workspace.clearSettledQueue}
+                maxDocuments={workspace.quota?.maxDocuments}
+                uploadProgress={workspace.uploadProgress} onPreview={preview} />
             </div>
           )}
         </div>

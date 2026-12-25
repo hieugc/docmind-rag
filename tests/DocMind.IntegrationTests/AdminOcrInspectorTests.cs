@@ -238,6 +238,114 @@ public sealed class AdminOcrInspectorTests
         await client.DeleteAsync($"/api/documents/{v2DocId:D}");
     }
 
+    [PostgresFact]
+    public async Task VisionLlmOcrService_RecordsSafeHttpStatusOnClientResultException()
+    {
+        var rawRegions = new[] { new LayoutRegion("plain_text", 10, 15, 190, 90, 0.96) };
+        using var handler = new FixedHttpStatusHandler(HttpStatusCode.NotFound, "{\"error\":\"secret-upstream-detail\"}");
+        using var http = new HttpClient(handler);
+        var openAiOptions = new OpenAI.OpenAIClientOptions
+        {
+            Endpoint = new Uri("https://example.test/v1/"),
+            Transport = new System.ClientModel.Primitives.HttpClientPipelineTransport(http),
+            RetryPolicy = new System.ClientModel.Primitives.ClientRetryPolicy(0)
+        };
+        var failingChatClient = Microsoft.Extensions.AI.OpenAIClientExtensions.AsIChatClient(
+            new OpenAI.OpenAIClient(new System.ClientModel.ApiKeyCredential("fake-test-key"), openAiOptions)
+                .GetChatClient("gpt-6-luna"));
+
+        using var root = new DocMindWebFactory();
+        using var factory = root.WithWebHostBuilder(builder =>
+        {
+            builder.UseSetting("Ai:Provider", "OpenAI");
+            builder.UseSetting("Ai:ApiKey", "fake-test-key");
+            builder.UseSetting("Ai:ChatModel", "gpt-6-luna");
+            builder.ConfigureTestServices(services =>
+            {
+                services.RemoveAll<PdfEngineReadiness>();
+                services.RemoveAll<IDocumentParser>();
+                services.RemoveAll<ILayoutDetector>();
+                services.RemoveAll<IPdfPageRenderer>();
+                services.RemoveAll<IOcrService>();
+
+                services.AddSingleton<PdfEngineReadiness, ReadyPdfEngine>();
+                services.AddSingleton<ILayoutDetector>(new StubDetector(_ => rawRegions));
+                services.AddSingleton<IPdfPageRenderer>(new StubRenderer());
+                services.AddSingleton<IOcrService>(sp => ActivatorUtilities.CreateInstance<DocMind.Infrastructure.AI.VisionLlmOcrService>(sp, failingChatClient));
+                services.AddSingleton<IDocumentParser, MarkdownAndTextParser>();
+                services.AddSingleton<IDocumentParser>(sp => ActivatorUtilities.CreateInstance<LayoutDecoupledPdfParser>(sp));
+            });
+        });
+        using var client = factory.CreateClient();
+
+        using var form = CreatePdfForm("bad-model-404.pdf", CreateSinglePagePdf());
+        var upload = await client.PostAsync("/api/documents", form);
+        Assert.Equal(HttpStatusCode.Accepted, upload.StatusCode);
+        var uploaded = await upload.Content.ReadFromJsonAsync<JsonElement>();
+        var docId = uploaded.GetProperty("id").GetGuid();
+        var jobId = uploaded.GetProperty("jobId").GetGuid();
+
+        var job = await WaitForJobTerminalAsync(client, jobId);
+        Assert.Equal("Failed", job.GetProperty("status").GetString());
+
+        var inspectRes = await client.GetAsync($"/api/admin/ocr-inspector/documents/{docId:D}/pages/1");
+        Assert.Equal(HttpStatusCode.OK, inspectRes.StatusCode);
+        var payload = await inspectRes.Content.ReadFromJsonAsync<JsonElement>();
+        var batches = payload.GetProperty("pageDiagnostics").GetProperty("batches").EnumerateArray().ToArray();
+        Assert.NotEmpty(batches);
+        var err = batches[0].GetProperty("errorMessage").GetString() ?? "";
+        Assert.Contains("HTTP 404", err, StringComparison.Ordinal);
+        Assert.DoesNotContain("secret-upstream-detail", err, StringComparison.Ordinal);
+    }
+
+    [PostgresFact]
+    public async Task AdminSettings_TestAiEndpoint_ReportsChatEmbeddingAndReadinessState()
+    {
+        using var root = new EnforcedAuthWebFactory();
+        using var client = root.CreateClient();
+
+        var unauth = await client.PostAsync("/api/admin/settings/test-ai", null);
+        Assert.Equal(HttpStatusCode.Unauthorized, unauth.StatusCode);
+
+        var acctRes = await SendAdminPostAsync(client, "/api/admin/accounts", new
+        {
+            label = "Test AI Guard",
+            maxNotebooks = 1,
+            maxDocuments = 5,
+            maxFileSizeBytes = 1024 * 1024,
+            maxRequestsPerDay = 10,
+            ttlHours = 24,
+            seedSampleDocs = false
+        });
+        Assert.Equal(HttpStatusCode.Created, acctRes.StatusCode);
+        var invite = (await acctRes.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("inviteToken").GetString()!;
+        var jwt = await RedeemTokenAsync(client, invite);
+
+        using (var forbiddenReq = new HttpRequestMessage(HttpMethod.Post, "/api/admin/settings/test-ai"))
+        {
+            forbiddenReq.Headers.Authorization = new AuthenticationHeaderValue("Bearer", jwt);
+            Assert.Equal(HttpStatusCode.Forbidden, (await client.SendAsync(forbiddenReq)).StatusCode);
+        }
+
+        using var adminReq = new HttpRequestMessage(HttpMethod.Post, "/api/admin/settings/test-ai");
+        adminReq.Headers.Add("X-Admin-Key", "test-admin-key");
+        var res = await client.SendAsync(adminReq);
+        Assert.Equal(HttpStatusCode.OK, res.StatusCode);
+        var body = await res.Content.ReadFromJsonAsync<JsonElement>();
+        Assert.True(body.TryGetProperty("pdfEngine", out var pdfEngine));
+        Assert.True(pdfEngine.TryGetProperty("ready", out _));
+        Assert.True(body.TryGetProperty("chat", out var chat));
+        Assert.Equal("Mock", chat.GetProperty("provider").GetString());
+        Assert.True(body.TryGetProperty("embedding", out var embedding));
+        Assert.Equal(1536, embedding.GetProperty("dimensions").GetInt32());
+    }
+
+    private sealed class FixedHttpStatusHandler(HttpStatusCode status, string body) : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
+            => Task.FromResult(new HttpResponseMessage(status) { Content = new StringContent(body) });
+    }
+
     private static void ReplaceWithLayoutPipeline(
         IServiceCollection services,
         Func<int, IReadOnlyList<LayoutRegion>> detect,

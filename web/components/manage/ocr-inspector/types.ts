@@ -134,6 +134,7 @@ export interface EffectiveOcrSettings {
   maxOcrPagesPerDay: number;
   inspectorListLimit: number;
   maxDiagnosticsBytes: number;
+  defaultMaxDocumentsPerAccount: number;
 }
 
 export interface SystemSettingsOverrides {
@@ -150,6 +151,28 @@ export interface SystemSettingsOverrides {
   maxOcrPagesPerDay?: number | null;
   inspectorListLimit?: number | null;
   maxDiagnosticsBytes?: number | null;
+  defaultMaxDocumentsPerAccount?: number | null;
+}
+
+export interface AiServiceProbeResult {
+  ok: boolean;
+  mode: string;
+  provider: string;
+  model: string;
+  status: string;
+  httpStatus?: number | null;
+  latencyMs: number;
+  detail: string;
+  dimensions?: number | null;
+}
+
+export interface AdminAiDiagnosticsResult {
+  pdfEngine: {
+    ready: boolean;
+    reason?: string | null;
+  };
+  chat: AiServiceProbeResult;
+  embedding: AiServiceProbeResult;
 }
 
 export interface SystemSettingsBaseline {

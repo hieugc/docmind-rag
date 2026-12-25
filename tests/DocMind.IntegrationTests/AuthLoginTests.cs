@@ -1,0 +1,143 @@
+using System.Net;
+using System.Net.Http.Headers;
+using System.Net.Http.Json;
+using System.Text;
+using System.Text.Json;
+using Microsoft.AspNetCore.Mvc.Testing;
+
+namespace DocMind.IntegrationTests;
+
+public sealed class AuthLoginTests
+{
+    [PostgresFact]
+    public async Task AdminAndUserLogin_CookieAuth_EnforcesRoleAndTenantIsolation()
+    {
+        using var root = new EnforcedAuthWebFactory();
+        using var adminClient = root.CreateClient(new WebApplicationFactoryClientOptions { HandleCookies = true });
+        using var userClient = root.CreateClient(new WebApplicationFactoryClientOptions { HandleCookies = true });
+
+        var badAdminLogin = await adminClient.PostAsJsonAsync("/api/auth/admin/login", new { adminKey = "wrong-key" });
+        Assert.Equal(HttpStatusCode.Unauthorized, badAdminLogin.StatusCode);
+
+        var adminLogin = await adminClient.PostAsJsonAsync("/api/auth/admin/login", new { adminKey = "test-admin-key" });
+        Assert.Equal(HttpStatusCode.OK, adminLogin.StatusCode);
+
+        // Cookie authenticates subsequent Admin API calls without explicit X-Admin-Key header.
+        var adminSettings = await adminClient.GetAsync("/api/admin/settings");
+        Assert.Equal(HttpStatusCode.OK, adminSettings.StatusCode);
+
+        var createUser = await adminClient.PostAsJsonAsync("/api/admin/accounts", new
+        {
+            label = "Alice Reviewer",
+            email = "Alice@Example.com",
+            password = "Password123!",
+            seedSampleDocs = false
+        });
+        Assert.Equal(HttpStatusCode.Created, createUser.StatusCode);
+        var createdJson = await createUser.Content.ReadFromJsonAsync<JsonElement>();
+        var userId = createdJson.GetProperty("id").GetGuid();
+        Assert.Equal(10, createdJson.GetProperty("maxDocuments").GetInt32());
+
+        var accountsList = await adminClient.GetFromJsonAsync<JsonElement[]>("/api/admin/accounts");
+        Assert.NotNull(accountsList);
+        var aliceSummary = Assert.Single(accountsList, a => a.GetProperty("id").GetGuid() == userId);
+        Assert.Equal("alice@example.com", aliceSummary.GetProperty("email").GetString());
+        Assert.True(aliceSummary.GetProperty("hasPassword").GetBoolean());
+        var serializedList = JsonSerializer.Serialize(accountsList);
+        Assert.DoesNotContain("Password123!", serializedList, StringComparison.Ordinal);
+
+        // User login validates password case-insensitively on email.
+        var wrongPassword = await userClient.PostAsJsonAsync("/api/auth/login", new
+        {
+            email = "alice@example.com",
+            password = "WrongPassword!"
+        });
+        Assert.Equal(HttpStatusCode.Unauthorized, wrongPassword.StatusCode);
+
+        var userLogin = await userClient.PostAsJsonAsync("/api/auth/login", new
+        {
+            email = "alice@example.com",
+            password = "Password123!"
+        });
+        Assert.Equal(HttpStatusCode.OK, userLogin.StatusCode);
+
+        var meRes = await userClient.GetFromJsonAsync<JsonElement>("/api/auth/me");
+        var quota = meRes.GetProperty("quota");
+        Assert.Equal("Recruiter", quota.GetProperty("role").GetString());
+        Assert.Equal(0, quota.GetProperty("documentsUsed").GetInt32());
+        Assert.Equal(10, quota.GetProperty("maxDocuments").GetInt32());
+
+        // User cannot reach Admin endpoints.
+        var forbidden = await userClient.GetAsync("/api/admin/settings");
+        Assert.Equal(HttpStatusCode.Forbidden, forbidden.StatusCode);
+
+        // Logout clears cookie session.
+        var logout = await userClient.PostAsync("/api/auth/logout", null);
+        Assert.Equal(HttpStatusCode.NoContent, logout.StatusCode);
+        Assert.Equal(HttpStatusCode.Unauthorized, (await userClient.GetAsync("/api/notebooks")).StatusCode);
+
+        // Re-login succeeds until Admin revokes account.
+        Assert.Equal(HttpStatusCode.OK, (await userClient.PostAsJsonAsync("/api/auth/login", new
+        {
+            email = "alice@example.com",
+            password = "Password123!"
+        })).StatusCode);
+
+        Assert.Equal(HttpStatusCode.OK, (await adminClient.PostAsync($"/api/admin/accounts/{userId:D}/revoke", null)).StatusCode);
+        Assert.Equal(HttpStatusCode.Unauthorized, (await userClient.GetAsync("/api/notebooks")).StatusCode);
+        Assert.Equal(HttpStatusCode.Unauthorized, (await userClient.PostAsJsonAsync("/api/auth/login", new
+        {
+            email = "alice@example.com",
+            password = "Password123!"
+        })).StatusCode);
+    }
+
+    [PostgresFact]
+    public async Task DemoBypassFactory_EnforcesProvisionedAccountQuota_WhenAccountCookieSignedIn()
+    {
+        using var root = new DocMindWebFactory();
+        using var adminClient = root.CreateClient(new WebApplicationFactoryClientOptions { HandleCookies = true });
+        using var userClient = root.CreateClient(new WebApplicationFactoryClientOptions { HandleCookies = true });
+
+        var createUser = await adminClient.PostAsJsonAsync("/api/admin/accounts", new
+        {
+            label = "Capped User",
+            email = "capped@example.com",
+            password = "Password123!",
+            maxDocuments = 2,
+            maxRequestsPerDay = 20,
+            seedSampleDocs = false
+        });
+        Assert.Equal(HttpStatusCode.Created, createUser.StatusCode);
+
+        var login = await userClient.PostAsJsonAsync("/api/auth/login", new
+        {
+            email = "capped@example.com",
+            password = "Password123!"
+        });
+        Assert.Equal(HttpStatusCode.OK, login.StatusCode);
+
+        var me = await userClient.GetFromJsonAsync<JsonElement>("/api/auth/me");
+        var quota = me.GetProperty("quota");
+        Assert.False(quota.GetProperty("isBypass").GetBoolean());
+        Assert.Equal(2, quota.GetProperty("maxDocuments").GetInt32());
+
+        for (var i = 0; i < 2; i++)
+        {
+            using var form = new MultipartFormDataContent();
+            using var content = new ByteArrayContent(Encoding.UTF8.GetBytes($"# Item {i}\n\nText {i}."));
+            content.Headers.ContentType = new MediaTypeHeaderValue("text/markdown");
+            form.Add(content, "file", $"item-{i}.md");
+            Assert.Equal(HttpStatusCode.Accepted, (await userClient.PostAsync("/api/documents", form)).StatusCode);
+        }
+
+        using var thirdForm = new MultipartFormDataContent();
+        using var thirdContent = new ByteArrayContent(Encoding.UTF8.GetBytes("# Item 2\n\nExceeds per-account limit 2."));
+        thirdContent.Headers.ContentType = new MediaTypeHeaderValue("text/markdown");
+        thirdForm.Add(thirdContent, "file", "item-2.md");
+        var limitRes = await userClient.PostAsync("/api/documents", thirdForm);
+        Assert.Equal(HttpStatusCode.TooManyRequests, limitRes.StatusCode);
+        var limitBody = await limitRes.Content.ReadFromJsonAsync<JsonElement>();
+        Assert.Equal("document_limit_exceeded", limitBody.GetProperty("code").GetString());
+    }
+}

@@ -1,5 +1,6 @@
 "use client";
 
+import Link from "next/link";
 import { useCallback, useEffect, useState } from "react";
 import { CheckCircle2, Copy, KeyRound, ShieldAlert, Trash2, UserPlus } from "lucide-react";
 import { API_URL } from "@/lib/apiOrigin.mjs";
@@ -8,6 +9,8 @@ import { useAdminAuth } from "@/lib/useAdminAuth";
 interface ProvisionedAccount {
   id: string;
   label: string;
+  email?: string | null;
+  hasPassword?: boolean;
   role: string;
   tenantId: string;
   maxNotebooks: number;
@@ -23,11 +26,13 @@ interface ProvisionedAccount {
 }
 
 export function AccountsPanel() {
-  const { isDemoBypass, adminKey, setAdminKey } = useAdminAuth();
+  const { isDemoBypass, isAdminSession, adminKey, setAdminKey } = useAdminAuth();
   const [accounts, setAccounts] = useState<ProvisionedAccount[]>([]);
   const [label, setLabel] = useState("");
+  const [email, setEmail] = useState("");
+  const [password, setPassword] = useState("");
   const [maxNotebooks, setMaxNotebooks] = useState(3);
-  const [maxDocuments, setMaxDocuments] = useState(25);
+  const [maxDocuments, setMaxDocuments] = useState(10);
   const [maxRequestsPerDay, setMaxRequestsPerDay] = useState(50);
   const [ttlHours, setTtlHours] = useState(48);
   const [seedSampleDocs, setSeedSampleDocs] = useState(true);
@@ -97,6 +102,8 @@ export function AccountsPanel() {
         credentials: "include",
         body: JSON.stringify({
           label: label.trim(),
+          email: email.trim() || null,
+          password: password || null,
           maxNotebooks,
           maxDocuments,
           maxRequestsPerDay,
@@ -108,6 +115,8 @@ export function AccountsPanel() {
       if (!res.ok) throw new Error(body.error ?? "Failed to provision account");
       setLastToken(body.inviteToken);
       setLabel("");
+      setEmail("");
+      setPassword("");
       await loadAccounts();
     } catch (e) {
       setError(e instanceof Error ? e.message : "Provisioning failed");
@@ -139,10 +148,10 @@ export function AccountsPanel() {
           <p className="mt-1 text-sm text-zinc-400">Issue recruiter invites and monitor daily requests.</p>
         </div>
         <div className="flex max-w-full flex-wrap items-center gap-2">
-          {isDemoBypass ? (
+          {isDemoBypass || isAdminSession ? (
             <span className="inline-flex items-center gap-1.5 rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2.5 py-1 text-[11px] text-emerald-300">
               <span className="size-1.5 rounded-full bg-emerald-400" />
-              DemoBypass active
+              {isAdminSession ? "Admin session active" : "DemoBypass active"}
             </span>
           ) : (
             <>
@@ -155,6 +164,9 @@ export function AccountsPanel() {
                 aria-label="Admin key"
                 className="dm-field w-44 py-1.5 font-mono text-xs"
               />
+              <Link href="/login?tab=admin&next=/manage?tab=accounts" className="dm-button">
+                Admin Login
+              </Link>
             </>
           )}
           <button
@@ -249,6 +261,28 @@ export function AccountsPanel() {
               className="dm-field"
             />
           </label>
+          <label className="col-span-2 flex min-w-0 flex-col gap-1.5 xl:col-span-6">
+            <span className="text-xs font-medium text-zinc-300">Email <span className="text-zinc-500">(optional, for User password login)</span></span>
+            <input
+              type="email"
+              value={email}
+              onChange={(e) => setEmail(e.target.value)}
+              placeholder="user@company.com"
+              className="dm-field"
+            />
+          </label>
+          <label className="col-span-2 flex min-w-0 flex-col gap-1.5 xl:col-span-6">
+            <span className="text-xs font-medium text-zinc-300">Password <span className="text-zinc-500">(optional, min 8 chars)</span></span>
+            <input
+              type="password"
+              value={password}
+              minLength={8}
+              autoComplete="new-password"
+              onChange={(e) => setPassword(e.target.value)}
+              placeholder="Min 8 characters"
+              className="dm-field"
+            />
+          </label>
 
           <div className="col-span-full flex flex-wrap items-center justify-between gap-3 border-t border-zinc-700/70 pt-4">
             <label className="flex cursor-pointer items-center gap-2.5 text-xs text-zinc-300">
@@ -298,7 +332,14 @@ export function AccountsPanel() {
                   <tr key={a.id} className="hover:bg-zinc-800/40">
                     <td className="px-4 py-3">
                       <p className="font-medium text-zinc-100">{a.label}</p>
-                      <p className="font-mono text-[11px] text-zinc-500">{a.tenantId.slice(0, 8)}...</p>
+                      <div className="mt-0.5 flex flex-wrap items-center gap-1.5">
+                        <span className="font-mono text-[11px] text-zinc-500">
+                          {a.email ? `${a.email} · ` : ""}{a.tenantId.slice(0, 8)}...
+                        </span>
+                        <span className={`rounded px-1.5 py-0.5 text-[10px] font-medium ${a.hasPassword ? "border border-indigo-500/40 bg-indigo-500/15 text-indigo-200" : "border border-zinc-700 bg-zinc-900 text-zinc-400"}`}>
+                          {a.hasPassword ? "Password set" : "Invite only"}
+                        </span>
+                      </div>
                     </td>
                     <td className="px-4 py-3">
                       {a.isRevoked ? (

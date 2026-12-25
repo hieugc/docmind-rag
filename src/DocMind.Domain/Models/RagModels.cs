@@ -92,15 +92,19 @@ public sealed record CreateNotebookRequest(string Title, string? Description = n
 public sealed record CreateAccountRequest(
     string Label,
     int MaxNotebooks = 3,
-    int MaxDocuments = 10,
+    int MaxDocuments = 0,
     long MaxFileSizeBytes = 10 * 1024 * 1024,
     int MaxRequestsPerDay = 50,
     int TtlHours = 72,
     bool SeedSampleDocs = true,
     int? MaxOcrPagesPerFile = null,
-    int? MaxOcrPagesPerDay = null);
+    int? MaxOcrPagesPerDay = null,
+    string? Email = null,
+    string? Password = null);
 
 public sealed record RedeemInviteRequest(string InviteToken);
+public sealed record AdminLoginRequest(string AdminKey);
+public sealed record PasswordLoginRequest(string Email, string Password);
 
 public sealed record EvalQuery(
     string Query,

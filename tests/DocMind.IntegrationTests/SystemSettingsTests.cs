@@ -292,6 +292,80 @@ public sealed class SystemSettingsTests
         Assert.Equal(HttpStatusCode.OK, resetRes.StatusCode);
     }
 
+    [PostgresFact]
+    public async Task DemoBypass_EnforcesDefaultMaxDocumentsPerAccount_AndAllowsSettingsOverride()
+    {
+        using var root = new DocMindWebFactory();
+        using var client = root.CreateClient();
+
+        var initialMe = await client.GetFromJsonAsync<JsonElement>("/api/auth/me");
+        var initialQuota = initialMe.GetProperty("quota");
+        Assert.Equal(10, initialQuota.GetProperty("maxDocuments").GetInt32());
+        Assert.Equal(0, initialQuota.GetProperty("documentsUsed").GetInt32());
+
+        for (var i = 0; i < 10; i++)
+        {
+            using var form = new MultipartFormDataContent();
+            using var content = new ByteArrayContent(Encoding.UTF8.GetBytes($"# Doc {i}\n\nQuota content item {i}."));
+            content.Headers.ContentType = new MediaTypeHeaderValue("text/markdown");
+            form.Add(content, "file", $"quota-doc-{i}.md");
+            var res = await client.PostAsync("/api/documents", form);
+            Assert.Equal(HttpStatusCode.Accepted, res.StatusCode);
+        }
+
+        using (var form11 = new MultipartFormDataContent())
+        using (var content11 = new ByteArrayContent(Encoding.UTF8.GetBytes("# Doc 10\n\nExceeds default 10-doc limit.")))
+        {
+            content11.Headers.ContentType = new MediaTypeHeaderValue("text/markdown");
+            form11.Add(content11, "file", "quota-doc-10.md");
+            var limitRes = await client.PostAsync("/api/documents", form11);
+            Assert.Equal(HttpStatusCode.TooManyRequests, limitRes.StatusCode);
+            var limitBody = await limitRes.Content.ReadFromJsonAsync<JsonElement>();
+            Assert.Equal("document_limit_exceeded", limitBody.GetProperty("code").GetString());
+        }
+
+        var meAfter10 = await client.GetFromJsonAsync<JsonElement>("/api/auth/me");
+        Assert.Equal(10, meAfter10.GetProperty("quota").GetProperty("documentsUsed").GetInt32());
+
+        // Increasing DefaultMaxDocumentsPerAccount hot in DB unlocks the 11th upload and updates account creation default.
+        using (var putRes = await client.PutAsJsonAsync("/api/admin/settings", new { defaultMaxDocumentsPerAccount = 12 }))
+        {
+            Assert.Equal(HttpStatusCode.OK, putRes.StatusCode);
+            var updated = await putRes.Content.ReadFromJsonAsync<JsonElement>();
+            Assert.Equal(12, updated.GetProperty("settings").GetProperty("defaultMaxDocumentsPerAccount").GetInt32());
+        }
+
+        var meAfterUpdate = await client.GetFromJsonAsync<JsonElement>("/api/auth/me");
+        Assert.Equal(12, meAfterUpdate.GetProperty("quota").GetProperty("maxDocuments").GetInt32());
+
+        using (var form11Retry = new MultipartFormDataContent())
+        using (var content11Retry = new ByteArrayContent(Encoding.UTF8.GetBytes("# Doc 10\n\nNow allowed under raised limit.")))
+        {
+            content11Retry.Headers.ContentType = new MediaTypeHeaderValue("text/markdown");
+            form11Retry.Add(content11Retry, "file", "quota-doc-10.md");
+            var okRes = await client.PostAsync("/api/documents", form11Retry);
+            Assert.Equal(HttpStatusCode.Accepted, okRes.StatusCode);
+        }
+
+        using (var set7Res = await client.PutAsJsonAsync("/api/admin/settings", new { defaultMaxDocumentsPerAccount = 7 }))
+        {
+            Assert.Equal(HttpStatusCode.OK, set7Res.StatusCode);
+        }
+
+        var createdDefaultRes = await client.PostAsJsonAsync("/api/admin/accounts", new
+        {
+            label = "Inherited Default Cap",
+            maxNotebooks = 2,
+            maxFileSizeBytes = 1048576,
+            maxRequestsPerDay = 20,
+            ttlHours = 24,
+            seedSampleDocs = false
+        });
+        Assert.Equal(HttpStatusCode.Created, createdDefaultRes.StatusCode);
+        var createdAccount = await createdDefaultRes.Content.ReadFromJsonAsync<JsonElement>();
+        Assert.Equal(7, createdAccount.GetProperty("maxDocuments").GetInt32());
+    }
+
     private sealed class ReadyLayoutDetector : ILayoutDetector
     {
         public string? UnavailableReason => null;

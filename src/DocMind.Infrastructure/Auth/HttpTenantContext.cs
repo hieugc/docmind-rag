@@ -2,6 +2,7 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using DocMind.Application.Abstractions;
+using DocMind.Application.Services;
 using DocMind.Infrastructure.Options;
 using Microsoft.AspNetCore.Http;
 using Microsoft.Extensions.Options;
@@ -144,53 +145,70 @@ public sealed class AuthTokenService(IOptions<AuthOptions> authOptions)
 public sealed class DbQuotaService(
     ITenantContext tenantContext,
     IDocumentStore store,
-    IOptions<AuthOptions> authOptions) : IQuotaService
+    IOptions<AuthOptions> authOptions,
+    ISystemSettingsProvider? settingsProvider = null,
+    IOptions<IngestionOptions>? ingestionOptions = null) : IQuotaService
 {
     public async Task<QuotaCheckResult> TryConsumeRequestAsync(CancellationToken ct = default)
     {
+        if (tenantContext.AccountId is Guid accountId)
+            return await store.TryConsumeAccountRequestAsync(accountId, ct);
+
         if (authOptions.Value.Mode.Equals("DemoBypass", StringComparison.OrdinalIgnoreCase)
             || tenantContext.IsAdmin
-            || tenantContext.AccountId is null)
+            || tenantContext.IsAuthenticated)
         {
             return new QuotaCheckResult(true, RemainingToday: int.MaxValue, MaxRequestsPerDay: int.MaxValue);
         }
 
-        return await store.TryConsumeAccountRequestAsync(tenantContext.AccountId.Value, ct);
+        return new QuotaCheckResult(false, "unauthorized");
     }
 
     public async Task<QuotaStatus?> GetCurrentQuotaAsync(CancellationToken ct = default)
     {
         var isBypass = authOptions.Value.Mode.Equals("DemoBypass", StringComparison.OrdinalIgnoreCase);
-        if (isBypass || tenantContext.AccountId is null)
+        var defaultMaxDocs = settingsProvider is not null
+            ? (await settingsProvider.GetCurrentAsync(ct)).DefaultMaxDocumentsPerAccount
+            : Math.Clamp(ingestionOptions?.Value.DefaultMaxDocumentsPerAccount ?? 10, 1, 1000);
+        var defaultMaxFileBytes = ingestionOptions?.Value.MaxFileSizeBytes ?? 25L * 1024 * 1024;
+
+        if (tenantContext.AccountId is Guid accountId)
         {
+            var acct = await store.GetAccountByIdAsync(accountId, ct);
+            if (acct is null) return null;
+
+            var accountDocsUsed = await store.CountLogicalDocumentsAsync(ct);
             return new QuotaStatus(
-                TenantId: tenantContext.TenantId,
-                Role: tenantContext.Role,
-                Label: tenantContext.IsAdmin ? "Admin Workspace" : "Demo Workspace",
-                RequestsUsedToday: 0,
-                MaxRequestsPerDay: 9999,
-                MaxNotebooks: 999,
-                MaxDocuments: 999,
-                MaxFileSizeBytes: 25 * 1024 * 1024,
-                QuotaResetAtUtc: new DateTimeOffset(DateTime.UtcNow.Date.AddDays(1), TimeSpan.Zero),
-                ExpiresAtUtc: DateTimeOffset.UtcNow.AddYears(1),
-                IsBypass: isBypass);
+                TenantId: acct.TenantId,
+                Role: acct.Role.ToString(),
+                Label: acct.Label,
+                RequestsUsedToday: acct.RequestsUsedToday,
+                MaxRequestsPerDay: acct.MaxRequestsPerDay,
+                MaxNotebooks: acct.MaxNotebooks,
+                MaxDocuments: acct.MaxDocuments,
+                MaxFileSizeBytes: acct.MaxFileSizeBytes,
+                QuotaResetAtUtc: acct.QuotaResetAtUtc,
+                ExpiresAtUtc: acct.ExpiresAtUtc,
+                IsBypass: false,
+                DocumentsUsed: accountDocsUsed);
         }
 
-        var acct = await store.GetAccountByIdAsync(tenantContext.AccountId.Value, ct);
-        if (acct is null) return null;
+        if (!isBypass && !tenantContext.IsAuthenticated)
+            return null;
 
+        var docsUsed = await store.CountLogicalDocumentsAsync(ct);
         return new QuotaStatus(
-            TenantId: acct.TenantId,
-            Role: acct.Role.ToString(),
-            Label: acct.Label,
-            RequestsUsedToday: acct.RequestsUsedToday,
-            MaxRequestsPerDay: acct.MaxRequestsPerDay,
-            MaxNotebooks: acct.MaxNotebooks,
-            MaxDocuments: acct.MaxDocuments,
-            MaxFileSizeBytes: acct.MaxFileSizeBytes,
-            QuotaResetAtUtc: acct.QuotaResetAtUtc,
-            ExpiresAtUtc: acct.ExpiresAtUtc,
-            IsBypass: false);
+            TenantId: tenantContext.TenantId,
+            Role: tenantContext.Role,
+            Label: tenantContext.IsAdmin ? "Admin Workspace" : "Demo Workspace",
+            RequestsUsedToday: 0,
+            MaxRequestsPerDay: 9999,
+            MaxNotebooks: 999,
+            MaxDocuments: defaultMaxDocs,
+            MaxFileSizeBytes: defaultMaxFileBytes,
+            QuotaResetAtUtc: new DateTimeOffset(DateTime.UtcNow.Date.AddDays(1), TimeSpan.Zero),
+            ExpiresAtUtc: DateTimeOffset.UtcNow.AddYears(1),
+            IsBypass: isBypass,
+            DocumentsUsed: docsUsed);
     }
 }

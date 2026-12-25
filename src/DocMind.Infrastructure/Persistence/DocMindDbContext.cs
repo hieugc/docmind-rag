@@ -183,7 +183,10 @@ public sealed class DocMindDbContext(
             entity.ToTable("provisioned_accounts");
             entity.HasKey(x => x.Id);
             entity.Property(x => x.Label).HasMaxLength(256).IsRequired();
+            entity.Property(x => x.Email).HasMaxLength(320);
+            entity.Property(x => x.PasswordHash).HasMaxLength(512);
             entity.Property(x => x.InviteTokenHash).HasMaxLength(128).IsRequired();
+            entity.HasIndex(x => x.Email).IsUnique().HasFilter("\"Email\" IS NOT NULL");
             entity.HasIndex(x => x.InviteTokenHash).IsUnique();
             entity.HasIndex(x => x.TenantId).IsUnique();
         });

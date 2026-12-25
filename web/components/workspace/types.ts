@@ -98,12 +98,30 @@ export interface ChatSession {
 }
 
 export interface Quota {
+  tenantId?: string;
   role: string;
   label: string;
   requestsUsedToday: number;
   maxRequestsPerDay: number;
+  maxNotebooks?: number;
+  maxDocuments?: number;
+  documentsUsed?: number;
+  maxFileSizeBytes?: number;
   expiresAtUtc: string;
   isBypass: boolean;
+}
+
+export type UploadQueueState = "queued" | "uploading" | "processing" | "ready" | "failed";
+
+export interface UploadQueueItem {
+  id: string;
+  fileName: string;
+  status: UploadQueueState;
+  detail: string;
+  documentId?: string;
+  jobId?: string;
+  error?: string;
+  statusCode?: number;
 }
 
 export interface WorkspaceNote {

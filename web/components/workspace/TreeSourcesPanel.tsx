@@ -1,9 +1,9 @@
 "use client";
 
 import { useRef, useState } from "react";
-import { ChevronDown, ChevronRight, FileText, Plus, Upload } from "lucide-react";
+import { ChevronDown, ChevronRight, FileText, Loader2, Plus, Upload, X } from "lucide-react";
 import { apiJson } from "./api";
-import type { SourceDocument, SourceScope, SourceTree, TreeNode } from "./types";
+import type { SourceDocument, SourceScope, SourceTree, TreeNode, UploadQueueItem } from "./types";
 
 export type TreeSelections = Record<string, string[] | undefined>;
 
@@ -32,7 +32,7 @@ function Checkbox({ label, selected, total, disabled, onChange }: {
     className="mt-1 size-3.5 shrink-0 accent-indigo-500" checked={total > 0 && selected === total} disabled={disabled} onChange={onChange} />;
 }
 
-export function TreeSourcesPanel({ documents, choices, onChoice, onUpload, onSeed, onFailure, uploading, uploadProgress, onPreview }: {
+export function TreeSourcesPanel({ documents, choices, onChoice, onUpload, onSeed, onFailure, uploading, uploadQueue = [], onDismissQueueItem, onClearSettledQueue, maxDocuments, uploadProgress, onPreview }: {
   documents: SourceDocument[];
   choices: TreeSelections;
   onChoice: (document: string, leaves: string[]) => void;
@@ -40,6 +40,10 @@ export function TreeSourcesPanel({ documents, choices, onChoice, onUpload, onSee
   onSeed: () => void;
   onFailure: (error: unknown) => void;
   uploading: boolean;
+  uploadQueue?: UploadQueueItem[];
+  onDismissQueueItem?: (id: string) => void;
+  onClearSettledQueue?: () => void;
+  maxDocuments?: number;
   uploadProgress: string;
   onPreview: (document: SourceDocument) => void;
 }) {
@@ -120,7 +124,7 @@ export function TreeSourcesPanel({ documents, choices, onChoice, onUpload, onSee
     <aside aria-label="Knowledge tree" className="flex h-full min-h-0 min-w-0 flex-col overflow-hidden border-r border-ws-line bg-ws-rail px-4 py-4">
       <header className="mb-3 flex items-start justify-between gap-2.5 text-sm font-medium">
         <h2 className="max-w-36">Knowledge Tree · {documents.length} sources</h2>
-        <button type="button" disabled={uploading} onClick={() => fileInput.current?.click()} className="ws-button ws-primary">
+        <button type="button" onClick={() => fileInput.current?.click()} className="ws-button ws-primary">
           <Plus size={14} /> Upload
         </button>
       </header>
@@ -176,12 +180,69 @@ export function TreeSourcesPanel({ documents, choices, onChoice, onUpload, onSee
           );
         })}
       </div>
-      <button type="button" disabled={uploading} onClick={() => fileInput.current?.click()}
+      {uploadQueue.length > 0 && (
+        <section aria-label="Upload Queue" className="mt-3 flex shrink-0 flex-col gap-1.5 rounded-xl border border-ws-line bg-ws-card p-2.5">
+          <div className="flex items-center justify-between gap-2 border-b border-ws-line pb-1.5">
+            <span className="text-[11px] font-medium">Upload Queue · {uploadQueue.length} {uploadQueue.length === 1 ? "file" : "files"}</span>
+            {onClearSettledQueue && uploadQueue.some((q) => q.status === "ready" || q.status === "failed") && (
+              <button type="button" onClick={onClearSettledQueue} className="text-[11px] text-indigo-400 hover:text-indigo-300">
+                Clear done
+              </button>
+            )}
+          </div>
+          <div className="max-h-36 space-y-1.5 overflow-y-auto">
+            {uploadQueue.map((item) => {
+              const badgeClass =
+                item.status === "ready"
+                  ? "border-emerald-500/40 bg-emerald-500/15 text-emerald-300"
+                  : item.status === "failed"
+                    ? "border-rose-500/40 bg-rose-500/15 text-rose-300"
+                    : item.status === "processing"
+                      ? "border-indigo-500/40 bg-indigo-500/15 text-indigo-200"
+                      : item.status === "uploading"
+                        ? "border-indigo-400/30 bg-ws-hover text-indigo-300"
+                        : "border-ws-line bg-ws-rail text-ws-muted";
+              const statusLabel =
+                item.status === "ready"
+                  ? "Ready"
+                  : item.status === "failed"
+                    ? `Failed${item.statusCode ? ` ${item.statusCode}` : ""}`
+                    : item.status === "queued"
+                      ? "Queued"
+                      : item.status === "uploading"
+                        ? "Uploading"
+                        : item.detail;
+              return (
+                <div key={item.id} className={`rounded-md border px-2 py-1.5 text-[11px] ${item.status === "failed" ? "border-rose-500/35 bg-rose-500/10" : "border-ws-line bg-ws-rail"}`}>
+                  <div className="flex items-center justify-between gap-1.5">
+                    <span className="min-w-0 flex-1 truncate font-mono text-[11px]" title={item.fileName}>{item.fileName}</span>
+                    <span className={`inline-flex shrink-0 items-center gap-1 rounded border px-1.5 py-0.5 text-[10px] font-medium tabular-nums ${badgeClass}`}>
+                      {(item.status === "uploading" || item.status === "processing") && <Loader2 size={10} className="animate-spin" />}
+                      <span className="max-w-32 truncate">{statusLabel}</span>
+                    </span>
+                    {onDismissQueueItem && (item.status === "ready" || item.status === "failed") && (
+                      <button type="button" onClick={() => onDismissQueueItem(item.id)} aria-label={`Dismiss ${item.fileName}`} className="text-ws-muted hover:text-foreground">
+                        <X size={12} />
+                      </button>
+                    )}
+                  </div>
+                  {item.status === "failed" && item.error && (
+                    <p className="mt-0.5 break-words text-[10px] text-rose-300">{item.error}</p>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        </section>
+      )}
+      <button type="button" onClick={() => fileInput.current?.click()}
         onDragOver={(event) => { event.preventDefault(); setDragging(true); }} onDragLeave={() => setDragging(false)}
         onDrop={(event) => { event.preventDefault(); setDragging(false); onUpload(Array.from(event.dataTransfer.files)); }}
-        className={`mt-3 grid w-full shrink-0 justify-items-center gap-1 rounded-xl border border-dashed p-3 text-xs ${dragging ? "border-indigo-500 bg-indigo-500/10" : "border-ws-line bg-ws-card"}`}>
+        className={`mt-2.5 grid w-full shrink-0 justify-items-center gap-1 rounded-xl border border-dashed p-3 text-xs ${dragging ? "border-indigo-500 bg-indigo-500/10" : "border-ws-line bg-ws-card hover:border-indigo-500/60"}`}>
         <Upload size={17} className="text-indigo-400" />
-        <span aria-live="polite" className="font-mono text-[11px] tabular-nums text-ws-muted">{uploading ? uploadProgress || "Processing sources…" : "Drop files or browse"}</span>
+        <span aria-live="polite" className="font-mono text-[11px] tabular-nums text-ws-muted">
+          {uploading ? uploadProgress || "Processing queued files…" : `Drop files or browse${maxDocuments ? ` (max ${maxDocuments})` : ""}`}
+        </span>
       </button>
     </aside>
   );

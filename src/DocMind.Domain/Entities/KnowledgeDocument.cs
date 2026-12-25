@@ -88,6 +88,8 @@ public sealed class ProvisionedAccount
 {
     public Guid Id { get; init; } = Guid.NewGuid();
     public required string Label { get; set; }
+    public string? Email { get; set; }
+    public string? PasswordHash { get; set; }
     public AccountRole Role { get; init; } = AccountRole.Recruiter;
     public Guid TenantId { get; init; } = Guid.NewGuid();
     public required string InviteTokenHash { get; set; }

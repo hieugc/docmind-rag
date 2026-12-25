@@ -82,6 +82,7 @@ public static class NotebookAndDocumentEndpoints
             Guid? replacesDocumentId,
             DocumentIngestionService ingestion,
             IQuotaService quotaService,
+            ISystemSettingsProvider settingsProvider,
             IOptions<IngestionOptions> ingestionOpts,
             PdfEngineReadiness engine,
             CancellationToken ct) =>
@@ -90,6 +91,7 @@ public static class NotebookAndDocumentEndpoints
                 return Results.BadRequest(new { error = "Uploaded file is empty." });
 
             var quota = await quotaService.GetCurrentQuotaAsync(ct);
+            var effectiveMaxDocs = quota?.MaxDocuments ?? (await settingsProvider.GetCurrentAsync(ct)).DefaultMaxDocumentsPerAccount;
             var maxBytes = Math.Min(ingestionOpts.Value.MaxFileSizeBytes,
                 quota is not null && !quota.IsBypass ? quota.MaxFileSizeBytes : long.MaxValue);
             if (file.Length > maxBytes)
@@ -116,7 +118,7 @@ public static class NotebookAndDocumentEndpoints
                 outcome = await ingestion.EnqueueAsync(
                     stream, file.FileName, file.ContentType ?? "application/octet-stream", file.Length,
                     ingestionOpts.Value.StagingPath, notebookId, ct, replacesDocumentId,
-                    quota is { IsBypass: false } ? quota.MaxDocuments : null);
+                    effectiveMaxDocs);
             }
             catch (LogicalDocumentQuotaException ex)
             {

@@ -3,6 +3,7 @@ import type {
   AdminInspectorChunk,
   AdminInspectorListResponse,
   AdminInspectorPageResponse,
+  AdminAiDiagnosticsResult,
   OcrPageDiagnostics,
   OverlayBox,
   PipelineStageCard,
@@ -152,6 +153,11 @@ export async function updateAdminSettings(
 
 export async function resetAdminSettings(adminKey: string): Promise<SystemSettingsSnapshot> {
   const res = await adminRequest("/api/admin/settings/reset", adminKey, { method: "POST" });
+  return res.json();
+}
+
+export async function testAdminAiConfig(adminKey: string): Promise<AdminAiDiagnosticsResult> {
+  const res = await adminRequest("/api/admin/settings/test-ai", adminKey, { method: "POST" });
   return res.json();
 }
 

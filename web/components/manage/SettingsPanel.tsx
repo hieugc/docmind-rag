@@ -1,10 +1,11 @@
 "use client";
 
+import Link from "next/link";
 import { useEffect, useMemo, useState } from "react";
-import { Gauge, KeyRound, Layers, Lock, RotateCcw, Save, ScanEye } from "lucide-react";
+import { Activity, Gauge, KeyRound, Layers, Lock, Play, RotateCcw, Save, ScanEye } from "lucide-react";
 import { useAdminAuth } from "@/lib/useAdminAuth";
-import { fetchAdminSettings, resetAdminSettings, updateAdminSettings } from "./ocr-inspector/adminApi";
-import type { EffectiveOcrSettings, SystemSettingsOverrides, SystemSettingsSnapshot } from "./ocr-inspector/types";
+import { fetchAdminSettings, resetAdminSettings, testAdminAiConfig, updateAdminSettings } from "./ocr-inspector/adminApi";
+import type { AdminAiDiagnosticsResult, EffectiveOcrSettings, SystemSettingsOverrides, SystemSettingsSnapshot } from "./ocr-inspector/types";
 
 type SettingKey = keyof EffectiveOcrSettings;
 
@@ -58,6 +59,7 @@ const GROUPS: FieldGroup[] = [
       { key: "maxOcrPagesPerDay", label: "Max Pages / Day", hint: "Global daily tenant OCR cap", step: "10", min: 1, max: 10000 },
       { key: "inspectorListLimit", label: "Inspector List Limit", hint: "Max documents returned by OCR Inspector", step: "10", min: 1, max: 1000 },
       { key: "maxDiagnosticsBytes", label: "Max Diagnostics JSON", hint: "Per-page layout-debug.json byte ceiling", step: "262144", min: 262144, max: 33554432, unit: "B" },
+      { key: "defaultMaxDocumentsPerAccount", label: "Default Max Files / Account", hint: "Default file quota for provisioned & DemoBypass sessions", step: "1", min: 1, max: 1000 },
     ],
   },
 ];
@@ -73,12 +75,14 @@ function snapshotToDraft(snapshot: SystemSettingsSnapshot): Record<SettingKey, s
 }
 
 export function SettingsPanel() {
-  const { isDemoBypass, adminKey, setAdminKey } = useAdminAuth();
+  const { isDemoBypass, isAdminSession, adminKey, setAdminKey } = useAdminAuth();
   const [snapshot, setSnapshot] = useState<SystemSettingsSnapshot | null>(null);
   const [drafts, setDrafts] = useState<Record<SettingKey, string>>({} as Record<SettingKey, string>);
   const [clearedKeys, setClearedKeys] = useState<Set<SettingKey>>(new Set());
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
+  const [testingAi, setTestingAi] = useState(false);
+  const [aiProbe, setAiProbe] = useState<AdminAiDiagnosticsResult | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
 
@@ -177,6 +181,19 @@ export function SettingsPanel() {
     }
   }
 
+  async function handleTestAi() {
+    setTestingAi(true);
+    setError(null);
+    try {
+      const result = await testAdminAiConfig(adminKey);
+      setAiProbe(result);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to run AI & Embedding connectivity test.");
+    } finally {
+      setTestingAi(false);
+    }
+  }
+
   return (
     <div
       data-tour="manage-settings-tab"
@@ -196,27 +213,32 @@ export function SettingsPanel() {
         className="dm-card flex flex-wrap items-center justify-between gap-3 px-4 py-3"
       >
         <div className="flex flex-wrap items-center gap-3">
-          {isDemoBypass ? (
+          {isDemoBypass || isAdminSession ? (
             <span
               role="status"
               className="inline-flex items-center gap-1.5 rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2.5 py-1 text-xs font-medium text-emerald-300"
             >
               <span className="size-1.5 rounded-full bg-emerald-400" aria-hidden="true" />
-              DemoBypass active
+              {isAdminSession ? "Admin session active" : "DemoBypass active"}
             </span>
           ) : (
-            <label className="inline-flex h-9 items-center gap-2 rounded-md border border-zinc-700 bg-zinc-950 px-3 text-xs text-zinc-400">
-              <KeyRound className="size-3.5 shrink-0 text-amber-400" />
-              <span>X-Admin-Key</span>
-              <input
-                type="password"
-                aria-label="X-Admin-Key"
-                value={adminKey}
-                onChange={(e) => setAdminKey(e.target.value)}
-                placeholder="Enter admin key"
-                className="w-36 bg-transparent font-mono text-xs text-zinc-100 focus:outline-none"
-              />
-            </label>
+            <div className="flex flex-wrap items-center gap-2">
+              <label className="inline-flex h-9 items-center gap-2 rounded-md border border-zinc-700 bg-zinc-950 px-3 text-xs text-zinc-400">
+                <KeyRound className="size-3.5 shrink-0 text-amber-400" />
+                <span>X-Admin-Key</span>
+                <input
+                  type="password"
+                  aria-label="X-Admin-Key"
+                  value={adminKey}
+                  onChange={(e) => setAdminKey(e.target.value)}
+                  placeholder="Enter admin key"
+                  className="w-36 bg-transparent font-mono text-xs text-zinc-100 focus:outline-none"
+                />
+              </label>
+              <Link href="/login?tab=admin&next=/manage?tab=settings" className="dm-button">
+                Admin Login
+              </Link>
+            </div>
           )}
 
           <span className="inline-flex items-center rounded border border-indigo-500/40 bg-indigo-500/15 px-2.5 py-1 font-mono text-xs text-indigo-200 tabular-nums">
@@ -336,6 +358,77 @@ export function SettingsPanel() {
                 </article>
               );
             })}
+          </section>
+
+          <section
+            aria-label="AI and Embedding Diagnostics"
+            className="dm-card flex flex-col gap-3 p-4 sm:p-5"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="flex flex-wrap items-center gap-3">
+                <div className="flex items-center gap-2">
+                  <Activity className="size-4 text-indigo-300" />
+                  <h3 className="text-sm font-semibold text-zinc-100">Test AI &amp; Embedding Configuration</h3>
+                </div>
+                {aiProbe && (
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span
+                      role="status"
+                      className={`inline-flex items-center gap-1.5 rounded px-2 py-0.5 font-mono text-[11px] ${
+                        aiProbe.pdfEngine.ready
+                          ? "border border-emerald-500/40 bg-emerald-500/10 text-emerald-300"
+                          : "border border-rose-500/40 bg-rose-500/10 text-rose-300"
+                      }`}
+                    >
+                      PDF Engine: {aiProbe.pdfEngine.ready ? "Ready" : "Unavailable"}
+                    </span>
+                    <span
+                      role="status"
+                      className={`inline-flex items-center gap-1.5 rounded px-2 py-0.5 font-mono text-[11px] ${
+                        aiProbe.chat.ok
+                          ? "border border-emerald-500/40 bg-emerald-500/10 text-emerald-300"
+                          : "border border-rose-500/40 bg-rose-500/10 text-rose-300"
+                      }`}
+                    >
+                      Chat: {aiProbe.chat.model} ({aiProbe.chat.httpStatus ? `HTTP ${aiProbe.chat.httpStatus}` : aiProbe.chat.status})
+                    </span>
+                    <span
+                      role="status"
+                      className={`inline-flex items-center gap-1.5 rounded px-2 py-0.5 font-mono text-[11px] ${
+                        aiProbe.embedding.ok
+                          ? "border border-indigo-500/40 bg-indigo-500/15 text-indigo-200"
+                          : "border border-rose-500/40 bg-rose-500/10 text-rose-300"
+                      }`}
+                    >
+                      Embedding: {aiProbe.embedding.model} ({aiProbe.embedding.dimensions ?? 0}d · {aiProbe.embedding.httpStatus ? `HTTP ${aiProbe.embedding.httpStatus}` : aiProbe.embedding.status})
+                    </span>
+                  </div>
+                )}
+              </div>
+
+              <button
+                type="button"
+                disabled={testingAi || loading}
+                onClick={() => void handleTestAi()}
+                className="dm-button"
+              >
+                <Play className="size-3.5 text-indigo-300" />
+                {testingAi ? "Testing…" : "Test AI & Embedding"}
+              </button>
+            </div>
+            {aiProbe && (
+              <div className="grid grid-cols-1 gap-2 border-t border-zinc-800 pt-2.5 text-xs sm:grid-cols-3">
+                <p className={aiProbe.pdfEngine.ready ? "text-zinc-400" : "text-rose-300"}>
+                  <strong>PDF:</strong> {aiProbe.pdfEngine.ready ? "ONNX + Poppler + Vision ready" : aiProbe.pdfEngine.reason ?? "Unavailable"}
+                </p>
+                <p className={aiProbe.chat.ok ? "text-zinc-400" : "text-rose-300"}>
+                  <strong>Chat:</strong> {aiProbe.chat.detail}{aiProbe.chat.latencyMs > 0 ? ` (${aiProbe.chat.latencyMs} ms)` : ""}
+                </p>
+                <p className={aiProbe.embedding.ok ? "text-zinc-400" : "text-rose-300"}>
+                  <strong>Embedding:</strong> {aiProbe.embedding.detail}{aiProbe.embedding.latencyMs > 0 ? ` (${aiProbe.embedding.latencyMs} ms)` : ""}
+                </p>
+              </div>
+            )}
           </section>
 
           <section

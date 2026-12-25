@@ -13,7 +13,8 @@ public sealed record EffectiveOcrSettings(
     int MaxOcrPagesPerFile,
     int MaxOcrPagesPerDay,
     int InspectorListLimit,
-    long MaxDiagnosticsBytes)
+    long MaxDiagnosticsBytes,
+    int DefaultMaxDocumentsPerAccount = 10)
 {
     public int OcrParallelism => Math.Clamp(MaxOcrParallelism, 1, 4);
 }
@@ -31,7 +32,8 @@ public sealed record SystemSettingsOverrides(
     int? MaxOcrPagesPerFile = null,
     int? MaxOcrPagesPerDay = null,
     int? InspectorListLimit = null,
-    long? MaxDiagnosticsBytes = null);
+    long? MaxDiagnosticsBytes = null,
+    int? DefaultMaxDocumentsPerAccount = null);
 
 public sealed record SystemSettingsBaseline(
     string AiProvider,
@@ -73,7 +75,8 @@ public sealed record SystemSettingsPatch(
     OptionalPatch<int?> MaxOcrPagesPerFile = default,
     OptionalPatch<int?> MaxOcrPagesPerDay = default,
     OptionalPatch<int?> InspectorListLimit = default,
-    OptionalPatch<long?> MaxDiagnosticsBytes = default);
+    OptionalPatch<long?> MaxDiagnosticsBytes = default,
+    OptionalPatch<int?> DefaultMaxDocumentsPerAccount = default);
 
 public interface ISystemSettingsProvider
 {

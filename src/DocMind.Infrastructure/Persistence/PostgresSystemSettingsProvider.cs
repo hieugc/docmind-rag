@@ -70,6 +70,7 @@ public sealed class PostgresSystemSettingsProvider(
         if (patch.MaxOcrPagesPerDay.IsSet) entity.MaxOcrPagesPerDay = patch.MaxOcrPagesPerDay.Value;
         if (patch.InspectorListLimit.IsSet) entity.InspectorListLimit = patch.InspectorListLimit.Value;
         if (patch.MaxDiagnosticsBytes.IsSet) entity.MaxDiagnosticsBytes = patch.MaxDiagnosticsBytes.Value;
+        if (patch.DefaultMaxDocumentsPerAccount.IsSet) entity.DefaultMaxDocumentsPerAccount = patch.DefaultMaxDocumentsPerAccount.Value;
 
         entity.UpdatedAtUtc = timeProvider.GetUtcNow();
         await db.SaveChangesAsync(ct);
@@ -98,6 +99,7 @@ public sealed class PostgresSystemSettingsProvider(
             entity.MaxOcrPagesPerDay = null;
             entity.InspectorListLimit = null;
             entity.MaxDiagnosticsBytes = null;
+            entity.DefaultMaxDocumentsPerAccount = null;
             entity.UpdatedAtUtc = timeProvider.GetUtcNow();
             await db.SaveChangesAsync(ct);
         }
@@ -149,7 +151,8 @@ public sealed class PostgresSystemSettingsProvider(
                     row.MaxOcrPagesPerFile,
                     row.MaxOcrPagesPerDay,
                     row.InspectorListLimit,
-                    row.MaxDiagnosticsBytes);
+                    row.MaxDiagnosticsBytes,
+                    row.DefaultMaxDocumentsPerAccount);
 
             var refreshed = new CachedOverrides(overrides, row?.UpdatedAtUtc, now + CacheTtl);
             Volatile.Write(ref _cache, refreshed);
@@ -177,7 +180,8 @@ public sealed class PostgresSystemSettingsProvider(
             Math.Clamp(opts.MaxOcrPagesPerFile, 1, 500),
             Math.Clamp(opts.MaxOcrPagesPerDay, 1, 10000),
             Math.Clamp(opts.InspectorListLimit, 1, 1000),
-            Math.Clamp(opts.MaxDiagnosticsBytes, 262_144L, 33_554_432L));
+            Math.Clamp(opts.MaxDiagnosticsBytes, 262_144L, 33_554_432L),
+            Math.Clamp(opts.DefaultMaxDocumentsPerAccount, 1, 1000));
     }
 
     private static EffectiveOcrSettings Merge(EffectiveOcrSettings defaults, SystemSettingsOverrides o)
@@ -194,7 +198,8 @@ public sealed class PostgresSystemSettingsProvider(
             o.MaxOcrPagesPerFile ?? defaults.MaxOcrPagesPerFile,
             o.MaxOcrPagesPerDay ?? defaults.MaxOcrPagesPerDay,
             o.InspectorListLimit ?? defaults.InspectorListLimit,
-            o.MaxDiagnosticsBytes ?? defaults.MaxDiagnosticsBytes);
+            o.MaxDiagnosticsBytes ?? defaults.MaxDiagnosticsBytes,
+            o.DefaultMaxDocumentsPerAccount ?? defaults.DefaultMaxDocumentsPerAccount);
 
     private SystemSettingsBaseline BuildBaseline()
     {
@@ -246,5 +251,7 @@ public sealed class PostgresSystemSettingsProvider(
             throw new InvalidOperationException("InspectorListLimit must be between 1 and 1000.");
         if (p.MaxDiagnosticsBytes is { IsSet: true, Value: long bytes } && bytes is < 262_144L or > 33_554_432L)
             throw new InvalidOperationException("MaxDiagnosticsBytes must be between 262144 and 33554432.");
+        if (p.DefaultMaxDocumentsPerAccount is { IsSet: true, Value: int maxDocs } && maxDocs is < 1 or > 1000)
+            throw new InvalidOperationException("DefaultMaxDocumentsPerAccount must be between 1 and 1000.");
     }
 }

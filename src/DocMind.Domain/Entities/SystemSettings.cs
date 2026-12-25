@@ -18,5 +18,6 @@ public sealed class SystemSettings
     public int? MaxOcrPagesPerDay { get; set; }
     public int? InspectorListLimit { get; set; }
     public long? MaxDiagnosticsBytes { get; set; }
+    public int? DefaultMaxDocumentsPerAccount { get; set; }
     public DateTimeOffset? UpdatedAtUtc { get; set; }
 }

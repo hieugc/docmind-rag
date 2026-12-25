@@ -3,7 +3,7 @@
 import { Suspense } from "react";
 import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
-import { Activity, ArrowLeft, BookOpen, ScanSearch, Settings2, SlidersHorizontal, StickyNote, Users } from "lucide-react";
+import { Activity, ArrowLeft, BookOpen, LogIn, LogOut, ScanSearch, Settings2, SlidersHorizontal, StickyNote, Users } from "lucide-react";
 import { NotebooksPanel } from "@/components/manage/NotebooksPanel";
 import { OcrInspectorPanel } from "@/components/manage/ocr-inspector/OcrInspectorPanel";
 import { NotesPanel } from "@/components/manage/NotesPanel";
@@ -11,6 +11,8 @@ import { AccountsPanel } from "@/components/manage/AccountsPanel";
 import { EvalPanel } from "@/components/manage/EvalPanel";
 import { SettingsPanel } from "@/components/manage/SettingsPanel";
 import { AppTourButton } from "@/components/tour/AppTourButton";
+import { logoutSession } from "@/lib/authClient";
+import { useAdminAuth } from "@/lib/useAdminAuth";
 
 type ManageTab = "notebooks" | "ocr" | "notes" | "accounts" | "eval" | "settings";
 
@@ -26,6 +28,7 @@ const TABS: { id: ManageTab; label: string; icon: typeof BookOpen }[] = [
 function ManageConsoleContent() {
   const router = useRouter();
   const searchParams = useSearchParams();
+  const { authMode, isAdminSession } = useAdminAuth();
   const rawTab = searchParams.get("tab");
   const activeTab = TABS.find((tab) => tab.id === rawTab)?.id ?? "notebooks";
   const initialDocumentId = searchParams.get("documentId") ?? undefined;
@@ -48,11 +51,28 @@ function ManageConsoleContent() {
             <span className="dm-brand"><Settings2 className="size-4" /></span>
             <h1 className="text-sm font-semibold sm:text-base">DocMind Management</h1>
           </div>
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             <Link href="/" className="dm-button">
               <ArrowLeft className="h-3.5 w-3.5" />
               Back to Chat
             </Link>
+            {isAdminSession ? (
+              <button
+                type="button"
+                onClick={() => {
+                  void logoutSession().catch(() => {}).finally(() => router.push("/login?tab=admin"));
+                }}
+                className="dm-button"
+              >
+                <LogOut className="h-3.5 w-3.5" />
+                Sign Out
+              </button>
+            ) : authMode === "Enforced" ? (
+              <Link href="/login?tab=admin&next=/manage" className="dm-button dm-primary">
+                <LogIn className="h-3.5 w-3.5" />
+                Admin Sign-In
+              </Link>
+            ) : null}
             <AppTourButton surface="manage" className="dm-button" />
           </div>
         </div>

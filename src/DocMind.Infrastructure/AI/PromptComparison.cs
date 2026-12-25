@@ -272,6 +272,7 @@ public static class PromptComparison
         public Task<KnowledgeDocument?> FindByHashAsync(string contentHash, Guid notebookId, CancellationToken ct = default) => throw new NotSupportedException();
         public Task<KnowledgeDocument?> GetAsync(Guid id, CancellationToken ct = default) => throw new NotSupportedException();
         public Task<IReadOnlyList<KnowledgeDocument>> ListAsync(Guid? notebookId = null, CancellationToken ct = default) => throw new NotSupportedException();
+        public Task<int> CountLogicalDocumentsAsync(CancellationToken ct = default) => throw new NotSupportedException();
         public Task SaveAsync(KnowledgeDocument document, CancellationToken ct = default) => throw new NotSupportedException();
         public Task UpdateDocumentStatusAsync(Guid documentId, DocumentStatus status, int chunkCount, string? errorMessage = null, CancellationToken ct = default) => throw new NotSupportedException();
         public Task<bool> SetSelectedAsync(Guid id, bool isSelected, CancellationToken ct = default) => throw new NotSupportedException();
@@ -285,6 +286,7 @@ public static class PromptComparison
         public Task SaveAccountAsync(ProvisionedAccount account, CancellationToken ct = default) => throw new NotSupportedException();
         public Task<ProvisionedAccount?> GetAccountByIdAsync(Guid accountId, CancellationToken ct = default) => throw new NotSupportedException();
         public Task<ProvisionedAccount?> GetAccountByTokenHashAsync(string tokenHash, CancellationToken ct = default) => throw new NotSupportedException();
+        public Task<ProvisionedAccount?> GetAccountByEmailAsync(string normalizedEmail, CancellationToken ct = default) => throw new NotSupportedException();
         public Task<IReadOnlyList<ProvisionedAccount>> ListAccountsAsync(CancellationToken ct = default) => throw new NotSupportedException();
         public Task<QuotaCheckResult> TryConsumeAccountRequestAsync(Guid accountId, CancellationToken ct = default) => throw new NotSupportedException();
         public Task<IReadOnlyList<StudioArtifact>> ListArtifactsAsync(Guid notebookId, CancellationToken ct = default) => throw new NotSupportedException();

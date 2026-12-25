@@ -29,7 +29,7 @@ interface OcrInspectorPanelProps {
 }
 
 export function OcrInspectorPanel({ initialDocumentId, initialPage }: OcrInspectorPanelProps) {
-  const { isDemoBypass, adminKey, setAdminKey } = useAdminAuth();
+  const { isDemoBypass, isAdminSession, adminKey, setAdminKey } = useAdminAuth();
   const [tenantFilter, setTenantFilter] = useState("");
   const [notebookFilter, setNotebookFilter] = useState("");
   const [statusFilter, setStatusFilter] = useState("");
@@ -306,10 +306,10 @@ export function OcrInspectorPanel({ initialDocumentId, initialPage }: OcrInspect
             )}
           </div>
 
-          {isDemoBypass ? (
+          {isDemoBypass || isAdminSession ? (
             <span className="inline-flex h-8 items-center gap-1.5 rounded-md border border-emerald-500/30 bg-emerald-500/10 px-2.5 text-[11px] text-emerald-300">
               <span className="size-1.5 rounded-full bg-emerald-400" />
-              DemoBypass active
+              {isAdminSession ? "Admin session active" : "DemoBypass active"}
             </span>
           ) : (
             <label className="inline-flex h-8 max-w-full items-center gap-1.5 rounded-md border border-zinc-700 bg-zinc-950 px-2.5 text-xs text-zinc-400">

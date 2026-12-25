@@ -416,6 +416,10 @@ namespace DocMind.Infrastructure.Persistence.Migrations
                     b.Property<DateTimeOffset>("CreatedAtUtc")
                         .HasColumnType("timestamp with time zone");
 
+                    b.Property<string>("Email")
+                        .HasMaxLength(320)
+                        .HasColumnType("character varying(320)");
+
                     b.Property<DateTimeOffset>("ExpiresAtUtc")
                         .HasColumnType("timestamp with time zone");
 
@@ -453,6 +457,10 @@ namespace DocMind.Infrastructure.Persistence.Migrations
                     b.Property<int>("MaxRequestsPerDay")
                         .HasColumnType("integer");
 
+                    b.Property<string>("PasswordHash")
+                        .HasMaxLength(512)
+                        .HasColumnType("character varying(512)");
+
                     b.Property<DateTimeOffset>("QuotaResetAtUtc")
                         .HasColumnType("timestamp with time zone");
 
@@ -466,6 +474,10 @@ namespace DocMind.Infrastructure.Persistence.Migrations
                         .HasColumnType("uuid");
 
                     b.HasKey("Id");
+
+                    b.HasIndex("Email")
+                        .IsUnique()
+                        .HasFilter("\"Email\" IS NOT NULL");
 
                     b.HasIndex("InviteTokenHash")
                         .IsUnique();
@@ -611,6 +623,9 @@ namespace DocMind.Infrastructure.Persistence.Migrations
             modelBuilder.Entity("DocMind.Domain.Entities.SystemSettings", b =>
                 {
                     b.Property<int>("Id")
+                        .HasColumnType("integer");
+
+                    b.Property<int?>("DefaultMaxDocumentsPerAccount")
                         .HasColumnType("integer");
 
                     b.Property<int?>("InspectorListLimit")

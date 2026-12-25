@@ -92,6 +92,12 @@ public sealed partial class PostgresDocumentStore(
         return await query.OrderByDescending(d => d.CreatedAtUtc).ToListAsync(ct);
     }
 
+    public Task<int> CountLogicalDocumentsAsync(CancellationToken ct = default)
+        => db.Documents.AsNoTracking()
+            .Select(d => new { d.NotebookId, d.LogicalDocKey })
+            .Distinct()
+            .CountAsync(ct);
+
     public async Task SaveAsync(KnowledgeDocument document, CancellationToken ct = default)
     {
         if (document.TenantId == Guid.Empty)
@@ -423,6 +429,9 @@ public sealed partial class PostgresDocumentStore(
 
     public Task<ProvisionedAccount?> GetAccountByTokenHashAsync(string tokenHash, CancellationToken ct = default)
         => db.ProvisionedAccounts.FirstOrDefaultAsync(a => a.InviteTokenHash == tokenHash, ct);
+
+    public Task<ProvisionedAccount?> GetAccountByEmailAsync(string normalizedEmail, CancellationToken ct = default)
+        => db.ProvisionedAccounts.AsNoTracking().FirstOrDefaultAsync(a => a.Email == normalizedEmail, ct);
 
     public async Task<IReadOnlyList<ProvisionedAccount>> ListAccountsAsync(CancellationToken ct = default)
         => await db.ProvisionedAccounts.AsNoTracking().OrderByDescending(a => a.CreatedAtUtc).ToListAsync(ct);

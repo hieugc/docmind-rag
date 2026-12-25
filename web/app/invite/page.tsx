@@ -137,8 +137,9 @@ export default function RecruiterInvitePage() {
         </article>
       </main>
 
-      <footer className="flex w-full justify-center border-t border-zinc-800 px-4 py-4 text-center text-xs text-zinc-400">
+      <footer className="flex w-full flex-wrap items-center justify-center gap-3 border-t border-zinc-800 px-4 py-4 text-center text-xs text-zinc-400">
         <span>Need a new token? Contact your workspace admin.</span>
+        <Link href="/login" className="text-indigo-400 underline hover:text-indigo-300">Sign in with Email &amp; Password or Admin Key</Link>
       </footer>
     </div>
   );

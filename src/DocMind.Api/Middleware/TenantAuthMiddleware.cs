@@ -75,6 +75,8 @@ public static class TenantAuthMiddlewareExtensions
             var isEnforced = authOpts.Mode.Equals("Enforced", StringComparison.OrdinalIgnoreCase);
             var isPublic = path.Equals("/api/health", StringComparison.OrdinalIgnoreCase)
                 || path.Equals("/api/auth/redeem", StringComparison.OrdinalIgnoreCase)
+                || path.Equals("/api/auth/login", StringComparison.OrdinalIgnoreCase)
+                || path.Equals("/api/auth/admin/login", StringComparison.OrdinalIgnoreCase)
                 || path.Equals("/api/auth/logout", StringComparison.OrdinalIgnoreCase)
                 || !path.StartsWith("/api/", StringComparison.OrdinalIgnoreCase);
 

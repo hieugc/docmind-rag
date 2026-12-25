@@ -31,7 +31,8 @@ public sealed record QuotaStatus(
     long MaxFileSizeBytes,
     DateTimeOffset QuotaResetAtUtc,
     DateTimeOffset ExpiresAtUtc,
-    bool IsBypass);
+    bool IsBypass,
+    int DocumentsUsed = 0);
 
 public interface IQuotaService
 {
@@ -101,6 +102,7 @@ public interface IDocumentStore
     Task<KnowledgeDocument?> FindByHashAsync(string contentHash, Guid notebookId, CancellationToken ct = default);
     Task<KnowledgeDocument?> GetAsync(Guid id, CancellationToken ct = default);
     Task<IReadOnlyList<KnowledgeDocument>> ListAsync(Guid? notebookId = null, CancellationToken ct = default);
+    Task<int> CountLogicalDocumentsAsync(CancellationToken ct = default);
     Task SaveAsync(KnowledgeDocument document, CancellationToken ct = default);
     Task UpdateDocumentStatusAsync(Guid documentId, DocumentStatus status, int chunkCount, string? errorMessage = null, CancellationToken ct = default);
     Task<bool> SetSelectedAsync(Guid id, bool isSelected, CancellationToken ct = default);
@@ -128,6 +130,7 @@ public interface IDocumentStore
     Task SaveAccountAsync(ProvisionedAccount account, CancellationToken ct = default);
     Task<ProvisionedAccount?> GetAccountByIdAsync(Guid accountId, CancellationToken ct = default);
     Task<ProvisionedAccount?> GetAccountByTokenHashAsync(string tokenHash, CancellationToken ct = default);
+    Task<ProvisionedAccount?> GetAccountByEmailAsync(string normalizedEmail, CancellationToken ct = default);
     Task<IReadOnlyList<ProvisionedAccount>> ListAccountsAsync(CancellationToken ct = default);
     Task<QuotaCheckResult> TryConsumeAccountRequestAsync(Guid accountId, CancellationToken ct = default);
 

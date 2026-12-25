@@ -9,6 +9,7 @@ const {
   buildPipelineStages,
   fetchAdminSettings,
   resetAdminSettings,
+  testAdminAiConfig,
   updateAdminSettings,
 } = await import(
   "../components/manage/ocr-inspector/adminApi.ts"
@@ -155,6 +156,12 @@ test("admin settings API helpers use centralized origin, X-Admin-Key, and preser
   const [resetUrl, resetInit] = fetchMock.mock.calls[2].arguments;
   assert.equal(resetUrl, origin + "/api/admin/settings/reset");
   assert.equal(resetInit.method, "POST");
+
+  await testAdminAiConfig("k1");
+  const [probeUrl, probeInit] = fetchMock.mock.calls[3].arguments;
+  assert.equal(probeUrl, origin + "/api/admin/settings/test-ai");
+  assert.equal(probeInit.method, "POST");
+  assert.equal(new Headers(probeInit.headers).get("X-Admin-Key"), "k1");
 });
 
 test("client app and component files contain no hardcoded dev admin key or duplicate API_URL", async () => {
