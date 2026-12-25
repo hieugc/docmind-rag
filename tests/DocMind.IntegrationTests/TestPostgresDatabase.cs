@@ -1,4 +1,7 @@
 using System.Collections.Concurrent;
+using System.Diagnostics;
+using System.Reflection;
+using System.Runtime.Loader;
 using DocMind.Application.Abstractions;
 using DocMind.Application.Services;
 using DocMind.Infrastructure.Auth;
@@ -9,8 +12,11 @@ using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Npgsql;
+using Xunit.Abstractions;
+using Xunit.Sdk;
 
 [assembly: Xunit.CollectionBehavior(DisableTestParallelization = true)]
+[assembly: TestFramework("DocMind.IntegrationTests.PostgresCleanupTestFramework", "DocMind.IntegrationTests")]
 
 namespace DocMind.IntegrationTests;
 
@@ -20,6 +26,8 @@ internal sealed class TestPostgresDatabase : IDisposable
     private static readonly ConcurrentDictionary<string, byte> ActiveDatabases = new(StringComparer.Ordinal);
     private static string? _templateName;
     private static string? _adminConnectionString;
+    private static int _lifecycleHooksRegistered;
+    private static int _stalePruned;
 
     public string ConnectionString { get; }
     public string AdminConnectionString => _adminConnection;
@@ -45,7 +53,7 @@ internal sealed class TestPostgresDatabase : IDisposable
         try
         {
             EnsureTemplate(raw);
-            var dbName = $"docmind_t_{Guid.NewGuid():N}";
+            var dbName = $"docmind_t_{Environment.ProcessId}_{Guid.NewGuid():N}";
             using var admin = new NpgsqlConnection(_adminConnectionString);
             admin.Open();
             using (var create = new NpgsqlCommand($"CREATE DATABASE \"{dbName}\" TEMPLATE \"{_templateName}\"", admin))
@@ -115,6 +123,10 @@ internal sealed class TestPostgresDatabase : IDisposable
 
         var adminBuilder = new NpgsqlConnectionStringBuilder(raw) { Pooling = false };
         _adminConnectionString = adminBuilder.ConnectionString;
+
+        if (Interlocked.Exchange(ref _stalePruned, 1) == 0)
+            PruneStaleDatabases(raw);
+
         var templateName = $"docmind_tpl_{Environment.ProcessId}_{Guid.NewGuid():N}";
 
         using (var admin = new NpgsqlConnection(_adminConnectionString))
@@ -133,16 +145,106 @@ internal sealed class TestPostgresDatabase : IDisposable
         }
 
         _templateName = templateName;
-        AppDomain.CurrentDomain.ProcessExit += (_, _) =>
+        if (Interlocked.Exchange(ref _lifecycleHooksRegistered, 1) == 0)
         {
+            // Keep ProcessExit / Unloading fallbacks alongside xUnit assembly teardown in case a host aborts early.
+            AssemblyLoadContext.Default.Unloading += _ => CleanupCurrentProcess();
+            AppDomain.CurrentDomain.ProcessExit += (_, _) => CleanupCurrentProcess();
+        }
+    }
+
+    internal static void CleanupCurrentProcess()
+    {
+        Gate.Wait();
+        try
+        {
+            if (string.IsNullOrWhiteSpace(_adminConnectionString)) return;
             NpgsqlConnection.ClearAllPools();
+
             foreach (var remaining in ActiveDatabases.Keys)
             {
                 if (ActiveDatabases.TryRemove(remaining, out _))
-                    DropDatabaseQuietly(_adminConnectionString!, remaining);
+                    DropDatabaseQuietly(_adminConnectionString, remaining);
             }
-            DropDatabaseQuietly(_adminConnectionString!, _templateName);
-        };
+
+            if (!string.IsNullOrWhiteSpace(_templateName))
+            {
+                var template = _templateName;
+                _templateName = null;
+                DropDatabaseQuietly(_adminConnectionString, template);
+            }
+        }
+        finally
+        {
+            Gate.Release();
+        }
+    }
+
+    internal static int PruneStaleDatabases(string raw)
+    {
+        var adminBuilder = new NpgsqlConnectionStringBuilder(raw) { Pooling = false };
+        var candidates = new List<string>();
+        using (var admin = new NpgsqlConnection(adminBuilder.ConnectionString))
+        {
+            admin.Open();
+            using var cmd = new NpgsqlCommand(
+                """
+                SELECT datname
+                FROM pg_database
+                WHERE NOT datistemplate
+                  AND (datname LIKE 'docmind\_tpl\_%' ESCAPE '\' OR datname LIKE 'docmind\_t\_%' ESCAPE '\')
+                """,
+                admin);
+            using var reader = cmd.ExecuteReader();
+            while (reader.Read())
+                candidates.Add(reader.GetString(0));
+        }
+
+        var dropped = 0;
+        var currentPid = Environment.ProcessId;
+        foreach (var name in candidates)
+        {
+            if (!TryGetOwnerPid(name, out var ownerPid)) continue;
+            if (ownerPid == currentPid || IsProcessAlive(ownerPid)) continue;
+            DropDatabaseQuietly(adminBuilder.ConnectionString, name);
+            dropped++;
+        }
+
+        return dropped;
+    }
+
+    internal static bool TryGetOwnerPid(string databaseName, out int pid)
+    {
+        pid = 0;
+        ReadOnlySpan<char> rest;
+        if (databaseName.StartsWith("docmind_tpl_", StringComparison.Ordinal))
+            rest = databaseName.AsSpan("docmind_tpl_".Length);
+        else if (databaseName.StartsWith("docmind_t_", StringComparison.Ordinal))
+            rest = databaseName.AsSpan("docmind_t_".Length);
+        else
+            return false;
+
+        var underscoreIndex = rest.IndexOf('_');
+        if (underscoreIndex <= 0) return false;
+        return int.TryParse(rest[..underscoreIndex], out pid) && pid > 0;
+    }
+
+    private static bool IsProcessAlive(int pid)
+    {
+        try
+        {
+            using var process = Process.GetProcessById(pid);
+            return !process.HasExited;
+        }
+        catch (ArgumentException)
+        {
+            return false;
+        }
+        catch (Exception)
+        {
+            // Conservative fallback if OS permissions prevent inspecting another process.
+            return true;
+        }
     }
 
     public void Dispose()
@@ -183,5 +285,44 @@ internal sealed class TestPostgresDatabase : IDisposable
         public string Role => "System";
         public bool IsAdmin => true;
         public bool IsAuthenticated => false;
+    }
+}
+
+public sealed class PostgresCleanupTestFramework(IMessageSink messageSink) : XunitTestFramework(messageSink)
+{
+    protected override ITestFrameworkExecutor CreateExecutor(AssemblyName assemblyName)
+    {
+        DisposalTracker.Add(new CleanupDisposable());
+        return new CleanupExecutor(assemblyName, SourceInformationProvider, DiagnosticMessageSink);
+    }
+
+    private sealed class CleanupExecutor(
+        AssemblyName assemblyName,
+        ISourceInformationProvider sourceInformationProvider,
+        IMessageSink diagnosticMessageSink)
+        : XunitTestFrameworkExecutor(assemblyName, sourceInformationProvider, diagnosticMessageSink)
+    {
+        protected override void RunTestCases(
+            IEnumerable<IXunitTestCase> testCases,
+            IMessageSink executionMessageSink,
+            ITestFrameworkExecutionOptions executionOptions)
+        {
+            base.RunTestCases(testCases, new CleanupOnFinishMessageSink(executionMessageSink), executionOptions);
+        }
+    }
+
+    private sealed class CleanupOnFinishMessageSink(IMessageSink inner) : LongLivedMarshalByRefObject, IMessageSink
+    {
+        public bool OnMessage(IMessageSinkMessage message)
+        {
+            if (message is ITestAssemblyFinished)
+                TestPostgresDatabase.CleanupCurrentProcess();
+            return inner.OnMessage(message);
+        }
+    }
+
+    private sealed class CleanupDisposable : IDisposable
+    {
+        public void Dispose() => TestPostgresDatabase.CleanupCurrentProcess();
     }
 }
