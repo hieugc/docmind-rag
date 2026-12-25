@@ -247,14 +247,9 @@ public static class AdminOcrInspectorEndpoints
                     })
                 });
             }
-            catch (OcrQuotaExceededException ex)
+            catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested)
             {
-                return Results.Json(new { error = ex.Message, code = "ocr_quota_exceeded", ex.ResetAtUtc },
-                    statusCode: StatusCodes.Status429TooManyRequests);
-            }
-            catch (InvalidOperationException ex)
-            {
-                return Results.BadRequest(new { error = ex.Message });
+                return EndpointHelpers.MapReOcrException(ex);
             }
         }).RequireRateLimiting("rag-api");
 

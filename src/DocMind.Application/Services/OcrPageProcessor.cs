@@ -11,12 +11,14 @@ public static class OcrPageProcessor
     public static ParsedSegment? ToSegment(OcrResult result, OcrPageImageData image, int pageNumber, double needsReviewThreshold = 0.75)
     {
         var text = TextNormalizer.Normalize(result.MarkdownText);
-        if (string.IsNullOrWhiteSpace(text)) return null;
+        if (string.IsNullOrWhiteSpace(text) || !text.Any(char.IsLetterOrDigit)) return null;
         if (image.SourceMeta?.ExtractionMethod == DocumentTextPostProcessor.LayoutOcr)
             text = DocumentTextPostProcessor.RepairProse(text);
         var title = image.SourceMeta?.FigureIndex is int figure
             ? $"Page {pageNumber} Figure {figure}"
-            : $"Page {pageNumber} (OCR)";
+            : !string.IsNullOrWhiteSpace(image.SourceMeta?.RegionType)
+                ? $"Page {pageNumber} — {image.SourceMeta.RegionType}"
+                : $"Page {pageNumber} (OCR)";
         return new ParsedSegment(text, pageNumber, title, IsOcr: true, OcrConfidence: result.Confidence,
             NeedsReview: result.Confidence < needsReviewThreshold, SourceMeta: image.SourceMeta ?? new DocumentSourceMeta(Page: pageNumber));
     }

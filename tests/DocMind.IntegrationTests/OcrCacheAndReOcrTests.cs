@@ -465,6 +465,49 @@ public sealed class OcrCacheAndReOcrTests
         }
     }
 
+    [PostgresFact]
+    public async Task VisionLlmOcrService_StripsVlmConversationalFluff_AndDiscardsPunctuationSpecks()
+    {
+        var replies = new Queue<string>(
+        [
+            """{"markdown":"Markdown:\n# Newsletter","confidence":0.94}""",
+            """{"markdown":"- **cleaned markdown**\nSure, here is the clean Markdown version of your request:\nActual paragraph text.","confidence":0.92}""",
+            """{"markdown":"Please note that all the images provided are completely unreadable. I have reformatted the text.","confidence":0.85}""",
+            "..::..",
+            "..::.."
+        ]);
+        var scripted = new BatchAwareChatClient(_ => replies.Dequeue());
+
+        using var testDb = TestPostgresDatabase.Create();
+        var services = new ServiceCollection();
+        services.AddScoped<MutableTenantContext>();
+        services.AddScoped<ITenantContext>(sp => sp.GetRequiredService<MutableTenantContext>());
+        services.AddScoped(_ => PromptBaselineTests.Session());
+        services.AddSingleton(TimeProvider.System);
+        TestPostgresDatabase.AddPostgresStores(services, testDb.ConnectionString);
+        services.Configure<AiOptions>(o => { o.Provider = "Ollama"; o.ChatModel = "docmind-benchmark-vision:latest"; });
+        services.Configure<AuthOptions>(_ => { });
+        services.Configure<IngestionOptions>(o => { o.MaxOcrPagesPerDay = 20; o.MaxOcrPagesPerFile = 10; });
+        services.AddSingleton<IChatClient>(scripted);
+        services.AddSingleton<VisionLlmOcrService>();
+
+        await using var sp = services.BuildServiceProvider();
+        var ocr = sp.GetRequiredService<VisionLlmOcrService>();
+
+        using (OcrIngestionScope.Begin(Guid.NewGuid(), Guid.NewGuid()))
+        {
+            var h = await ocr.ExtractMarkdownAsync([41], "image/png", "nl-p1-1", bypassCache: true);
+            var p = await ocr.ExtractMarkdownAsync([42], "image/png", "nl-p1-2", bypassCache: true);
+            var u = await ocr.ExtractMarkdownAsync([43], "image/png", "nl-p1-3", bypassCache: true);
+            var s = await ocr.ExtractMarkdownAsync([44], "image/png", "nl-p1-4", bypassCache: true);
+
+            Assert.Equal("# Newsletter", h.MarkdownText);
+            Assert.Equal("Actual paragraph text.", p.MarkdownText);
+            Assert.Equal(string.Empty, u.MarkdownText);
+            Assert.Equal(string.Empty, s.MarkdownText);
+        }
+    }
+
     private sealed class BatchAwareChatClient(Func<ChatMessage[], string> respond) : IChatClient
     {
         public Task<ChatResponse> GetResponseAsync(

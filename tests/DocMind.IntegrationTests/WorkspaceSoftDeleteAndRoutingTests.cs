@@ -3,6 +3,7 @@ using System.Net.Http.Headers;
 using System.Net.Http.Json;
 using System.Text;
 using System.Text.Json;
+using DocMind.Infrastructure.Options;
 using Microsoft.Extensions.AI;
 using Microsoft.Extensions.DependencyInjection;
 
@@ -247,5 +248,47 @@ public sealed class WorkspaceSoftDeleteAndRoutingTests
             await Task.Delay(50);
         }
         Assert.Fail("Timed out waiting for job.");
+    }
+
+    [Fact]
+    public void ResolveOcr_And_ResolveChat_DoNotLeakBaselineBaseUrlOrKey_WhenHotSwitchedToAnotherProvider()
+    {
+        var ai = new AiOptions
+        {
+            Provider = "Ollama",
+            ApiKey = "ollama",
+            BaseUrl = "http://localhost:11434/v1",
+            ChatModel = "docmind-benchmark-vision:latest"
+        };
+        var chatOpts = new ChatModelOptions
+        {
+            Provider = "Gemini",
+            ApiKey = "chat-gemini-key",
+            BaseUrl = "https://generativelanguage.googleapis.com/v1beta/openai/",
+            Model = "gemini-3.5-flash-lite"
+        };
+        var providers = new ProvidersOptions
+        {
+            Gemini = new ProviderEntryOptions
+            {
+                ApiKey = "gemini-catalog-key",
+                BaseUrl = "https://generativelanguage.googleapis.com/v1beta/openai/"
+            },
+            Ollama = new ProviderEntryOptions
+            {
+                ApiKey = "ollama",
+                BaseUrl = "http://localhost:11434/v1"
+            }
+        };
+
+        var ocrGemini = ResolvedChatSettings.ResolveOcr(ai, providers, "Gemini", "gemini-3.5-flash-lite");
+        Assert.Equal("Gemini", ocrGemini.Provider);
+        Assert.Equal("gemini-catalog-key", ocrGemini.ApiKey);
+        Assert.Equal("https://generativelanguage.googleapis.com/v1beta/openai/", ocrGemini.BaseUrl);
+
+        var chatOllama = ResolvedChatSettings.ResolveChat(ai, chatOpts, providers, "Ollama", "qwen2.5-coder:7b");
+        Assert.Equal("Ollama", chatOllama.Provider);
+        Assert.Equal("ollama", chatOllama.ApiKey);
+        Assert.Equal("http://localhost:11434/v1", chatOllama.BaseUrl);
     }
 }

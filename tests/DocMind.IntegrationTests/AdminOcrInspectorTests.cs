@@ -397,6 +397,109 @@ public sealed class AdminOcrInspectorTests
         Assert.Equal(1536, embedding.GetProperty("dimensions").GetInt32());
     }
 
+    [PostgresFact]
+    public async Task AdminReOcrPage_HandlesMoreThan16Regions_UpdatesDiagnostics_ConsolidatesShortProse_AndMapsProviderErrorsWithout500()
+    {
+        var rawRegions = Enumerable.Range(0, 20)
+            .Select(i => new LayoutRegion("plain_text", 10, 8 + i * 8, 190, 14 + i * 8, 0.95))
+            .ToArray();
+        var ocr = new ConfigurableBatchOcr(initialText: i => $"Initial prose fragment {i + 1}");
+
+        using var root = new DocMindWebFactory();
+        using var factory = root.WithWebHostBuilder(builder =>
+        {
+            builder.UseSetting("Ingestion:MaxRegionsPerBatch", "6");
+            builder.UseSetting("Ingestion:MaxOcrParallelism", "1");
+            builder.ConfigureTestServices(services => ReplaceWithLayoutPipeline(services, _ => rawRegions, ocr));
+        });
+        using var client = factory.CreateClient();
+
+        using var form = CreatePdfForm("reocr-20-regions.pdf", CreateSinglePagePdf());
+        var upload = await client.PostAsync("/api/documents", form);
+        Assert.Equal(HttpStatusCode.Accepted, upload.StatusCode);
+        var uploaded = await upload.Content.ReadFromJsonAsync<JsonElement>();
+        var docId = uploaded.GetProperty("id").GetGuid();
+        var job = await WaitForJobTerminalAsync(client, uploaded.GetProperty("jobId").GetGuid());
+        Assert.Equal("Ready", job.GetProperty("status").GetString());
+
+        ocr.BatchSizes.Clear();
+        ocr.Mode = ConfigurableBatchOcr.Behavior.ReOcrPass;
+        var reOcrRes = await client.PostAsync($"/api/admin/ocr-inspector/documents/{docId:D}/pages/1/re-ocr", null);
+        Assert.Equal(HttpStatusCode.OK, reOcrRes.StatusCode);
+
+        var reOcrJson = await reOcrRes.Content.ReadFromJsonAsync<JsonElement>();
+        var updatedChunks = reOcrJson.GetProperty("chunks").EnumerateArray().ToArray();
+        Assert.InRange(updatedChunks.Length, 1, 8);
+        Assert.Contains(updatedChunks, c => (c.GetProperty("content").GetString() ?? "").Contains("Clean Re-OCR line 1", StringComparison.Ordinal));
+        Assert.DoesNotContain(updatedChunks, c => (c.GetProperty("content").GetString() ?? "").Trim() == "..");
+        Assert.Equal([6, 6, 6, 2], ocr.BatchSizes.ToArray());
+
+        var inspectRes = await client.GetAsync($"/api/admin/ocr-inspector/documents/{docId:D}/pages/1");
+        Assert.Equal(HttpStatusCode.OK, inspectRes.StatusCode);
+        var inspectJson = await inspectRes.Content.ReadFromJsonAsync<JsonElement>();
+        var regions = inspectJson.GetProperty("pageDiagnostics").GetProperty("regions").EnumerateArray().ToArray();
+        Assert.Equal(20, regions.Length);
+        Assert.Contains("Clean Re-OCR line 1", regions[0].GetProperty("markdownText").GetString() ?? "");
+        Assert.False(regions[0].GetProperty("cacheHit").GetBoolean());
+
+        // Timeout maps cleanly to 504 on both Admin and Workspace re-ocr endpoints (never 500)
+        ocr.Mode = ConfigurableBatchOcr.Behavior.ThrowTimeout;
+        var adminTimeout = await client.PostAsync($"/api/admin/ocr-inspector/documents/{docId:D}/pages/1/re-ocr", null);
+        Assert.Equal(HttpStatusCode.GatewayTimeout, adminTimeout.StatusCode);
+        var userTimeout = await client.PostAsync($"/api/documents/{docId:D}/pages/1/re-ocr", null);
+        Assert.Equal(HttpStatusCode.GatewayTimeout, userTimeout.StatusCode);
+
+        // Upstream 429 ClientResultException maps cleanly to 429 TooManyRequests
+        ocr.Mode = ConfigurableBatchOcr.Behavior.ThrowRateLimit;
+        var admin429 = await client.PostAsync($"/api/admin/ocr-inspector/documents/{docId:D}/pages/1/re-ocr", null);
+        Assert.Equal(HttpStatusCode.TooManyRequests, admin429.StatusCode);
+    }
+
+    private sealed class ConfigurableBatchOcr(Func<int, string> initialText) : IOcrService, IPageOcrService
+    {
+        public enum Behavior { Initial, ReOcrPass, ThrowTimeout, ThrowRateLimit }
+        public Behavior Mode { get; set; } = Behavior.Initial;
+        public List<int> BatchSizes { get; } = [];
+
+        public Task<OcrResult> ExtractMarkdownAsync(byte[] imageBytes, string mimeType, string contextHint, CancellationToken ct = default)
+            => Task.FromResult(new OcrResult("Fallback single", 0.94));
+
+        public Task<IReadOnlyList<OcrResult>> ExtractPageAsync(IReadOnlyList<OcrPageImageData> images, string contextHint, bool bypassCache, CancellationToken ct)
+        {
+            if (Mode == Behavior.ThrowTimeout)
+                throw new TimeoutException("Upstream OCR request timed out.");
+            if (Mode == Behavior.ThrowRateLimit)
+            {
+                using var handler = new FixedHttpStatusHandler(HttpStatusCode.TooManyRequests, "{\"error\":\"rate_limited\"}");
+                using var http = new HttpClient(handler);
+                var opts = new OpenAI.OpenAIClientOptions
+                {
+                    Endpoint = new Uri("https://example.test/v1/"),
+                    Transport = new System.ClientModel.Primitives.HttpClientPipelineTransport(http),
+                    RetryPolicy = new System.ClientModel.Primitives.ClientRetryPolicy(0)
+                };
+                var client = new OpenAI.OpenAIClient(new System.ClientModel.ApiKeyCredential("fake-test-key"), opts).GetChatClient("gemini-3.5-flash-lite");
+                return InvokeFailingAsync(client);
+            }
+
+            lock (BatchSizes) BatchSizes.Add(images.Count);
+            if (Mode == Behavior.Initial)
+                return Task.FromResult<IReadOnlyList<OcrResult>>(images.Select((_, i) => new OcrResult(initialText(i), 0.72)).ToArray());
+
+            return Task.FromResult<IReadOnlyList<OcrResult>>(images.Select((_, i) => i switch
+            {
+                2 => new OcrResult("..", 0.70),
+                _ => new OcrResult($"Clean Re-OCR line {i + 1}", 0.96)
+            }).ToArray());
+        }
+
+        private static async Task<IReadOnlyList<OcrResult>> InvokeFailingAsync(OpenAI.Chat.ChatClient client)
+        {
+            await client.CompleteChatAsync("ping");
+            return [];
+        }
+    }
+
     private sealed class FixedHttpStatusHandler(HttpStatusCode status, string body) : HttpMessageHandler
     {
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)

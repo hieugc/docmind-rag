@@ -378,11 +378,86 @@ public sealed class VisionLlmOcrService(
 
         if (count == 1)
         {
-            var cleaned = UnwrapMarkdownPreamble(raw);
-            return [new OcrResult(TextNormalizer.Normalize(cleaned), 0.70, "Unstructured Vision OCR response")];
+            var cleaned = CleanOcrMarkdown(UnwrapMarkdownPreamble(raw));
+            return [new OcrResult(cleaned, 0.70, "Unstructured Vision OCR response")];
         }
         throw new InvalidDataException("Vision OCR did not return one indexed result for every image.");
     }
+
+    internal static string CleanOcrMarkdown(string? raw)
+    {
+        var text = TextNormalizer.Normalize(raw ?? string.Empty);
+        if (string.IsNullOrWhiteSpace(text)) return string.Empty;
+
+        // Strip small-VLM conversational preambles while retaining actual transcribed prose.
+        var changed = true;
+        while (changed && text.Length > 0)
+        {
+            changed = false;
+            text = text.TrimStart();
+            if (TryStripLeadingInlinePrefix(ref text))
+            {
+                changed = true;
+                continue;
+            }
+
+            var newline = text.IndexOf('\n');
+            var firstLine = (newline >= 0 ? text[..newline] : text).Trim();
+            if (IsVlmChatterLine(firstLine))
+            {
+                text = newline >= 0 ? text[(newline + 1)..] : string.Empty;
+                changed = true;
+            }
+        }
+
+        text = text.Trim();
+        if (string.IsNullOrWhiteSpace(text) || IsVlmRefusalText(text) || !text.Any(char.IsLetterOrDigit))
+            return string.Empty;
+        return text;
+    }
+
+    private static bool TryStripLeadingInlinePrefix(ref string text)
+    {
+        ReadOnlySpan<string> prefixes =
+        [
+            "Sure, here is the clean Markdown version of your request:",
+            "Sure, here's the clean Markdown with the text properly formatted:",
+            "Sure, here is the cleaned markdown:",
+            "Sure, here is the clean markdown:",
+            "Here is the cleaned markdown:",
+            "Here is the clean markdown:",
+            "- **cleaned markdown**",
+            "**cleaned markdown**",
+            "cleaned markdown:",
+            "markdown:"
+        ];
+        foreach (var prefix in prefixes)
+        {
+            if (text.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+            {
+                text = text[prefix.Length..];
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static bool IsVlmChatterLine(string line)
+    {
+        if (line.Length == 0) return true;
+        if (line.Equals("markdown", StringComparison.OrdinalIgnoreCase)
+            || line.Equals("cleaned markdown", StringComparison.OrdinalIgnoreCase))
+            return true;
+        return (line.StartsWith("sure, here", StringComparison.OrdinalIgnoreCase)
+                || line.StartsWith("here is the clean", StringComparison.OrdinalIgnoreCase)
+                || line.StartsWith("here's the clean", StringComparison.OrdinalIgnoreCase))
+            && line.EndsWith(':');
+    }
+
+    private static bool IsVlmRefusalText(string text)
+        => text.Contains("images provided are completely unreadable", StringComparison.OrdinalIgnoreCase)
+            || text.Contains("image provided is completely unreadable", StringComparison.OrdinalIgnoreCase)
+            || text.Contains("unable to transcribe the image", StringComparison.OrdinalIgnoreCase);
 
     private static string UnwrapMarkdownPreamble(string raw)
     {
@@ -407,7 +482,7 @@ public sealed class VisionLlmOcrService(
     }
 
     private static OcrResult ToResult(OcrJsonPayload payload)
-        => new(TextNormalizer.Normalize(payload.Markdown ?? string.Empty), Math.Clamp(payload.Confidence ?? 0.85, 0, 1));
+        => new(CleanOcrMarkdown(payload.Markdown), Math.Clamp(payload.Confidence ?? 0.85, 0, 1));
 
     private sealed record OcrJsonPayload(string? Markdown, double? Confidence, int Image);
 }

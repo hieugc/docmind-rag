@@ -22,7 +22,7 @@ public sealed record RagContextPolicy(
     int TreeSummaryMaxOutputTokens = 300,
     int GroundingJudgeMaxOutputTokens = 1400,
     int EvaluationMaxOutputTokens = 1200,
-    int QueryRewriteTimeoutMs = 4000,
+    int QueryRewriteTimeoutMs = 8000,
     bool EnableQueryRewrite = true,
     Func<CancellationToken, ValueTask<(int FullContextMaxTokens, int? ChatMaxOutputTokens)>>? RuntimeBudgetResolver = null)
 {

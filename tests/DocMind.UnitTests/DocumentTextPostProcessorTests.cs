@@ -68,5 +68,27 @@ public sealed class DocumentTextPostProcessorTests
         Assert.Equal("information", layout.Text);
         Assert.True(layout.NeedsReview);
         Assert.Equal(result.MarkdownText, OcrPageProcessor.ToSegment(result, image with { SourceMeta = null }, 3)!.Text);
+        Assert.Null(OcrPageProcessor.ToSegment(new OcrResult("..::..", 0.9), image, 3));
+    }
+
+    [Fact]
+    public void ConsolidatesAdjacentShortOcrProse_WhilePreservingFiguresAndTables()
+    {
+        var proseA = new ParsedSegment("# Newsletter", 1, "Page 1 — title", IsOcr: true, OcrConfidence: 0.9, NeedsReview: false,
+            SourceMeta: new(Page: 1, RegionType: "title"));
+        var proseB = new ParsedSegment("Short intro sentence.", 1, "Page 1 — plain_text", IsOcr: true, OcrConfidence: 0.72, NeedsReview: true,
+            SourceMeta: new(Page: 1, RegionType: "plain_text"));
+        var figure = new ParsedSegment("Diagram caption", 1, "Page 1 — Figure 1", IsOcr: true, OcrConfidence: 0.95, NeedsReview: false,
+            SourceMeta: new(Page: 1, FigureIndex: 1, RegionType: "figure"));
+        var speck = new ParsedSegment("...", 1, "Page 1 — plain_text", IsOcr: true, OcrConfidence: 0.7, NeedsReview: true,
+            SourceMeta: new(Page: 1, RegionType: "plain_text"));
+
+        var merged = DocumentIngestionService.ConsolidateSegmentsForChunking([proseA, proseB, speck, figure], maxChars: 800);
+        Assert.Equal(2, merged.Count);
+        Assert.Equal("# Newsletter\n\nShort intro sentence.", merged[0].Text);
+        Assert.Equal(0.72, merged[0].OcrConfidence);
+        Assert.True(merged[0].NeedsReview);
+        Assert.Equal("Diagram caption", merged[1].Text);
+        Assert.Equal(1, merged[1].SourceMeta?.FigureIndex);
     }
 }

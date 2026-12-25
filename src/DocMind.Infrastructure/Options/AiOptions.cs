@@ -60,7 +60,7 @@ public sealed class RagOptions
     public int TreeSummaryMaxOutputTokens { get; set; } = 300;
     public int GroundingJudgeMaxOutputTokens { get; set; } = 1400;
     public int EvaluationMaxOutputTokens { get; set; } = 1200;
-    public int QueryRewriteTimeoutMs { get; set; } = 4000;
+    public int QueryRewriteTimeoutMs { get; set; } = 8000;
     public bool EnableQueryRewrite { get; set; } = true;
 }
 
@@ -101,23 +101,11 @@ public sealed record ResolvedChatSettings(
         string? overrideModel = null)
     {
         var hasOverride = !string.IsNullOrWhiteSpace(overrideProvider) || !string.IsNullOrWhiteSpace(overrideModel);
-        var effectiveAi = string.IsNullOrWhiteSpace(overrideProvider) && string.IsNullOrWhiteSpace(overrideModel)
-            ? ai
-            : new AiOptions
-            {
-                Provider = string.IsNullOrWhiteSpace(overrideProvider) ? ai.Provider : overrideProvider.Trim(),
-                ApiKey = ai.ApiKey,
-                BaseUrl = ai.BaseUrl,
-                ChatModel = string.IsNullOrWhiteSpace(overrideModel) ? ai.ChatModel : overrideModel.Trim(),
-                EmbeddingModel = ai.EmbeddingModel,
-                EmbeddingDimensions = ai.EmbeddingDimensions,
-                RequestEmbeddingDimensions = ai.RequestEmbeddingDimensions
-            };
-
+        // Keep baseline ai intact so ResolveCore only reuses ai.ApiKey/ai.BaseUrl when the active OCR provider matches ai.Provider.
         return ResolveCore(
-            effectiveAi,
-            explicitProvider: overrideProvider,
-            explicitModel: overrideModel,
+            ai,
+            explicitProvider: overrideProvider?.Trim(),
+            explicitModel: overrideModel?.Trim(),
             explicitApiKey: null,
             explicitBaseUrl: null,
             contextWindowTokens: 0,
@@ -138,12 +126,19 @@ public sealed record ResolvedChatSettings(
         var effectiveProvider = !string.IsNullOrWhiteSpace(overrideProvider) ? overrideProvider.Trim() : chat.Provider?.Trim();
         var effectiveModel = !string.IsNullOrWhiteSpace(overrideModel) ? overrideModel.Trim() : chat.Model?.Trim();
         var hasOverride = !string.IsNullOrWhiteSpace(effectiveProvider) || !string.IsNullOrWhiteSpace(effectiveModel);
+        var resolvedProvider = string.IsNullOrWhiteSpace(effectiveProvider)
+            ? (string.IsNullOrWhiteSpace(ai.Provider) ? "Mock" : CanonicalProviderName(ai.Provider))
+            : CanonicalProviderName(effectiveProvider);
+        var matchesChatConfig = string.IsNullOrWhiteSpace(chat.Provider)
+            ? string.IsNullOrWhiteSpace(overrideProvider)
+            : resolvedProvider.Equals(CanonicalProviderName(chat.Provider), StringComparison.OrdinalIgnoreCase);
+
         return ResolveCore(
             ai,
             effectiveProvider,
             effectiveModel,
-            chat.ApiKey,
-            chat.BaseUrl,
+            matchesChatConfig ? chat.ApiKey : null,
+            matchesChatConfig ? chat.BaseUrl : null,
             overrideContextWindow ?? chat.ContextWindowTokens,
             overrideMaxOutputTokens ?? chat.MaxOutputTokens,
             providers,

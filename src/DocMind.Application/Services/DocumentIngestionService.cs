@@ -29,7 +29,8 @@ public sealed partial class DocumentIngestionService(
     ChunkingPolicy? chunkingPolicy = null,
     ISystemSettingsProvider? settingsProvider = null,
     IPdfStageStore? stageStore = null,
-    ILogger<DocumentIngestionService>? logger = null)
+    ILogger<DocumentIngestionService>? logger = null,
+    IOcrPageDiagnosticsStore? diagnosticsStore = null)
 {
     public async Task<IngestionOutcome> IngestAsync(
         Stream content,
@@ -285,6 +286,7 @@ public sealed partial class DocumentIngestionService(
         var drafts = new List<ChunkDraft>();
         var maxChars = chunkingPolicy?.MaxChars ?? 800;
         var overlapChars = chunkingPolicy?.OverlapChars ?? 150;
+        segments = ConsolidateSegmentsForChunking(segments, maxChars);
         for (var segmentIndex = 0; segmentIndex < segments.Count; segmentIndex++)
         {
             var segment = segments[segmentIndex];
@@ -557,16 +559,13 @@ public sealed partial class DocumentIngestionService(
         var images = await pageStorage.GetPageImagesAsync(documentId, pageNumber, ct);
         if (images.Count == 0) return null;
 
-        IReadOnlyList<OcrResult> results;
-        using (OcrIngestionScope.Begin(documentId, tenantContext.TenantId, tenantContext.AccountId, prompts: prompts))
-        {
-            results = await OcrPageProcessor.ExtractAsync(
-                ocrService, images, pageNumber, $"{doc.FileName} Page {pageNumber}", ct, bypassCache: true);
-        }
+        var settings = settingsProvider is not null ? await settingsProvider.GetCurrentAsync(ct) : null;
+        var needsReviewThreshold = settings?.NeedsReviewThreshold ?? 0.75;
+        var maxRegionsPerBatch = Math.Clamp(settings?.MaxRegionsPerBatch ?? 6, 1, OcrPageProcessor.MaxImages);
 
-        var needsReviewThreshold = settingsProvider is not null
-            ? (await settingsProvider.GetCurrentAsync(ct)).NeedsReviewThreshold
-            : 0.75;
+        var (results, batchDiagnostics, regionTelemetry, visionOcrMs) = await ExtractPageImagesInBatchesAsync(
+            documentId, doc, pageNumber, images, maxRegionsPerBatch, ct);
+
         var segments = results.Select((result, i) => OcrPageProcessor.ToSegment(result, images[i], pageNumber, needsReviewThreshold))
             .OfType<ParsedSegment>().ToArray();
         if (segments.Length == 0)
@@ -583,12 +582,16 @@ public sealed partial class DocumentIngestionService(
                 throw new InvalidOperationException("Re-OCR duplicated existing native text. The indexed page was preserved.");
         }
 
+        var maxChars = chunkingPolicy?.MaxChars ?? 800;
+        var overlapChars = chunkingPolicy?.OverlapChars ?? 150;
+        segments = ConsolidateSegmentsForChunking(segments, maxChars).ToArray();
+        if (segments.Length == 0)
+            throw new InvalidOperationException($"Re-OCR produced empty text for '{doc.FileName}' page {pageNumber}.");
+
         var minConfidence = segments.Min(segment => segment.OcrConfidence ?? 0);
         var needsReview = segments.Any(segment => segment.NeedsReview);
         var tree = new DocumentTreeBuilder(doc);
         var drafts = new List<ChunkDraft>();
-        var maxChars = chunkingPolicy?.MaxChars ?? 800;
-        var overlapChars = chunkingPolicy?.OverlapChars ?? 150;
         for (var index = 0; index < segments.Length; index++)
         {
             var nodeId = tree.Add(segments[index], index);
@@ -628,7 +631,256 @@ public sealed partial class DocumentIngestionService(
         var replaced = await pageChunkStore.ReplacePageChunksAsync(documentId, pageNumber, newChunks, ct, tree.Build());
         if (replaced is null) return null;
 
+        await UpdateDiagnosticsAfterReOcrAsync(
+            doc.TenantId, documentId, pageNumber, maxRegionsPerBatch, needsReviewThreshold,
+            results, batchDiagnostics, regionTelemetry, visionOcrMs, ct);
+
         return new ReOcrPageResult(documentId, pageNumber, minConfidence, needsReview, replaced);
+    }
+
+    private async Task<(
+        IReadOnlyList<OcrResult> Results,
+        IReadOnlyList<OcrBatchDiagnostic> Batches,
+        IReadOnlyList<OcrRegionTelemetry?> RegionTelemetry,
+        long VisionOcrMs)> ExtractPageImagesInBatchesAsync(
+        Guid documentId,
+        KnowledgeDocument doc,
+        int pageNumber,
+        IReadOnlyList<OcrPageImageData> images,
+        int maxRegionsPerBatch,
+        CancellationToken ct)
+    {
+        var batches = BuildBoundedImageBatches(images, maxRegionsPerBatch, OcrPageProcessor.MaxImageBytes);
+        var allResults = new OcrResult[images.Count];
+        var allTelemetry = new OcrRegionTelemetry?[images.Count];
+        var batchDiagnostics = new List<OcrBatchDiagnostic>(batches.Count);
+        var sw = Stopwatch.StartNew();
+
+        using (OcrIngestionScope.Begin(documentId, tenantContext.TenantId, tenantContext.AccountId,
+                   assetAttemptId: doc.AssetAttemptId, prompts: prompts))
+        {
+            for (var batchIndex = 0; batchIndex < batches.Count; batchIndex++)
+            {
+                var slice = batches[batchIndex];
+                var batchImages = slice.Select(item => item.Image).ToArray();
+                var orderIndices = slice.Select(item => item.Index).ToArray();
+                var telemetry = new OcrBatchTelemetry(batchImages.Length);
+                IReadOnlyList<OcrResult> extracted;
+                using (OcrIngestionScope.BeginBatchTelemetry(telemetry))
+                {
+                    extracted = await OcrPageProcessor.ExtractAsync(
+                        ocrService!, batchImages, pageNumber, $"{doc.FileName} Page {pageNumber}", ct, bypassCache: true);
+                }
+
+                if (extracted.Count != batchImages.Length)
+                    throw new InvalidDataException("OCR returned an incomplete region batch.");
+
+                var batchHits = 0;
+                var batchMisses = 0;
+                var outcome = "Pass";
+                string? batchError = null;
+                for (var j = 0; j < slice.Count; j++)
+                {
+                    var globalIndex = slice[j].Index;
+                    var res = extracted[j];
+                    allResults[globalIndex] = res;
+                    var tel = telemetry.Regions[j];
+                    allTelemetry[globalIndex] = tel;
+                    var hit = tel?.CacheHit ?? res.CacheHit;
+                    if (hit) batchHits++;
+                    else batchMisses++;
+                    if (tel?.Outcome == "Unstructured")
+                    {
+                        outcome = "Unstructured";
+                        batchError ??= tel.ErrorMessage ?? res.Warning;
+                    }
+                }
+
+                batchDiagnostics.Add(new OcrBatchDiagnostic(
+                    batchIndex,
+                    Math.Max(telemetry.Attempts, batchHits == batchImages.Length ? 0 : 1),
+                    outcome,
+                    batchHits,
+                    batchMisses,
+                    orderIndices,
+                    telemetry.BatchError ?? batchError));
+            }
+        }
+
+        sw.Stop();
+        return (allResults, batchDiagnostics, allTelemetry, sw.ElapsedMilliseconds);
+    }
+
+    private static List<List<(int Index, OcrPageImageData Image)>> BuildBoundedImageBatches(
+        IReadOnlyList<OcrPageImageData> images,
+        int maxCount,
+        long maxBytes)
+    {
+        var batches = new List<List<(int Index, OcrPageImageData Image)>>();
+        var current = new List<(int Index, OcrPageImageData Image)>(Math.Min(maxCount, images.Count));
+        long currentBytes = 0;
+
+        for (var i = 0; i < images.Count; i++)
+        {
+            var img = images[i];
+            if (img.Bytes.LongLength > maxBytes)
+                throw new InvalidOperationException($"Stored image region {i + 1} exceeds the {maxBytes / (1024 * 1024)} MB per-batch budget.");
+
+            if (current.Count >= maxCount || (current.Count > 0 && currentBytes + img.Bytes.LongLength > maxBytes))
+            {
+                batches.Add(current);
+                current = new List<(int Index, OcrPageImageData Image)>(maxCount);
+                currentBytes = 0;
+            }
+
+            current.Add((i, img));
+            currentBytes += img.Bytes.LongLength;
+        }
+
+        if (current.Count > 0) batches.Add(current);
+        return batches;
+    }
+
+    private async Task UpdateDiagnosticsAfterReOcrAsync(
+        Guid tenantId,
+        Guid documentId,
+        int pageNumber,
+        int maxRegionsPerBatch,
+        double needsReviewThreshold,
+        IReadOnlyList<OcrResult> results,
+        IReadOnlyList<OcrBatchDiagnostic> batches,
+        IReadOnlyList<OcrRegionTelemetry?> telemetry,
+        long visionOcrMs,
+        CancellationToken ct)
+    {
+        if (diagnosticsStore is null) return;
+        var existing = await diagnosticsStore.GetPageDiagnosticsAsync(tenantId, documentId, pageNumber, ct);
+        if (existing is null || existing.Regions.Count == 0) return;
+
+        var batchLookup = new Dictionary<int, int>();
+        foreach (var batch in batches)
+        {
+            foreach (var regionIdx in batch.RegionOrderIndices)
+                batchLookup[regionIdx] = batch.BatchIndex;
+        }
+
+        var updatedRegions = new List<OcrInspectedRegion>(existing.Regions.Count);
+        var cacheHits = 0;
+        var cacheMisses = 0;
+        foreach (var region in existing.Regions)
+        {
+            var idx = region.OrderIndex;
+            if (idx < 0 || idx >= results.Count)
+            {
+                updatedRegions.Add(region);
+                continue;
+            }
+
+            var res = results[idx];
+            var tel = idx < telemetry.Count ? telemetry[idx] : null;
+            var hit = tel?.CacheHit ?? res.CacheHit;
+            if (hit) cacheHits++;
+            else cacheMisses++;
+
+            updatedRegions.Add(region with
+            {
+                BatchIndex = batchLookup.TryGetValue(idx, out var bIdx) ? bIdx : region.BatchIndex,
+                PromptTask = tel?.PromptTask ?? region.PromptTask,
+                PromptVersion = tel?.PromptVersion ?? region.PromptVersion,
+                PromptHash = tel?.PromptHash ?? region.PromptHash,
+                CacheHit = hit,
+                Attempts = tel?.Attempts ?? (hit ? 0 : 1),
+                Outcome = tel?.Outcome ?? (string.IsNullOrWhiteSpace(res.MarkdownText) ? "Empty" : "Pass"),
+                ErrorMessage = tel?.ErrorMessage ?? res.Warning,
+                MarkdownText = res.MarkdownText,
+                NeedsReview = res.Confidence < needsReviewThreshold
+            });
+        }
+
+        var updated = existing with
+        {
+            MaxRegionsPerBatch = maxRegionsPerBatch,
+            CacheHits = cacheHits,
+            CacheMisses = cacheMisses,
+            PageOutcome = "Ready",
+            ErrorMessage = null,
+            Timings = existing.Timings with { VisionOcrMs = visionOcrMs },
+            Regions = updatedRegions,
+            Batches = batches,
+            CapturedAtUtc = DateTimeOffset.UtcNow
+        };
+        await diagnosticsStore.SavePageDiagnosticsAsync(tenantId, documentId, updated, previewPng: null, ct);
+    }
+
+    internal static IReadOnlyList<ParsedSegment> ConsolidateSegmentsForChunking(
+        IReadOnlyList<ParsedSegment> segments,
+        int maxChars)
+    {
+        var consolidated = new List<ParsedSegment>(segments.Count);
+        foreach (var raw in segments)
+        {
+            var normalized = TextNormalizer.Normalize(raw.Text);
+            if (string.IsNullOrWhiteSpace(normalized) || !normalized.Any(char.IsLetterOrDigit))
+                continue;
+
+            var current = normalized == raw.Text ? raw : raw with { Text = normalized };
+            if (consolidated.Count > 0 && CanMergeOcrProse(consolidated[^1], current, maxChars))
+            {
+                var prev = consolidated[^1];
+                var mergedConf = (prev.OcrConfidence, current.OcrConfidence) switch
+                {
+                    (double a, double b) => (double?)Math.Min(a, b),
+                    (double a, null) => a,
+                    (null, double b) => b,
+                    _ => null
+                };
+                consolidated[^1] = prev with
+                {
+                    Text = prev.Text + "\n\n" + current.Text,
+                    SectionTitle = !string.IsNullOrWhiteSpace(prev.SectionTitle) ? prev.SectionTitle : current.SectionTitle,
+                    OcrConfidence = mergedConf,
+                    NeedsReview = prev.NeedsReview || current.NeedsReview
+                };
+                continue;
+            }
+
+            consolidated.Add(current);
+        }
+
+        return consolidated;
+    }
+
+    private static bool CanMergeOcrProse(ParsedSegment prev, ParsedSegment curr, int maxChars)
+    {
+        if (!prev.IsOcr || !curr.IsOcr) return false;
+        if (!prev.PageNumber.HasValue || prev.PageNumber != curr.PageNumber) return false;
+        if (prev.Table is not null || curr.Table is not null) return false;
+        if (prev.SourceMeta?.FigureIndex is not null || curr.SourceMeta?.FigureIndex is not null) return false;
+        if (prev.SourceMeta?.Xpath is not null || curr.SourceMeta?.Xpath is not null) return false;
+        if (IsAtomicMarkup(prev.Text) || IsAtomicMarkup(curr.Text)) return false;
+        if (!SameTreePath(prev.TreePath, curr.TreePath)) return false;
+        if (prev.Text.Length >= 220 && curr.Text.Length >= 220) return false;
+        return prev.Text.Length + 2 + curr.Text.Length <= maxChars;
+    }
+
+    private static bool IsAtomicMarkup(string text)
+    {
+        var trimmed = text.TrimStart();
+        return trimmed.StartsWith("<table", StringComparison.OrdinalIgnoreCase)
+            || trimmed.StartsWith("```", StringComparison.Ordinal)
+            || trimmed.StartsWith("~~~", StringComparison.Ordinal)
+            || trimmed.StartsWith("$$", StringComparison.Ordinal);
+    }
+
+    private static bool SameTreePath(IReadOnlyList<DocumentBranch>? a, IReadOnlyList<DocumentBranch>? b)
+    {
+        if (ReferenceEquals(a, b)) return true;
+        if (a is null || b is null || a.Count != b.Count) return false;
+        for (var i = 0; i < a.Count; i++)
+        {
+            if (a[i] != b[i]) return false;
+        }
+        return true;
     }
 
     private static void TryDeleteFile(string path)
