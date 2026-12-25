@@ -27,3 +27,6 @@ logs/
 
 # Agent loop runtime state (tasks.json, progress.md, last_error.log)
 .loop/
+
+# External multi-format test corpus downloads
+/test-corpus/

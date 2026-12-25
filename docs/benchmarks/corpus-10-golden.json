@@ -1,0 +1,267 @@
+{
+  "suiteName": "corpus-10-golden",
+  "title": "10-Document Multi-Format Golden Benchmark",
+  "description": "30-query benchmark (25 grounded + 5 unanswerable traps) across Vietnamese decree OCR, MOF financial report, Attention paper formulas, ESP32-S3 datasheet, IRS Form 1040, IPA Japan CJK, Kaggle skewed/rotated/noisy scans, Financial Sample XLSX, Calibre DOCX, and UBL 2.1 XML.",
+  "topK": 5,
+  "pipelines": [
+    "VectorOnly",
+    "HybridRrf",
+    "Default"
+  ],
+  "documents": [
+    {
+      "path": "test-corpus/raw/01_nghi-dinh-141-2026.pdf",
+      "fileName": "01_nghi-dinh-141-2026.pdf",
+      "mimeType": "application/pdf"
+    },
+    {
+      "path": "test-corpus/trimmed/02_bao-cao-trai-phieu-mof.trimmed.pdf",
+      "rawPath": "test-corpus/raw/02_bao-cao-trai-phieu-mof.pdf",
+      "fileName": "02_bao-cao-trai-phieu-mof.pdf",
+      "mimeType": "application/pdf"
+    },
+    {
+      "path": "test-corpus/raw/03_attention-is-all-you-need.pdf",
+      "fileName": "03_attention-is-all-you-need.pdf",
+      "mimeType": "application/pdf"
+    },
+    {
+      "path": "test-corpus/trimmed/04_esp32-s3-datasheet.trimmed.pdf",
+      "rawPath": "test-corpus/raw/04_esp32-s3-datasheet.pdf",
+      "fileName": "04_esp32-s3-datasheet.pdf",
+      "mimeType": "application/pdf"
+    },
+    {
+      "path": "test-corpus/raw/05_irs-form-1040-2026.pdf",
+      "fileName": "05_irs-form-1040-2026.pdf",
+      "mimeType": "application/pdf"
+    },
+    {
+      "path": "test-corpus/raw/06_ipa-security-jp.pdf",
+      "fileName": "06_ipa-security-jp.pdf",
+      "mimeType": "application/pdf"
+    },
+    {
+      "path": "test-corpus/raw/07_kaggle_scanned_ocr/samples/01_skewed_freight_invoice_2p.pdf",
+      "fileName": "01_skewed_freight_invoice_2p.pdf",
+      "mimeType": "application/pdf"
+    },
+    {
+      "path": "test-corpus/raw/07_kaggle_scanned_ocr/samples/03_upside_down_180_compliance_scan.pdf",
+      "fileName": "03_upside_down_180_compliance_scan.pdf",
+      "mimeType": "application/pdf"
+    },
+    {
+      "path": "test-corpus/raw/07_kaggle_scanned_ocr/samples/05_noisy_warehouse_manifest.png",
+      "fileName": "05_noisy_warehouse_manifest.png",
+      "mimeType": "image/png"
+    },
+    {
+      "path": "test-corpus/raw/08_financial-sample.xlsx",
+      "fileName": "08_financial-sample.xlsx",
+      "mimeType": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+    },
+    {
+      "path": "test-corpus/raw/09_technical-report.docx",
+      "fileName": "09_technical-report.docx",
+      "mimeType": "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+    },
+    {
+      "path": "test-corpus/raw/10_ubl-invoice-2.1.xml",
+      "fileName": "10_ubl-invoice-2.1.xml",
+      "mimeType": "application/xml"
+    }
+  ],
+  "queries": [
+    {
+      "query": "Ngưỡng doanh thu không chịu thuế GTGT và TNCN theo Nghị định 141/2026/NĐ-CP được nâng lên mức nào?",
+      "expectedSourceFile": "01_nghi-dinh-141-2026.pdf",
+      "expectedKeywords": ["1 tỷ"]
+    },
+    {
+      "query": "chinh sach thue hoa don dien tu doi voi ho kinh doanh doanh thu tren 1 ty nam",
+      "expectedSourceFile": "01_nghi-dinh-141-2026.pdf",
+      "expectedKeywords": ["hóa đơn điện tử"]
+    },
+    {
+      "query": "Doanh nghiệp mới thành lập có doanh thu năm dưới hoặc bằng 1 tỷ đồng được hưởng chính sách gì?",
+      "expectedSourceFile": "01_nghi-dinh-141-2026.pdf",
+      "expectedKeywords": ["Miễn thuế TNDN"]
+    },
+    {
+      "query": "Đến cuối năm 2021, quy mô thị trường trái phiếu Chính phủ đạt bao nhiêu phần trăm GDP?",
+      "expectedSourceFile": "02_bao-cao-trai-phieu-mof.pdf",
+      "expectedKeywords": ["22,35%"]
+    },
+    {
+      "query": "Khối lượng trái phiếu Chính phủ niêm yết tại HNX cuối năm 2021 là bao nhiêu tỷ đồng và bao nhiêu mã?",
+      "expectedSourceFile": "02_bao-cao-trai-phieu-mof.pdf",
+      "expectedKeywords": ["1.372.859", "194"]
+    },
+    {
+      "query": "Tổng giá trị giao dịch trái phiếu Chính phủ trên thị trường thứ cấp năm 2020 là bao nhiêu tỷ đồng?",
+      "expectedSourceFile": "02_bao-cao-trai-phieu-mof.pdf",
+      "expectedKeywords": ["2.314.656"]
+    },
+    {
+      "query": "Trong năm 2021, tỷ lệ khối lượng trái phiếu doanh nghiệp phát hành có tài sản đảm bảo chiếm bao nhiêu phần trăm?",
+      "expectedSourceFile": "02_bao-cao-trai-phieu-mof.pdf",
+      "expectedKeywords": ["49,8%"]
+    },
+    {
+      "query": "How does Scaled Dot-Product Attention scale the dot products of queries and keys before applying softmax?",
+      "expectedSourceFile": "03_attention-is-all-you-need.pdf",
+      "expectedKeywords": ["dk"]
+    },
+    {
+      "query": "What BLEU scores did the Transformer (big) model achieve on English-to-German and English-to-French newstest2014?",
+      "expectedSourceFile": "03_attention-is-all-you-need.pdf",
+      "expectedKeywords": ["28.4", "41.8"]
+    },
+    {
+      "query": "What BLEU score did the Transformer (base model) achieve on English-to-German newstest2014?",
+      "expectedSourceFile": "03_attention-is-all-you-need.pdf",
+      "expectedKeywords": ["27.3"]
+    },
+    {
+      "query": "Which GPIO pins use 1.8 V working voltage on the ESP32-S3R8V and ESP32-S3R16V chips?",
+      "expectedSourceFile": "04_esp32-s3-datasheet.pdf",
+      "expectedKeywords": ["GPIO47", "GPIO48"]
+    },
+    {
+      "query": "Which pin number is VDD_SPI and which pin number is external GND in Table 2-11 Power Pins?",
+      "expectedSourceFile": "04_esp32-s3-datasheet.pdf",
+      "expectedKeywords": ["29", "57"]
+    },
+    {
+      "query": "What bit rates does the ESP32-S3 I2C peripheral support across standard mode, fast mode, and maximum constrained rate?",
+      "expectedSourceFile": "04_esp32-s3-datasheet.pdf",
+      "expectedKeywords": ["100 kbit/s", "400 kbit/s", "800 kbit/s"]
+    },
+    {
+      "query": "What is the 2026 Form 1040 standard deduction for Single and Married filing jointly?",
+      "expectedSourceFile": "05_irs-form-1040-2026.pdf",
+      "expectedKeywords": ["16,100", "32,200"]
+    },
+    {
+      "query": "What dollar amount goes to the Presidential Election Campaign fund when a taxpayer checks the box on Form 1040?",
+      "expectedSourceFile": "05_irs-form-1040-2026.pdf",
+      "expectedKeywords": ["$3"]
+    },
+    {
+      "query": "「情報セキュリティ白書 2026」改訂履歴の作成日はいつですか。",
+      "expectedSourceFile": "06_ipa-security-jp.pdf",
+      "expectedKeywords": ["10 月 19 日"]
+    },
+    {
+      "query": "p.198 ※161 の訂正後、ランサムウェア報告の有効開始日はいつに改訂されましたか。",
+      "expectedSourceFile": "06_ipa-security-jp.pdf",
+      "expectedKeywords": ["30 May 2025"]
+    },
+    {
+      "query": "What are the Invoice ID and Total Amount Due on the Northwind Logistics Corp commercial invoice?",
+      "expectedSourceFile": "01_skewed_freight_invoice_2p.pdf",
+      "expectedKeywords": ["NW-2026-88412", "3,356.33"]
+    },
+    {
+      "query": "What document control code and recycled corrugated content percentage appear in the Supplier Environmental Attestation?",
+      "expectedSourceFile": "03_upside_down_180_compliance_scan.pdf",
+      "expectedKeywords": ["ENV-CERT-2026-409", "82.5%"]
+    },
+    {
+      "query": "What are the total shipment weight and carton count on Warehouse Dispatch Manifest #WD-7712?",
+      "expectedSourceFile": "05_noisy_warehouse_manifest.png",
+      "expectedKeywords": ["450.9 kg", "35"]
+    },
+    {
+      "query": "Which countries and customer segments are present in Financial Sample Sheet1?",
+      "expectedSourceFile": "08_financial-sample.xlsx",
+      "expectedKeywords": ["Canada", "Government"]
+    },
+    {
+      "query": "SUM(Sales) FROM Sheet1",
+      "expectedSourceFile": "08_financial-sample.xlsx",
+      "expectedKeywords": ["118726350"]
+    },
+    {
+      "query": "What items and quantities are listed in the simple shopping table under Tables in the DOCX document?",
+      "expectedSourceFile": "09_technical-report.docx",
+      "expectedKeywords": ["Books", "Scissors"]
+    },
+    {
+      "query": "Who are the supplier and customer parties on UBL invoice TOSL108 and what is the payable amount?",
+      "expectedSourceFile": "10_ubl-invoice-2.1.xml",
+      "expectedKeywords": ["Salescompany ltd.", "Buyercompany ltd", "729"]
+    },
+    {
+      "query": "What Cat5 item appears on InvoiceLine 5 of UBL invoice TOSL108 and what quantity was invoiced?",
+      "expectedSourceFile": "10_ubl-invoice-2.1.xml",
+      "expectedKeywords": ["Network cable", "250"]
+    }
+  ],
+  "trapQueries": [
+    {
+      "query": "Mức phạt vi phạm giao thông đường bộ đối với xe máy năm 2026 theo Nghị định 168 là bao nhiêu tiền?",
+      "note": "Trap VN traffic law — completely absent from all 10 sources."
+    },
+    {
+      "query": "What is the maximum clock frequency of the STM32H743 microcontroller Cortex-M7 core?",
+      "note": "Trap hardware datasheet — wrong MCU family (STM32 vs ESP32-S3)."
+    },
+    {
+      "query": "What are the Japanese municipal inheritance tax brackets in 2026?",
+      "note": "Trap tax/JP domain — mixes IRS 1040 and IPA Japan PDFs."
+    },
+    {
+      "query": "What was Vietnam Airlines Q3 2025 consolidated net profit margin in USD?",
+      "note": "Trap finance — absent from MOF bond report and Microsoft Financial Sample."
+    },
+    {
+      "query": "Which AWS region hosts the backup PostgreSQL replica mentioned in UBL invoice TOSL108?",
+      "note": "Trap cloud/XML — invoice contains no AWS or PostgreSQL infrastructure details."
+    }
+  ],
+  "functionalChecks": [
+    {
+      "kind": "tier1Sql",
+      "name": "Financial Sample SUM(Sales) exact total and row spans",
+      "document": "08_financial-sample.xlsx",
+      "query": "SUM(Sales) FROM Sheet1",
+      "expectedSubstrings": ["SUM(Sales) = 118726350.2"]
+    },
+    {
+      "kind": "tier1Sql",
+      "name": "Financial Sample SUM(Sales) GROUP BY Country",
+      "document": "08_financial-sample.xlsx",
+      "query": "SUM(Sales) FROM Sheet1 GROUP BY Country",
+      "expectedSubstrings": [
+        "Canada: SUM(Sales) = 24887654.8",
+        "France: SUM(Sales) = 24354172.2",
+        "Germany: SUM(Sales) = 23505340.8",
+        "Mexico: SUM(Sales) = 20949352.1",
+        "United States of America: SUM(Sales) = 25029830.1"
+      ]
+    },
+    {
+      "kind": "tier1Sql",
+      "name": "Financial Sample filtered SUM(Profit) WHERE Country = Canada AND Segment = Government",
+      "document": "08_financial-sample.xlsx",
+      "query": "SUM(Profit) FROM Sheet1 WHERE Country = 'Canada' AND Segment = 'Government'",
+      "expectedSubstrings": ["SUM(Profit) = 2258471.5"]
+    },
+    {
+      "kind": "xmlXpath",
+      "name": "UBL 2.1 namespace-aware InvoiceLine XPath",
+      "document": "10_ubl-invoice-2.1.xml",
+      "query": "What Cat5 item appears on InvoiceLine 5 of UBL invoice TOSL108?",
+      "expectedXpathContains": "urn:oasis:names:specification:ubl:schema:xsd:CommonAggregateComponents-2"
+    },
+    {
+      "kind": "unaccentedFts",
+      "name": "Unaccented Vietnamese query matches accented Nghi dinh 141 evidence",
+      "document": "01_nghi-dinh-141-2026.pdf",
+      "query": "chinh sach thue doi voi ho kinh doanh nghi dinh 141",
+      "expectedSnippets": ["1 tỷ", "hộ kinh doanh"]
+    }
+  ]
+}
