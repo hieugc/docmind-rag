@@ -9,6 +9,7 @@ using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.TestHost;
 using Microsoft.Extensions.AI;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.DependencyInjection.Extensions;
 
 namespace DocMind.IntegrationTests;
 
@@ -189,6 +190,127 @@ public sealed class ContextualRetrievalTests
         using var scope = factory.Services.CreateScope();
         var ranker = scope.ServiceProvider.GetRequiredService<IReranker>();
         Assert.IsType<HttpCrossEncoderReranker>(ranker);
+    }
+
+    [Fact]
+    public async Task DocumentIngestion_SubBatchesChunks_AndClampsOversizedEmbeddingInputOnly()
+    {
+        var recorder = new RecordingEmbeddingGenerator();
+        using var root = new DocMindWebFactory();
+        using var factory = root.WithWebHostBuilder(b => b
+            .UseSetting("Ingestion:ChunkMaxChars", "1200")
+            .UseSetting("Ingestion:ChunkOverlapChars", "0")
+            .UseSetting("Embedding:MaxBatchInputs", "2")
+            .UseSetting("Embedding:MaxBatchTokens", "10000")
+            .UseSetting("Embedding:MaxInputTokens", "256")
+            .ConfigureTestServices(s =>
+            {
+                s.RemoveAll<IEmbeddingGenerator<string, Embedding<float>>>();
+                s.AddSingleton<IEmbeddingGenerator<string, Embedding<float>>>(recorder);
+            }));
+        using var scope = factory.Services.CreateScope();
+        var ingestion = scope.ServiceProvider.GetRequiredService<DocumentIngestionService>();
+        var store = scope.ServiceProvider.GetRequiredService<IDocumentStore>();
+
+        var paragraph = string.Join(" ", Enumerable.Repeat("embedding", 110)); // 1099 ASCII chars (~367 est. tokens > 256)
+        var markdown = string.Join("\n\n", Enumerable.Range(1, 5).Select(i => $"# Section {i}\n\n{paragraph}"));
+        var bytes = System.Text.Encoding.UTF8.GetBytes(markdown);
+
+        var outcome = await ingestion.IngestAsync(new MemoryStream(bytes), "batched.md", "text/markdown", bytes.Length);
+        var doc = outcome.Document;
+
+        var stored = await store.GetAsync(doc.Id);
+        Assert.NotNull(stored);
+        var chunks = stored!.Chunks;
+        Assert.Equal(5, chunks.Count);
+        Assert.All(chunks, c =>
+        {
+            Assert.True(c.Content.Length >= 1000, $"Expected stored chunk content to remain untruncated, got {c.Content.Length}");
+            Assert.NotNull(c.Embedding);
+            Assert.Equal(1536, c.Embedding!.Length);
+        });
+
+        // Summary service may add batched calls after initial chunk embedding; take the ingestion batches matching our 5 chunks.
+        var totalEmbedded = recorder.Batches.Sum(batch => batch.Count);
+        Assert.True(totalEmbedded >= 5);
+        Assert.True(recorder.Batches.Count >= 3, $"Expected sub-batched GenerateAsync calls, got {recorder.Batches.Count}");
+        Assert.All(recorder.Batches, batch => Assert.InRange(batch.Count, 1, 2));
+        Assert.All(recorder.Batches.SelectMany(b => b), input => Assert.True(input.Length <= 768, $"Expected input clamped <= 768 ASCII chars, got {input.Length}"));
+    }
+
+    [Fact]
+    public async Task DocumentTreeSummary_BatchesPendingSummaryEmbeddings_InsteadOfPerNodeCalls()
+    {
+        var recorder = new RecordingEmbeddingGenerator();
+        using var root = new DocMindWebFactory();
+        using var factory = root.WithWebHostBuilder(b => b
+            .UseSetting("Embedding:MaxBatchInputs", "2")
+            .ConfigureTestServices(s =>
+            {
+                s.RemoveAll<IEmbeddingGenerator<string, Embedding<float>>>();
+                s.AddSingleton<IEmbeddingGenerator<string, Embedding<float>>>(recorder);
+            }));
+        using var scope = factory.Services.CreateScope();
+        var summaryService = scope.ServiceProvider.GetRequiredService<DocumentTreeSummaryService>();
+
+        var doc = new DocMind.Domain.Entities.KnowledgeDocument
+        {
+            FileName = "tree-batch.md",
+            ContentType = "text/markdown",
+            ContentHash = "tree-batch"
+        };
+        var docRoot = DocumentTreeBuilder.CreateRoot(doc);
+        var children = Enumerable.Range(1, 3).Select(i => new DocMind.Domain.Entities.DocumentNode
+        {
+            Id = Guid.NewGuid(),
+            TenantId = doc.TenantId,
+            NotebookId = doc.NotebookId,
+            DocumentId = doc.Id,
+            ParentId = docRoot.Id,
+            Path = $"doc.sec_{i}",
+            NodeType = DocMind.Domain.Entities.DocumentNodeType.Section,
+            Title = $"Section {i}",
+            Depth = 1,
+            OrderIndex = i - 1
+        }).ToArray();
+        DocMind.Domain.Entities.DocumentNode[] nodes = [docRoot, .. children];
+        var chunks = children.Select((c, i) => new DocMind.Domain.Entities.DocumentChunk
+        {
+            DocumentId = doc.Id,
+            ChunkIndex = i,
+            NodeId = c.Id,
+            Content = $"Evidence body for section {i + 1}."
+        }).ToArray();
+
+        recorder.Batches.Clear();
+        var summarized = await summaryService.SummarizeAsync(nodes, chunks);
+
+        Assert.Equal(4, summarized.Count);
+        Assert.All(summarized, n =>
+        {
+            Assert.False(string.IsNullOrWhiteSpace(n.SummaryText));
+            Assert.NotNull(n.SummaryEmbedding);
+            Assert.Equal(1536, n.SummaryEmbedding!.Length);
+        });
+        // 4 summary nodes with MaxBatchInputs = 2 must run in 2 batched calls ([2, 2]) rather than 4 sequential calls.
+        Assert.Equal([2, 2], recorder.Batches.Select(b => b.Count).ToArray());
+    }
+
+    private sealed class RecordingEmbeddingGenerator : IEmbeddingGenerator<string, Embedding<float>>
+    {
+        private readonly MockEmbeddingGenerator _inner = new(1536);
+        public List<IReadOnlyList<string>> Batches { get; } = [];
+
+        public async Task<GeneratedEmbeddings<Embedding<float>>> GenerateAsync(
+            IEnumerable<string> values, EmbeddingGenerationOptions? options = null, CancellationToken cancellationToken = default)
+        {
+            var materialized = values.ToArray();
+            lock (Batches) Batches.Add(materialized);
+            return await _inner.GenerateAsync(materialized, options, cancellationToken);
+        }
+
+        public object? GetService(Type serviceType, object? serviceKey = null) => _inner.GetService(serviceType, serviceKey);
+        public void Dispose() => _inner.Dispose();
     }
 
     private sealed class ScriptedHandler(string api, string scenario) : HttpMessageHandler

@@ -66,6 +66,7 @@ public sealed class SystemSettingsTests
             Assert.Equal(200, settings.GetProperty("inspectorListLimit").GetInt32());
             Assert.Equal(4L * 1024 * 1024, settings.GetProperty("maxDiagnosticsBytes").GetInt64());
             var baseline = payload.GetProperty("baseline");
+            Assert.True(baseline.GetProperty("contextualPrefix").GetBoolean());
             Assert.Equal(800, baseline.GetProperty("chunkMaxChars").GetInt32());
             Assert.Equal(150, baseline.GetProperty("chunkOverlapChars").GetInt32());
         }

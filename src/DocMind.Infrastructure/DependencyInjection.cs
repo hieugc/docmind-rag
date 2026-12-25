@@ -137,8 +137,12 @@ public static class DependencyInjection
             sp.GetRequiredService<Microsoft.Extensions.Logging.ILogger<QueryRewriter>>(), isMockAi, sp.GetRequiredService<PromptSession>()));
         services.AddScoped<IGroundingJudge>(sp => new GroundingJudge(sp.GetRequiredKeyedService<IChatClient>("bounded-retry"),
             sp.GetRequiredService<Microsoft.Extensions.Logging.ILogger<GroundingJudge>>(), isMockAi, sp.GetRequiredService<PromptSession>()));
-        services.AddScoped(sp => new DocumentTreeSummaryService(sp.GetRequiredService<IChatClient>(),
-            sp.GetRequiredService<IEmbeddingGenerator<string, Embedding<float>>>(), isMockAi, sp.GetRequiredService<PromptSession>()));
+        services.AddScoped(sp => new DocumentTreeSummaryService(
+            sp.GetRequiredService<IChatClient>(),
+            sp.GetRequiredService<IEmbeddingGenerator<string, Embedding<float>>>(),
+            isMockAi,
+            sp.GetRequiredService<PromptSession>(),
+            sp.GetService<EmbeddingPolicy>()));
         if (isMockAi)
         {
             services.AddSingleton<IOcrService, MockOcrService>();
@@ -148,7 +152,16 @@ public static class DependencyInjection
             services.AddSingleton<IOcrService>(sp => ActivatorUtilities.CreateInstance<VisionLlmOcrService>(sp, sp.GetRequiredKeyedService<IChatClient>("bounded-retry")));
         }
 
-        services.AddSingleton(new EmbeddingPolicy(embeddingOptions.ContextualPrefix));
+        var maxBatchInputs = Math.Clamp(embeddingOptions.MaxBatchInputs, 1, EmbeddingBatchExecutor.ApiMaxBatchInputs);
+        var maxInputTokens = Math.Clamp(embeddingOptions.MaxInputTokens, 256, EmbeddingBatchExecutor.ApiMaxInputTokens);
+        var maxBatchTokens = Math.Max(
+            maxInputTokens,
+            Math.Clamp(embeddingOptions.MaxBatchTokens, 1_000, EmbeddingBatchExecutor.ApiMaxBatchTokens));
+        services.AddSingleton(new EmbeddingPolicy(
+            embeddingOptions.ContextualPrefix,
+            maxBatchInputs,
+            maxBatchTokens,
+            maxInputTokens));
         services.AddSingleton(new RagContextPolicy(Math.Max(0, configuration.GetValue("Rag:FullContextMaxTokens", 40000))));
         var provider = configuration["Rerank:Provider"]?.Trim().ToLowerInvariant();
         if (string.IsNullOrEmpty(provider))

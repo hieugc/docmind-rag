@@ -21,7 +21,8 @@ public sealed class RagChatService(
     IDocumentTreeStore? treeStore = null,
     IQueryRewriter? queryRewriter = null,
     IStructuredTableQueryService? tableQuery = null,
-    RagContextPolicy? ragPolicy = null)
+    RagContextPolicy? ragPolicy = null,
+    EmbeddingPolicy? embeddingPolicy = null)
 {
     private const int MaxHistoryTokens = 2000;
     private static readonly JsonSerializerOptions JsonOpts = new(JsonSerializerDefaults.Web);
@@ -178,15 +179,14 @@ public sealed class RagChatService(
             EvaluationPipeline pipeline = EvaluationPipeline.Default)
     {
         var embedSw = Stopwatch.StartNew();
-        ReadOnlyMemory<float> queryEmbedding;
+        float[] vector;
         using (DocMindTelemetry.ActivitySource.StartActivity("retrieval.embed"))
-            queryEmbedding = await embeddingGenerator.GenerateVectorAsync(query, cancellationToken: ct);
+            vector = await EmbeddingBatchExecutor.GenerateSingleAsync(embeddingGenerator, query, embeddingPolicy, ct);
         embedSw.Stop();
 
         var useTree = treeStore is not null && pipeline is EvaluationPipeline.Default or EvaluationPipeline.TreeRerank;
         var useReranker = reranker.IsEnabled && pipeline is EvaluationPipeline.Default or EvaluationPipeline.TreeRerank;
         var candidatePool = useReranker ? Math.Max(topK * 4, 20) : topK;
-        var vector = queryEmbedding.ToArray();
         var retrievalSw = Stopwatch.StartNew();
         IReadOnlyList<RetrievalResult> rawHits;
         using (DocMindTelemetry.ActivitySource.StartActivity("retrieval.hybrid_rrf"))

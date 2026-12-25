@@ -262,7 +262,11 @@ public sealed partial class DocumentIngestionService(
 
         doc.Nodes.AddRange(builder.Build());
         doc.ChunkCount = drafts.Count;
-        var embeddings = await embeddingGenerator.GenerateAsync(drafts.Select(d => EmbeddingText(doc.FileName, d)), cancellationToken: ct);
+        var embeddings = await EmbeddingBatchExecutor.GenerateInBatchesAsync(
+            embeddingGenerator,
+            drafts.Select(d => EmbeddingText(doc.FileName, d)).ToArray(),
+            embeddingPolicy,
+            ct);
 
         for (var i = 0; i < drafts.Count; i++)
         {
@@ -280,7 +284,7 @@ public sealed partial class DocumentIngestionService(
                 IsOcr = draft.IsOcr,
                 OcrConfidence = draft.OcrConfidence,
                 NeedsReview = draft.NeedsReview,
-                Embedding = embeddings[i].Vector.ToArray()
+                Embedding = embeddings[i]
             });
         }
 
@@ -408,9 +412,9 @@ public sealed partial class DocumentIngestionService(
             if (context is null) return null;
             input = context.Prefix(normalized);
         }
-        var embedding = await embeddingGenerator.GenerateVectorAsync(input, cancellationToken: ct);
+        var embedding = await EmbeddingBatchExecutor.GenerateSingleAsync(embeddingGenerator, input, embeddingPolicy, ct);
         var tokenEstimate = Math.Max(1, (int)Math.Ceiling(normalized.Length / 4.0));
-        return await store.UpdateChunkAsync(chunkId, normalized, embedding.ToArray(), tokenEstimate, !markReviewed, ct);
+        return await store.UpdateChunkAsync(chunkId, normalized, embedding, tokenEstimate, !markReviewed, ct);
     }
 
     public async Task<ReOcrPageResult?> ReOcrPageAsync(
@@ -468,9 +472,11 @@ public sealed partial class DocumentIngestionService(
         if (drafts.Count == 0)
             throw new InvalidOperationException($"No chunks generated after Re-OCR for page {pageNumber}.");
 
-        var embeddings = await embeddingGenerator.GenerateAsync(
-            drafts.Select(d => EmbeddingText(doc.FileName, d)),
-            cancellationToken: ct);
+        var embeddings = await EmbeddingBatchExecutor.GenerateInBatchesAsync(
+            embeddingGenerator,
+            drafts.Select(d => EmbeddingText(doc.FileName, d)).ToArray(),
+            embeddingPolicy,
+            ct);
 
         var newChunks = new List<DocumentChunk>(drafts.Count);
         for (var i = 0; i < drafts.Count; i++)
@@ -489,7 +495,7 @@ public sealed partial class DocumentIngestionService(
                 OcrConfidence = draft.OcrConfidence,
                 NeedsReview = draft.NeedsReview,
                 SourceMetaJson = DocumentSourceMeta.Serialize(draft.SourceMeta),
-                Embedding = embeddings[i].Vector.ToArray()
+                Embedding = embeddings[i]
             });
         }
 

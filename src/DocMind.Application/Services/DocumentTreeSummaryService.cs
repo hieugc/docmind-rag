@@ -7,7 +7,11 @@ using Microsoft.Extensions.AI;
 namespace DocMind.Application.Services;
 
 public sealed class DocumentTreeSummaryService(
-    IChatClient chat, IEmbeddingGenerator<string, Embedding<float>> embeddings, bool useMock, PromptSession prompts)
+    IChatClient chat,
+    IEmbeddingGenerator<string, Embedding<float>> embeddings,
+    bool useMock,
+    PromptSession prompts,
+    EmbeddingPolicy? embeddingPolicy = null)
 {
     private const int MaxInputChars = 6000;
     private const int MaxOutputChars = 1000;
@@ -19,6 +23,7 @@ public sealed class DocumentTreeSummaryService(
         var directEvidence = chunks.ToLookup(chunk => chunk.NodeId);
         var prepared = new Dictionary<Guid, DocumentNode>();
         var evidenceByNode = new Dictionary<Guid, string>();
+        var pendingEmbeddings = new List<(DocumentNode Node, string Summary)>();
 
         foreach (var node in nodes.OrderByDescending(node => node.Depth).ThenBy(node => node.OrderIndex))
         {
@@ -35,14 +40,27 @@ public sealed class DocumentTreeSummaryService(
                 var summary = useMock
                     ? DocumentTreeBuilder.Truncate(evidence.ToString(), MaxOutputChars)
                     : await GenerateSummaryAsync(node.Title, evidence.ToString(), ct);
-                var vector = await embeddings.GenerateVectorAsync(summary, cancellationToken: ct);
-                if (vector.Length == 0 || vector.ToArray().Any(value => !float.IsFinite(value)))
-                    throw new InvalidDataException("Invalid summary embedding.");
-                preparedNode = node with { SummaryText = summary, SummaryEmbedding = vector.ToArray() };
+                preparedNode = node with { SummaryText = summary };
+                pendingEmbeddings.Add((preparedNode, summary));
             }
 
             prepared[node.Id] = preparedNode;
             evidenceByNode[node.Id] = preparedNode.SummaryText ?? evidence.ToString();
+        }
+
+        // Batch node summary embeddings after bottom-up text generation because parent summaries depend only on child text.
+        if (pendingEmbeddings.Count > 0)
+        {
+            var vectors = await EmbeddingBatchExecutor.GenerateInBatchesAsync(
+                embeddings,
+                pendingEmbeddings.Select(item => item.Summary).ToArray(),
+                embeddingPolicy,
+                ct);
+            for (var i = 0; i < pendingEmbeddings.Count; i++)
+            {
+                var item = pendingEmbeddings[i];
+                prepared[item.Node.Id] = item.Node with { SummaryEmbedding = vectors[i] };
+            }
         }
         return nodes.Select(node => prepared[node.Id]).ToArray();
     }

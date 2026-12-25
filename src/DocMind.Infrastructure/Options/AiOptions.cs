@@ -23,6 +23,9 @@ public sealed class EmbeddingOptions
     public const string CheapestOpenAiModel = "text-embedding-3-small";
 
     public bool ContextualPrefix { get; set; }
+    public int MaxBatchInputs { get; set; } = 128;
+    public int MaxBatchTokens { get; set; } = 150_000;
+    public int MaxInputTokens { get; set; } = 7_500;
     public string? Provider { get; set; }
     public string? ApiKey { get; set; }
     public string? BaseUrl { get; set; }
