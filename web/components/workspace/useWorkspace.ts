@@ -148,8 +148,13 @@ export function useWorkspace() {
           const active = items.find((item) => item.status === "processing" || item.status === "uploading");
           setUploadProgress(active ? `${active.fileName}: ${active.detail}` : "");
         },
-        onFileSettled: async () => {
+        onFileSettled: async (item) => {
           if (notebookRef.current !== id) return;
+          if (item.status === "failed" && item.statusCode === 401) {
+            setFailure({ status: 401, message: item.error ?? "Authentication required." });
+            setQuota(undefined);
+            return;
+          }
           await reload(id, scopeRequests.current?.signal).catch(() => {});
           void refreshQuota();
         },

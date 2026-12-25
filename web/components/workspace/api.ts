@@ -13,7 +13,7 @@ export async function apiRequest(path: string, init: RequestInit = {}) {
   const response = await fetch(`${API_URL}${path}`, { ...init, credentials: "include" });
   if (response.ok) return response;
   const detail = await response.json().catch(() => null);
-  const message = response.status === 401 ? "Sign in with an active invite to continue."
+  const message = response.status === 401 ? "Session expired or invalid — please sign in at /login to continue."
     : response.status === 403 ? "Your account cannot access this workspace."
     : detail?.error ?? (response.status === 429 ? "Your daily quota has been reached." : `Request failed (${response.status}).`);
   throw new ApiError(response.status, message, detail?.resetAtUtc, detail?.code);
