@@ -1,20 +1,20 @@
 import { apiJson, failureFrom, waitForJob } from "./api";
 import type { UploadQueueItem } from "./types";
-import { enqueueFilesInQueue, type EnqueueDocumentResponse } from "./uploadQueue";
+import {
+  createUploadQueueController,
+  type EnqueueDocumentResponse,
+  type UploadQueueController,
+} from "./uploadQueue";
 
-export function uploadNotebookFiles(
-  files: File[],
-  notebookId: string,
-  callbacks: {
-    signal?: AbortSignal;
-    onUpdate: (item: UploadQueueItem) => void;
-    onSettled?: (item: UploadQueueItem) => void | Promise<void>;
-  },
-): Promise<UploadQueueItem[]> {
-  return enqueueFilesInQueue(files, notebookId, {
-    signal: callbacks.signal,
-    onUpdate: callbacks.onUpdate,
-    onSettled: callbacks.onSettled,
+export function createNotebookUploadController(callbacks: {
+  onChange: (items: UploadQueueItem[]) => void;
+  onFileSettled?: (item: UploadQueueItem) => void | Promise<void>;
+  autoClearDelayMs?: number;
+}): UploadQueueController {
+  return createUploadQueueController({
+    autoClearDelayMs: callbacks.autoClearDelayMs ?? 1500,
+    onChange: callbacks.onChange,
+    onFileSettled: callbacks.onFileSettled,
     extractFailure: failureFrom,
     enqueueFile: async (file, targetNotebookId, sig) => {
       const body = new FormData();

@@ -4,6 +4,7 @@ import { useRef, useState } from "react";
 import { ChevronDown, ChevronRight, FileText, Loader2, Plus, Upload, X } from "lucide-react";
 import { apiJson } from "./api";
 import type { SourceDocument, SourceScope, SourceTree, TreeNode, UploadQueueItem } from "./types";
+import { formatUploadQueueHeader } from "./uploadQueue";
 
 export type TreeSelections = Record<string, string[] | undefined>;
 
@@ -183,9 +184,9 @@ export function TreeSourcesPanel({ documents, choices, onChoice, onUpload, onSee
       {uploadQueue.length > 0 && (
         <section aria-label="Upload Queue" className="mt-3 flex shrink-0 flex-col gap-1.5 rounded-xl border border-ws-line bg-ws-card p-2.5">
           <div className="flex items-center justify-between gap-2 border-b border-ws-line pb-1.5">
-            <span className="text-[11px] font-medium">Upload Queue · {uploadQueue.length} {uploadQueue.length === 1 ? "file" : "files"}</span>
+            <span className="truncate text-[11px] font-medium tabular-nums">{formatUploadQueueHeader(uploadQueue)}</span>
             {onClearSettledQueue && uploadQueue.some((q) => q.status === "ready" || q.status === "failed") && (
-              <button type="button" onClick={onClearSettledQueue} className="text-[11px] text-indigo-400 hover:text-indigo-300">
+              <button type="button" onClick={onClearSettledQueue} className="shrink-0 text-[11px] text-indigo-400 hover:text-indigo-300">
                 Clear done
               </button>
             )}
@@ -212,6 +213,7 @@ export function TreeSourcesPanel({ documents, choices, onChoice, onUpload, onSee
                       : item.status === "uploading"
                         ? "Uploading"
                         : item.detail;
+              const canRemove = item.status === "queued" || item.status === "ready" || item.status === "failed";
               return (
                 <div key={item.id} className={`rounded-md border px-2 py-1.5 text-[11px] ${item.status === "failed" ? "border-rose-500/35 bg-rose-500/10" : "border-ws-line bg-ws-rail"}`}>
                   <div className="flex items-center justify-between gap-1.5">
@@ -220,8 +222,13 @@ export function TreeSourcesPanel({ documents, choices, onChoice, onUpload, onSee
                       {(item.status === "uploading" || item.status === "processing") && <Loader2 size={10} className="animate-spin" />}
                       <span className="max-w-32 truncate">{statusLabel}</span>
                     </span>
-                    {onDismissQueueItem && (item.status === "ready" || item.status === "failed") && (
-                      <button type="button" onClick={() => onDismissQueueItem(item.id)} aria-label={`Dismiss ${item.fileName}`} className="text-ws-muted hover:text-foreground">
+                    {onDismissQueueItem && canRemove && (
+                      <button
+                        type="button"
+                        onClick={() => onDismissQueueItem(item.id)}
+                        aria-label={item.status === "queued" ? `Cancel ${item.fileName}` : `Dismiss ${item.fileName}`}
+                        className="text-ws-muted hover:text-foreground"
+                      >
                         <X size={12} />
                       </button>
                     )}

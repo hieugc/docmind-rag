@@ -158,3 +158,95 @@ test("authClient sanitizes redirect targets and posts admin/user credentials cle
     password: "Password123!",
   });
 });
+
+test("createUploadQueueController runs 1 active FIFO, auto-clears Ready items, keeps Failed, and supports cancel", async () => {
+  const { createUploadQueueController, summarizeUploadQueue } = await import("../components/workspace/uploadQueue.ts");
+
+  let releaseFirst;
+  const firstStarted = new Promise((resolve) => {
+    releaseFirst = resolve;
+  });
+  let firstGate;
+  const unblockFirst = new Promise((resolve) => {
+    firstGate = resolve;
+  });
+
+  let maxConcurrent = 0;
+  let activeNow = 0;
+  const startedOrder = [];
+  const snapshots = [];
+  const settledReady = [];
+
+  const controller = createUploadQueueController({
+    autoClearDelayMs: 25,
+    onChange: (items) => {
+      snapshots.push(items.map((i) => ({ id: i.id, fileName: i.fileName, status: i.status, statusCode: i.statusCode })));
+    },
+    onFileSettled: (item) => {
+      if (item.status === "ready") settledReady.push(item.fileName);
+    },
+    enqueueFile: async (file) => {
+      activeNow++;
+      maxConcurrent = Math.max(maxConcurrent, activeNow);
+      startedOrder.push(file.name);
+      if (file.name === "1-first.md") {
+        releaseFirst();
+        await unblockFirst;
+      }
+      if (file.name === "2-fail.pdf") {
+        activeNow--;
+        const err = new Error("Document limit reached (10/10).");
+        err.status = 429;
+        throw err;
+      }
+      return { id: `doc-${file.name}`, jobId: `job-${file.name}` };
+    },
+    pollJob: async (jobId) => {
+      activeNow--;
+      return `Indexed (${jobId})`;
+    },
+  });
+
+  const f1 = new File(["1"], "1-first.md", { type: "text/markdown" });
+  const f2 = new File(["2"], "2-fail.pdf", { type: "application/pdf" });
+  const f3 = new File(["3"], "3-cancel.md", { type: "text/markdown" });
+  const f4 = new File(["4"], "4-last.md", { type: "text/markdown" });
+
+  const runPromise = controller.enqueue([f1, f2, f3], "nb-1");
+  await firstStarted;
+
+  // Drop 4th file while #1 is still uploading/active and cancel #3 while it is queued.
+  void controller.enqueue([f4], "nb-1");
+  const midItems = controller.getItems();
+  assert.equal(midItems.length, 4);
+  const midSummary = summarizeUploadQueue(midItems);
+  assert.equal(midSummary.active, 1);
+  assert.equal(midSummary.queued, 3);
+  assert.deepEqual(midItems.map((i) => [i.fileName, i.status]), [
+    ["1-first.md", "uploading"],
+    ["2-fail.pdf", "queued"],
+    ["3-cancel.md", "queued"],
+    ["4-last.md", "queued"],
+  ]);
+
+  const cancelTarget = midItems.find((i) => i.fileName === "3-cancel.md");
+  controller.dismissOrCancel(cancelTarget.id);
+  assert.equal(summarizeUploadQueue(controller.getItems()).queued, 2);
+
+  firstGate();
+  await runPromise;
+
+  // Wait for Ready auto-clear (25ms) to remove 1-first.md and 4-last.md while preserving 2-fail.pdf.
+  await new Promise((resolve) => setTimeout(resolve, 60));
+
+  assert.equal(maxConcurrent, 1);
+  assert.deepEqual(startedOrder, ["1-first.md", "2-fail.pdf", "4-last.md"]);
+  assert.deepEqual(settledReady, ["1-first.md", "4-last.md"]);
+
+  const remaining = controller.getItems();
+  assert.equal(remaining.length, 1);
+  assert.equal(remaining[0].fileName, "2-fail.pdf");
+  assert.equal(remaining[0].status, "failed");
+  assert.equal(remaining[0].statusCode, 429);
+  controller.dispose();
+});

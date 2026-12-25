@@ -6,7 +6,8 @@ import { FileText, FolderPlus, Loader2, RefreshCw, ScanSearch, ShieldAlert, Tras
 
 import { API_URL, checkEngineReadiness } from "../workspace/api";
 import type { EngineStatus, UploadQueueItem } from "../workspace/types";
-import { uploadNotebookFiles } from "../workspace/notebookUpload";
+import { createNotebookUploadController } from "../workspace/notebookUpload";
+import { formatUploadQueueHeader, type UploadQueueController } from "../workspace/uploadQueue";
 
 interface Notebook {
   id: string;
@@ -48,7 +49,8 @@ export function NotebooksPanel() {
 
   const [docs, setDocs] = useState<DocItem[]>([]);
   const [activeDocId, setActiveDocId] = useState("");
-  const uploadRequest = useRef<AbortController | null>(null);
+  const uploadController = useRef<UploadQueueController | null>(null);
+  const notebookIdRef = useRef("");
   const [uploadQueue, setUploadQueue] = useState<UploadQueueItem[]>([]);
   const [uploadProgress, setUploadProgress] = useState("");
 
@@ -124,6 +126,7 @@ export function NotebooksPanel() {
         const list: Notebook[] = await res.json();
         setNotebooks(list);
         if (list.length > 0) {
+          notebookIdRef.current = list[0].id;
           setActiveNotebookId(list[0].id);
           const dRes = await fetch(`${API_URL}/api/documents?notebookId=${list[0].id}`, { credentials: "include" });
           if (active && dRes.ok) {
@@ -157,12 +160,15 @@ export function NotebooksPanel() {
       });
     return () => {
       active = false;
-      uploadRequest.current?.abort();
+      uploadController.current?.dispose();
+      uploadController.current = null;
     };
   }, []);
 
   const handleSelectNotebook = async (nbId: string) => {
-    uploadRequest.current?.abort();
+    uploadController.current?.dispose();
+    uploadController.current = null;
+    notebookIdRef.current = nbId;
     setUploadQueue([]);
     setUploadProgress("");
     setActiveNotebookId(nbId);
@@ -215,44 +221,25 @@ export function NotebooksPanel() {
   const handleUpload = async (files: File[]) => {
     if (!activeNotebookId || !files.length) return;
     setError(null);
-    if (!uploadRequest.current || uploadRequest.current.signal.aborted) {
-      uploadRequest.current = new AbortController();
-    }
-    const signal = uploadRequest.current.signal;
-    const targetNotebookId = activeNotebookId;
     setStatusMsg(null);
+    const targetNotebookId = activeNotebookId;
 
-    const upsertQueueItem = (nextItem: UploadQueueItem) => {
-      if (signal.aborted) return;
-      setUploadQueue((prev) => {
-        const idx = prev.findIndex((item) => item.id === nextItem.id);
-        const updated = idx >= 0
-          ? prev.map((item) => (item.id === nextItem.id ? nextItem : item))
-          : [nextItem, ...prev];
-        const active = updated.find((item) => item.status === "processing" || item.status === "uploading");
-        setUploadProgress(active ? `${active.fileName}: ${active.detail}` : "");
-        return updated;
-      });
-    };
-
-    const completed = await uploadNotebookFiles(files, targetNotebookId, {
-      signal,
-      onUpdate: upsertQueueItem,
-      onSettled: async () => {
-        if (!signal.aborted) {
+    if (!uploadController.current) {
+      uploadController.current = createNotebookUploadController({
+        onChange: (items) => {
+          if (notebookIdRef.current !== targetNotebookId) return;
+          setUploadQueue(items);
+          const active = items.find((item) => item.status === "processing" || item.status === "uploading");
+          setUploadProgress(active ? `${active.fileName}: ${active.detail}` : "");
+        },
+        onFileSettled: async () => {
+          if (notebookIdRef.current !== targetNotebookId) return;
           await loadDocs(targetNotebookId).catch(() => {});
-        }
-      },
-    });
-
-    if (!signal.aborted) {
-      const readyCount = completed.filter((item) => item.status === "ready").length;
-      const failedCount = completed.filter((item) => item.status === "failed").length;
-      if (readyCount > 0 || failedCount > 0) {
-        setStatusMsg(`Queue finished: ${readyCount} indexed, ${failedCount} failed.`);
-      }
-      setUploadProgress("");
+        },
+      });
     }
+
+    await uploadController.current.enqueue(files, targetNotebookId);
   };
 
   const handleToggleDoc = async (doc: DocItem) => {
@@ -414,11 +401,11 @@ export function NotebooksPanel() {
           {uploadQueue.length > 0 && (
             <div aria-label="Notebook upload queue" className="mb-4 rounded-lg border border-zinc-800 bg-panel-low p-3 text-xs">
               <div className="mb-2 flex items-center justify-between gap-2">
-                <span className="font-medium text-zinc-200">Upload Queue ({uploadQueue.length})</span>
+                <span className="font-medium text-zinc-200 tabular-nums">{formatUploadQueueHeader(uploadQueue)}</span>
                 {uploadQueue.some((q) => q.status === "ready" || q.status === "failed") && (
                   <button
                     type="button"
-                    onClick={() => setUploadQueue((prev) => prev.filter((q) => q.status !== "ready" && q.status !== "failed"))}
+                    onClick={() => uploadController.current?.clearSettled()}
                     className="text-[11px] text-indigo-300 hover:text-indigo-200"
                   >
                     Clear finished
@@ -426,29 +413,32 @@ export function NotebooksPanel() {
                 )}
               </div>
               <div className="max-h-36 space-y-1.5 overflow-y-auto">
-                {uploadQueue.map((item) => (
-                  <div key={item.id} className={`flex items-center justify-between gap-2 rounded border px-2.5 py-1.5 ${item.status === "failed" ? "border-rose-500/40 bg-rose-500/10" : "border-zinc-800 bg-zinc-950/70"}`}>
-                    <div className="min-w-0 flex-1">
-                      <p className="truncate font-mono text-[11px] text-zinc-100">{item.fileName}</p>
-                      <p className={`truncate text-[11px] ${item.status === "failed" ? "text-rose-300" : "text-zinc-400"}`}>{item.detail}</p>
+                {uploadQueue.map((item) => {
+                  const canRemove = item.status === "queued" || item.status === "ready" || item.status === "failed";
+                  return (
+                    <div key={item.id} className={`flex items-center justify-between gap-2 rounded border px-2.5 py-1.5 ${item.status === "failed" ? "border-rose-500/40 bg-rose-500/10" : "border-zinc-800 bg-zinc-950/70"}`}>
+                      <div className="min-w-0 flex-1">
+                        <p className="truncate font-mono text-[11px] text-zinc-100">{item.fileName}</p>
+                        <p className={`truncate text-[11px] ${item.status === "failed" ? "text-rose-300" : "text-zinc-400"}`}>{item.detail}</p>
+                      </div>
+                      <div className="flex shrink-0 items-center gap-1.5">
+                        <span className={`rounded px-1.5 py-0.5 text-[10px] font-medium ${item.status === "ready" ? "bg-emerald-500/15 text-emerald-300" : item.status === "failed" ? "bg-rose-500/15 text-rose-300" : item.status === "queued" ? "bg-zinc-800 text-zinc-400" : "bg-indigo-500/15 text-indigo-200"}`}>
+                          {item.status === "ready" ? "Ready" : item.status === "failed" ? "Failed" : item.status === "uploading" ? "Uploading" : item.status === "queued" ? "Queued" : "Processing"}
+                        </span>
+                        {canRemove && (
+                          <button
+                            type="button"
+                            aria-label={item.status === "queued" ? `Cancel ${item.fileName}` : `Dismiss ${item.fileName}`}
+                            onClick={() => uploadController.current?.dismissOrCancel(item.id)}
+                            className="text-zinc-500 hover:text-zinc-200"
+                          >
+                            <X className="size-3.5" />
+                          </button>
+                        )}
+                      </div>
                     </div>
-                    <div className="flex shrink-0 items-center gap-1.5">
-                      <span className={`rounded px-1.5 py-0.5 text-[10px] font-medium ${item.status === "ready" ? "bg-emerald-500/15 text-emerald-300" : item.status === "failed" ? "bg-rose-500/15 text-rose-300" : "bg-indigo-500/15 text-indigo-200"}`}>
-                        {item.status === "ready" ? "Ready" : item.status === "failed" ? "Failed" : item.status === "uploading" ? "Uploading" : item.status === "queued" ? "Queued" : "Processing"}
-                      </span>
-                      {(item.status === "ready" || item.status === "failed") && (
-                        <button
-                          type="button"
-                          aria-label={`Dismiss ${item.fileName}`}
-                          onClick={() => setUploadQueue((prev) => prev.filter((q) => q.id !== item.id))}
-                          className="text-zinc-500 hover:text-zinc-200"
-                        >
-                          <X className="size-3.5" />
-                        </button>
-                      )}
-                    </div>
-                  </div>
-                ))}
+                  );
+                })}
               </div>
             </div>
           )}

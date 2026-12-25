@@ -31,6 +31,243 @@ function makeQueueId(file: File, index: number): string {
   return `${rand}-${index}-${file.name}`;
 }
 
+export interface UploadQueueSummary {
+  active: number;
+  queued: number;
+  ready: number;
+  failed: number;
+}
+
+export interface UploadQueueController {
+  enqueue: (files: File[], notebookId: string) => Promise<void>;
+  dismissOrCancel: (id: string) => void;
+  clearSettled: () => void;
+  dispose: () => void;
+  getItems: () => UploadQueueItem[];
+}
+
+export interface UploadQueueControllerOptions {
+  autoClearDelayMs?: number;
+  onChange: (items: UploadQueueItem[]) => void;
+  onFileSettled?: (item: UploadQueueItem) => void | Promise<void>;
+  enqueueFile: (file: File, notebookId: string, signal?: AbortSignal) => Promise<EnqueueDocumentResponse>;
+  pollJob: (jobId: string, onProgress: (detail: string) => void, signal?: AbortSignal) => Promise<string>;
+  extractFailure?: (error: unknown) => WorkspaceFailure;
+}
+
+export function summarizeUploadQueue(items: UploadQueueItem[]): UploadQueueSummary {
+  let active = 0;
+  let queued = 0;
+  let ready = 0;
+  let failed = 0;
+  for (const item of items) {
+    if (item.status === "uploading" || item.status === "processing") active++;
+    else if (item.status === "queued") queued++;
+    else if (item.status === "ready") ready++;
+    else if (item.status === "failed") failed++;
+  }
+  return { active, queued, ready, failed };
+}
+
+export function formatUploadQueueHeader(items: UploadQueueItem[]): string {
+  const s = summarizeUploadQueue(items);
+  const parts: string[] = [];
+  if (s.active > 0) parts.push(`${s.active} active`);
+  if (s.queued > 0) parts.push(`${s.queued} queued`);
+  if (s.ready > 0) parts.push(`${s.ready} ready`);
+  if (s.failed > 0) parts.push(`${s.failed} failed`);
+  return parts.length ? `Upload Queue · ${parts.join(" · ")}` : "Upload Queue";
+}
+
+export function createUploadQueueController(options: UploadQueueControllerOptions): UploadQueueController {
+  const extractFailure = options.extractFailure ?? defaultExtractFailure;
+  const autoClearDelayMs = options.autoClearDelayMs ?? 1500;
+  let items: UploadQueueItem[] = [];
+  const pendingFiles = new Map<string, { file: File; notebookId: string }>();
+  const timers = new Map<string, ReturnType<typeof setTimeout>>();
+  let activeAbort: AbortController | null = null;
+  let drainingPromise: Promise<void> | null = null;
+  let disposed = false;
+
+  const emit = () => {
+    if (!disposed) options.onChange([...items]);
+  };
+
+  const clearTimer = (id: string) => {
+    const timer = timers.get(id);
+    if (timer) {
+      clearTimeout(timer);
+      timers.delete(id);
+    }
+  };
+
+  const removeItem = (id: string) => {
+    clearTimer(id);
+    pendingFiles.delete(id);
+    const next = items.filter((item) => item.id !== id);
+    if (next.length !== items.length) {
+      items = next;
+      emit();
+    }
+  };
+
+  const updateItem = (id: string, patch: Partial<UploadQueueItem>): UploadQueueItem | undefined => {
+    let updated: UploadQueueItem | undefined;
+    items = items.map((item) => {
+      if (item.id !== id) return item;
+      updated = { ...item, ...patch };
+      return updated;
+    });
+    emit();
+    return updated;
+  };
+
+  const scheduleAutoClear = (id: string) => {
+    if (disposed || !Number.isFinite(autoClearDelayMs)) return;
+    if (autoClearDelayMs <= 0) {
+      removeItem(id);
+      return;
+    }
+    clearTimer(id);
+    const timer = setTimeout(() => {
+      timers.delete(id);
+      if (!disposed) removeItem(id);
+    }, autoClearDelayMs);
+    timers.set(id, timer);
+  };
+
+  const drainLoop = async () => {
+    try {
+      while (!disposed) {
+        const next = items.find((item) => item.status === "queued");
+        if (!next) break;
+        const payload = pendingFiles.get(next.id);
+        if (!payload) {
+          removeItem(next.id);
+          continue;
+        }
+
+        const abort = new AbortController();
+        activeAbort = abort;
+        updateItem(next.id, { status: "uploading", detail: "Uploading…" });
+
+        try {
+          const response = await options.enqueueFile(payload.file, payload.notebookId, abort.signal);
+          if (disposed || abort.signal.aborted) break;
+
+          if (!response.jobId) {
+            pendingFiles.delete(next.id);
+            const settled = updateItem(next.id, {
+              documentId: response.id,
+              status: "ready",
+              detail: response.deduplicated ? "Ready (already indexed)" : "Ready",
+            });
+            if (settled && options.onFileSettled) await options.onFileSettled(settled);
+            scheduleAutoClear(next.id);
+            continue;
+          }
+
+          updateItem(next.id, {
+            documentId: response.id,
+            jobId: response.jobId,
+            status: "processing",
+            detail: "Processing…",
+          });
+
+          const summary = await options.pollJob(
+            response.jobId,
+            (progress) => {
+              if (!disposed && !abort.signal.aborted) {
+                updateItem(next.id, { status: "processing", detail: progress || "Processing…" });
+              }
+            },
+            abort.signal,
+          );
+          if (disposed || abort.signal.aborted) break;
+
+          pendingFiles.delete(next.id);
+          const readyItem = updateItem(next.id, {
+            status: "ready",
+            detail: summary || "Ready",
+          });
+          if (readyItem && options.onFileSettled) await options.onFileSettled(readyItem);
+          scheduleAutoClear(next.id);
+        } catch (error) {
+          if (disposed || abort.signal.aborted || (error instanceof DOMException && error.name === "AbortError")) {
+            break;
+          }
+          pendingFiles.delete(next.id);
+          const failure = extractFailure(error);
+          const failedItem = updateItem(next.id, {
+            status: "failed",
+            detail: failure.message,
+            error: failure.message,
+            statusCode: failure.status,
+          });
+          if (failedItem && options.onFileSettled) await options.onFileSettled(failedItem);
+        } finally {
+          if (activeAbort === abort) activeAbort = null;
+        }
+      }
+    } finally {
+      drainingPromise = null;
+      if (!disposed && items.some((item) => item.status === "queued")) {
+        drainingPromise = drainLoop();
+      }
+    }
+  };
+
+  return {
+    enqueue: (files: File[], notebookId: string) => {
+      if (disposed || !files.length) return Promise.resolve();
+      const added: UploadQueueItem[] = files.map((file, index) => {
+        const id = makeQueueId(file, index);
+        pendingFiles.set(id, { file, notebookId });
+        return {
+          id,
+          fileName: file.name,
+          status: "queued",
+          detail: "Queued",
+        };
+      });
+      items = [...items, ...added];
+      emit();
+      if (!drainingPromise) {
+        drainingPromise = drainLoop();
+      }
+      return drainingPromise;
+    },
+    dismissOrCancel: (id: string) => {
+      const target = items.find((item) => item.id === id);
+      if (!target) return;
+      if (target.status === "queued" || target.status === "ready" || target.status === "failed") {
+        removeItem(id);
+      }
+    },
+    clearSettled: () => {
+      const settledIds = items.filter((item) => item.status === "ready" || item.status === "failed").map((i) => i.id);
+      if (!settledIds.length) return;
+      for (const id of settledIds) {
+        clearTimer(id);
+        pendingFiles.delete(id);
+      }
+      const removeSet = new Set(settledIds);
+      items = items.filter((item) => !removeSet.has(item.id));
+      emit();
+    },
+    dispose: () => {
+      disposed = true;
+      activeAbort?.abort();
+      activeAbort = null;
+      for (const timer of timers.values()) clearTimeout(timer);
+      timers.clear();
+      pendingFiles.clear();
+      items = [];
+    },
+    getItems: () => [...items],
+  };
+}
+
 export async function enqueueFilesInQueue(
   files: File[],
   notebookId: string,

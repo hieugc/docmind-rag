@@ -4,7 +4,8 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { apiJson, apiRequest, checkEngineReadiness, failureFrom, formatCitation, jsonBody, messagesAfterChatError } from "./api";
 import { readChatStream, type ChatEvent } from "./chatStream";
 import type { ChatSession, Citation, EngineStatus, Message, Notebook, Quota, SourceDocument, SourceScope, UploadQueueItem, WorkspaceFailure } from "./types";
-import { uploadNotebookFiles } from "./notebookUpload";
+import { createNotebookUploadController } from "./notebookUpload";
+import type { UploadQueueController } from "./uploadQueue";
 
 export function useWorkspace() {
   const [notebooks, setNotebooks] = useState<Notebook[]>([]);
@@ -21,6 +22,7 @@ export function useWorkspace() {
   const [uploadProgress, setUploadProgress] = useState("");
   const [loading, setLoading] = useState(true);
   const notebookRef = useRef("");
+  const uploadController = useRef<UploadQueueController | null>(null);
   const sessionRequests = useRef<AbortController | null>(null);
   const scopeRequests = useRef<AbortController | null>(null);
   const stream = useRef<AbortController | null>(null);
@@ -49,6 +51,8 @@ export function useWorkspace() {
   }, []);
 
   const selectNotebook = useCallback(async (id: string) => {
+    uploadController.current?.dispose();
+    uploadController.current = null;
     scopeRequests.current?.abort();
     sessionRequests.current?.abort();
     stream.current?.abort();
@@ -87,6 +91,8 @@ export function useWorkspace() {
 
     return () => {
       init.abort();
+      uploadController.current?.dispose();
+      uploadController.current = null;
       scopeRequests.current?.abort();
       sessionRequests.current?.abort();
       stream.current?.abort();
@@ -132,39 +138,33 @@ export function useWorkspace() {
   async function upload(files: File[]) {
     if (!notebookId || !files.length) return;
     const id = notebookId;
-    const signal = scopeRequests.current?.signal;
     setFailure(undefined);
 
-    const upsertQueueItem = (nextItem: UploadQueueItem) => {
-      if (signal?.aborted || notebookRef.current !== id) return;
-      setUploadQueue((current) => {
-        const index = current.findIndex((item) => item.id === nextItem.id);
-        const updated = index >= 0
-          ? current.map((item) => (item.id === nextItem.id ? nextItem : item))
-          : [nextItem, ...current];
-        const active = updated.find((item) => item.status === "processing" || item.status === "uploading");
-        setUploadProgress(active ? `${active.fileName}: ${active.detail}` : "");
-        return updated;
+    if (!uploadController.current) {
+      uploadController.current = createNotebookUploadController({
+        onChange: (items) => {
+          if (notebookRef.current !== id) return;
+          setUploadQueue(items);
+          const active = items.find((item) => item.status === "processing" || item.status === "uploading");
+          setUploadProgress(active ? `${active.fileName}: ${active.detail}` : "");
+        },
+        onFileSettled: async () => {
+          if (notebookRef.current !== id) return;
+          await reload(id, scopeRequests.current?.signal).catch(() => {});
+          void refreshQuota();
+        },
       });
-    };
+    }
 
-    await uploadNotebookFiles(files, id, {
-      signal,
-      onUpdate: upsertQueueItem,
-      onSettled: async () => {
-        if (signal?.aborted || notebookRef.current !== id) return;
-        await reload(id, signal).catch(() => {});
-        void refreshQuota();
-      },
-    });
+    await uploadController.current.enqueue(files, id);
   }
 
   function dismissQueueItem(queueId: string) {
-    setUploadQueue((current) => current.filter((item) => item.id !== queueId));
+    uploadController.current?.dismissOrCancel(queueId);
   }
 
   function clearSettledQueue() {
-    setUploadQueue((current) => current.filter((item) => item.status !== "ready" && item.status !== "failed"));
+    uploadController.current?.clearSettled();
   }
 
   async function seedDemo() {
