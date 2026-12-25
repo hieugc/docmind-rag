@@ -48,6 +48,8 @@ services:
       Embedding__RequestDimensions: ${DOCMIND_EMBEDDING_REQUEST_DIMENSIONS:-false}
       Embedding__ContextualPrefix: ${DOCMIND_CONTEXTUAL_PREFIX:-false}
       Rag__FullContextMaxTokens: ${DOCMIND_FULL_CONTEXT_MAX_TOKENS:-40000}
+      Rag__EvaluationAnswerTimeoutMs: ${DOCMIND_EVAL_ANSWER_TIMEOUT_MS:-60000}
+      Rag__GroundingJudgeTimeoutMs: ${DOCMIND_GROUNDING_JUDGE_TIMEOUT_MS:-45000}
       Rerank__Provider: ${DOCMIND_RERANK_PROVIDER:-}
       Rerank__Api: ${DOCMIND_RERANK_API:-tei}
       Rerank__Endpoint: ${DOCMIND_RERANK_ENDPOINT:-}
@@ -55,6 +57,7 @@ services:
       Rerank__ApiKey: ${DOCMIND_RERANK_API_KEY:-}
       Rerank__Enabled: ${DOCMIND_RERANK_ENABLED:-false}
       Rerank__TimeoutMs: ${DOCMIND_RERANK_TIMEOUT_MS:-2000}
+      Rerank__MinScore: ${DOCMIND_RERANK_MIN_SCORE:-}
       Cors__AllowedOrigins__0: http://localhost:${DOCMIND_WEB_PORT:-3000}
       Cors__AllowedOrigins__1: http://127.0.0.1:${DOCMIND_WEB_PORT:-3000}
       Storage__Provider: ${DOCMIND_STORAGE_PROVIDER:-Local}
@@ -62,9 +65,12 @@ services:
       Storage__Region: ${DOCMIND_STORAGE_REGION:-us-east-1}
       # Mount doclayout_yolo.onnx (e.g. /models/doclayout_yolo.onnx) and set DOCMIND_INSTALL_POPPLER=true for PDF ingestion.
       Ingestion__LayoutModelPath: ${DOCMIND_LAYOUT_MODEL_PATH:-doclayout_yolo.onnx}
+      Ingestion__HighDpiRegionScalePx: ${DOCMIND_HIGH_DPI_REGION_SCALE_PX:-3200}
       Ingestion__RegionCropPaddingPx: ${DOCMIND_REGION_CROP_PADDING_PX:-10}
       Ingestion__MaxRegionsPerBatch: ${DOCMIND_MAX_REGIONS_PER_BATCH:-6}
       Ingestion__MaxOcrParallelism: ${DOCMIND_MAX_OCR_PARALLELISM:-3}
+      Ai__OcrEscalationProvider: ${DOCMIND_OCR_ESCALATION_PROVIDER:-}
+      Ai__OcrEscalationModel: ${DOCMIND_OCR_ESCALATION_MODEL:-}
     ports:
       - "127.0.0.1:${DOCMIND_API_PORT:-5080}:8080"
     volumes:

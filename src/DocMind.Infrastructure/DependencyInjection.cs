@@ -225,7 +225,9 @@ public static class DependencyInjection
                 {
                     var eff = await settingsProvider.GetCurrentAsync(ct);
                     return (eff.EffectiveFullContextMaxTokens, eff.ChatMaxOutputTokens);
-                });
+                },
+                Math.Clamp(ragOptions.EvaluationAnswerTimeoutMs, 1000, 600_000),
+                Math.Clamp(ragOptions.GroundingJudgeTimeoutMs, 1000, 300_000));
         });
         var provider = configuration["Rerank:Provider"]?.Trim().ToLowerInvariant();
         if (string.IsNullOrEmpty(provider))
@@ -244,10 +246,13 @@ public static class DependencyInjection
                 || api is not ("tei" or "jina" or "cohere") || api != "tei" && string.IsNullOrWhiteSpace(model)
                 || !string.IsNullOrEmpty(key) && endpoint.Scheme != "https" && !endpoint.IsLoopback)
                 throw new InvalidOperationException("Invalid cross-encoder configuration.");
+            var minScore = configuration.GetValue<double?>("Rerank:MinScore");
+            if (minScore.HasValue && !double.IsFinite(minScore.Value))
+                throw new InvalidOperationException("Invalid cross-encoder MinScore configuration.");
             services.AddHttpClient("CrossEncoder").ConfigurePrimaryHttpMessageHandler(
                 () => new HttpClientHandler { AllowAutoRedirect = false });
             services.AddSingleton<IReranker>(sp => new HttpCrossEncoderReranker(
-                sp.GetRequiredService<IHttpClientFactory>(), endpoint, api, model, key, timeoutMs));
+                sp.GetRequiredService<IHttpClientFactory>(), endpoint, api, model, key, timeoutMs, minScore));
         }
         else if (provider == "llm" && !isMockChat)
         {
@@ -287,6 +292,7 @@ public static class DependencyInjection
             (sp, _) => new DynamicAiRoleChatClient(sp.GetRequiredService<AiModelRouter>(), AiRoutingRole.Chat, boundedNoSdkRetry: true));
         services.AddKeyedSingleton<IChatClient>("ocr-vision-bounded-retry",
             (sp, _) => new DynamicAiRoleChatClient(sp.GetRequiredService<AiModelRouter>(), AiRoutingRole.VisionOcr, boundedNoSdkRetry: true));
+        services.AddSingleton<IOcrEscalationResolver, RouterOcrEscalationResolver>();
         services.AddSingleton<IAudioSpeechSynthesizer>(
             sp => new OpenAiAudioSynthesizer(sp.GetRequiredService<AiModelRouter>().GetAudioOpenAiClient()));
     }
@@ -317,10 +323,31 @@ public static class DependencyInjection
         services.AddKeyedSingleton<IChatClient>("bounded-retry", (_, _) => retryClient.GetChatClient(ai.ChatModel).AsIChatClient());
         services.AddKeyedSingleton<IChatClient>("ocr-vision-bounded-retry", (_, _) => retryClient.GetChatClient(ai.ChatModel).AsIChatClient());
 
+        var esc = ResolvedChatSettings.ResolveOcrEscalation(ai);
+        if (!esc.IsMock && !string.IsNullOrWhiteSpace(esc.ApiKey))
+        {
+            var escOpts = CreateOpenAiClientOptions(esc.Provider, esc.BaseUrl);
+            escOpts.RetryPolicy = new System.ClientModel.Primitives.ClientRetryPolicy(0);
+            var escClient = new OpenAIClient(new ApiKeyCredential(esc.ApiKey), escOpts).GetChatClient(esc.Model).AsIChatClient();
+            services.AddSingleton<IOcrEscalationResolver>(new StaticOcrEscalationResolver(escClient, esc.Provider, esc.Model));
+        }
+
         services.AddSingleton<IChatClient>(
             openAiClient.GetChatClient(ai.ChatModel).AsIChatClient());
         services.AddSingleton<IAudioSpeechSynthesizer>(
             new OpenAiAudioSynthesizer(isOpenAiNative ? openAiClient : null));
+    }
+
+    private sealed class StaticOcrEscalationResolver(IChatClient client, string provider, string model) : IOcrEscalationResolver
+    {
+        public ValueTask<(IChatClient Client, string Provider, string Model)?> TryResolveAsync(
+            string primaryProvider, string primaryModel, CancellationToken ct = default)
+        {
+            if (string.Equals(provider, primaryProvider, StringComparison.OrdinalIgnoreCase)
+                && string.Equals(model, primaryModel, StringComparison.OrdinalIgnoreCase))
+                return ValueTask.FromResult<(IChatClient, string, string)?>(null);
+            return ValueTask.FromResult<(IChatClient, string, string)?>((client, provider, model));
+        }
     }
 
     private static void RegisterEmbeddingGenerator(IServiceCollection services, ResolvedEmbeddingSettings emb)

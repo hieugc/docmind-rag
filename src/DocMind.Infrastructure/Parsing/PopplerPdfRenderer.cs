@@ -12,6 +12,10 @@ public interface IPdfPageRenderer
 {
     Task<OcrPageImageData> RenderPageAsync(string directory, string source, int page, CancellationToken ct,
         (int X, int Y, int Width, int Height)? crop = null);
+
+    Task<OcrPageImageData> RenderPageAsync(string directory, string source, int page, CancellationToken ct,
+        (int X, int Y, int Width, int Height)? crop, int? scalePxOverride)
+        => RenderPageAsync(directory, source, page, ct, crop);
 }
 
 public sealed class PopplerPdfRenderer(
@@ -23,11 +27,16 @@ public sealed class PopplerPdfRenderer(
         ? DefaultSlots
         : new SemaphoreSlim(Math.Clamp(options.Value.PopplerConcurrency, 1, 4), Math.Clamp(options.Value.PopplerConcurrency, 1, 4));
 
-    public async Task<OcrPageImageData> RenderPageAsync(string directory, string source, int page, CancellationToken ct,
+    public Task<OcrPageImageData> RenderPageAsync(string directory, string source, int page, CancellationToken ct,
         (int X, int Y, int Width, int Height)? crop = null)
+        => RenderPageAsync(directory, source, page, ct, crop, scalePxOverride: null);
+
+    public async Task<OcrPageImageData> RenderPageAsync(string directory, string source, int page, CancellationToken ct,
+        (int X, int Y, int Width, int Height)? crop, int? scalePxOverride)
     {
         var effective = settingsProvider is not null ? await settingsProvider.GetCurrentAsync(ct) : null;
-        var scalePx = effective?.RenderScalePx ?? Math.Clamp(options?.Value.RenderScalePx ?? 2000, 800, 4000);
+        var baseScale = effective?.RenderScalePx ?? Math.Clamp(options?.Value.RenderScalePx ?? 2000, 800, 4000);
+        var scalePx = scalePxOverride is > 0 ? Math.Clamp(scalePxOverride.Value, 800, 4000) : baseScale;
         var timeoutSeconds = effective?.PopplerTimeoutSeconds ?? Math.Clamp(options?.Value.PopplerTimeoutSeconds ?? 15, 5, 120);
         return await RenderWithPopplerAsync(directory, source, page, ct, crop, scalePx, timeoutSeconds, _slots);
     }

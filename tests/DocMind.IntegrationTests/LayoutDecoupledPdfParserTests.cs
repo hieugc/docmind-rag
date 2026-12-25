@@ -280,6 +280,155 @@ public sealed class LayoutDecoupledPdfParserTests
     }
 
     [Fact]
+    public async Task GroupsMixedRegionTypesByPromptTaskWhilePreservingXyCutReadingOrder()
+    {
+        var regions = new[]
+        {
+            new LayoutRegion("plain_text", 10, 10, 180, 30, 0.95),
+            new LayoutRegion("table", 10, 40, 180, 70, 0.95),
+            new LayoutRegion("plain_text", 10, 80, 180, 110, 0.95),
+            new LayoutRegion("isolate_formula", 10, 120, 180, 150, 0.95),
+            new LayoutRegion("table", 10, 160, 180, 190, 0.95),
+        };
+        var ocr = new RecordingBatchOcrService();
+        var parser = new LayoutDecoupledPdfParser(
+            new StubDetector(_ => regions),
+            ocr,
+            new StubRenderer(0),
+            new ReadyPdfEngine(),
+            new NoOpOcrPageStorage(),
+            Options.Create(new IngestionOptions { MaxRegionsPerBatch = 6, RegionCropPaddingPx = 0 }));
+
+        var segments = await parser.ParseAsync(new MemoryStream(CreateSinglePagePdf()), "mixed-order.pdf");
+
+        Assert.Equal(["plain_text", "table", "plain_text", "isolate_formula", "table"],
+            segments.Select(s => s.SourceMeta?.RegionType ?? "").ToArray());
+        Assert.Equal(3, ocr.BatchRegionTypes.Count);
+        Assert.All(ocr.BatchRegionTypes, group => Assert.Single(group.Distinct()));
+    }
+
+    [Fact]
+    public async Task Stage2HighDpiCropScalesTableAndFormulaCoordinatesAndFallsBackCleanlyOnFailure()
+    {
+        var regions = new[]
+        {
+            new LayoutRegion("plain_text", 10, 10, 90, 40, 0.95),
+            new LayoutRegion("table", 20, 50, 120, 100, 0.95),
+            new LayoutRegion("isolate_formula", 40, 120, 140, 160, 0.95)
+        };
+        var renderer = new HighDpiRecordingRenderer();
+        var ocr = new RecordingBatchOcrService();
+        var parser = new LayoutDecoupledPdfParser(
+            new StubDetector(_ => regions),
+            ocr,
+            renderer,
+            new ReadyPdfEngine(),
+            new NoOpOcrPageStorage(),
+            Options.Create(new IngestionOptions
+            {
+                RenderScalePx = 2000,
+                HighDpiRegionScalePx = 3200,
+                RegionCropPaddingPx = 0,
+                MaxRegionsPerBatch = 6
+            }));
+
+        var segments = await parser.ParseAsync(new MemoryStream(CreateSinglePagePdf()), "high-dpi.pdf");
+
+        Assert.Equal(3, segments.Count);
+        Assert.Equal(2, renderer.HighDpiCrops.Count);
+        // StubRenderer returns 200x200 image, scale = 3200/200 = 16 -> table (20,50,120,100) => (320, 800, 1600, 800)
+        Assert.Contains(renderer.HighDpiCrops, c => c.Scale == 3200 && c.Crop == (320, 800, 1600, 800));
+        Assert.Contains(renderer.HighDpiCrops, c => c.Scale == 3200 && c.Crop == (640, 1920, 1600, 640));
+        // Bbox must remain mapped in Stage 1 geometry (table 20..120 on 200px wide -> 40..240 on 400pt page)
+        var tableSeg = Assert.Single(segments, s => s.SourceMeta?.RegionType == "table");
+        Assert.Equal([40d, 200d, 240d, 300d], tableSeg.SourceMeta?.Bbox);
+
+        // If high-DPI Poppler render throws, Stage 2 falls back to Stage 1 SKBitmap crop cleanly
+        renderer.ThrowOnHighDpi = true;
+        var fallbackSegments = await parser.ParseAsync(new MemoryStream(CreateSinglePagePdf()), "high-dpi-fallback.pdf");
+        Assert.Equal(3, fallbackSegments.Count);
+    }
+
+    [Fact]
+    public async Task VisionOcr_RunsSingleIsolationRetryInSingleModelMode_AndEscalatesWhenConfigured()
+    {
+        using var testDb = TestPostgresDatabase.Create();
+        var services = new ServiceCollection();
+        services.AddScoped<MutableTenantContext>();
+        services.AddScoped<ITenantContext>(sp => sp.GetRequiredService<MutableTenantContext>());
+        services.AddSingleton<TimeProvider>(TimeProvider.System);
+        TestPostgresDatabase.AddPostgresStores(services, testDb.ConnectionString);
+        services.Configure<AiOptions>(o => { o.Provider = "Gemini"; o.ChatModel = "gemini-fast"; });
+        services.Configure<AuthOptions>(_ => { });
+        services.Configure<IngestionOptions>(o =>
+        {
+            o.MaxOcrPagesPerDay = 50;
+            o.MaxOcrPagesPerFile = 20;
+            o.NeedsReviewThreshold = 0.75;
+        });
+        await using var provider = services.BuildServiceProvider();
+
+        // 1) Single-model mode: batch of 2 where region 2 has malformed table -> 1 isolation retry fixes it
+        var primaryChat = new SequentialJsonChatClient(
+            """[{"image":1,"markdown":"Clean paragraph.","confidence":0.95},{"image":2,"markdown":"<table><tr><td>Broken","confidence":0.95}]""",
+            """{"markdown":"<table><tr><td>Fixed</td></tr></table>","confidence":0.93}""");
+        var ocrSingle = new VisionLlmOcrService(
+            primaryChat,
+            provider.GetRequiredService<IServiceScopeFactory>(),
+            provider.GetRequiredService<IOptions<AiOptions>>(),
+            provider.GetRequiredService<IOptions<AuthOptions>>(),
+            provider.GetRequiredService<IOptions<IngestionOptions>>(),
+            TimeProvider.System);
+
+        var batchImages = new[]
+        {
+            new OcrPageImageData([10, 1], "image/png", new DocumentSourceMeta(Page: 1, RegionType: "plain_text")),
+            new OcrPageImageData([10, 2], "image/png", new DocumentSourceMeta(Page: 1, RegionType: "table"))
+        };
+        using (OcrIngestionScope.Begin(Guid.NewGuid(), Guid.NewGuid(), prompts: PromptBaselineTests.Session()))
+        {
+            var tel = new OcrBatchTelemetry(2);
+            IReadOnlyList<OcrResult> res;
+            using (OcrIngestionScope.BeginBatchTelemetry(tel))
+                res = await ocrSingle.ExtractPageAsync(batchImages, "single-model", bypassCache: true);
+
+            Assert.Equal(2, primaryChat.Calls);
+            Assert.Equal("<table><tr><td>Fixed</td></tr></table>", res[1].MarkdownText);
+            Assert.False(tel.Regions[1]?.Escalated ?? false);
+        }
+
+        // 2) Opt-in escalation mode: distinct escalation model fixes malformed table and records telemetry
+        var primaryFailingChat = new SequentialJsonChatClient(
+            """{"markdown":"<table><tr><td>Still broken","confidence":0.94}""");
+        var escalationChat = new SequentialJsonChatClient(
+            """{"markdown":"<table><tr><td>Escalated OK</td></tr></table>","confidence":0.97}""");
+        var ocrEsc = new VisionLlmOcrService(
+            primaryFailingChat,
+            provider.GetRequiredService<IServiceScopeFactory>(),
+            provider.GetRequiredService<IOptions<AiOptions>>(),
+            provider.GetRequiredService<IOptions<AuthOptions>>(),
+            provider.GetRequiredService<IOptions<IngestionOptions>>(),
+            TimeProvider.System,
+            escalationResolver: new StubEscalationResolver(escalationChat, "OpenAI", "gpt-6-luna"));
+
+        using (OcrIngestionScope.Begin(Guid.NewGuid(), Guid.NewGuid(), prompts: PromptBaselineTests.Session()))
+        using (OcrIngestionScope.BeginPage(1))
+        {
+            var tel = new OcrBatchTelemetry(1);
+            IReadOnlyList<OcrResult> res;
+            using (OcrIngestionScope.BeginBatchTelemetry(tel))
+                res = await ocrEsc.ExtractPageAsync([batchImages[1]], "esc-model", bypassCache: true);
+
+            Assert.Equal(1, primaryFailingChat.Calls);
+            Assert.Equal(1, escalationChat.Calls);
+            Assert.Equal("<table><tr><td>Escalated OK</td></tr></table>", res[0].MarkdownText);
+            Assert.True(tel.Regions[0]?.Escalated);
+            Assert.Equal("MalformedHtmlTable", tel.Regions[0]?.EscalationReason);
+            Assert.Equal("OpenAI:gpt-6-luna", tel.Regions[0]?.EscalatedModel);
+        }
+    }
+
+    [Fact]
     public async Task OnnxDetectorAcceptsDynamicOutputDimensionsAndDetectsRegions()
     {
         // Minimal valid ONNX graph (ir_version=7, opset=11):
@@ -406,6 +555,7 @@ public sealed class LayoutDecoupledPdfParserTests
     private sealed class RecordingBatchOcrService : IOcrService, IPageOcrService
     {
         public ConcurrentQueue<(string ContextHint, int Count)> Batches { get; } = new();
+        public ConcurrentQueue<string[]> BatchRegionTypes { get; } = new();
 
         public Task<OcrResult> ExtractMarkdownAsync(byte[] imageBytes, string mimeType, string contextHint, CancellationToken ct = default)
             => Task.FromResult(new OcrResult($"OCR:{contextHint}", 0.95));
@@ -413,6 +563,7 @@ public sealed class LayoutDecoupledPdfParserTests
         public Task<IReadOnlyList<OcrResult>> ExtractPageAsync(IReadOnlyList<OcrPageImageData> images, string contextHint, bool bypassCache, CancellationToken ct = default)
         {
             Batches.Enqueue((contextHint, images.Count));
+            BatchRegionTypes.Enqueue(images.Select(img => img.SourceMeta?.RegionType ?? "unknown").ToArray());
             IReadOnlyList<OcrResult> results = images
                 .Select((img, idx) => new OcrResult($"OCR {contextHint} #{idx + 1} ({img.SourceMeta?.RegionType})", 0.95))
                 .ToArray();
@@ -494,5 +645,37 @@ public sealed class LayoutDecoupledPdfParserTests
 
         public object? GetService(Type serviceType, object? serviceKey = null) => null;
         public void Dispose() { }
+    }
+
+    private sealed class HighDpiRecordingRenderer : IPdfPageRenderer
+    {
+        public List<(int Scale, (int X, int Y, int Width, int Height) Crop)> HighDpiCrops { get; } = [];
+        public bool ThrowOnHighDpi { get; set; }
+
+        public Task<OcrPageImageData> RenderPageAsync(string directory, string source, int page, CancellationToken ct,
+            (int X, int Y, int Width, int Height)? crop = null)
+            => RenderPageAsync(directory, source, page, ct, crop, scalePxOverride: null);
+
+        public Task<OcrPageImageData> RenderPageAsync(string directory, string source, int page, CancellationToken ct,
+            (int X, int Y, int Width, int Height)? crop, int? scalePxOverride)
+        {
+            if (scalePxOverride is int scale && crop is { } rect)
+            {
+                if (ThrowOnHighDpi) throw new InvalidOperationException("Simulated Poppler high-DPI failure.");
+                HighDpiCrops.Add((scale, rect));
+            }
+            using var bitmap = new SKBitmap(200, 200);
+            using var canvas = new SKCanvas(bitmap);
+            canvas.Clear(new SKColor((byte)(page * 40), 50, 128));
+            using var encoded = bitmap.Encode(SKEncodedImageFormat.Png, 100);
+            return Task.FromResult(new OcrPageImageData(encoded.ToArray(), "image/png", new DocumentSourceMeta(Page: page)));
+        }
+    }
+
+    private sealed class StubEscalationResolver(IChatClient client, string provider, string model) : IOcrEscalationResolver
+    {
+        public ValueTask<(IChatClient Client, string Provider, string Model)?> TryResolveAsync(
+            string primaryProvider, string primaryModel, CancellationToken ct = default)
+            => ValueTask.FromResult<(IChatClient, string, string)?>((client, provider, model));
     }
 }

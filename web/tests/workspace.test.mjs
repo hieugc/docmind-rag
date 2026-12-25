@@ -325,3 +325,30 @@ test("dismissWorkspaceDocument sends preserveLogs=true and partitionCitations pr
   assert.equal(partitioned.visible[0].index, 42);
   assert.equal(partitioned.visible[1].index, 199);
 });
+
+test("summarizeEvalCoverage supports both legacy EvalReport JSON and new coverage telemetry", async () => {
+  const { summarizeEvalCoverage } = await import("../components/manage/evalSummary.ts");
+
+  const legacy = summarizeEvalCoverage({
+    totalQueries: 13,
+    cases: [
+      { query: "q1", expectedSourceFile: "a.md", hitAtK: true, reciprocalRank: 1, retrievalMs: 10, topSources: ["a.md"], faithfulnessScore: 1, citationAccuracy: 0 },
+      { query: "q2", expectedSourceFile: "a.md", hitAtK: true, reciprocalRank: 1, retrievalMs: 12, topSources: ["a.md"], faithfulnessScore: null, citationAccuracy: null },
+    ],
+  });
+  assert.equal(legacy.judgedCases, 1);
+  assert.equal(legacy.lowCoverage, true);
+  assert.equal(legacy.citationRecall, null);
+
+  const modern = summarizeEvalCoverage({
+    totalQueries: 10,
+    judgedCases: 10,
+    judgeCoverage: 1.0,
+    citationRecall: 0.9,
+    cases: [],
+  });
+  assert.equal(modern.judgedCases, 10);
+  assert.equal(modern.judgeCoverage, 1.0);
+  assert.equal(modern.lowCoverage, false);
+  assert.equal(modern.citationRecall, 0.9);
+});

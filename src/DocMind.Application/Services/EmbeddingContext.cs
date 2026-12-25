@@ -24,7 +24,9 @@ public sealed record RagContextPolicy(
     int EvaluationMaxOutputTokens = 1200,
     int QueryRewriteTimeoutMs = 8000,
     bool EnableQueryRewrite = true,
-    Func<CancellationToken, ValueTask<(int FullContextMaxTokens, int? ChatMaxOutputTokens)>>? RuntimeBudgetResolver = null)
+    Func<CancellationToken, ValueTask<(int FullContextMaxTokens, int? ChatMaxOutputTokens)>>? RuntimeBudgetResolver = null,
+    int EvaluationAnswerTimeoutMs = 60_000,
+    int GroundingJudgeTimeoutMs = 45_000)
 {
     public ValueTask<(int FullContextMaxTokens, int? ChatMaxOutputTokens)> ResolveRuntimeBudgetAsync(CancellationToken ct = default)
         => RuntimeBudgetResolver is null

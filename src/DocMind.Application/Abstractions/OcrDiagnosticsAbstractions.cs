@@ -34,7 +34,11 @@ public sealed record OcrInspectedRegion(
     string? ErrorMessage,
     string? MarkdownText,
     bool NeedsReview,
-    string? AssetName);
+    string? AssetName,
+    string? ValidationWarning = null,
+    bool Escalated = false,
+    string? EscalationReason = null,
+    string? EscalatedModel = null);
 
 public sealed record OcrBatchDiagnostic(
     int BatchIndex,

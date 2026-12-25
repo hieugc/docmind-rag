@@ -23,6 +23,66 @@ public static class OcrPageProcessor
             NeedsReview: result.Confidence < needsReviewThreshold, SourceMeta: image.SourceMeta ?? new DocumentSourceMeta(Page: pageNumber));
     }
 
+    public static string PromptTaskFor(string? regionType) => regionType switch
+    {
+        "table" => "ocr.vision.table",
+        "isolate_formula" => "ocr.vision.formula",
+        "figure" => "ocr.vision.figure",
+        "title" or "plain_text" or "figure_caption" or "table_caption" or "table_footnote" or "formula_caption" => "ocr.vision.text",
+        _ => "ocr.vision"
+    };
+
+    /// <summary>
+    /// Groups page regions by PromptTask before batching by count and byte ceiling,
+    /// preserving each item's original XY-Cut OrderIndex for deterministic reassembly.
+    /// </summary>
+    public static List<List<(int OrderIndex, OcrPageImageData Image)>> BuildTaskGroupedBatches(
+        IReadOnlyList<OcrPageImageData> images,
+        int maxCount,
+        long maxBytes)
+    {
+        var taskOrder = new List<string>();
+        var grouped = new Dictionary<string, List<(int OrderIndex, OcrPageImageData Image)>>(StringComparer.Ordinal);
+
+        for (var i = 0; i < images.Count; i++)
+        {
+            var img = images[i];
+            if (img.Bytes.LongLength > maxBytes)
+                throw new InvalidOperationException($"Image region {i + 1} exceeds the {maxBytes / (1024 * 1024)} MB per-batch budget.");
+
+            var task = PromptTaskFor(img.SourceMeta?.RegionType);
+            if (!grouped.TryGetValue(task, out var list))
+            {
+                list = [];
+                grouped[task] = list;
+                taskOrder.Add(task);
+            }
+            list.Add((i, img));
+        }
+
+        var batches = new List<List<(int OrderIndex, OcrPageImageData Image)>>();
+        foreach (var task in taskOrder)
+        {
+            var group = grouped[task];
+            var current = new List<(int OrderIndex, OcrPageImageData Image)>(Math.Min(maxCount, group.Count));
+            long currentBytes = 0;
+            foreach (var item in group)
+            {
+                if (current.Count >= maxCount || (current.Count > 0 && currentBytes + item.Image.Bytes.LongLength > maxBytes))
+                {
+                    batches.Add(current);
+                    current = new List<(int OrderIndex, OcrPageImageData Image)>(maxCount);
+                    currentBytes = 0;
+                }
+                current.Add(item);
+                currentBytes += item.Image.Bytes.LongLength;
+            }
+            if (current.Count > 0) batches.Add(current);
+        }
+
+        return batches;
+    }
+
     public static async Task<IReadOnlyList<OcrResult>> ExtractAsync(
         IOcrService ocr, IReadOnlyList<OcrPageImageData> images, int pageNumber,
         string contextHint, CancellationToken ct, bool bypassCache = false)

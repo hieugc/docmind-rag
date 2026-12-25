@@ -57,6 +57,23 @@ public static class OcrIngestionScope
         }
     }
 
+    public static bool TryReserveEscalation(int maxPerPage, int maxPerDocument)
+    {
+        if (maxPerPage <= 0 || maxPerDocument <= 0) return false;
+        if (Document.Value is not { } document) return true;
+
+        var page = Page.Value ?? 0;
+        lock (document.EscalationLock)
+        {
+            if (document.DocumentEscalations >= maxPerDocument) return false;
+            var currentPage = document.PageEscalations.GetValueOrDefault(page);
+            if (currentPage >= maxPerPage) return false;
+            document.PageEscalations[page] = currentPage + 1;
+            document.DocumentEscalations++;
+            return true;
+        }
+    }
+
     private static OcrQuotaExceededException PageLimitExceeded(int limit)
         => new($"OCR file limit of {limit} pages exceeded.");
 
@@ -64,6 +81,9 @@ public static class OcrIngestionScope
         PromptSession? Prompts, PdfCheckpoints? Checkpoints, PdfStageRunContext? StageContext = null)
     {
         public HashSet<int> Pages { get; } = [];
+        public object EscalationLock { get; } = new();
+        public int DocumentEscalations { get; set; }
+        public Dictionary<int, int> PageEscalations { get; } = [];
     }
 
     private sealed class RestoreScope(Action restore) : IDisposable
@@ -79,7 +99,11 @@ public sealed record OcrRegionTelemetry(
     bool CacheHit,
     int Attempts,
     string Outcome,
-    string? ErrorMessage);
+    string? ErrorMessage,
+    string? ValidationWarning = null,
+    bool Escalated = false,
+    string? EscalationReason = null,
+    string? EscalatedModel = null);
 
 public sealed class OcrBatchTelemetry(int count)
 {

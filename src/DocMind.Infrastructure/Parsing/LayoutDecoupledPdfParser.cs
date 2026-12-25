@@ -114,7 +114,7 @@ public sealed class LayoutDecoupledPdfParser(ILayoutDetector detector, IOcrServi
             var inMemCrops = new Dictionary<string, byte[]>?[totalPages];
             var inMemPreviews = new byte[]?[totalPages];
             await ExecuteStage2LayoutAsync(
-                geometry, policy, stage2Hash, stageCtx, stageStore, stage1Artifacts, stage1Pngs,
+                source, work.FullName, geometry, policy, stage2Hash, stageCtx, stageStore, stage1Artifacts, stage1Pngs,
                 stage2Artifacts, inMemCrops, inMemPreviews, ct);
 
             // Stage 3: Bounded Vision OCR + Telemetry + Inspection Assets
@@ -201,6 +201,8 @@ public sealed class LayoutDecoupledPdfParser(ILayoutDetector detector, IOcrServi
     }
 
     private async Task ExecuteStage2LayoutAsync(
+        string pdfPath,
+        string workDir,
         PageGeometry[] geometry,
         RuntimePolicy policy,
         string stage2Hash,
@@ -295,6 +297,13 @@ public sealed class LayoutDecoupledPdfParser(ILayoutDetector detector, IOcrServi
                         throw new InvalidDataException("Cannot crop layout region.");
                     using var encoded = crop.Encode(SKEncodedImageFormat.Png, 100);
                     var cropBytes = encoded.ToArray();
+                    if (policy.HighDpiRegionScalePx > policy.RenderScalePx
+                        && region.RegionType is "table" or "isolate_formula"
+                        && File.Exists(pdfPath))
+                    {
+                        cropBytes = await TryRenderHighDpiCropAsync(
+                            pdfPath, workDir, page, image.Width, image.Height, region, policy, cropBytes, token);
+                    }
                     var bbox = PdfBox(region, image.Width, image.Height, geom.Left, geom.Bottom, geom.Width, geom.Height, geom.Rotation);
                     var figIndex = region.RegionType is "figure" or "table" ? ++figure : (int?)null;
                     var assetName = ObjectOcrPageStorage.AssetName(page, rIdx, "image/png");
@@ -450,8 +459,8 @@ public sealed class LayoutDecoupledPdfParser(ILayoutDetector detector, IOcrServi
                     r.OrderIndex / policy.MaxRegionsPerBatch, PromptTaskFor(r.RegionType), null, null,
                     false, 0, "Blocked", null, null, false, r.AssetName)).ToArray();
                 var batchDiagnostics = new List<OcrBatchDiagnostic>();
-                var stage3Segments = new List<Stage3SegmentData>();
-                var materialSegments = new List<ParsedSegment>();
+                var stage3ByOrder = new Stage3SegmentData?[images.Count];
+                var materialByOrder = new ParsedSegment?[images.Count];
                 var cacheHits = 0;
                 var cacheMisses = 0;
                 var pageOutcome = "Ready";
@@ -460,35 +469,46 @@ public sealed class LayoutDecoupledPdfParser(ILayoutDetector detector, IOcrServi
 
                 try
                 {
-                    var batchIndex = 0;
-                    foreach (var batch in images.Chunk(policy.MaxRegionsPerBatch))
+                    var taskBatches = OcrPageProcessor.BuildTaskGroupedBatches(
+                        images, policy.MaxRegionsPerBatch, OcrPageProcessor.MaxImageBytes);
+                    for (var batchIndex = 0; batchIndex < taskBatches.Count; batchIndex++)
                     {
-                        var baseOrder = batchIndex * policy.MaxRegionsPerBatch;
-                        var orderIndices = Enumerable.Range(baseOrder, batch.Length).ToArray();
-                        var telemetry = new OcrBatchTelemetry(batch.Length);
+                        var batch = taskBatches[batchIndex];
+                        var batchImages = batch.Select(item => item.Image).ToArray();
+                        var orderIndices = batch.Select(item => item.OrderIndex).ToArray();
+                        var telemetry = new OcrBatchTelemetry(batch.Count);
                         try
                         {
                             IReadOnlyList<OcrResult> extracted;
                             using (OcrIngestionScope.BeginBatchTelemetry(telemetry))
-                                extracted = await OcrPageProcessor.ExtractAsync(ocr, batch, page, $"{fileName}, page {page}", token, bypassOcrCache);
-                            if (extracted.Count != batch.Length)
+                                extracted = await OcrPageProcessor.ExtractAsync(ocr, batchImages, page, $"{fileName}, page {page}", token, bypassOcrCache);
+                            if (extracted.Count != batch.Count)
                                 throw new InvalidDataException("OCR returned an incomplete region batch.");
 
                             var batchHits = 0;
                             var batchMisses = 0;
                             var batchOutcome = "Pass";
                             string? batchErr = null;
-                            for (var i = 0; i < batch.Length; i++)
+                            for (var i = 0; i < batch.Count; i++)
                             {
-                                var result = extracted[i];
+                                var orderIdx = batch[i].OrderIndex;
+                                var rawResult = extracted[i];
                                 var regTel = telemetry.Regions[i];
-                                var cacheHit = regTel?.CacheHit ?? result.CacheHit;
+                                var cacheHit = regTel?.CacheHit ?? rawResult.CacheHit;
                                 if (cacheHit) { cacheHits++; batchHits++; }
                                 else { cacheMisses++; batchMisses++; }
 
-                                var orderIdx = baseOrder + i;
+                                var meta = batch[i].Image.SourceMeta!;
+                                var validation = OcrQualityValidator.Validate(
+                                    rawResult.MarkdownText, meta.RegionType, rawResult.Confidence, policy.NeedsReviewThreshold);
+                                var result = validation.IsValid
+                                    ? rawResult
+                                    : rawResult with { Confidence = validation.AdjustedConfidence, Warning = rawResult.Warning ?? validation.FailureReason };
+
                                 var regionOutcome = regTel?.Outcome ?? (string.IsNullOrWhiteSpace(result.MarkdownText) ? "Empty" : "Pass");
                                 if (regionOutcome == "Unstructured") { batchOutcome = "Unstructured"; batchErr ??= regTel?.ErrorMessage ?? result.Warning; }
+                                var needsReview = result.Confidence < policy.NeedsReviewThreshold || !validation.IsValid;
+                                var valWarning = regTel?.ValidationWarning ?? (validation.IsValid ? null : validation.FailureReason);
                                 inspectedRegions[orderIdx] = inspectedRegions[orderIdx] with
                                 {
                                     BatchIndex = batchIndex,
@@ -500,34 +520,36 @@ public sealed class LayoutDecoupledPdfParser(ILayoutDetector detector, IOcrServi
                                     Outcome = regionOutcome,
                                     ErrorMessage = regTel?.ErrorMessage ?? result.Warning,
                                     MarkdownText = result.MarkdownText,
-                                    NeedsReview = result.Confidence < policy.NeedsReviewThreshold,
-                                    Confidence = Math.Round(inspectedRegions[orderIdx].Confidence, 4)
+                                    NeedsReview = needsReview,
+                                    Confidence = Math.Round(inspectedRegions[orderIdx].Confidence, 4),
+                                    ValidationWarning = valWarning,
+                                    Escalated = regTel?.Escalated ?? false,
+                                    EscalationReason = regTel?.EscalationReason,
+                                    EscalatedModel = regTel?.EscalatedModel
                                 };
 
                                 if (string.IsNullOrWhiteSpace(result.MarkdownText)) continue;
-                                var meta = batch[i].SourceMeta!;
                                 var kept = stage2.KeptRegions[orderIdx];
                                 var sectionTitle = meta.FigureIndex.HasValue
                                     ? $"Page {page} — Figure {meta.FigureIndex}"
                                     : $"Page {page} — {meta.RegionType}";
-                                var needsReview = result.Confidence < policy.NeedsReviewThreshold;
-                                stage3Segments.Add(new Stage3SegmentData(
+                                stage3ByOrder[orderIdx] = new Stage3SegmentData(
                                     result.MarkdownText, page, sectionTitle, true, result.Confidence, needsReview,
-                                    meta with { FigureUrl = null }, null, kept.AssetName));
-                                materialSegments.Add(new ParsedSegment(
-                                    result.MarkdownText, page, sectionTitle, true, result.Confidence, needsReview, meta));
+                                    meta with { FigureUrl = null }, null, kept.AssetName);
+                                materialByOrder[orderIdx] = new ParsedSegment(
+                                    result.MarkdownText, page, sectionTitle, true, result.Confidence, needsReview, meta);
                             }
-                            batchDiagnostics.Add(new OcrBatchDiagnostic(batchIndex, Math.Max(telemetry.Attempts, batchHits == batch.Length ? 0 : 1),
+                            batchDiagnostics.Add(new OcrBatchDiagnostic(batchIndex, Math.Max(telemetry.Attempts, batchHits == batch.Count ? 0 : 1),
                                 batchOutcome, batchHits, batchMisses, orderIndices, batchErr));
                         }
                         catch (Exception ex) when (ex is not OperationCanceledException || !token.IsCancellationRequested)
                         {
                             pageOutcome = "Failed";
                             pageError = SafePageError(ex);
-                            for (var i = 0; i < batch.Length; i++)
+                            for (var i = 0; i < batch.Count; i++)
                             {
                                 var regTel = telemetry.Regions[i];
-                                var orderIdx = baseOrder + i;
+                                var orderIdx = batch[i].OrderIndex;
                                 inspectedRegions[orderIdx] = inspectedRegions[orderIdx] with
                                 {
                                     BatchIndex = batchIndex,
@@ -541,10 +563,9 @@ public sealed class LayoutDecoupledPdfParser(ILayoutDetector detector, IOcrServi
                                 };
                             }
                             batchDiagnostics.Add(new OcrBatchDiagnostic(batchIndex, Math.Max(telemetry.Attempts, 1),
-                                "Failed", 0, batch.Length, orderIndices, telemetry.BatchError ?? pageError));
+                                "Failed", 0, batch.Count, orderIndices, telemetry.BatchError ?? pageError));
                             throw;
                         }
-                        batchIndex++;
                     }
                 }
                 finally
@@ -563,6 +584,9 @@ public sealed class LayoutDecoupledPdfParser(ILayoutDetector detector, IOcrServi
                         await diagnostics.SavePageDiagnosticsAsync(dTid, dDocId, pageDiag, preview, CancellationToken.None);
                     }
                 }
+
+                var stage3Segments = stage3ByOrder.OfType<Stage3SegmentData>().ToList();
+                var materialSegments = materialByOrder.OfType<ParsedSegment>().ToList();
 
                 var completedDiag = new OcrPageDiagnostics(
                     page, stage2.ImageWidthPx, stage2.ImageHeightPx, "LayoutDecoupledVision",
@@ -666,6 +690,46 @@ public sealed class LayoutDecoupledPdfParser(ILayoutDetector detector, IOcrServi
         return map;
     }
 
+    private async Task<byte[]> TryRenderHighDpiCropAsync(
+        string pdfPath,
+        string workDir,
+        int page,
+        int stage1WidthPx,
+        int stage1HeightPx,
+        LayoutRegion region,
+        RuntimePolicy policy,
+        byte[] fallbackCropBytes,
+        CancellationToken ct)
+    {
+        var maxDim = Math.Max(stage1WidthPx, stage1HeightPx);
+        if (maxDim <= 0) return fallbackCropBytes;
+
+        var scale = (double)policy.HighDpiRegionScalePx / maxDim;
+        var scaledPageW = (int)Math.Round(stage1WidthPx * scale);
+        var scaledPageH = (int)Math.Round(stage1HeightPx * scale);
+        if (scaledPageW <= 0 || scaledPageH <= 0) return fallbackCropBytes;
+
+        var pad = (int)Math.Round(policy.CropPaddingPx * scale);
+        var x = Math.Clamp((int)Math.Floor(region.Left * scale) - pad, 0, Math.Max(0, scaledPageW - 1));
+        var y = Math.Clamp((int)Math.Floor(region.Top * scale) - pad, 0, Math.Max(0, scaledPageH - 1));
+        var r = Math.Clamp((int)Math.Ceiling(region.Right * scale) + pad, x + 1, scaledPageW);
+        var b = Math.Clamp((int)Math.Ceiling(region.Bottom * scale) + pad, y + 1, scaledPageH);
+        var cropRect = (x, y, Math.Max(1, r - x), Math.Max(1, b - y));
+
+        try
+        {
+            var rendered = await renderer.RenderPageAsync(workDir, pdfPath, page, ct, cropRect, policy.HighDpiRegionScalePx);
+            if (rendered.Bytes.Length == 0 || rendered.Bytes.LongLength > OcrPageProcessor.MaxImageBytes)
+                return fallbackCropBytes;
+            var info = SKBitmap.DecodeBounds(rendered.Bytes);
+            return info.Width > 0 && info.Height > 0 ? rendered.Bytes : fallbackCropBytes;
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested)
+        {
+            return fallbackCropBytes;
+        }
+    }
+
     private async Task<RuntimePolicy> ResolveRuntimePolicyAsync(CancellationToken ct)
     {
         var limits = options.Value;
@@ -677,6 +741,9 @@ public sealed class LayoutDecoupledPdfParser(ILayoutDetector detector, IOcrServi
         var maxOcrPagesPerFile = effective?.MaxOcrPagesPerFile ?? limits.MaxOcrPagesPerFile;
         var ocrParallelism = effective?.OcrParallelism ?? limits.OcrParallelism;
         var renderScalePx = effective?.RenderScalePx ?? limits.RenderScalePx;
+        var highDpiScalePx = limits.HighDpiRegionScalePx <= renderScalePx
+            ? 0
+            : Math.Clamp(limits.HighDpiRegionScalePx, renderScalePx, 4000);
         var popplerConcurrency = Math.Clamp(limits.PopplerConcurrency, 1, 4);
         var layoutConfidence = effective?.LayoutConfidenceThreshold ?? limits.LayoutConfidenceThreshold;
         if (maxRegionsPerBatch is < 1 or > OcrPageProcessor.MaxImages || cropPaddingPx is < 0 or > 200)
@@ -691,6 +758,7 @@ public sealed class LayoutDecoupledPdfParser(ILayoutDetector detector, IOcrServi
             maxOcrPagesPerFile,
             ocrParallelism,
             renderScalePx,
+            highDpiScalePx,
             popplerConcurrency,
             layoutConfidence,
             limits.LayoutModelPath,
@@ -698,14 +766,16 @@ public sealed class LayoutDecoupledPdfParser(ILayoutDetector detector, IOcrServi
             limits.MinImageBytes,
             ai?.Provider ?? "",
             ai?.ChatModel ?? "",
-            ai?.BaseUrl ?? "");
+            ai?.BaseUrl ?? "",
+            ai?.OcrEscalationProvider ?? "",
+            ai?.OcrEscalationModel ?? "");
     }
 
     private string ComputeStage2ConfigHash(RuntimePolicy policy)
     {
         var modelSig = GetModelSignature(detector, policy.LayoutModelPath);
         var payload = FormattableString.Invariant(
-            $"s2|v1|{modelSig}|{policy.LayoutConfidenceThreshold:R}|{policy.CropPaddingPx}|{policy.MinImageDimensionPx}|{policy.MinImageBytes}|{policy.MaxRegionsPerPage}|{policy.RenderScalePx}");
+            $"s2|v2|{modelSig}|{policy.LayoutConfidenceThreshold:R}|{policy.CropPaddingPx}|{policy.MinImageDimensionPx}|{policy.MinImageBytes}|{policy.MaxRegionsPerPage}|{policy.RenderScalePx}|{policy.HighDpiRegionScalePx}");
         return HashPrefix32(payload);
     }
 
@@ -734,7 +804,7 @@ public sealed class LayoutDecoupledPdfParser(ILayoutDetector detector, IOcrServi
 
         var promptSig = string.Join(';', promptParts);
         var payload = FormattableString.Invariant(
-            $"s3|v1|{stage2Hash}|{policy.AiProvider}|{policy.AiChatModel}|{policy.AiBaseUrl}|{policy.MaxRegionsPerBatch}|{policy.NeedsReviewThreshold:R}|{policy.MaxOcrPagesPerFile}|{promptSig}");
+            $"s3|v2|{stage2Hash}|{policy.AiProvider}|{policy.AiChatModel}|{policy.AiBaseUrl}|{policy.OcrEscalationProvider}|{policy.OcrEscalationModel}|{OcrQualityValidator.ValidatorVersion}|{policy.MaxRegionsPerBatch}|{policy.NeedsReviewThreshold:R}|{policy.MaxOcrPagesPerFile}|{promptSig}");
         return HashPrefix32(payload);
     }
 
@@ -772,13 +842,8 @@ public sealed class LayoutDecoupledPdfParser(ILayoutDetector detector, IOcrServi
         return [Math.Min(a.X, b.X), Math.Min(a.Y, b.Y), Math.Max(a.X, b.X), Math.Max(a.Y, b.Y)];
     }
 
-    private static string PromptTaskFor(string regionType) => regionType switch
-    {
-        "table" => "ocr.vision.table",
-        "isolate_formula" => "ocr.vision.formula",
-        "figure" => "ocr.vision.figure",
-        _ => "ocr.vision.text"
-    };
+    private static string PromptTaskFor(string regionType)
+        => OcrPageProcessor.PromptTaskFor(regionType);
 
     private static string SafePageError(Exception ex) => ex switch
     {
@@ -798,6 +863,7 @@ public sealed class LayoutDecoupledPdfParser(ILayoutDetector detector, IOcrServi
         int MaxOcrPagesPerFile,
         int OcrParallelism,
         int RenderScalePx,
+        int HighDpiRegionScalePx,
         int PopplerConcurrency,
         double LayoutConfidenceThreshold,
         string LayoutModelPath,
@@ -805,5 +871,7 @@ public sealed class LayoutDecoupledPdfParser(ILayoutDetector detector, IOcrServi
         int MinImageBytes,
         string AiProvider,
         string AiChatModel,
-        string AiBaseUrl);
+        string AiBaseUrl,
+        string OcrEscalationProvider,
+        string OcrEscalationModel);
 }

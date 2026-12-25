@@ -715,31 +715,7 @@ public sealed partial class DocumentIngestionService(
         IReadOnlyList<OcrPageImageData> images,
         int maxCount,
         long maxBytes)
-    {
-        var batches = new List<List<(int Index, OcrPageImageData Image)>>();
-        var current = new List<(int Index, OcrPageImageData Image)>(Math.Min(maxCount, images.Count));
-        long currentBytes = 0;
-
-        for (var i = 0; i < images.Count; i++)
-        {
-            var img = images[i];
-            if (img.Bytes.LongLength > maxBytes)
-                throw new InvalidOperationException($"Stored image region {i + 1} exceeds the {maxBytes / (1024 * 1024)} MB per-batch budget.");
-
-            if (current.Count >= maxCount || (current.Count > 0 && currentBytes + img.Bytes.LongLength > maxBytes))
-            {
-                batches.Add(current);
-                current = new List<(int Index, OcrPageImageData Image)>(maxCount);
-                currentBytes = 0;
-            }
-
-            current.Add((i, img));
-            currentBytes += img.Bytes.LongLength;
-        }
-
-        if (current.Count > 0) batches.Add(current);
-        return batches;
-    }
+        => OcrPageProcessor.BuildTaskGroupedBatches(images, maxCount, maxBytes);
 
     private async Task UpdateDiagnosticsAfterReOcrAsync(
         Guid tenantId,
@@ -793,7 +769,11 @@ public sealed partial class DocumentIngestionService(
                 Outcome = tel?.Outcome ?? (string.IsNullOrWhiteSpace(res.MarkdownText) ? "Empty" : "Pass"),
                 ErrorMessage = tel?.ErrorMessage ?? res.Warning,
                 MarkdownText = res.MarkdownText,
-                NeedsReview = res.Confidence < needsReviewThreshold
+                NeedsReview = res.Confidence < needsReviewThreshold || tel?.ValidationWarning is not null,
+                ValidationWarning = tel?.ValidationWarning,
+                Escalated = tel?.Escalated ?? false,
+                EscalationReason = tel?.EscalationReason,
+                EscalatedModel = tel?.EscalatedModel
             });
         }
 

@@ -8,7 +8,7 @@ using DocMind.Domain.Models;
 namespace DocMind.Infrastructure.AI;
 
 public sealed class HttpCrossEncoderReranker(IHttpClientFactory clients, Uri endpoint, string api,
-    string? model, string? key, int timeoutMs) : IReranker
+    string? model, string? key, int timeoutMs, double? minScore = null) : IReranker
 {
     public bool IsEnabled => true;
 
@@ -17,7 +17,7 @@ public sealed class HttpCrossEncoderReranker(IHttpClientFactory clients, Uri end
     {
         ct.ThrowIfCancellationRequested();
         var count = Math.Min(topK, candidates.Count);
-        if (count <= 0 || candidates.Count < 2) return new(candidates.Take(count).ToArray(), 0, false, false);
+        if (count <= 0 || candidates.Count == 0) return new(candidates.Take(count).ToArray(), 0, false, false);
         using var activity = DocMindTelemetry.ActivitySource.StartActivity("retrieval.rerank");
         var clock = Stopwatch.StartNew();
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
@@ -50,9 +50,24 @@ public sealed class HttpCrossEncoderReranker(IHttpClientFactory clients, Uri end
                     throw new InvalidDataException();
             }
             deadline.Token.ThrowIfCancellationRequested();
-            var ranked = scores.OrderByDescending(p => p.Value).ThenBy(p => p.Key)
-                .Take(count).Select(p => candidates[p.Key]).ToArray();
-            return new(ranked, clock.ElapsedMilliseconds, true, false);
+            var topScore = scores.Count > 0 ? (double?)Math.Round(scores.Values.Max(), 6) : null;
+            var rankedPairs = scores.OrderByDescending(p => p.Value).ThenBy(p => p.Key)
+                .Take(count)
+                .Select(p => (Item: candidates[p.Key], Score: Math.Round(p.Value, 6)))
+                .ToArray();
+            var scoreMap = new Dictionary<Guid, double>(rankedPairs.Length);
+            foreach (var pair in rankedPairs)
+                scoreMap.TryAdd(pair.Item.ChunkId, pair.Score);
+
+            if (minScore is double threshold && double.IsFinite(threshold))
+            {
+                var kept = rankedPairs.Where(pair => pair.Score >= threshold).Select(pair => pair.Item).ToArray();
+                return new(kept, clock.ElapsedMilliseconds, true, false,
+                    CutoffApplied: true, FilteredCount: rankedPairs.Length - kept.Length, TopScore: topScore, Scores: scoreMap);
+            }
+
+            return new(rankedPairs.Select(pair => pair.Item).ToArray(), clock.ElapsedMilliseconds, true, false,
+                CutoffApplied: false, FilteredCount: 0, TopScore: topScore, Scores: scoreMap);
         }
         catch (Exception ex) when (ex is HttpRequestException or IOException or JsonException or InvalidOperationException
             or OperationCanceledException or KeyNotFoundException or FormatException or InvalidDataException or TimeoutException)

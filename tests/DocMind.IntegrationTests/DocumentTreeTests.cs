@@ -253,33 +253,30 @@ public sealed class DocumentTreeTests
         var broad = await AnswerAsync(BroadOffersQuery);
         Assert.Equal(offers.Id, broad[0].ChunkId);
         Assert.Contains(broad, hit => hit.ChunkId == interview.Id);
-        Assert.Contains(chat.Evidence.EnumerateArray(), item => item.GetProperty("contextExcerpt").GetString() == document.FileName);
+        Assert.Contains(chat.Evidence, item => item.ContextExcerpt == document.FileName);
 
         var repeated = await AnswerAsync(BroadInterviewQuery);
         Assert.Equal(interview.Id, repeated[0].ChunkId);
         Assert.Single(repeated, hit => hit.ChunkId == interview.Id);
-        Assert.Equal(document.FileName, chat.Evidence[0].GetProperty("contextExcerpt").GetString());
+        Assert.Equal(document.FileName, chat.Evidence[0].ContextExcerpt);
 
         var scoped = await AnswerAsync(BroadOffersQuery, [offers.NodeId!.Value]);
         Assert.Equal(offers.Id, Assert.Single(scoped).ChunkId);
-        Assert.Equal(JsonValueKind.Null, chat.Evidence[0].GetProperty("contextExcerpt").ValueKind);
+        Assert.Null(chat.Evidence[0].ContextExcerpt);
     }
 
     private sealed class EvidenceClient : DelegatingChatClient
     {
         public EvidenceClient() : base(new MockChatClient()) { }
 
-        public JsonElement Evidence { get; private set; }
+        public IReadOnlyList<ReferenceDataPassage> Evidence { get; private set; } = [];
 
         public override IAsyncEnumerable<ChatResponseUpdate> GetStreamingResponseAsync(IEnumerable<ChatMessage> messages,
             ChatOptions? options = null, CancellationToken cancellationToken = default)
         {
             var input = messages.ToArray();
-            const string opening = "<reference_data>\n";
-            const string closing = "\n</reference_data>";
-            var reference = Assert.Single(input, message => message.Text?.StartsWith(opening, StringComparison.Ordinal) == true).Text!;
-            using var json = JsonDocument.Parse(reference[opening.Length..^closing.Length]);
-            Evidence = json.RootElement.Clone();
+            var reference = Assert.Single(input, message => message.Text?.StartsWith("<reference_data>\n", StringComparison.Ordinal) == true).Text!;
+            Evidence = ReferenceDataFormat.TryParse(reference) ?? throw new InvalidDataException("Invalid <reference_data> block.");
             return base.GetStreamingResponseAsync(input, options, cancellationToken);
         }
     }

@@ -3,29 +3,7 @@
 import { useEffect, useState } from "react";
 import { Activity, ChevronDown, Play } from "lucide-react";
 import { apiJson, failureFrom, jsonBody } from "@/components/workspace/api";
-
-interface EvalCase {
-  query: string;
-  expectedSourceFile: string;
-  hitAtK: boolean;
-  reciprocalRank: number;
-  retrievalMs: number;
-  topSources: string[];
-  faithfulnessScore?: number | null;
-  citationAccuracy?: number | null;
-  reranked?: boolean;
-  rerankFallback?: boolean;
-}
-
-interface EvalReport {
-  totalQueries: number;
-  cases: EvalCase[];
-  pipeline?: string | null;
-  rerankedCases?: number;
-  rerankFallbackCases?: number;
-  chatModel?: string | null;
-  embeddingModel?: string | null;
-}
+import { summarizeEvalCoverage, type EvalReportData } from "./evalSummary";
 
 interface EvalRun {
   id: string;
@@ -37,7 +15,7 @@ interface EvalRun {
   avgRetrievalMs: number;
   faithfulnessScore?: number | null;
   citationAccuracy?: number | null;
-  report: EvalReport | null;
+  report: EvalReportData | null;
   createdAtUtc: string;
 }
 
@@ -100,14 +78,26 @@ export function EvalPanel() {
   const latest = runs[0];
   const benchmark = runs.find((run) => PIPELINES.some((type) => type.id === run.report?.pipeline));
   const total = latest?.report?.totalQueries ?? 0;
+  const coverage = summarizeEvalCoverage(latest?.report);
   const providers = latest ? comparableProviders(runs, latest) : [];
   const active = latest?.report?.rerankedCases;
   const fallback = latest?.report?.rerankFallbackCases;
-  const cards = [
+  const cards: { label: string; value: string; scored?: number; detail?: string; warn?: boolean }[] = [
     { label: `Recall@${latest?.topK ?? 5}`, value: percent(latest?.recallAtK) },
     { label: "MRR", value: fixed(latest?.meanReciprocalRank) },
-    { label: "Faithfulness (LLM-as-Judge)", value: percent(latest?.faithfulnessScore), scored: latest?.report?.cases.filter((item) => item.faithfulnessScore != null).length },
-    { label: "Citation Accuracy", value: percent(latest?.citationAccuracy), scored: latest?.report?.cases.filter((item) => item.citationAccuracy != null).length },
+    {
+      label: "Faithfulness (LLM-as-Judge)",
+      value: percent(latest?.faithfulnessScore),
+      scored: coverage.judgedCases,
+      detail: coverage.judgeCoverage != null && total > 0 ? `Judge coverage ${percent(coverage.judgeCoverage)}` : undefined,
+      warn: coverage.lowCoverage,
+    },
+    {
+      label: "Citation Accuracy",
+      value: percent(latest?.citationAccuracy),
+      scored: coverage.judgedCases,
+      detail: coverage.citationRecall != null ? `Citation recall ${percent(coverage.citationRecall)}` : undefined,
+    },
     { label: "Avg Retrieval Latency", value: latency(latest?.avgRetrievalMs) },
     { label: "Reranker Active / Fallback", value: total && active != null && fallback != null ? `${percent(active / total)} / ${percent(fallback / total)}` : "—" },
   ];
@@ -135,7 +125,12 @@ export function EvalPanel() {
           <article className="ws-card p-4" key={metric.label}>
             <p className="text-xs text-ws-muted">{metric.label}</p>
             <p className="mt-3 text-2xl font-semibold tracking-tight tabular-nums sm:text-3xl">{metric.value}</p>
-            {metric.scored != null && total > 0 && metric.scored < total && <p className="mt-1 text-[11px] text-ws-muted">{metric.scored} of {total} cases scored</p>}
+            {metric.scored != null && total > 0 && (
+              <p className={`mt-1 text-[11px] ${metric.warn ? "text-amber-500" : "text-ws-muted"}`}>
+                {metric.scored} of {total} cases scored{metric.warn ? " (coverage < 90%)" : ""}
+              </p>
+            )}
+            {metric.detail && !metric.warn && <p className="mt-0.5 text-[11px] text-ws-muted">{metric.detail}</p>}
           </article>
         ))}
       </section>
@@ -201,6 +196,10 @@ export function EvalPanel() {
                   <div className="mt-2 flex flex-wrap gap-x-3 gap-y-1 text-ws-muted tabular-nums">
                     <span className={item.hitAtK ? "text-emerald-500" : "text-rose-400"}>{item.hitAtK ? "Hit" : "Miss"}</span>
                     <span>Faithfulness {percent(item.faithfulnessScore)}</span><span>Citation {percent(item.citationAccuracy)}</span>
+                    {item.citationRecall != null && <span>Recall {percent(item.citationRecall)}</span>}
+                    {item.groundingStatus && <span className="font-mono">{item.groundingStatus}</span>}
+                    {item.topRerankScore != null && <span className="font-mono">TopScore {fixed(item.topRerankScore)}</span>}
+                    {item.abstained && <span className="text-amber-500">Abstained</span>}
                     <span>{latency(item.retrievalMs)}</span>
                     {(item.reranked || item.rerankFallback) && <span>{item.rerankFallback ? "Reranker fallback" : "Reranked"}</span>}
                   </div>

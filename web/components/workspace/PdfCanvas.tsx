@@ -7,8 +7,10 @@ import { API_URL } from "./api";
 export function PdfCanvas({ path, page, bbox, onError }: { path: string; page: number; bbox?: number[] | null; onError: (error: unknown) => void }) {
   const canvas = useRef<HTMLCanvasElement>(null);
   const holder = useRef<HTMLDivElement>(null);
+  const highlightRef = useRef<HTMLDivElement>(null);
   const [width, setWidth] = useState(0);
   const [pages, setPages] = useState<number>();
+  const [renderKey, setRenderKey] = useState(0);
   const [highlight, setHighlight] = useState<{ left: number; top: number; width: number; height: number }>();
 
   useEffect(() => {
@@ -55,6 +57,7 @@ export function PdfCanvas({ path, page, bbox, onError }: { path: string; page: n
       }
       rendering = sourcePage.render({ canvas: element, viewport, transform: ratio === 1 ? undefined : [ratio, 0, 0, ratio, 0, 0] });
       await rendering.promise;
+      if (alive) setRenderKey((current) => current + 1);
     })().catch((error) => { if (alive) onError(error); });
     return () => {
       alive = false;
@@ -63,12 +66,18 @@ export function PdfCanvas({ path, page, bbox, onError }: { path: string; page: n
     };
   }, [bbox, onError, page, path, width]);
 
+  useEffect(() => {
+    if (highlight && highlightRef.current) {
+      highlightRef.current.scrollIntoView({ block: "center", behavior: "smooth" });
+    }
+  }, [highlight, renderKey]);
+
   return (
     <div className="min-w-0">
       <p className="mb-2 font-mono text-[11px] text-ws-muted tabular-nums">Page {page}{pages ? ` of ${pages}` : ""}</p>
       <div ref={holder} className="relative w-full overflow-hidden rounded-xl border border-ws-line bg-background">
         <canvas ref={canvas} aria-label={`PDF page ${page}`} className="block h-auto w-full" />
-        {highlight && <div aria-label="Citation bounding box" className="pointer-events-none absolute border-2 border-indigo-500 bg-indigo-500/10"
+        {highlight && <div ref={highlightRef} aria-label="Citation bounding box" className="pointer-events-none absolute border-2 border-indigo-500 bg-indigo-500/10"
           style={{ left: `${highlight.left}%`, top: `${highlight.top}%`, width: `${highlight.width}%`, height: `${highlight.height}%` }}>
           <span className="absolute top-0 left-0 rounded-br bg-primary px-1.5 py-0.5 font-mono text-[10px] text-white">bbox</span>
         </div>}

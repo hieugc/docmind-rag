@@ -33,6 +33,9 @@ public sealed class RetrievalEvaluator(
             long retrievalMs;
             bool rerankedCase;
             bool fallbackCase;
+            bool abstainedCase = false;
+            double? topRerankScore = null;
+            int filteredByCutoffCount = 0;
             if (rag is not null)
             {
                 var retrieved = await rag.RetrieveAsync(item.Query, scope, topK, ct, pipeline);
@@ -41,6 +44,9 @@ public sealed class RetrievalEvaluator(
                 retrievalMs = retrieved.Metrics.RetrievalMs;
                 rerankedCase = retrieved.Metrics.Reranked;
                 fallbackCase = retrieved.Metrics.RerankFallback;
+                abstainedCase = retrieved.Metrics.Abstained;
+                topRerankScore = retrieved.Metrics.TopRerankScore;
+                filteredByCutoffCount = retrieved.Metrics.FilteredByCutoffCount;
             }
             else
             {
@@ -55,29 +61,58 @@ public sealed class RetrievalEvaluator(
                 retrievalMs = sw.ElapsedMilliseconds;
                 rerankedCase = reranked.Reranked;
                 fallbackCase = reranked.FallbackUsed;
+                abstainedCase = reranked.CutoffApplied && hits.Count == 0;
+                topRerankScore = reranked.TopScore;
+                filteredByCutoffCount = reranked.FilteredCount;
             }
             var rank = FindFirstMatchingRank(hits, item.ExpectedSourceFile, item.ExpectedKeywords);
             var hitAtK = rank > 0;
             var rr = hitAtK ? 1.0 / rank : 0.0;
 
-            GroundingScores? scores = null;
-            if (chat is not null && groundingJudge is not null)
+            GroundingEvaluation? evaluation = null;
+            if (abstainedCase)
             {
-                using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
-                deadline.CancelAfter(TimeSpan.FromSeconds(30));
+                evaluation = new GroundingEvaluation(null, GroundingStatuses.Refusal);
+            }
+            else if (chat is not null && groundingJudge is not null)
+            {
+                var answerTimeoutMs = Math.Clamp(ragPolicy?.EvaluationAnswerTimeoutMs ?? 60_000, 1_000, 600_000);
+                using var answerDeadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                answerDeadline.CancelAfter(TimeSpan.FromMilliseconds(answerTimeoutMs));
+                string? rawAnswer = null;
                 try
                 {
-                    var prompt = await prompts.GetAsync("chat.answer", deadline.Token);
+                    var prompt = await prompts.GetAsync("chat.answer", answerDeadline.Token);
                     var response = await chat.GetResponseAsync(RagChatService.BuildMessages(prompt.Body, item.Query, [], evidence),
-                        new ChatOptions { MaxOutputTokens = Math.Clamp(ragPolicy?.EvaluationMaxOutputTokens ?? 1200, 128, 8192) }, deadline.Token);
-                    scores = await groundingJudge.JudgeAsync(item.Query, response.Text ?? "", evidence, deadline.Token);
+                        new ChatOptions { MaxOutputTokens = Math.Clamp(ragPolicy?.EvaluationMaxOutputTokens ?? 1200, 128, 8192) }, answerDeadline.Token);
+                    rawAnswer = response.Text ?? "";
+                }
+                catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+                {
+                    Activity.Current?.AddEvent(new("evaluation.answer.timeout"));
+                    evaluation = new GroundingEvaluation(null, GroundingStatuses.AnswerTimeout);
                 }
                 catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested)
                 {
                     Activity.Current?.AddEvent(new("evaluation.grounding.unavailable"));
+                    evaluation = new GroundingEvaluation(null, GroundingStatuses.Unavailable);
+                }
+
+                if (rawAnswer is not null)
+                {
+                    try
+                    {
+                        evaluation = await groundingJudge.JudgeDetailedAsync(item.Query, rawAnswer, evidence, ct);
+                    }
+                    catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested)
+                    {
+                        Activity.Current?.AddEvent(new("evaluation.grounding.unavailable"));
+                        evaluation = new GroundingEvaluation(null, GroundingStatuses.Unavailable);
+                    }
                 }
             }
 
+            var scores = evaluation?.Scores;
             cases.Add(new EvalCaseResult(
                 Query: item.Query,
                 ExpectedSourceFile: item.ExpectedSourceFile,
@@ -85,13 +120,25 @@ public sealed class RetrievalEvaluator(
                 ReciprocalRank: Math.Round(rr, 4),
                 RetrievalMs: retrievalMs,
                 TopSources: hits.Select(h => h.FileName).Distinct().ToList(),
-                FaithfulnessScore: scores?.FaithfulnessScore, CitationAccuracy: scores?.CitationAccuracy,
-                Reranked: rerankedCase, RerankFallback: fallbackCase));
+                FaithfulnessScore: scores?.FaithfulnessScore,
+                CitationAccuracy: scores?.CitationAccuracy,
+                Reranked: rerankedCase,
+                RerankFallback: fallbackCase,
+                GroundingStatus: evaluation?.Status,
+                ClaimCount: evaluation?.ClaimCount,
+                CitationCount: evaluation?.CitationCount,
+                CitationRecall: evaluation?.CitationRecall,
+                OutOfRangeCitationsCount: evaluation?.OutOfRangeCitationsCount,
+                TopRerankScore: topRerankScore,
+                Abstained: abstainedCase,
+                FilteredByCutoffCount: filteredByCutoffCount > 0 ? filteredByCutoffCount : null));
         }
 
         var recall = cases.Count == 0 ? 0 : cases.Count(c => c.HitAtK) / (double)cases.Count;
         var mrr = cases.Count == 0 ? 0 : cases.Average(c => c.ReciprocalRank);
         var avgMs = cases.Count == 0 ? 0 : cases.Average(c => c.RetrievalMs);
+        var judgedCases = cases.Count(c => c.FaithfulnessScore.HasValue && c.CitationAccuracy.HasValue);
+        var judgeCoverage = cases.Count == 0 ? 0.0 : Math.Round(judgedCases / (double)cases.Count, 4);
 
         return new EvalReport(
             TotalQueries: cases.Count,
@@ -104,7 +151,10 @@ public sealed class RetrievalEvaluator(
             CitationAccuracy: cases.Average(c => c.CitationAccuracy),
             Pipeline: pipeline.ToString(),
             RerankedCases: cases.Count(c => c.Reranked),
-            RerankFallbackCases: cases.Count(c => c.RerankFallback));
+            RerankFallbackCases: cases.Count(c => c.RerankFallback),
+            JudgedCases: judgedCases,
+            JudgeCoverage: judgeCoverage,
+            CitationRecall: cases.Average(c => c.CitationRecall));
     }
 
     private static int FindFirstMatchingRank(

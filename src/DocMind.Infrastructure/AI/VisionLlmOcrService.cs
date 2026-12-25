@@ -49,7 +49,8 @@ public sealed class VisionLlmOcrService(
     IOptions<IngestionOptions> ingestionOptions,
     TimeProvider timeProvider,
     ILogger<VisionLlmOcrService>? logger = null,
-    ISystemSettingsProvider? settingsProvider = null) : ICacheableOcrService, IPageOcrService
+    ISystemSettingsProvider? settingsProvider = null,
+    IOcrEscalationResolver? escalationResolver = null) : ICacheableOcrService, IPageOcrService
 {
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web);
 
@@ -139,6 +140,10 @@ public sealed class VisionLlmOcrService(
         var today = DateOnly.FromDateTime(now.UtcDateTime);
         var limit = Math.Min(maxPagesPerDay, account?.MaxOcrPagesPerDay ?? int.MaxValue);
         var usageStore = services.GetRequiredService<IOcrUsageStore>();
+        var needsReviewThreshold = effective?.NeedsReviewThreshold ?? options.NeedsReviewThreshold;
+        var maxEscalationsPerPage = Math.Clamp(options.MaxOcrEscalationsPerPage, 0, 20);
+        var maxEscalationsPerDoc = Math.Clamp(options.MaxOcrEscalationsPerDocument, 0, 200);
+        var escalationTarget = escalationResolver is null ? null : await escalationResolver.TryResolveAsync(provider, model, ct);
 
         async Task ProcessSliceAsync(IReadOnlyList<PendingOcrItem> slice, int priorAttempts)
         {
@@ -239,7 +244,86 @@ public sealed class VisionLlmOcrService(
             for (var i = 0; i < slice.Count; i++)
             {
                 var item = slice[i];
-                var result = results[item.Index] = extracted[i];
+                var raw = extracted[i];
+                var regionType = item.Image.SourceMeta?.RegionType;
+                var validation = OcrQualityValidator.Validate(raw.MarkdownText, regionType, raw.Confidence, needsReviewThreshold);
+                var result = validation.IsValid
+                    ? raw
+                    : raw with { Confidence = validation.AdjustedConfidence, Warning = raw.Warning ?? validation.FailureReason };
+
+                var itemAttempts = priorAttempts + usedAttempts;
+                var escalated = false;
+                string? escalationReason = null;
+                string? escalatedModel = null;
+                var needsRecovery = !validation.IsValid
+                    || raw.Warning == "Unstructured Vision OCR response"
+                    || result.Confidence < needsReviewThreshold;
+
+                if (needsRecovery)
+                {
+                    var triggerReason = !validation.IsValid
+                        ? validation.FailureReason!
+                        : (raw.Warning == "Unstructured Vision OCR response" ? "UnstructuredResponse" : "LowConfidence");
+
+                    if (escalationTarget is { } esc && OcrIngestionScope.TryReserveEscalation(maxEscalationsPerPage, maxEscalationsPerDoc))
+                    {
+                        var (escRaw, escAttempted) = await TryExecuteSingleRegionAsync(
+                            esc.Client, esc.Provider, esc.Model, item, bypassCache, cache, tenantId,
+                            usageStore, today, limit, visionTimeoutSec, ct);
+                        if (escAttempted) itemAttempts++;
+                        if (escRaw is not null)
+                        {
+                            var escVal = OcrQualityValidator.Validate(escRaw.MarkdownText, regionType, escRaw.Confidence, needsReviewThreshold);
+                            var escResult = escVal.IsValid
+                                ? escRaw
+                                : escRaw with { Confidence = escVal.AdjustedConfidence, Warning = escRaw.Warning ?? escVal.FailureReason };
+                            if (IsEscalationImprovement(validation, result, escVal, escResult))
+                            {
+                                result = escResult;
+                                validation = escVal;
+                                escalated = true;
+                                escalationReason = triggerReason;
+                                escalatedModel = $"{esc.Provider}:{esc.Model}";
+                                if (!escRaw.CacheHit && escVal.IsValid
+                                    && !string.IsNullOrWhiteSpace(escResult.MarkdownText)
+                                    && escResult.Warning != "Unstructured Vision OCR response")
+                                {
+                                    await cache.SetAsync(new OcrCacheEntry
+                                    {
+                                        TenantId = tenantId,
+                                        ImageHash = item.Hash,
+                                        Provider = esc.Provider,
+                                        Model = esc.Model,
+                                        MarkdownText = escResult.MarkdownText,
+                                        Confidence = escResult.Confidence,
+                                        Warning = escResult.Warning
+                                    }, ct);
+                                }
+                            }
+                        }
+                    }
+                    else if (escalationTarget is null && slice.Count > 1)
+                    {
+                        var (isoRaw, isoAttempted) = await TryExecuteSingleRegionAsync(
+                            chatClient, provider, model, item, bypassCache: true, cache, tenantId,
+                            usageStore, today, limit, visionTimeoutSec, ct);
+                        if (isoAttempted) itemAttempts++;
+                        if (isoRaw is not null)
+                        {
+                            var isoVal = OcrQualityValidator.Validate(isoRaw.MarkdownText, regionType, isoRaw.Confidence, needsReviewThreshold);
+                            var isoResult = isoVal.IsValid
+                                ? isoRaw
+                                : isoRaw with { Confidence = isoVal.AdjustedConfidence, Warning = isoRaw.Warning ?? isoVal.FailureReason };
+                            if (IsEscalationImprovement(validation, result, isoVal, isoResult))
+                            {
+                                result = isoResult;
+                                validation = isoVal;
+                            }
+                        }
+                    }
+                }
+
+                results[item.Index] = result;
                 if (telemetry is not null && item.Index < telemetry.Regions.Length)
                 {
                     var outcome = result.Warning == "Unstructured Vision OCR response"
@@ -247,20 +331,29 @@ public sealed class VisionLlmOcrService(
                         : string.IsNullOrWhiteSpace(result.MarkdownText) ? "Empty" : "Pass";
                     telemetry.Regions[item.Index] = new OcrRegionTelemetry(
                         item.TaskName, item.Policy.Version, item.Policy.Hash,
-                        CacheHit: false, Attempts: priorAttempts + usedAttempts, Outcome: outcome,
-                        ErrorMessage: outcome == "Unstructured" ? result.Warning : null);
+                        CacheHit: result.CacheHit, Attempts: itemAttempts, Outcome: outcome,
+                        ErrorMessage: outcome == "Unstructured" || !validation.IsValid ? (result.Warning ?? validation.FailureReason) : null,
+                        ValidationWarning: validation.IsValid ? null : validation.FailureReason,
+                        Escalated: escalated,
+                        EscalationReason: escalationReason,
+                        EscalatedModel: escalatedModel);
                 }
-                if (string.IsNullOrWhiteSpace(result.MarkdownText) || result.Warning == "Unstructured Vision OCR response") continue;
-                await cache.SetAsync(new OcrCacheEntry
+
+                if (!escalated && validation.IsValid
+                    && !string.IsNullOrWhiteSpace(result.MarkdownText)
+                    && result.Warning != "Unstructured Vision OCR response")
                 {
-                    TenantId = tenantId,
-                    ImageHash = item.Hash,
-                    Provider = provider,
-                    Model = model,
-                    MarkdownText = result.MarkdownText,
-                    Confidence = result.Confidence,
-                    Warning = result.Warning
-                }, ct);
+                    await cache.SetAsync(new OcrCacheEntry
+                    {
+                        TenantId = tenantId,
+                        ImageHash = item.Hash,
+                        Provider = provider,
+                        Model = model,
+                        MarkdownText = result.MarkdownText,
+                        Confidence = result.Confidence,
+                        Warning = result.Warning
+                    }, ct);
+                }
             }
         }
 
@@ -273,6 +366,58 @@ public sealed class VisionLlmOcrService(
 
         await ProcessSliceAsync(pending, 0);
         return results;
+    }
+
+    private async Task<(OcrResult? Result, bool Attempted)> TryExecuteSingleRegionAsync(
+        IChatClient client,
+        string targetProvider,
+        string targetModel,
+        PendingOcrItem item,
+        bool bypassCache,
+        IOcrCacheStore cache,
+        Guid tenantId,
+        IOcrUsageStore usageStore,
+        DateOnly today,
+        int limit,
+        int visionTimeoutSec,
+        CancellationToken ct)
+    {
+        if (!bypassCache)
+        {
+            var cached = await cache.GetAsync(tenantId, item.Hash, targetProvider, targetModel, ct);
+            if (cached is not null)
+                return (new OcrResult(cached.MarkdownText, cached.Confidence, cached.Warning, CacheHit: true), false);
+        }
+
+        try
+        {
+            if (!await usageStore.TryReservePageAsync(today, limit, ct))
+                return (null, false);
+
+            var messages = BuildMessages(item.Policy.Template.Body, [item.Image]);
+            using var callTimeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            callTimeout.CancelAfter(TimeSpan.FromSeconds(Math.Clamp(visionTimeoutSec, 1, 300)));
+            var response = await client.GetResponseAsync(messages, cancellationToken: callTimeout.Token);
+            ct.ThrowIfCancellationRequested();
+            return (ParseResponse(response.Text ?? string.Empty, 1)[0], true);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested)
+        {
+            logger?.LogWarning("OCR single-region recovery failed ({FailureType})", FormatExceptionType(ex));
+            return (null, true);
+        }
+    }
+
+    private static bool IsEscalationImprovement(
+        OcrValidationResult priorVal,
+        OcrResult priorResult,
+        OcrValidationResult nextVal,
+        OcrResult nextResult)
+    {
+        if (!nextVal.IsValid) return false;
+        if (nextResult.Warning == "Unstructured Vision OCR response") return false;
+        if (!priorVal.IsValid || priorResult.Warning == "Unstructured Vision OCR response") return true;
+        return nextResult.Confidence > priorResult.Confidence;
     }
 
     private sealed record PendingOcrItem(int Index, string Hash, OcrPageImageData Image, string TaskName, PromptVersion Policy);
@@ -309,14 +454,7 @@ public sealed class VisionLlmOcrService(
         _ => $"{FormatExceptionType(ex)}: Vision OCR call failed."
     };
 
-    internal static string PromptTaskFor(string? regionType) => regionType switch
-    {
-        "table" => "ocr.vision.table",
-        "isolate_formula" => "ocr.vision.formula",
-        "figure" => "ocr.vision.figure",
-        "title" or "plain_text" or "figure_caption" or "table_caption" or "table_footnote" or "formula_caption" => "ocr.vision.text",
-        _ => "ocr.vision"
-    };
+    internal static string PromptTaskFor(string? regionType) => OcrPageProcessor.PromptTaskFor(regionType);
 
     internal static ChatMessage[] BuildMessages(string policy, IReadOnlyList<OcrPageImageData> images)
     {

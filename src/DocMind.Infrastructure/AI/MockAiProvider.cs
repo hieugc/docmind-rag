@@ -91,32 +91,54 @@ public sealed class MockChatClient : IChatClient
     {
         var list = messages.ToList();
         var userText = list.LastOrDefault(m => m.Role == ChatRole.User)?.Text ?? string.Empty;
-        const string opening = "<reference_data>\n";
-        const string closing = "\n</reference_data>";
-        var context = list.FirstOrDefault(m => m.Text?.StartsWith(opening, StringComparison.Ordinal) == true)?.Text;
-        if (context is not null && context.EndsWith(closing, StringComparison.Ordinal))
+        var context = list.FirstOrDefault(m => m.Text?.StartsWith("<reference_data>\n", StringComparison.Ordinal) == true)?.Text;
+        if (context is not null)
         {
-            using var json = JsonDocument.Parse(context[opening.Length..^closing.Length]);
             var keywords = AccentInsensitiveText.Terms(userText).ToHashSet();
-            var match = json.RootElement.EnumerateArray().SelectMany(passage =>
-                passage.GetProperty("content").GetString()!.Split('\n', StringSplitOptions.RemoveEmptyEntries)
-                    .Select(line => line.Trim())
-                    .Where(IsMockEvidence)
-                    .Select(line => new
-                    {
-                        Text = line,
-                        Index = passage.GetProperty("index").GetInt32(),
-                        Match = AccentInsensitiveText.Terms(line).Count(keywords.Contains)
-                    }))
-                .OrderByDescending(item => item.Match).FirstOrDefault();
-            if (match is not null)
+            if (ReferenceDataFormat.TryParse(context) is { } passages)
             {
-                var snippet = match.Text.Length > 260 ? match.Text[..260] + "..." : match.Text;
-                return $"Based on the retrieved documentation, {snippet} [{match.Index}]";
+                if (passages.Count > 0 && FormatBestMockMatch(passages.Select(p => (p.Index, p.Content)), keywords) is { } match)
+                    return match;
+            }
+            else if (context.EndsWith("\n</reference_data>", StringComparison.Ordinal))
+            {
+                const string opening = "<reference_data>\n";
+                const string closing = "\n</reference_data>";
+                var inner = context[opening.Length..^closing.Length];
+                if (!string.IsNullOrWhiteSpace(inner))
+                {
+                    using var json = JsonDocument.Parse(inner);
+                    if (json.RootElement.ValueKind == JsonValueKind.Array)
+                    {
+                        var items = json.RootElement.EnumerateArray().Select(p => (
+                            Index: p.GetProperty("index").GetInt32(),
+                            Content: p.GetProperty("content").GetString() ?? string.Empty));
+                        if (FormatBestMockMatch(items, keywords) is { } match)
+                            return match;
+                    }
+                }
             }
         }
 
         return $"I could not find relevant information in the indexed knowledge base for: \"{userText}\".";
+    }
+
+    private static string? FormatBestMockMatch(IEnumerable<(int Index, string Content)> passages, HashSet<string> keywords)
+    {
+        var match = passages.SelectMany(passage =>
+            passage.Content.Split('\n', StringSplitOptions.RemoveEmptyEntries)
+                .Select(line => line.Trim())
+                .Where(IsMockEvidence)
+                .Select(line => new
+                {
+                    Text = line,
+                    passage.Index,
+                    Match = AccentInsensitiveText.Terms(line).Count(keywords.Contains)
+                }))
+            .OrderByDescending(item => item.Match).FirstOrDefault();
+        if (match is null) return null;
+        var snippet = match.Text.Length > 260 ? match.Text[..260] + "..." : match.Text;
+        return $"Based on the retrieved documentation, {snippet} [{match.Index}]";
     }
 
     private static bool IsMockEvidence(string line)

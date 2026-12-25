@@ -11,6 +11,8 @@ public sealed class AiOptions
     public string EmbeddingModel { get; set; } = "text-embedding-3-small";
     public int EmbeddingDimensions { get; set; } = 1536;
     public bool RequestEmbeddingDimensions { get; set; }
+    public string? OcrEscalationProvider { get; set; }
+    public string? OcrEscalationModel { get; set; }
 }
 
 public sealed class ChatModelOptions
@@ -62,6 +64,8 @@ public sealed class RagOptions
     public int EvaluationMaxOutputTokens { get; set; } = 1200;
     public int QueryRewriteTimeoutMs { get; set; } = 8000;
     public bool EnableQueryRewrite { get; set; } = true;
+    public int EvaluationAnswerTimeoutMs { get; set; } = 60000;
+    public int GroundingJudgeTimeoutMs { get; set; } = 45000;
 }
 
 public sealed class EmbeddingOptions
@@ -112,6 +116,43 @@ public sealed record ResolvedChatSettings(
             maxOutputTokens: null,
             providers,
             allowOverrideOutOfMock: hasOverride);
+    }
+
+    public static ResolvedChatSettings ResolveOcrEscalation(
+        AiOptions ai,
+        ProvidersOptions? providers = null,
+        string? primaryProvider = null,
+        string? primaryModel = null)
+    {
+        var escProviderRaw = ai.OcrEscalationProvider?.Trim();
+        var escModelRaw = ai.OcrEscalationModel?.Trim();
+        if (string.IsNullOrWhiteSpace(escProviderRaw) && string.IsNullOrWhiteSpace(escModelRaw))
+            return new ResolvedChatSettings("Mock", true, null, null, "Mock", 0, null);
+
+        var effectivePrimary = string.IsNullOrWhiteSpace(primaryProvider) ? ai.Provider : primaryProvider;
+        var targetProvider = string.IsNullOrWhiteSpace(escProviderRaw) ? effectivePrimary : escProviderRaw;
+        var resolved = ResolveCore(
+            ai,
+            explicitProvider: targetProvider,
+            explicitModel: escModelRaw,
+            explicitApiKey: null,
+            explicitBaseUrl: null,
+            contextWindowTokens: 0,
+            maxOutputTokens: null,
+            providers,
+            allowOverrideOutOfMock: true);
+
+        if (resolved.IsMock) return resolved;
+
+        var activePrimary = ResolveOcr(ai, providers, primaryProvider, primaryModel);
+        if (!activePrimary.IsMock
+            && string.Equals(resolved.Provider, activePrimary.Provider, StringComparison.OrdinalIgnoreCase)
+            && string.Equals(resolved.Model, activePrimary.Model, StringComparison.OrdinalIgnoreCase))
+        {
+            return new ResolvedChatSettings("Mock", true, null, null, "Mock", 0, null);
+        }
+
+        return resolved;
     }
 
     public static ResolvedChatSettings ResolveChat(

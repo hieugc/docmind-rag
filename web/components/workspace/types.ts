@@ -92,6 +92,10 @@ export interface RetrievalMetrics {
   rerankFallback?: boolean;
   rewrittenQuery?: string | null;
   fullContextUsed?: boolean;
+  abstained?: boolean;
+  topRerankScore?: number | null;
+  filteredByCutoffCount?: number;
+  cachedInputTokens?: number | null;
 }
 
 export interface LayoutStats {

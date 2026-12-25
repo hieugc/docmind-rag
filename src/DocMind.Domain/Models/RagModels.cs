@@ -19,7 +19,8 @@ public sealed record RetrievalResult(
     Guid? NodeId = null,
     DocumentSourceMeta? SourceMeta = null,
     string? Breadcrumb = null,
-    string? ContextExcerpt = null);
+    string? ContextExcerpt = null,
+    double? RerankScore = null);
 
 public sealed record Citation(
     int Index,
@@ -58,7 +59,11 @@ public sealed record RetrievalMetrics(
     bool Reranked = false,
     bool RerankFallback = false,
     string? RewrittenQuery = null,
-    bool FullContextUsed = false);
+    bool FullContextUsed = false,
+    bool Abstained = false,
+    double? TopRerankScore = null,
+    int FilteredByCutoffCount = 0,
+    long? CachedInputTokens = null);
 
 public sealed record ChatStreamEvent(
     string Type,
@@ -119,6 +124,17 @@ public enum EvaluationPipeline
     TreeRerank
 }
 
+public static class GroundingStatuses
+{
+    public const string Scored = "Scored";
+    public const string AnswerTimeout = "AnswerTimeout";
+    public const string JudgeTimeout = "JudgeTimeout";
+    public const string JudgeInvalidOutput = "JudgeInvalidOutput";
+    public const string NoClaims = "NoClaims";
+    public const string Refusal = "Refusal";
+    public const string Unavailable = "Unavailable";
+}
+
 public sealed record EvalCaseResult(
     string Query,
     string ExpectedSourceFile,
@@ -129,7 +145,15 @@ public sealed record EvalCaseResult(
     double? FaithfulnessScore = null,
     double? CitationAccuracy = null,
     bool Reranked = false,
-    bool RerankFallback = false);
+    bool RerankFallback = false,
+    string? GroundingStatus = null,
+    int? ClaimCount = null,
+    int? CitationCount = null,
+    double? CitationRecall = null,
+    int? OutOfRangeCitationsCount = null,
+    double? TopRerankScore = null,
+    bool Abstained = false,
+    int? FilteredByCutoffCount = null);
 
 public sealed record EvalReport(
     int TotalQueries,
@@ -146,4 +170,7 @@ public sealed record EvalReport(
     string? Provider = null,
     string? ChatModel = null,
     string? EmbeddingModel = null,
-    Guid? RunId = null);
+    Guid? RunId = null,
+    int? JudgedCases = null,
+    double? JudgeCoverage = null,
+    double? CitationRecall = null);

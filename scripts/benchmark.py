@@ -224,9 +224,11 @@ def main():
         result["suite"] = args.suite
         result["functionalChecks"] = functional_checks
         result["judgeCoverage"] = {report["pipeline"]: {
-            "scoredCases": sum(case["faithfulnessScore"] is not None and case["citationAccuracy"] is not None
-                               for case in report["cases"]),
+            "scoredCases": report.get("judgedCases") if report.get("judgedCases") is not None else sum(
+                case["faithfulnessScore"] is not None and case["citationAccuracy"] is not None
+                for case in report["cases"]),
             "totalCases": report["totalQueries"],
+            "coverage": report.get("judgeCoverage"),
         } for report in reports}
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(json.dumps(result, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")

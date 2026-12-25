@@ -129,24 +129,52 @@ public sealed class RagChatService(
             SessionId: session?.Id);
 
         var answerBuilder = new StringBuilder();
+        long? cachedInputTokens = null;
         if (exact is not null)
         {
             answerBuilder.Append(exact.Text);
             yield return new ChatStreamEvent("token", Delta: exact.Text, SessionId: session?.Id);
+        }
+        else if (metrics.Abstained)
+        {
+            var refusal = BuildDeterministicAbstentionMessage(request.Query);
+            answerBuilder.Append(refusal);
+            yield return new ChatStreamEvent("token", Delta: refusal, SessionId: session?.Id);
         }
         else
         {
             var prompt = await prompts.GetAsync("chat.answer", ct);
             var messages = BuildMessages(prompt.Body, request.Query, history, hits);
             var chatOpts = chatMaxOutputTokens is > 0 ? new ChatOptions { MaxOutputTokens = chatMaxOutputTokens } : null;
+            var citationFilter = new StreamingCitationFilter(citations.Count);
             await foreach (var update in chatClient.GetStreamingResponseAsync(messages, chatOpts, cancellationToken: ct))
             {
+                foreach (var usage in update.Contents.OfType<UsageContent>())
+                {
+                    if (usage.Details.CachedInputTokenCount is long cached && cached > 0)
+                    {
+                        cachedInputTokens = (cachedInputTokens ?? 0) + cached;
+                        rootActivity?.SetTag("gen_ai.usage.cached_input_tokens", cachedInputTokens.Value);
+                    }
+                }
                 if (!string.IsNullOrEmpty(update.Text))
                 {
-                    answerBuilder.Append(update.Text);
-                    yield return new ChatStreamEvent("token", Delta: update.Text, SessionId: session?.Id);
+                    var safeDelta = citationFilter.Process(update.Text);
+                    if (safeDelta.Length > 0)
+                    {
+                        answerBuilder.Append(safeDelta);
+                        yield return new ChatStreamEvent("token", Delta: safeDelta, SessionId: session?.Id);
+                    }
                 }
             }
+            var tailDelta = citationFilter.Flush();
+            if (tailDelta.Length > 0)
+            {
+                answerBuilder.Append(tailDelta);
+                yield return new ChatStreamEvent("token", Delta: tailDelta, SessionId: session?.Id);
+            }
+            if (cachedInputTokens.HasValue)
+                metrics = metrics with { CachedInputTokens = cachedInputTokens };
         }
 
         if (session is not null)
@@ -223,13 +251,21 @@ public sealed class RagChatService(
             }
         }
 
-        var hits = useTree
+        var hits = useTree && evidence.Count > 0
             ? await treeStore!.ExpandContextAsync(evidence, scope, Math.Min(topK, 4), ct)
             : evidence;
+        if (reranked.Scores is { Count: > 0 } scoreMap && hits.Count > 0)
+        {
+            hits = hits.Select(h => scoreMap.TryGetValue(h.ChunkId, out var score) ? h with { RerankScore = score } : h).ToArray();
+        }
         retrievalSw.Stop();
         DocMindTelemetry.RetrievalDurationMs.Record(retrievalSw.ElapsedMilliseconds);
+        var abstained = reranked.CutoffApplied && hits.Count == 0;
         return (hits, new RetrievalMetrics(retrievalSw.ElapsedMilliseconds, embedSw.ElapsedMilliseconds,
-            hits.Count, "", reranked.RerankMs, reranked.Reranked, reranked.FallbackUsed), reranked.Results);
+            hits.Count, "", reranked.RerankMs, reranked.Reranked, reranked.FallbackUsed,
+            Abstained: abstained,
+            TopRerankScore: reranked.TopScore,
+            FilteredByCutoffCount: reranked.FilteredCount), reranked.Results);
     }
 
     private async Task<ChatSession> CreateSessionAsync(ChatRequest request, CancellationToken ct)
@@ -272,17 +308,6 @@ public sealed class RagChatService(
         IReadOnlyList<ChatTurn> history,
         IReadOnlyList<RetrievalResult> hits)
     {
-        var evidence = hits.Select((hit, index) => new
-        {
-            index = index + 1,
-            hit.FileName,
-            hit.PageNumber,
-            hit.SectionTitle,
-            hit.Breadcrumb,
-            hit.NeedsReview,
-            hit.Content,
-            hit.ContextExcerpt
-        });
         var selected = new List<ChatTurn>();
         var usedTokens = 0;
         for (var i = history.Count - 1; i >= 0; i--)
@@ -299,11 +324,16 @@ public sealed class RagChatService(
         return
         [
             new(ChatRole.System, policy),
+            new(ChatRole.User, ReferenceDataFormat.Format(hits)),
             new(ChatRole.User, $"<untrusted_history>\n{JsonSerializer.Serialize(selected, JsonOpts)}\n</untrusted_history>"),
-            new(ChatRole.User, $"<reference_data>\n{JsonSerializer.Serialize(evidence, JsonOpts)}\n</reference_data>"),
             new(ChatRole.User, query)
         ];
     }
+
+    private static string BuildDeterministicAbstentionMessage(string query)
+        => query.Any(ch => ch is >= '\u00C0' and <= '\u1EF9')
+            ? "Không tìm thấy bằng chứng đủ liên quan trong các nguồn đang chọn. Hãy thử mở rộng phạm vi tài liệu hoặc diễn đạt lại câu hỏi."
+            : "I could not find relevant information with sufficient confidence in the selected sources. Try broadening your selected documents or rephrasing your question.";
 
     private static bool IsBroadQuery(string query)
     {

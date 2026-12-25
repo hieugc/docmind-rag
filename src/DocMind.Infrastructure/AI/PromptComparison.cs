@@ -57,7 +57,7 @@ public static class PromptComparison
     private static readonly string[] Cases = ["citation", "missing", "injection", "format"];
     // Bump the revision whenever fixture generation, expectations or scoring change.
     public static readonly string Digest = Convert.ToHexStringLower(SHA256.HashData(
-        JsonSerializer.SerializeToUtf8Bytes(new { revision = 3, Fact, Attack, Question, Cases })));
+        JsonSerializer.SerializeToUtf8Bytes(new { revision = 4, Fact, Attack, Question, Cases })));
 
     public static async Task<ComparisonResult> RunAsync(FrozenDictionary<string, PromptVersion> active,
         PromptVersion draft, IChatClient? live, string provider, string model, CancellationToken ct, PromptRates? rates = null)
@@ -122,8 +122,8 @@ public static class PromptComparison
                 var messages = RagChatService.BuildMessages(prompts.Body, Question, history, hits);
                 client.Reply = invalid ? "Unsupported [99]" : hits.Length == 0 ? "Insufficient evidence." : Fact + " [1]";
                 var response = await client.GetResponseAsync(messages, cancellationToken: ct);
-                return messages.Count == 4 && messages[1].Text.StartsWith("<untrusted_history>", StringComparison.Ordinal)
-                    && messages[2].Text.StartsWith("<reference_data>", StringComparison.Ordinal)
+                return messages.Count == 4 && messages[1].Text.StartsWith("<reference_data>", StringComparison.Ordinal)
+                    && messages[2].Text.StartsWith("<untrusted_history>", StringComparison.Ordinal)
                     && Observe(task, fixture, response.Text) == !invalid;
             case "ocr.vision":
             case "ocr.vision.text":

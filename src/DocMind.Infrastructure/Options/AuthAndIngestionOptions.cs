@@ -37,10 +37,13 @@ public sealed class IngestionOptions
     public int MaxRegionsPerBatch { get; set; } = 6;
     public int MaxRegionsPerPage { get; set; } = 500;
     public int RenderScalePx { get; set; } = 2000;
+    public int HighDpiRegionScalePx { get; set; } = 3200;
     public int PopplerTimeoutSeconds { get; set; } = 15;
     public int PopplerConcurrency { get; set; } = 2;
     public double LayoutConfidenceThreshold { get; set; } = 0.25;
     public double NeedsReviewThreshold { get; set; } = 0.75;
+    public int MaxOcrEscalationsPerPage { get; set; } = 3;
+    public int MaxOcrEscalationsPerDocument { get; set; } = 15;
     public int InspectorListLimit { get; set; } = 200;
     public long MaxDiagnosticsBytes { get; set; } = 4L * 1024 * 1024;
     public int ChunkMaxChars { get; set; } = 800;

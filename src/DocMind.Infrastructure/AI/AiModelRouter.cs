@@ -16,7 +16,8 @@ namespace DocMind.Infrastructure.AI;
 public enum AiRoutingRole
 {
     Chat = 0,
-    VisionOcr = 1
+    VisionOcr = 1,
+    VisionOcrEscalation = 2
 }
 
 public sealed class AiProviderCatalog(
@@ -148,16 +149,19 @@ public sealed class AiModelRouter(
         var effective = await settingsProvider.GetCurrentAsync(ct);
         var ai = aiOptions.Value;
         var providers = providersOptions.Value;
-        return role == AiRoutingRole.VisionOcr
-            ? ResolvedChatSettings.ResolveOcr(ai, providers, effective.OcrProvider, effective.OcrModel)
-            : ResolvedChatSettings.ResolveChat(
+        return role switch
+        {
+            AiRoutingRole.VisionOcr => ResolvedChatSettings.ResolveOcr(ai, providers, effective.OcrProvider, effective.OcrModel),
+            AiRoutingRole.VisionOcrEscalation => ResolvedChatSettings.ResolveOcrEscalation(ai, providers, effective.OcrProvider, effective.OcrModel),
+            _ => ResolvedChatSettings.ResolveChat(
                 ai,
                 chatOptions.Value,
                 providers,
                 effective.ChatProvider,
                 effective.ChatModel,
                 effective.ChatContextWindowTokens,
-                effective.ChatMaxOutputTokens);
+                effective.ChatMaxOutputTokens)
+        };
     }
 
     public async ValueTask<ResolvedEmbeddingSettings> ResolveEmbeddingSettingsAsync(CancellationToken ct = default)
@@ -300,4 +304,19 @@ public sealed class DynamicAiEmbeddingGenerator(AiModelRouter router) : IEmbeddi
         => serviceType == typeof(AiModelRouter) ? router : null;
 
     public void Dispose() { }
+}
+
+public sealed class RouterOcrEscalationResolver(AiModelRouter router) : IOcrEscalationResolver
+{
+    public async ValueTask<(IChatClient Client, string Provider, string Model)?> TryResolveAsync(
+        string primaryProvider, string primaryModel, CancellationToken ct = default)
+    {
+        var resolved = await router.ResolveRoleSettingsAsync(AiRoutingRole.VisionOcrEscalation, ct);
+        if (resolved.IsMock) return null;
+        if (string.Equals(resolved.Provider, primaryProvider, StringComparison.OrdinalIgnoreCase)
+            && string.Equals(resolved.Model, primaryModel, StringComparison.OrdinalIgnoreCase))
+            return null;
+        var client = await router.GetChatClientAsync(AiRoutingRole.VisionOcrEscalation, boundedNoSdkRetry: true, ct);
+        return (client, resolved.Provider, resolved.Model);
+    }
 }

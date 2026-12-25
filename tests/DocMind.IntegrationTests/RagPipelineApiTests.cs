@@ -1,12 +1,17 @@
 using System.Net;
 using System.Net.Http.Headers;
 using System.Net.Http.Json;
+using System.Runtime.CompilerServices;
 using System.Text;
 using System.Text.Json;
 using DocMind.Domain.Entities;
 using DocMind.Domain.Models;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Mvc.Testing;
+using Microsoft.AspNetCore.TestHost;
+using Microsoft.Extensions.AI;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.DependencyInjection.Extensions;
 
 namespace DocMind.IntegrationTests;
 
@@ -364,6 +369,122 @@ public sealed class RagPipelineApiTests : IClassFixture<DocMindWebFactory>
 
         var afterRevoke = await clientA.GetAsync("/api/notebooks");
         Assert.Equal(HttpStatusCode.Unauthorized, afterRevoke.StatusCode);
+    }
+
+    [Fact]
+    public async Task CrossEncoderCutoff_ScoresSingleCandidate_AndTriggersHardAbstentionWithoutCallingChatLlm()
+    {
+        var rerankCalls = 0;
+        using var rerankHandler = new StubRerankHandler(_ =>
+        {
+            Interlocked.Increment(ref rerankCalls);
+            return """[{"index":0,"score":0.20}]""";
+        });
+        var chatSpy = new CountingSpyChatClient();
+        using var root = new DocMindWebFactory();
+        using var factory = root.WithWebHostBuilder(builder =>
+        {
+            builder.UseSetting("Rag:FullContextMaxTokens", "0")
+                .UseSetting("Rerank:Provider", "crossencoder")
+                .UseSetting("Rerank:Api", "tei")
+                .UseSetting("Rerank:Endpoint", "https://rerank.test/rerank")
+                .UseSetting("Rerank:MinScore", "0.5");
+            builder.ConfigureTestServices(services =>
+            {
+                services.AddSingleton<IHttpClientFactory>(new FixedHttpClientFactory(rerankHandler));
+                services.RemoveAll<IChatClient>();
+                services.AddSingleton<IChatClient>(chatSpy);
+            });
+        });
+        using var client = factory.CreateClient();
+
+        using var form = CreateFileForm("policy.md", "# Office Hours\nOffice opens at 09:00 UTC.", "text/markdown");
+        var upload = await client.PostAsync("/api/documents", form);
+        Assert.Equal(HttpStatusCode.Accepted, upload.StatusCode);
+        var uploaded = await upload.Content.ReadFromJsonAsync<JsonElement>();
+        var docId = uploaded.GetProperty("id").GetGuid();
+        await WaitForJobReadyAsync(client, uploaded.GetProperty("jobId").GetGuid());
+
+        chatSpy.Calls = 0;
+        var chatResp = await client.PostAsJsonAsync("/api/chat/stream",
+            new ChatRequest("What is the quantum cryptography key schedule?", DocumentIds: [docId], TopK: 3));
+        chatResp.EnsureSuccessStatusCode();
+        var ssePayload = await chatResp.Content.ReadAsStringAsync();
+        var frames = ssePayload.Split("\n\n", StringSplitOptions.RemoveEmptyEntries)
+            .Select(f => JsonSerializer.Deserialize<JsonElement>(f["data:".Length..]))
+            .ToArray();
+
+        Assert.Equal(1, rerankCalls);
+        Assert.Equal(0, chatSpy.Calls);
+        var citationsFrame = Assert.Single(frames, f => f.GetProperty("type").GetString() == "citations");
+        Assert.Empty(citationsFrame.GetProperty("citations").EnumerateArray());
+        var metrics = citationsFrame.GetProperty("metrics");
+        Assert.True(metrics.GetProperty("abstained").GetBoolean());
+        Assert.Equal(0.20, metrics.GetProperty("topRerankScore").GetDouble(), precision: 2);
+        Assert.Equal(1, metrics.GetProperty("filteredByCutoffCount").GetInt32());
+
+        // Broad query with DocumentTree summary must still recover tree evidence instead of false refusal
+        var broadResp = await client.PostAsJsonAsync("/api/chat/stream",
+            new ChatRequest("Summarize office hours", DocumentIds: [docId], TopK: 3));
+        broadResp.EnsureSuccessStatusCode();
+        var broadFrames = (await broadResp.Content.ReadAsStringAsync())
+            .Split("\n\n", StringSplitOptions.RemoveEmptyEntries)
+            .Select(f => JsonSerializer.Deserialize<JsonElement>(f["data:".Length..]))
+            .ToArray();
+        var broadCitations = Assert.Single(broadFrames, f => f.GetProperty("type").GetString() == "citations");
+        Assert.False(broadCitations.GetProperty("metrics").GetProperty("abstained").GetBoolean());
+        Assert.NotEmpty(broadCitations.GetProperty("citations").EnumerateArray());
+        Assert.Equal(1, chatSpy.Calls);
+
+        // Eval endpoint records Abstained / Refusal / TopRerankScore when cutoff drops all hits
+        var evalResp = await client.PostAsJsonAsync("/api/eval/run?pipeline=TreeRerank",
+            new[] { new EvalQuery("What is quantum key?", "policy.md", ["quantum"]) });
+        evalResp.EnsureSuccessStatusCode();
+        var evalReport = await evalResp.Content.ReadFromJsonAsync<EvalReport>();
+        Assert.NotNull(evalReport);
+        var evalCase = Assert.Single(evalReport!.Cases);
+        Assert.True(evalCase.Abstained);
+        Assert.Equal(GroundingStatuses.Refusal, evalCase.GroundingStatus);
+        Assert.Equal(0.20, evalCase.TopRerankScore!.Value, precision: 2);
+        Assert.Equal(1, evalCase.FilteredByCutoffCount);
+    }
+
+    private sealed class StubRerankHandler(Func<HttpRequestMessage, string> jsonFactory) : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            var payload = jsonFactory(request);
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent(payload, Encoding.UTF8, "application/json")
+            });
+        }
+    }
+
+    private sealed class FixedHttpClientFactory(HttpMessageHandler handler) : IHttpClientFactory
+    {
+        public HttpClient CreateClient(string name) => new(handler, disposeHandler: false);
+    }
+
+    private sealed class CountingSpyChatClient : IChatClient
+    {
+        public int Calls;
+
+        public Task<ChatResponse> GetResponseAsync(IEnumerable<ChatMessage> messages, ChatOptions? options = null, CancellationToken cancellationToken = default)
+        {
+            Interlocked.Increment(ref Calls);
+            return Task.FromResult(new ChatResponse(new ChatMessage(ChatRole.Assistant, "Fallback answer.")));
+        }
+
+        public async IAsyncEnumerable<ChatResponseUpdate> GetStreamingResponseAsync(IEnumerable<ChatMessage> messages, ChatOptions? options = null, [EnumeratorCancellation] CancellationToken cancellationToken = default)
+        {
+            Interlocked.Increment(ref Calls);
+            await Task.Yield();
+            yield return new ChatResponseUpdate(ChatRole.Assistant, "Fallback answer.");
+        }
+
+        public object? GetService(Type serviceType, object? serviceKey = null) => null;
+        public void Dispose() { }
     }
 
     private static async Task WaitForJobReadyAsync(HttpClient client, Guid jobId)

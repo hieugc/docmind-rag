@@ -10,7 +10,11 @@ public sealed record RerankOutcome(
     IReadOnlyList<RetrievalResult> Results,
     long RerankMs,
     bool Reranked,
-    bool FallbackUsed);
+    bool FallbackUsed,
+    bool CutoffApplied = false,
+    int FilteredCount = 0,
+    double? TopScore = null,
+    IReadOnlyDictionary<Guid, double>? Scores = null);
 
 public interface IReranker
 {
