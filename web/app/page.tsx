@@ -65,10 +65,12 @@ export default function Home() {
               ? `Demo workspace · ${filesUsed}/${maxFiles} files`
               : quota.role === "Admin"
                 ? `Admin · ${filesUsed}/${maxFiles} files`
-                : `${quota.role} · ${filesUsed}/${maxFiles} files · ${Math.max(0, quota.maxRequestsPerDay - quota.requestsUsedToday)}/${quota.maxRequestsPerDay} left`}
+                : `${quota.role} · ${filesUsed}/${maxFiles} files · ${Math.max(0, quota.maxRequestsPerDay - quota.requestsUsedToday)}/${quota.maxRequestsPerDay} left${quota.maxTotalOcrPages != null ? ` · ${quota.totalOcrPagesUsed ?? 0}/${quota.maxTotalOcrPages}p OCR` : ""}`}
           </span>}
           <Link className="ws-button" href="/manage"><Settings2 size={13} /> Manage</Link>
-          <Link className="ws-button" href="/manage?tab=eval"><Activity size={13} /> Eval</Link>
+          {(!quota || quota.isBypass || quota.role === "Admin") && (
+            <Link className="ws-button" href="/manage?tab=eval"><Activity size={13} /> Eval</Link>
+          )}
           {quota && !quota.isBypass ? (
             <button type="button" onClick={() => void handleSignOut()} className="ws-button">
               <LogOut size={13} /> Sign Out
@@ -168,6 +170,7 @@ function NotebookWorkspace({ workspace }: { workspace: Workspace }) {
                 onChoice={(id, selection) => setChoices((current) => ({ ...current, [id]: selection }))}
                 onFailure={report} onUpload={(files) => void workspace.upload(files)}
                 onSeed={() => void workspace.seedDemo()}
+                canSeedDemo={!workspace.quota || workspace.quota.isBypass || workspace.quota.role === "Admin"}
                 onDismissDocument={async (doc) => {
                   await workspace.dismissDocument(doc.id);
                   if (citation?.documentId === doc.id) {

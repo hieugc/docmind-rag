@@ -50,7 +50,7 @@ function Checkbox({ label, selected, total, disabled, onChange }: {
     className="mt-1 size-3.5 shrink-0 accent-indigo-500" checked={total > 0 && selected === total} disabled={disabled} onChange={onChange} />;
 }
 
-export function TreeSourcesPanel({ documents, choices, onChoice, onUpload, onSeed, onFailure, onDismissDocument, uploading, uploadQueue = [], onDismissQueueItem, onClearSettledQueue, maxDocuments, uploadProgress, onPreview }: {
+export function TreeSourcesPanel({ documents, choices, onChoice, onUpload, onSeed, onFailure, onDismissDocument, uploading, uploadQueue = [], onDismissQueueItem, onClearSettledQueue, maxDocuments, uploadProgress, onPreview, canSeedDemo = true }: {
   documents: SourceDocument[];
   choices: TreeSelections;
   onChoice: (document: string, leaves: string[]) => void;
@@ -65,6 +65,7 @@ export function TreeSourcesPanel({ documents, choices, onChoice, onUpload, onSee
   maxDocuments?: number;
   uploadProgress: string;
   onPreview: (document: SourceDocument) => void;
+  canSeedDemo?: boolean;
 }) {
   const [trees, setTrees] = useState<Record<string, SourceTree>>({});
   const [expanded, setExpanded] = useState<Set<string>>(new Set());
@@ -172,8 +173,10 @@ export function TreeSourcesPanel({ documents, choices, onChoice, onUpload, onSee
         }} />
       <div className="min-h-0 flex-1 space-y-2 overflow-y-auto pb-2">
         {documents.length === 0 && <div className="rounded-xl border border-ws-line bg-ws-card p-3 text-xs text-ws-muted">
-          <p>Upload a file or load the sample notebook sources.</p>
-          <button type="button" className="mt-2 underline" disabled={uploading} onClick={onSeed}>Load sample documents</button>
+          <p>{canSeedDemo ? "Upload a file or load the sample notebook sources." : "Upload a file to start indexing sources."}</p>
+          {canSeedDemo && (
+            <button type="button" className="mt-2 underline" disabled={uploading} onClick={onSeed}>Load sample documents</button>
+          )}
         </div>}
         {documents.map((doc) => {
           const tree = trees[doc.id];
@@ -219,6 +222,14 @@ export function TreeSourcesPanel({ documents, choices, onChoice, onUpload, onSee
                     {stageLabel && (
                       <span className="inline-flex items-center gap-1 rounded border border-indigo-500/40 bg-indigo-500/10 px-1.5 font-mono text-[10px] text-indigo-300 tabular-nums">
                         <Loader2 size={10} className="animate-spin" /> {stageLabel}
+                      </span>
+                    )}
+                    {doc.originalPageCount != null && doc.indexedPageCount != null && doc.originalPageCount > doc.indexedPageCount && (
+                      <span
+                        title={`Demo limit: only pages 1–${doc.indexedPageCount} of ${doc.originalPageCount} were OCR-indexed.`}
+                        className="rounded border border-amber-500/40 bg-amber-500/15 px-1.5 text-amber-500 tabular-nums"
+                      >
+                        1–{doc.indexedPageCount} / {doc.originalPageCount}p · demo limit
                       </span>
                     )}
                     <span className="rounded bg-ws-hover px-1.5 text-ws-muted">{doc.fileName.split(".").at(-1)?.toUpperCase()} · {doc.chunkCount} chunks</span>

@@ -228,46 +228,47 @@ public sealed partial class DocumentIngestionService(
         IReadOnlyList<ParsedSegment> segments = [];
         IReadOnlyList<ParsedSheet> sheets = [];
         PageProgress? stage3FinalProgress = null;
-        using (OcrIngestionScope.Begin(documentId, tenantId, accountId, assetAttemptId, prompts, checkpoints, stageContext))
+        using var ocrScope = OcrIngestionScope.Begin(documentId, tenantId, accountId, assetAttemptId, prompts, checkpoints, stageContext);
+        var reusedStage3 = false;
+        if (stageContext?.StageStore is { } activeStore
+            && parser is IStageAwarePdfParser stageParser
+            && stageContext.StartStage is IngestionStage.Auto or IngestionStage.Embed)
         {
-            var reusedStage3 = false;
-            if (stageContext?.StageStore is { } activeStore
-                && parser is IStageAwarePdfParser stageParser
-                && stageContext.StartStage is IngestionStage.Auto or IngestionStage.Embed)
+            var expectedStage3Hash = await stageParser.ComputeStage3ConfigHashAsync(prompts, ct);
+            var manifest = await activeStore.TryGetStage3ManifestAsync(
+                tenantId, hash, expectedStage3Hash,
+                allowLatestFallback: stageContext.StartStage == IngestionStage.Embed, ct);
+            if (manifest is not null)
             {
-                var expectedStage3Hash = await stageParser.ComputeStage3ConfigHashAsync(prompts, ct);
-                var manifest = await activeStore.TryGetStage3ManifestAsync(
-                    tenantId, hash, expectedStage3Hash,
-                    allowLatestFallback: stageContext.StartStage == IngestionStage.Embed, ct);
-                if (manifest is not null)
-                {
-                    reusedStage3 = true;
-                    stageContext.ResolvedStage3ConfigHash = manifest.Stage3ConfigHash;
-                    stageContext.Tracker.InitializeTotalPages(manifest.TotalPages);
-                    stageContext.Tracker.MarkStageSkippedReady(IngestionStage.Render, manifest.TotalPages, manifest.TotalPages);
-                    stageContext.Tracker.MarkStageSkippedReady(IngestionStage.Layout, manifest.TotalPages, manifest.TotalPages);
-                    stageContext.Tracker.MarkStageSkippedReady(IngestionStage.Ocr, manifest.TotalPages, manifest.TotalPages);
-                    stage3FinalProgress = BuildStage3SummaryProgress(manifest);
-                    segments = await stageParser.HydrateReusedStage3Async(activeStore, tenantId, documentId, hash, manifest, ct);
-                    await stageContext.ReportAsync(stage3FinalProgress, ct);
-                }
-            }
-
-            if (!reusedStage3)
-            {
-                if (parser is ISpreadsheetParser spreadsheet)
-                {
-                    var parsed = await spreadsheet.ParseSpreadsheetAsync(stream, fileName, ct);
-                    segments = parsed.Segments;
-                    sheets = parsed.Sheets;
-                }
-                else
-                {
-                    segments = await parser.ParseAsync(stream, fileName, ct);
-                    sheets = segments.Select(s => s.Table).OfType<ParsedSheet>().ToArray();
-                }
+                reusedStage3 = true;
+                if (manifest.OriginalPageCount is int orig && manifest.IndexedPageCount is int indexedCount)
+                    OcrIngestionScope.RecordPageBounds(orig, indexedCount);
+                stageContext.ResolvedStage3ConfigHash = manifest.Stage3ConfigHash;
+                stageContext.Tracker.InitializeTotalPages(manifest.TotalPages);
+                stageContext.Tracker.MarkStageSkippedReady(IngestionStage.Render, manifest.TotalPages, manifest.TotalPages);
+                stageContext.Tracker.MarkStageSkippedReady(IngestionStage.Layout, manifest.TotalPages, manifest.TotalPages);
+                stageContext.Tracker.MarkStageSkippedReady(IngestionStage.Ocr, manifest.TotalPages, manifest.TotalPages);
+                stage3FinalProgress = BuildStage3SummaryProgress(manifest);
+                segments = await stageParser.HydrateReusedStage3Async(activeStore, tenantId, documentId, hash, manifest, ct);
+                await stageContext.ReportAsync(stage3FinalProgress, ct);
             }
         }
+
+        if (!reusedStage3)
+        {
+            if (parser is ISpreadsheetParser spreadsheet)
+            {
+                var parsed = await spreadsheet.ParseSpreadsheetAsync(stream, fileName, ct);
+                segments = parsed.Segments;
+                sheets = parsed.Sheets;
+            }
+            else
+            {
+                segments = await parser.ParseAsync(stream, fileName, ct);
+                sheets = segments.Select(s => s.Table).OfType<ParsedSheet>().ToArray();
+            }
+        }
+        var (originalPageCount, indexedPageCount) = OcrIngestionScope.GetPageBounds();
         var doc = new KnowledgeDocument
         {
             Id = documentId,
@@ -279,6 +280,8 @@ public sealed partial class DocumentIngestionService(
             FileSizeBytes = fileSizeBytes,
             Status = DocumentStatus.Indexed,
             IsSelected = true,
+            OriginalPageCount = originalPageCount,
+            IndexedPageCount = indexedPageCount,
             TreeRevision = 1,
             SummaryPending = true
         };
@@ -659,6 +662,7 @@ public sealed partial class DocumentIngestionService(
         using (OcrIngestionScope.Begin(documentId, tenantContext.TenantId, tenantContext.AccountId,
                    assetAttemptId: doc.AssetAttemptId, prompts: prompts))
         {
+            OcrIngestionScope.MarkLayoutPipeline();
             for (var batchIndex = 0; batchIndex < batches.Count; batchIndex++)
             {
                 var slice = batches[batchIndex];

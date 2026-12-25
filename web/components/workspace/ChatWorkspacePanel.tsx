@@ -1,5 +1,7 @@
 "use client";
 
+import { TruncatedSourceBanner } from "./TruncatedSourceBanner";
+
 import { Fragment, useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { ArrowUpRight, BookmarkPlus, ChevronDown, Headphones, Send, ShieldAlert, Sparkles } from "lucide-react";
@@ -148,6 +150,7 @@ export function ChatWorkspacePanel({ notebookId, messages, scope, busy, failure,
                       <p className="mt-1 break-words">{message.metrics.rewrittenQuery}</p>
                     </details>
                   )}
+                  <TruncatedSourceBanner sources={message.metrics?.truncatedSources} />
                   <article className="ws-card p-3 sm:p-4">
                     <div className="mb-2 flex flex-wrap items-center justify-between gap-1.5">
                       <span className="inline-flex items-center gap-1 rounded border border-indigo-500/40 bg-indigo-500/10 px-2 py-0.5 font-mono text-[11px] tabular-nums text-indigo-400">

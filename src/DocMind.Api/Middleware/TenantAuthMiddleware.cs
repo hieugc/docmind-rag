@@ -87,7 +87,11 @@ public static class TenantAuthMiddlewareExtensions
                 return;
             }
 
-            if (path.StartsWith("/api/admin/", StringComparison.OrdinalIgnoreCase) && isEnforced && claims?.Role != "Admin")
+            var requiresAdmin = path.StartsWith("/api/admin/", StringComparison.OrdinalIgnoreCase)
+                || path.StartsWith("/api/eval/", StringComparison.OrdinalIgnoreCase)
+                || path.Equals("/api/demo/seed", StringComparison.OrdinalIgnoreCase);
+
+            if (requiresAdmin && isEnforced && claims?.Role != "Admin")
             {
                 context.Response.StatusCode = StatusCodes.Status403Forbidden;
                 await context.Response.WriteAsJsonAsync(new { error = "Admin role required.", code = "admin_required" });

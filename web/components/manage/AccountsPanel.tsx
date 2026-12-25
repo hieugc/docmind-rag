@@ -1,8 +1,14 @@
 "use client";
 
+import {
+  summarizeAccountTelemetry,
+  updateProvisionedAccount,
+  type AccountUsageTelemetry,
+  type UpdateAccountPatch,
+} from "./accountUsage";
 import Link from "next/link";
 import { useCallback, useEffect, useState } from "react";
-import { CheckCircle2, Copy, KeyRound, ShieldAlert, Trash2, UserPlus } from "lucide-react";
+import { Ban, CheckCircle2, Clock, Copy, KeyRound, RotateCcw, ShieldAlert, UserPlus } from "lucide-react";
 import { API_URL } from "@/lib/apiOrigin.mjs";
 import { useAdminAuth } from "@/lib/useAdminAuth";
 
@@ -17,12 +23,17 @@ interface ProvisionedAccount {
   maxDocuments: number;
   maxFileSizeBytes: number;
   maxRequestsPerDay: number;
+  maxOcrPagesPerFile?: number;
+  maxOcrPagesPerDay?: number;
+  maxTotalOcrPages?: number;
+  totalOcrPagesUsed?: number;
   requestsUsedToday: number;
   quotaResetAtUtc: string;
   expiresAtUtc: string;
   isRevoked: boolean;
   inviteRedeemedAtUtc?: string | null;
   createdAtUtc: string;
+  usage?: AccountUsageTelemetry | null;
 }
 
 export function AccountsPanel() {
@@ -32,7 +43,10 @@ export function AccountsPanel() {
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [maxNotebooks, setMaxNotebooks] = useState(3);
-  const [maxDocuments, setMaxDocuments] = useState(10);
+  const [maxDocuments, setMaxDocuments] = useState(5);
+  const [maxOcrPagesPerFile, setMaxOcrPagesPerFile] = useState(20);
+  const [maxOcrPagesPerDay, setMaxOcrPagesPerDay] = useState(150);
+  const [maxTotalOcrPages, setMaxTotalOcrPages] = useState(100);
   const [maxRequestsPerDay, setMaxRequestsPerDay] = useState(50);
   const [ttlHours, setTtlHours] = useState(48);
   const [seedSampleDocs, setSeedSampleDocs] = useState(true);
@@ -109,6 +123,9 @@ export function AccountsPanel() {
           maxRequestsPerDay,
           ttlHours,
           seedSampleDocs,
+          maxOcrPagesPerFile,
+          maxOcrPagesPerDay,
+          maxTotalOcrPages,
         }),
       });
       const body = await res.json().catch(() => ({}));
@@ -125,13 +142,15 @@ export function AccountsPanel() {
     }
   };
 
-  const handleRevoke = async (id: string) => {
-    const res = await fetch(`${API_URL}/api/admin/accounts/${id}/revoke`, {
-      method: "POST",
-      headers: { "X-Admin-Key": adminKey },
-      credentials: "include",
-    });
-    if (res.ok) await loadAccounts();
+  const handleUpdateAccount = async (id: string, patch: UpdateAccountPatch) => {
+    setError(null);
+    const res = await updateProvisionedAccount(API_URL, adminKey, id, patch);
+    if (!res.ok) {
+      const body = await res.json().catch(() => ({}));
+      setError(body.error ?? "Failed to update account");
+      return;
+    }
+    await loadAccounts();
   };
 
   const copyText = async (text: string, id: string) => {
@@ -261,6 +280,36 @@ export function AccountsPanel() {
               className="dm-field"
             />
           </label>
+          <label className="col-span-2 flex min-w-0 flex-col gap-1.5 xl:col-span-4">
+            <span className="text-xs font-medium text-zinc-300">Max Pages/File</span>
+            <input
+              type="number"
+              min={1}
+              value={maxOcrPagesPerFile}
+              onChange={(e) => setMaxOcrPagesPerFile(Number(e.target.value))}
+              className="dm-field"
+            />
+          </label>
+          <label className="flex min-w-0 flex-col gap-1.5 xl:col-span-4">
+            <span className="text-xs font-medium text-zinc-300">Daily OCR Pages</span>
+            <input
+              type="number"
+              min={1}
+              value={maxOcrPagesPerDay}
+              onChange={(e) => setMaxOcrPagesPerDay(Number(e.target.value))}
+              className="dm-field"
+            />
+          </label>
+          <label className="flex min-w-0 flex-col gap-1.5 xl:col-span-4">
+            <span className="text-xs font-medium text-zinc-300">Max Total OCR Pages</span>
+            <input
+              type="number"
+              min={1}
+              value={maxTotalOcrPages}
+              onChange={(e) => setMaxTotalOcrPages(Number(e.target.value))}
+              className="dm-field"
+            />
+          </label>
           <label className="col-span-2 flex min-w-0 flex-col gap-1.5 xl:col-span-6">
             <span className="text-xs font-medium text-zinc-300">Email <span className="text-zinc-500">(optional, for User password login)</span></span>
             <input
@@ -313,7 +362,7 @@ export function AccountsPanel() {
           <span className="text-xs text-zinc-400 tabular-nums">{accounts.length} {accounts.length === 1 ? "account" : "accounts"}</span>
         </div>
         <div className="overflow-x-auto" tabIndex={0} role="region" aria-label="Recruiter accounts table">
-          <table className="w-full min-w-[46rem] border-collapse text-left text-xs">
+          <table className="w-full min-w-[54rem] border-collapse text-left text-xs">
             <thead className="border-b border-zinc-800 bg-zinc-950/60 text-zinc-400">
               <tr>
                 <th className="px-4 py-3 font-medium">Account Label</th>
@@ -326,8 +375,8 @@ export function AccountsPanel() {
             </thead>
             <tbody className="divide-y divide-zinc-800">
               {accounts.map((a) => {
-                const expired = nowMs > 0 && new Date(a.expiresAtUtc).getTime() <= nowMs;
-                const pct = Math.min(100, Math.round((a.requestsUsedToday / Math.max(1, a.maxRequestsPerDay)) * 100));
+                const summary = summarizeAccountTelemetry(a, nowMs);
+                const pct = summary.reqPct;
                 return (
                   <tr key={a.id} className="hover:bg-zinc-800/40">
                     <td className="px-4 py-3">
@@ -342,13 +391,13 @@ export function AccountsPanel() {
                       </div>
                     </td>
                     <td className="px-4 py-3">
-                      {a.isRevoked ? (
+                      {summary.statusKind === "disabled" ? (
                         <span className="inline-flex items-center gap-1 rounded bg-rose-500/15 px-2 py-0.5 text-[11px] text-rose-300">
-                          <ShieldAlert className="h-3 w-3" /> Revoked
+                          <ShieldAlert className="h-3 w-3" /> Disabled
                         </span>
-                      ) : expired ? (
+                      ) : summary.statusKind === "expired" ? (
                         <span className="inline-flex items-center gap-1 rounded bg-zinc-800 px-2 py-0.5 text-[11px] text-zinc-400">
-                          Expired
+                          <Clock className="h-3 w-3" /> Expired
                         </span>
                       ) : (
                         <span className="inline-flex items-center gap-1 rounded bg-emerald-500/15 px-2 py-0.5 text-[11px] text-emerald-300">
@@ -356,36 +405,49 @@ export function AccountsPanel() {
                         </span>
                       )}
                     </td>
-                    <td className="px-4 py-3 text-zinc-400">
-                      {a.maxNotebooks} notebooks · {a.maxDocuments} docs
+                    <td className="px-4 py-3 text-zinc-300 tabular-nums">
+                      <div>{a.maxNotebooks} notebooks · {a.maxDocuments} docs</div>
+                      <div className="mt-0.5 font-mono text-[11px] text-zinc-500">
+                        max {a.maxOcrPagesPerFile ?? 20}p/file · {a.maxTotalOcrPages ?? 100}p total
+                      </div>
                     </td>
                     <td className="px-4 py-3">
-                      <div className="w-40 space-y-1">
+                      <div className="w-56 space-y-1 tabular-nums">
                         <div className="flex justify-between text-[11px]">
-                          <span>{a.requestsUsedToday}/{a.maxRequestsPerDay} today</span>
+                          <span>{a.requestsUsedToday}/{a.maxRequestsPerDay} reqs · {summary.apiCallsToday} API calls</span>
                           <span className="text-zinc-400">{pct}%</span>
                         </div>
                         <div role="progressbar" aria-label={`Daily usage for ${a.label}`} aria-valuenow={pct} className="h-1.5 w-full overflow-hidden rounded-full bg-zinc-800">
                           <div
-                            className={`h-full rounded-full ${pct >= 80 ? "bg-amber-500" : "bg-indigo-500"}`}
+                            className={`h-full rounded-full ${summary.highUsage ? "bg-amber-500" : "bg-indigo-500"}`}
                             style={{ width: `${pct}%` }}
                           />
                         </div>
+                        <p className="font-mono text-[10px] text-zinc-400">{summary.ocrSummary}</p>
+                        <p className="font-mono text-[10px] text-zinc-500">{summary.tokenSummary}</p>
                       </div>
                     </td>
-                    <td className="px-4 py-3 text-zinc-300">
+                    <td className="px-4 py-3 text-zinc-300 tabular-nums">
                       {new Date(a.expiresAtUtc).toLocaleString()}
                     </td>
                     <td className="px-4 py-3 text-right">
-                      {!a.isRevoked && !expired && (
+                      <div className="flex flex-wrap justify-end gap-1.5">
                         <button
                           type="button"
-                          onClick={() => void handleRevoke(a.id)}
-                          className="inline-flex items-center gap-1 rounded border border-rose-500/30 bg-rose-500/10 px-2.5 py-1 text-[11px] text-rose-300 hover:bg-rose-500/20"
+                          onClick={() => void handleUpdateAccount(a.id, { extendHours: 48 })}
+                          className="inline-flex items-center gap-1 rounded border border-indigo-500/40 bg-indigo-500/15 px-2.5 py-1 text-[11px] text-indigo-200 hover:bg-indigo-500/25 tabular-nums"
                         >
-                          <Trash2 className="h-3 w-3" /> Revoke
+                          <Clock className="h-3 w-3" /> +48h Extend
                         </button>
-                      )}
+                        <button
+                          type="button"
+                          onClick={() => void handleUpdateAccount(a.id, { isRevoked: !a.isRevoked })}
+                          className={`inline-flex items-center gap-1 rounded border px-2.5 py-1 text-[11px] ${a.isRevoked ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-200 hover:bg-emerald-500/20" : "border-rose-500/30 bg-rose-500/10 text-rose-300 hover:bg-rose-500/20"}`}
+                        >
+                          {a.isRevoked ? <RotateCcw className="h-3 w-3" /> : <Ban className="h-3 w-3" />}
+                          {a.isRevoked ? "Re-enable" : "Disable"}
+                        </button>
+                      </div>
                     </td>
                   </tr>
                 );

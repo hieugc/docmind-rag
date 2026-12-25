@@ -195,6 +195,7 @@ public sealed partial class DocumentIngestionService
             var rootEx = ex is AggregateException agg ? agg.Flatten().InnerExceptions.FirstOrDefault() ?? ex : ex;
             var safeError = rootEx switch
             {
+                AccountTotalOcrQuotaException => "Account OCR total page limit exceeded.",
                 OcrQuotaExceededException { ResetAtUtc: null } => "OCR file limit exceeded.",
                 OcrQuotaExceededException => "OCR daily limit exceeded.",
                 System.Xml.XmlException => "Invalid XML or DTD is prohibited.",

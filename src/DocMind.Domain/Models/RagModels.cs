@@ -50,6 +50,12 @@ public sealed record ChatRequest(
     Guid? SessionId = null,
     IReadOnlyList<Guid>? SelectedNodeIds = null);
 
+public sealed record TruncatedSourceNotice(
+    Guid DocumentId,
+    string FileName,
+    int IndexedPageCount,
+    int OriginalPageCount);
+
 public sealed record RetrievalMetrics(
     long RetrievalMs,
     long EmbeddingMs,
@@ -63,7 +69,8 @@ public sealed record RetrievalMetrics(
     bool Abstained = false,
     double? TopRerankScore = null,
     int FilteredByCutoffCount = 0,
-    long? CachedInputTokens = null);
+    long? CachedInputTokens = null,
+    IReadOnlyList<TruncatedSourceNotice>? TruncatedSources = null);
 
 public sealed record ChatStreamEvent(
     string Type,
@@ -105,7 +112,18 @@ public sealed record CreateAccountRequest(
     int? MaxOcrPagesPerFile = null,
     int? MaxOcrPagesPerDay = null,
     string? Email = null,
-    string? Password = null);
+    string? Password = null,
+    int? MaxTotalOcrPages = null);
+
+public sealed record UpdateAccountRequest(
+    bool? IsRevoked = null,
+    int? ExtendHours = null,
+    DateTimeOffset? ExpiresAtUtc = null,
+    int? MaxDocuments = null,
+    int? MaxRequestsPerDay = null,
+    int? MaxOcrPagesPerFile = null,
+    int? MaxOcrPagesPerDay = null,
+    int? MaxTotalOcrPages = null);
 
 public sealed record RedeemInviteRequest(string InviteToken);
 public sealed record AdminLoginRequest(string AdminKey);

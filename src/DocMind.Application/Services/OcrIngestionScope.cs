@@ -16,7 +16,34 @@ public static class OcrIngestionScope
     public static PdfCheckpoints? Checkpoints => Document.Value?.Checkpoints;
     public static PromptSession? Prompts => Document.Value?.Prompts;
     public static PdfStageRunContext? StageContext => Document.Value?.StageContext;
+    public static bool IsLayoutPipelineActive => Document.Value?.UseLayoutPipeline == true;
     public static OcrBatchTelemetry? CurrentBatchTelemetry => BatchTelemetry.Value;
+
+    public static void MarkLayoutPipeline()
+    {
+        if (Document.Value is { } document)
+            document.UseLayoutPipeline = true;
+    }
+
+    public static bool TryClaimPhysicalPageForRun(int pageNumber)
+    {
+        if (Document.Value is not { UseLayoutPipeline: true } document)
+            return false;
+        lock (document.Pages)
+            return document.ClaimedPhysicalPages.Add(pageNumber);
+    }
+
+    public static void RecordPageBounds(int originalPages, int indexedPages)
+    {
+        if (Document.Value is not { } document) return;
+        document.OriginalPageCount = originalPages;
+        document.IndexedPageCount = indexedPages;
+    }
+
+    public static (int? OriginalPages, int? IndexedPages) GetPageBounds()
+        => Document.Value is { } document
+            ? (document.OriginalPageCount, document.IndexedPageCount)
+            : (null, null);
 
     public static IDisposable Begin(Guid documentId, Guid? tenantId = null, Guid? accountId = null,
         Guid? assetAttemptId = null, PromptSession? prompts = null, PdfCheckpoints? checkpoints = null,
@@ -80,7 +107,11 @@ public static class OcrIngestionScope
     private sealed record DocumentScope(Guid Id, Guid? TenantId, Guid? AccountId, Guid? AssetAttemptId,
         PromptSession? Prompts, PdfCheckpoints? Checkpoints, PdfStageRunContext? StageContext = null)
     {
+        public bool UseLayoutPipeline { get; set; }
         public HashSet<int> Pages { get; } = [];
+        public HashSet<int> ClaimedPhysicalPages { get; } = [];
+        public int? OriginalPageCount { get; set; }
+        public int? IndexedPageCount { get; set; }
         public object EscalationLock { get; } = new();
         public int DocumentEscalations { get; set; }
         public Dictionary<int, int> PageEscalations { get; } = [];

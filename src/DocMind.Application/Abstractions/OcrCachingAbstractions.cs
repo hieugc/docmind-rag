@@ -25,7 +25,53 @@ public interface IPageOcrService : IOcrService
 public interface IOcrUsageStore
 {
     Task<bool> TryReservePageAsync(DateOnly utcDay, int pageLimit, CancellationToken ct = default);
+    Task<bool> TryReservePhysicalPageAsync(DateOnly utcDay, int pageLimit, int? accountTotalPageLimit, CancellationToken ct = default)
+        => TryReservePageAsync(utcDay, pageLimit, ct);
+    Task<bool> TryReserveOcrApiCallAsync(DateOnly utcDay, int dailyCallLimit, CancellationToken ct = default)
+        => Task.FromResult(dailyCallLimit > 0);
 }
+
+public enum AiUsageCategory
+{
+    Ocr = 0,
+    Chat = 1,
+    Embedding = 2
+}
+
+public sealed record AccountUsageSummary(
+    int OcrPagesToday,
+    int OcrApiCallsToday,
+    long OcrInputTokensToday,
+    long OcrOutputTokensToday,
+    int ChatCallsToday,
+    long ChatInputTokensToday,
+    long ChatOutputTokensToday,
+    int EmbeddingCallsToday,
+    long EmbeddingTokensToday,
+    int TotalOcrApiCalls,
+    long TotalOcrInputTokens,
+    long TotalOcrOutputTokens,
+    int TotalChatCalls,
+    long TotalChatInputTokens,
+    long TotalChatOutputTokens,
+    long TotalEmbeddingTokens);
+
+public interface IAccountUsageStore
+{
+    Task RecordUsageAsync(
+        Guid tenantId,
+        Guid? accountId,
+        DateOnly utcDay,
+        AiUsageCategory category,
+        long inputTokens,
+        long outputTokens,
+        CancellationToken ct = default);
+
+    Task<IReadOnlyDictionary<Guid, AccountUsageSummary>> GetAccountSummariesAsync(DateOnly utcDay, CancellationToken ct = default);
+}
+
+public sealed class AccountTotalOcrQuotaException(int limit)
+    : InvalidOperationException($"Account OCR total limit of {limit} pages exceeded.");
 
 public sealed class OcrQuotaExceededException(string message, DateTimeOffset? resetAtUtc = null)
     : InvalidOperationException(message)

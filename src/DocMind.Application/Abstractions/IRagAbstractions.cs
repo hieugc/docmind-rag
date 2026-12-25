@@ -32,7 +32,11 @@ public sealed record QuotaStatus(
     DateTimeOffset QuotaResetAtUtc,
     DateTimeOffset ExpiresAtUtc,
     bool IsBypass,
-    int DocumentsUsed = 0);
+    int DocumentsUsed = 0,
+    int TotalOcrPagesUsed = 0,
+    int? MaxTotalOcrPages = null,
+    int? MaxOcrPagesPerFile = null,
+    int? MaxOcrPagesPerDay = null);
 
 public interface IQuotaService
 {

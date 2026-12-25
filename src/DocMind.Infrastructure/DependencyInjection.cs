@@ -73,6 +73,7 @@ public static class DependencyInjection
         services.AddScoped<IOcrCacheStore>(sp => (PostgresDocumentStore)sp.GetRequiredService<IDocumentStore>());
         services.AddScoped<IPageChunkStore>(sp => (PostgresDocumentStore)sp.GetRequiredService<IDocumentStore>());
         services.AddScoped<IOcrUsageStore>(sp => (PostgresDocumentStore)sp.GetRequiredService<IDocumentStore>());
+        services.AddScoped<IAccountUsageStore>(sp => (PostgresDocumentStore)sp.GetRequiredService<IDocumentStore>());
         services.AddScoped<IDocumentTreeStore>(sp => (PostgresDocumentStore)sp.GetRequiredService<IDocumentStore>());
         services.AddScoped<IDurableIngestionStore>(sp => (PostgresDocumentStore)sp.GetRequiredService<IDocumentStore>());
         services.AddScoped<IStructuredTableStore>(sp => (PostgresDocumentStore)sp.GetRequiredService<IDocumentStore>());
@@ -125,7 +126,8 @@ public static class DependencyInjection
             sp.GetRequiredService<IOcrPageStorage>(), sp.GetRequiredService<Microsoft.Extensions.Options.IOptions<IngestionOptions>>(),
             sp.GetService<IOcrPageDiagnosticsStore>(),
             sp.GetService<ISystemSettingsProvider>(),
-            sp.GetService<Microsoft.Extensions.Options.IOptions<AiOptions>>()));
+            sp.GetService<Microsoft.Extensions.Options.IOptions<AiOptions>>(),
+            sp.GetService<IServiceScopeFactory>()));
         services.AddSingleton<DocxDocumentParser>();
         services.AddSingleton<IDocumentParser>(sp => sp.GetRequiredService<DocxDocumentParser>());
         services.AddSingleton<IDocumentParser, LegacyDocParser>();
@@ -285,11 +287,23 @@ public static class DependencyInjection
         }
 
         services.AddSingleton<IEmbeddingGenerator<string, Embedding<float>>>(
-            sp => new DynamicAiEmbeddingGenerator(sp.GetRequiredService<AiModelRouter>()));
+            sp => new UsageTrackingEmbeddingGenerator(
+                new DynamicAiEmbeddingGenerator(sp.GetRequiredService<AiModelRouter>()),
+                sp.GetRequiredService<IServiceScopeFactory>(),
+                sp.GetRequiredService<Microsoft.AspNetCore.Http.IHttpContextAccessor>(),
+                sp.GetRequiredService<TimeProvider>()));
         services.AddSingleton<IChatClient>(
-            sp => new DynamicAiRoleChatClient(sp.GetRequiredService<AiModelRouter>(), AiRoutingRole.Chat, boundedNoSdkRetry: false));
+            sp => new UsageTrackingChatClient(
+                new DynamicAiRoleChatClient(sp.GetRequiredService<AiModelRouter>(), AiRoutingRole.Chat, boundedNoSdkRetry: false),
+                sp.GetRequiredService<IServiceScopeFactory>(),
+                sp.GetRequiredService<Microsoft.AspNetCore.Http.IHttpContextAccessor>(),
+                sp.GetRequiredService<TimeProvider>()));
         services.AddKeyedSingleton<IChatClient>("bounded-retry",
-            (sp, _) => new DynamicAiRoleChatClient(sp.GetRequiredService<AiModelRouter>(), AiRoutingRole.Chat, boundedNoSdkRetry: true));
+            (sp, _) => new UsageTrackingChatClient(
+                new DynamicAiRoleChatClient(sp.GetRequiredService<AiModelRouter>(), AiRoutingRole.Chat, boundedNoSdkRetry: true),
+                sp.GetRequiredService<IServiceScopeFactory>(),
+                sp.GetRequiredService<Microsoft.AspNetCore.Http.IHttpContextAccessor>(),
+                sp.GetRequiredService<TimeProvider>()));
         services.AddKeyedSingleton<IChatClient>("ocr-vision-bounded-retry",
             (sp, _) => new DynamicAiRoleChatClient(sp.GetRequiredService<AiModelRouter>(), AiRoutingRole.VisionOcr, boundedNoSdkRetry: true));
         services.AddSingleton<IOcrEscalationResolver, RouterOcrEscalationResolver>();
@@ -305,9 +319,13 @@ public static class DependencyInjection
         if (ai.Provider.Equals("Mock", StringComparison.OrdinalIgnoreCase) ||
             string.IsNullOrWhiteSpace(ai.ApiKey))
         {
-            services.AddSingleton<IChatClient>(new MockChatClient());
+            services.AddSingleton<IChatClient>(sp => new UsageTrackingChatClient(
+                new MockChatClient(),
+                sp.GetRequiredService<IServiceScopeFactory>(),
+                sp.GetRequiredService<Microsoft.AspNetCore.Http.IHttpContextAccessor>(),
+                sp.GetRequiredService<TimeProvider>()));
             services.AddKeyedSingleton<IChatClient>("bounded-retry", (sp, _) => sp.GetRequiredService<IChatClient>());
-            services.AddKeyedSingleton<IChatClient>("ocr-vision-bounded-retry", (sp, _) => sp.GetRequiredService<IChatClient>());
+            services.AddKeyedSingleton<IChatClient>("ocr-vision-bounded-retry", (_, _) => new MockChatClient());
             services.AddSingleton<IAudioSpeechSynthesizer>(new OpenAiAudioSynthesizer(null));
             return;
         }
@@ -320,7 +338,11 @@ public static class DependencyInjection
         // The four bounded application retries use a separate client with SDK retries disabled.
         var retryOptions = new OpenAIClientOptions { Endpoint = clientOptions.Endpoint, RetryPolicy = new System.ClientModel.Primitives.ClientRetryPolicy(0) };
         var retryClient = new OpenAIClient(new ApiKeyCredential(ai.ApiKey), retryOptions);
-        services.AddKeyedSingleton<IChatClient>("bounded-retry", (_, _) => retryClient.GetChatClient(ai.ChatModel).AsIChatClient());
+        services.AddKeyedSingleton<IChatClient>("bounded-retry", (sp, _) => new UsageTrackingChatClient(
+            retryClient.GetChatClient(ai.ChatModel).AsIChatClient(),
+            sp.GetRequiredService<IServiceScopeFactory>(),
+            sp.GetRequiredService<Microsoft.AspNetCore.Http.IHttpContextAccessor>(),
+            sp.GetRequiredService<TimeProvider>()));
         services.AddKeyedSingleton<IChatClient>("ocr-vision-bounded-retry", (_, _) => retryClient.GetChatClient(ai.ChatModel).AsIChatClient());
 
         var esc = ResolvedChatSettings.ResolveOcrEscalation(ai);
@@ -332,8 +354,11 @@ public static class DependencyInjection
             services.AddSingleton<IOcrEscalationResolver>(new StaticOcrEscalationResolver(escClient, esc.Provider, esc.Model));
         }
 
-        services.AddSingleton<IChatClient>(
-            openAiClient.GetChatClient(ai.ChatModel).AsIChatClient());
+        services.AddSingleton<IChatClient>(sp => new UsageTrackingChatClient(
+            openAiClient.GetChatClient(ai.ChatModel).AsIChatClient(),
+            sp.GetRequiredService<IServiceScopeFactory>(),
+            sp.GetRequiredService<Microsoft.AspNetCore.Http.IHttpContextAccessor>(),
+            sp.GetRequiredService<TimeProvider>()));
         services.AddSingleton<IAudioSpeechSynthesizer>(
             new OpenAiAudioSynthesizer(isOpenAiNative ? openAiClient : null));
     }
@@ -355,7 +380,11 @@ public static class DependencyInjection
         if (emb.IsMock)
         {
             services.AddSingleton<IEmbeddingGenerator<string, Embedding<float>>>(
-                new MockEmbeddingGenerator(emb.Dimensions));
+                sp => new UsageTrackingEmbeddingGenerator(
+                    new MockEmbeddingGenerator(emb.Dimensions),
+                    sp.GetRequiredService<IServiceScopeFactory>(),
+                    sp.GetRequiredService<Microsoft.AspNetCore.Http.IHttpContextAccessor>(),
+                    sp.GetRequiredService<TimeProvider>()));
             return;
         }
 
@@ -370,10 +399,16 @@ public static class DependencyInjection
         var embClientOptions = CreateOpenAiClientOptions(emb.Provider, emb.BaseUrl);
         var embClient = new OpenAIClient(new ApiKeyCredential(emb.ApiKey), embClientOptions);
         var embeddings = embClient.GetEmbeddingClient(emb.Model).AsIEmbeddingGenerator();
-        services.AddSingleton(emb.RequestDimensions
+        var innerEmbeddings = emb.RequestDimensions
             ? new EmbeddingGeneratorBuilder<string, Embedding<float>>(embeddings)
                 .ConfigureOptions(options => options.Dimensions ??= emb.Dimensions).Build()
-            : embeddings);
+            : embeddings;
+        services.AddSingleton<IEmbeddingGenerator<string, Embedding<float>>>(
+            sp => new UsageTrackingEmbeddingGenerator(
+                innerEmbeddings,
+                sp.GetRequiredService<IServiceScopeFactory>(),
+                sp.GetRequiredService<Microsoft.AspNetCore.Http.IHttpContextAccessor>(),
+                sp.GetRequiredService<TimeProvider>()));
     }
 
     private static OpenAIClientOptions CreateOpenAiClientOptions(string provider, string? baseUrl)

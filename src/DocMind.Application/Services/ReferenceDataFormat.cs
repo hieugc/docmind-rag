@@ -20,10 +20,30 @@ public static partial class ReferenceDataFormat
     private const string Opening = "<reference_data>\n";
     private const string Closing = "\n</reference_data>";
 
-    public static string Format(IReadOnlyList<RetrievalResult> hits)
+    public static string Format(
+        IReadOnlyList<RetrievalResult> hits,
+        IReadOnlyList<TruncatedSourceNotice>? truncatedSources = null)
     {
         var sb = new StringBuilder();
         sb.Append(Opening);
+        if (truncatedSources is { Count: > 0 })
+        {
+            foreach (var notice in truncatedSources)
+            {
+                sb.Append("<demo_limit_notice file=\"")
+                    .Append(EscapeAttribute(notice.FileName))
+                    .Append("\" indexed_pages=\"1-")
+                    .Append(notice.IndexedPageCount.ToString(CultureInfo.InvariantCulture))
+                    .Append("\" total_pages=\"")
+                    .Append(notice.OriginalPageCount.ToString(CultureInfo.InvariantCulture))
+                    .Append("\">Only pages 1-")
+                    .Append(notice.IndexedPageCount.ToString(CultureInfo.InvariantCulture))
+                    .Append(" of ")
+                    .Append(notice.OriginalPageCount.ToString(CultureInfo.InvariantCulture))
+                    .Append(" were indexed due to demo page limits. If asked about omitted later pages, inform the user of this page cap rather than stating the document lacks that information.</demo_limit_notice>");
+                if (hits.Count > 0) sb.Append('\n');
+            }
+        }
         for (var i = 0; i < hits.Count; i++)
         {
             var hit = hits[i];
@@ -65,7 +85,7 @@ public static partial class ReferenceDataFormat
 
         var matches = SourceBlockRegex().Matches(inner);
         if (matches.Count == 0)
-            return null;
+            return inner.TrimStart().StartsWith("<demo_limit_notice", StringComparison.Ordinal) ? [] : null;
 
         var results = new List<ReferenceDataPassage>(matches.Count);
         foreach (Match match in matches)
@@ -142,10 +162,10 @@ public static partial class ReferenceDataFormat
         return map;
     }
 
-    [GeneratedRegex(@"<(/?(?:reference_data|source|context_excerpt|untrusted_history)\b)", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    [GeneratedRegex(@"<(/?(?:reference_data|source|context_excerpt|untrusted_history|demo_limit_notice)\b)", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
     private static partial Regex ReservedEnvelopeTagRegex();
 
-    [GeneratedRegex(@"&lt;(/?(?:reference_data|source|context_excerpt|untrusted_history)\b)", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    [GeneratedRegex(@"&lt;(/?(?:reference_data|source|context_excerpt|untrusted_history|demo_limit_notice)\b)", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
     private static partial Regex EscapedReservedEnvelopeTagRegex();
 
     [GeneratedRegex(@"<source\b([^>]*)>([\s\S]*?)</source>", RegexOptions.CultureInvariant)]

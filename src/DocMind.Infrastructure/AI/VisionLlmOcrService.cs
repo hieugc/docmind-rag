@@ -82,6 +82,7 @@ public sealed class VisionLlmOcrService(
         var effective = settingsProvider is not null ? await settingsProvider.GetCurrentAsync(ct) : null;
         var maxPagesPerFile = effective?.MaxOcrPagesPerFile ?? options.MaxOcrPagesPerFile;
         var maxPagesPerDay = effective?.MaxOcrPagesPerDay ?? options.MaxOcrPagesPerDay;
+        var maxCallsPerDay = Math.Max(maxPagesPerDay, options.MaxOcrCallsPerDay);
         var visionTimeoutSec = effective?.VisionOcrTimeoutSeconds ?? options.VisionOcrTimeoutSeconds;
         var account = accountId is Guid id
             ? await services.GetRequiredService<IDocumentStore>().GetAccountByIdAsync(id, ct)
@@ -90,6 +91,9 @@ public sealed class VisionLlmOcrService(
             throw new InvalidOperationException("The account that requested OCR is unavailable.");
 
         OcrIngestionScope.CheckFileAllowance(Math.Min(maxPagesPerFile, account?.MaxOcrPagesPerFile ?? int.MaxValue));
+        var accountTotalPageLimit = account is not null
+            ? (account.MaxTotalOcrPages ?? options.DefaultMaxTotalOcrPagesPerAccount)
+            : (int?)null;
         var provider = effective?.OcrProvider ?? aiOptions.Value.Provider;
         var model = effective?.OcrModel ?? aiOptions.Value.ChatModel;
         if (provider.Equals("Mock", StringComparison.OrdinalIgnoreCase) && settingsProvider is not null)
@@ -140,6 +144,19 @@ public sealed class VisionLlmOcrService(
         var today = DateOnly.FromDateTime(now.UtcDateTime);
         var limit = Math.Min(maxPagesPerDay, account?.MaxOcrPagesPerDay ?? int.MaxValue);
         var usageStore = services.GetRequiredService<IOcrUsageStore>();
+        var accountUsageStore = services.GetService<IAccountUsageStore>();
+        if (OcrIngestionScope.IsLayoutPipelineActive)
+        {
+            var physicalPage = pending[0].Image.SourceMeta?.Page ?? 1;
+            if (OcrIngestionScope.TryClaimPhysicalPageForRun(physicalPage))
+            {
+                if (!await usageStore.TryReservePhysicalPageAsync(today, limit, accountTotalPageLimit, ct))
+                {
+                    var reset = new DateTimeOffset(today.AddDays(1).ToDateTime(TimeOnly.MinValue), TimeSpan.Zero);
+                    throw new OcrQuotaExceededException($"OCR daily limit of {limit} pages exceeded.", reset);
+                }
+            }
+        }
         var needsReviewThreshold = effective?.NeedsReviewThreshold ?? options.NeedsReviewThreshold;
         var maxEscalationsPerPage = Math.Clamp(options.MaxOcrEscalationsPerPage, 0, 20);
         var maxEscalationsPerDoc = Math.Clamp(options.MaxOcrEscalationsPerDocument, 0, 200);
@@ -167,15 +184,28 @@ public sealed class VisionLlmOcrService(
                 ct.ThrowIfCancellationRequested();
                 try
                 {
-                    if (!await usageStore.TryReservePageAsync(today, limit, ct))
+                    var reservedCall = OcrIngestionScope.IsLayoutPipelineActive
+                        ? await usageStore.TryReserveOcrApiCallAsync(today, maxCallsPerDay, ct)
+                        : await usageStore.TryReservePageAsync(today, limit, ct);
+                    if (!reservedCall)
                     {
                         var reset = new DateTimeOffset(today.AddDays(1).ToDateTime(TimeOnly.MinValue), TimeSpan.Zero);
-                        throw new OcrQuotaExceededException($"OCR daily limit of {limit} pages exceeded.", reset);
+                        throw new OcrQuotaExceededException(
+                            OcrIngestionScope.IsLayoutPipelineActive
+                                ? $"OCR daily call limit of {maxCallsPerDay} calls exceeded."
+                                : $"OCR daily limit of {limit} pages exceeded.",
+                            reset);
                     }
                     using var callTimeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
                     callTimeout.CancelAfter(TimeSpan.FromSeconds(Math.Clamp(visionTimeoutSec, 1, 300)));
                     var response = await chatClient.GetResponseAsync(messages, cancellationToken: callTimeout.Token);
                     ct.ThrowIfCancellationRequested();
+                    if (accountUsageStore is not null)
+                    {
+                        await accountUsageStore.RecordUsageAsync(
+                            tenantId, accountId, today, AiUsageCategory.Ocr,
+                            response.Usage?.InputTokenCount ?? 0, response.Usage?.OutputTokenCount ?? 0, ct);
+                    }
                     extracted = ParseResponse(response.Text ?? string.Empty, slice.Count);
                     if (!extracted.Any(result => result.Warning == "Unstructured Vision OCR response"))
                     {
@@ -269,7 +299,7 @@ public sealed class VisionLlmOcrService(
                     {
                         var (escRaw, escAttempted) = await TryExecuteSingleRegionAsync(
                             esc.Client, esc.Provider, esc.Model, item, bypassCache, cache, tenantId,
-                            usageStore, today, limit, visionTimeoutSec, ct);
+                            accountId, usageStore, accountUsageStore, today, limit, maxCallsPerDay, visionTimeoutSec, ct);
                         if (escAttempted) itemAttempts++;
                         if (escRaw is not null)
                         {
@@ -306,7 +336,7 @@ public sealed class VisionLlmOcrService(
                     {
                         var (isoRaw, isoAttempted) = await TryExecuteSingleRegionAsync(
                             chatClient, provider, model, item, bypassCache: true, cache, tenantId,
-                            usageStore, today, limit, visionTimeoutSec, ct);
+                            accountId, usageStore, accountUsageStore, today, limit, maxCallsPerDay, visionTimeoutSec, ct);
                         if (isoAttempted) itemAttempts++;
                         if (isoRaw is not null)
                         {
@@ -376,9 +406,12 @@ public sealed class VisionLlmOcrService(
         bool bypassCache,
         IOcrCacheStore cache,
         Guid tenantId,
+        Guid? accountId,
         IOcrUsageStore usageStore,
+        IAccountUsageStore? accountUsageStore,
         DateOnly today,
         int limit,
+        int maxCallsPerDay,
         int visionTimeoutSec,
         CancellationToken ct)
     {
@@ -391,7 +424,10 @@ public sealed class VisionLlmOcrService(
 
         try
         {
-            if (!await usageStore.TryReservePageAsync(today, limit, ct))
+            var allowed = OcrIngestionScope.IsLayoutPipelineActive
+                ? await usageStore.TryReserveOcrApiCallAsync(today, maxCallsPerDay, ct)
+                : await usageStore.TryReservePageAsync(today, limit, ct);
+            if (!allowed)
                 return (null, false);
 
             var messages = BuildMessages(item.Policy.Template.Body, [item.Image]);
@@ -399,6 +435,12 @@ public sealed class VisionLlmOcrService(
             callTimeout.CancelAfter(TimeSpan.FromSeconds(Math.Clamp(visionTimeoutSec, 1, 300)));
             var response = await client.GetResponseAsync(messages, cancellationToken: callTimeout.Token);
             ct.ThrowIfCancellationRequested();
+            if (accountUsageStore is not null)
+            {
+                await accountUsageStore.RecordUsageAsync(
+                    tenantId, accountId, today, AiUsageCategory.Ocr,
+                    response.Usage?.InputTokenCount ?? 0, response.Usage?.OutputTokenCount ?? 0, ct);
+            }
             return (ParseResponse(response.Text ?? string.Empty, 1)[0], true);
         }
         catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested)

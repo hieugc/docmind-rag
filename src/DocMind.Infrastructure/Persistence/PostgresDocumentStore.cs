@@ -13,18 +13,185 @@ namespace DocMind.Infrastructure.Persistence;
 public sealed partial class PostgresDocumentStore(
     DocMindDbContext db,
     ITenantContext tenantContext,
-    ISystemSettingsProvider? settingsProvider = null) : IDocumentStore, IOcrCacheStore, IPageChunkStore, IOcrUsageStore, IDocumentTreeStore, IStructuredTableStore, IAdminOcrInspectorStore
+    ISystemSettingsProvider? settingsProvider = null) : IDocumentStore, IOcrCacheStore, IPageChunkStore, IOcrUsageStore, IAccountUsageStore, IDocumentTreeStore, IStructuredTableStore, IAdminOcrInspectorStore
 {
     public async Task<bool> TryReservePageAsync(DateOnly utcDay, int pageLimit, CancellationToken ct = default)
     {
         if (pageLimit <= 0) return false;
         return await db.Database.ExecuteSqlInterpolatedAsync($"""
-            INSERT INTO ocr_daily_usage ("TenantId", "UtcDay", "PagesUsed")
-            VALUES ({tenantContext.TenantId}, {utcDay}, 1)
+            INSERT INTO ocr_daily_usage ("TenantId", "UtcDay", "PagesUsed", "OcrCallsUsed")
+            VALUES ({tenantContext.TenantId}, {utcDay}, 1, 0)
             ON CONFLICT ("TenantId", "UtcDay") DO UPDATE
                 SET "PagesUsed" = ocr_daily_usage."PagesUsed" + 1
                 WHERE ocr_daily_usage."PagesUsed" < {pageLimit}
             """, ct) == 1;
+    }
+
+    public async Task<bool> TryReservePhysicalPageAsync(DateOnly utcDay, int pageLimit, int? accountTotalPageLimit, CancellationToken ct = default)
+    {
+        if (pageLimit <= 0) return false;
+        await using var tx = await db.Database.BeginTransactionAsync(ct);
+        if (!await TryReservePageAsync(utcDay, pageLimit, ct))
+        {
+            await tx.RollbackAsync(ct);
+            return false;
+        }
+
+        var acctOrNull = OcrIngestionScope.CurrentAccountId ?? tenantContext.AccountId;
+        if (acctOrNull is Guid accountId)
+        {
+            if (accountTotalPageLimit is int totalCap)
+            {
+                if (totalCap <= 0)
+                {
+                    await tx.RollbackAsync(ct);
+                    throw new AccountTotalOcrQuotaException(totalCap);
+                }
+                var rows = await db.Database.ExecuteSqlInterpolatedAsync($"""
+                    UPDATE provisioned_accounts
+                    SET "TotalOcrPagesUsed" = "TotalOcrPagesUsed" + 1
+                    WHERE "Id" = {accountId} AND "TotalOcrPagesUsed" < {totalCap}
+                    """, ct);
+                if (rows != 1)
+                {
+                    await tx.RollbackAsync(ct);
+                    throw new AccountTotalOcrQuotaException(totalCap);
+                }
+            }
+            else
+            {
+                await db.Database.ExecuteSqlInterpolatedAsync($"""
+                    UPDATE provisioned_accounts
+                    SET "TotalOcrPagesUsed" = "TotalOcrPagesUsed" + 1
+                    WHERE "Id" = {accountId}
+                    """, ct);
+            }
+        }
+
+        var scopeId = acctOrNull ?? tenantContext.TenantId;
+        await db.Database.ExecuteSqlInterpolatedAsync($"""
+            INSERT INTO account_daily_usage (
+                "ScopeId", "AccountId", "TenantId", "UtcDay",
+                "OcrPagesReserved", "OcrApiCalls", "OcrInputTokens", "OcrOutputTokens",
+                "ChatCalls", "ChatInputTokens", "ChatOutputTokens",
+                "EmbeddingCalls", "EmbeddingTokens")
+            VALUES (
+                {scopeId}, {acctOrNull}, {tenantContext.TenantId}, {utcDay},
+                1, 0, 0, 0,
+                0, 0, 0,
+                0, 0)
+            ON CONFLICT ("ScopeId", "UtcDay") DO UPDATE
+                SET "OcrPagesReserved" = account_daily_usage."OcrPagesReserved" + 1
+            """, ct);
+
+        await tx.CommitAsync(ct);
+        return true;
+    }
+
+    public async Task<bool> TryReserveOcrApiCallAsync(DateOnly utcDay, int dailyCallLimit, CancellationToken ct = default)
+    {
+        if (dailyCallLimit <= 0) return false;
+        return await db.Database.ExecuteSqlInterpolatedAsync($"""
+            INSERT INTO ocr_daily_usage ("TenantId", "UtcDay", "PagesUsed", "OcrCallsUsed")
+            VALUES ({tenantContext.TenantId}, {utcDay}, 0, 1)
+            ON CONFLICT ("TenantId", "UtcDay") DO UPDATE
+                SET "OcrCallsUsed" = ocr_daily_usage."OcrCallsUsed" + 1
+                WHERE ocr_daily_usage."OcrCallsUsed" < {dailyCallLimit}
+            """, ct) == 1;
+    }
+
+    public async Task RecordUsageAsync(
+        Guid tenantId,
+        Guid? accountId,
+        DateOnly utcDay,
+        AiUsageCategory category,
+        long inputTokens,
+        long outputTokens,
+        CancellationToken ct = default)
+    {
+        var scopeId = accountId ?? tenantId;
+        var inTok = Math.Max(0L, inputTokens);
+        var outTok = Math.Max(0L, outputTokens);
+        var ocrCalls = category == AiUsageCategory.Ocr ? 1 : 0;
+        var ocrIn = category == AiUsageCategory.Ocr ? inTok : 0L;
+        var ocrOut = category == AiUsageCategory.Ocr ? outTok : 0L;
+        var chatCalls = category == AiUsageCategory.Chat ? 1 : 0;
+        var chatIn = category == AiUsageCategory.Chat ? inTok : 0L;
+        var chatOut = category == AiUsageCategory.Chat ? outTok : 0L;
+        var embCalls = category == AiUsageCategory.Embedding ? 1 : 0;
+        var embTok = category == AiUsageCategory.Embedding ? inTok : 0L;
+
+        await db.Database.ExecuteSqlInterpolatedAsync($"""
+            INSERT INTO account_daily_usage (
+                "ScopeId", "AccountId", "TenantId", "UtcDay",
+                "OcrPagesReserved", "OcrApiCalls", "OcrInputTokens", "OcrOutputTokens",
+                "ChatCalls", "ChatInputTokens", "ChatOutputTokens",
+                "EmbeddingCalls", "EmbeddingTokens")
+            VALUES (
+                {scopeId}, {accountId}, {tenantId}, {utcDay},
+                0, {ocrCalls}, {ocrIn}, {ocrOut},
+                {chatCalls}, {chatIn}, {chatOut},
+                {embCalls}, {embTok})
+            ON CONFLICT ("ScopeId", "UtcDay") DO UPDATE
+                SET "OcrApiCalls" = account_daily_usage."OcrApiCalls" + {ocrCalls},
+                    "OcrInputTokens" = account_daily_usage."OcrInputTokens" + {ocrIn},
+                    "OcrOutputTokens" = account_daily_usage."OcrOutputTokens" + {ocrOut},
+                    "ChatCalls" = account_daily_usage."ChatCalls" + {chatCalls},
+                    "ChatInputTokens" = account_daily_usage."ChatInputTokens" + {chatIn},
+                    "ChatOutputTokens" = account_daily_usage."ChatOutputTokens" + {chatOut},
+                    "EmbeddingCalls" = account_daily_usage."EmbeddingCalls" + {embCalls},
+                    "EmbeddingTokens" = account_daily_usage."EmbeddingTokens" + {embTok}
+            """, ct);
+    }
+
+    public async Task<IReadOnlyDictionary<Guid, AccountUsageSummary>> GetAccountSummariesAsync(DateOnly utcDay, CancellationToken ct = default)
+    {
+        var rows = await db.Set<AccountDailyUsage>()
+            .IgnoreQueryFilters()
+            .AsNoTracking()
+            .Where(u => u.AccountId != null)
+            .GroupBy(u => u.AccountId!.Value)
+            .Select(g => new
+            {
+                AccountId = g.Key,
+                OcrPagesToday = g.Where(x => x.UtcDay == utcDay).Sum(x => x.OcrPagesReserved),
+                OcrApiCallsToday = g.Where(x => x.UtcDay == utcDay).Sum(x => x.OcrApiCalls),
+                OcrInputTokensToday = g.Where(x => x.UtcDay == utcDay).Sum(x => x.OcrInputTokens),
+                OcrOutputTokensToday = g.Where(x => x.UtcDay == utcDay).Sum(x => x.OcrOutputTokens),
+                ChatCallsToday = g.Where(x => x.UtcDay == utcDay).Sum(x => x.ChatCalls),
+                ChatInputTokensToday = g.Where(x => x.UtcDay == utcDay).Sum(x => x.ChatInputTokens),
+                ChatOutputTokensToday = g.Where(x => x.UtcDay == utcDay).Sum(x => x.ChatOutputTokens),
+                EmbeddingCallsToday = g.Where(x => x.UtcDay == utcDay).Sum(x => x.EmbeddingCalls),
+                EmbeddingTokensToday = g.Where(x => x.UtcDay == utcDay).Sum(x => x.EmbeddingTokens),
+                TotalOcrApiCalls = g.Sum(x => x.OcrApiCalls),
+                TotalOcrInputTokens = g.Sum(x => x.OcrInputTokens),
+                TotalOcrOutputTokens = g.Sum(x => x.OcrOutputTokens),
+                TotalChatCalls = g.Sum(x => x.ChatCalls),
+                TotalChatInputTokens = g.Sum(x => x.ChatInputTokens),
+                TotalChatOutputTokens = g.Sum(x => x.ChatOutputTokens),
+                TotalEmbeddingTokens = g.Sum(x => x.EmbeddingTokens)
+            })
+            .ToListAsync(ct);
+
+        return rows.ToDictionary(
+            r => r.AccountId,
+            r => new AccountUsageSummary(
+                r.OcrPagesToday,
+                r.OcrApiCallsToday,
+                r.OcrInputTokensToday,
+                r.OcrOutputTokensToday,
+                r.ChatCallsToday,
+                r.ChatInputTokensToday,
+                r.ChatOutputTokensToday,
+                r.EmbeddingCallsToday,
+                r.EmbeddingTokensToday,
+                r.TotalOcrApiCalls,
+                r.TotalOcrInputTokens,
+                r.TotalOcrOutputTokens,
+                r.TotalChatCalls,
+                r.TotalChatInputTokens,
+                r.TotalChatOutputTokens,
+                r.TotalEmbeddingTokens));
     }
     public async Task<Notebook> EnsureDefaultNotebookAsync(CancellationToken ct = default)
     {
@@ -128,6 +295,8 @@ public sealed partial class PostgresDocumentStore(
         {
             existing.Status = document.Status;
             existing.ChunkCount = document.ChunkCount;
+            existing.OriginalPageCount = document.OriginalPageCount ?? existing.OriginalPageCount;
+            existing.IndexedPageCount = document.IndexedPageCount ?? existing.IndexedPageCount;
             existing.ErrorMessage = document.ErrorMessage;
             existing.IsSelected = document.IsSelected;
             existing.TreeRevision = document.TreeRevision;

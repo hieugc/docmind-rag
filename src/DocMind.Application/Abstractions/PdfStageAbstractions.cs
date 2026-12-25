@@ -146,7 +146,9 @@ public sealed record Stage3SegmentsManifest(
     string Stage2ConfigHash,
     string Stage3ConfigHash,
     DateTimeOffset CompletedAtUtc,
-    IReadOnlyList<Stage3PageArtifact> Pages);
+    IReadOnlyList<Stage3PageArtifact> Pages,
+    int? OriginalPageCount = null,
+    int? IndexedPageCount = null);
 
 public sealed record Stage4ChunkVector(
     int ChunkIndex,

@@ -29,6 +29,8 @@ public sealed class IngestionOptions
     public double MaxArchiveCompressionRatio { get; set; } = 200;
     public int MaxOcrPagesPerFile { get; set; } = 30;
     public int MaxOcrPagesPerDay { get; set; } = 100;
+    public int MaxOcrCallsPerDay { get; set; } = 300;
+    public int DefaultMaxTotalOcrPagesPerAccount { get; set; } = 100;
     public int DefaultMaxDocumentsPerAccount { get; set; } = 10;
     public int VisionOcrTimeoutSeconds { get; set; } = 45;
 

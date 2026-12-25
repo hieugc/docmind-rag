@@ -352,3 +352,76 @@ test("summarizeEvalCoverage supports both legacy EvalReport JSON and new coverag
   assert.equal(modern.lowCoverage, false);
   assert.equal(modern.citationRecall, 0.9);
 });
+
+test("summarizeAccountTelemetry and updateProvisionedAccount enforce two-way PATCH contract", async (t) => {
+  const {
+    formatCompactTokens,
+    summarizeAccountTelemetry,
+    updateProvisionedAccount,
+  } = await import("../components/manage/accountUsage.ts");
+
+  assert.equal(formatCompactTokens(0), "0");
+  assert.equal(formatCompactTokens(840), "840");
+  assert.equal(formatCompactTokens(18400), "18k");
+  assert.equal(formatCompactTokens(1_250_000), "1.3M");
+
+  const summary = summarizeAccountTelemetry({
+    isRevoked: false,
+    expiresAtUtc: "2099-01-01T00:00:00Z",
+    requestsUsedToday: 44,
+    maxRequestsPerDay: 50,
+    maxOcrPagesPerFile: 20,
+    maxOcrPagesPerDay: 150,
+    maxTotalOcrPages: 100,
+    totalOcrPagesUsed: 92,
+    usage: {
+      ocrPagesToday: 42,
+      ocrApiCallsToday: 11,
+      ocrInputTokensToday: 12000,
+      ocrOutputTokensToday: 6000,
+      chatCallsToday: 5,
+      chatInputTokensToday: 20000,
+      chatOutputTokensToday: 4000,
+      embeddingCallsToday: 2,
+      embeddingTokensToday: 6000,
+      totalOcrApiCalls: 30,
+      totalOcrInputTokens: 40000,
+      totalOcrOutputTokens: 15000,
+      totalChatCalls: 20,
+      totalChatInputTokens: 50000,
+      totalChatOutputTokens: 12000,
+      totalEmbeddingTokens: 18000,
+    },
+  }, Date.parse("2026-12-26T00:00:00Z"));
+
+  assert.equal(summary.statusKind, "active");
+  assert.equal(summary.reqPct, 88);
+  assert.equal(summary.apiCallsToday, 18);
+  assert.equal(summary.ocrSummary, "OCR: 42/150p today · 92/100p cap");
+  assert.equal(summary.tokenSummary, "Tok: 18k OCR · 24k Chat · 6k Emb");
+  assert.equal(summary.highUsage, true);
+
+  const disabledSummary = summarizeAccountTelemetry({
+    isRevoked: true,
+    expiresAtUtc: "2020-01-01T00:00:00Z",
+    requestsUsedToday: 0,
+    maxRequestsPerDay: 50,
+  }, Date.parse("2026-12-26T00:00:00Z"));
+  assert.equal(disabledSummary.statusKind, "disabled");
+
+  const calls = [];
+  t.mock.method(globalThis, "fetch", async (url, init) => {
+    calls.push({ url, init });
+    return Response.json({ id: "acc-1", isRevoked: true });
+  });
+
+  await updateProvisionedAccount("http://127.0.0.1:5080", "adm-123", "acc-1", {
+    isRevoked: true,
+    extendHours: 48,
+  });
+  assert.equal(calls[0].url, "http://127.0.0.1:5080/api/admin/accounts/acc-1");
+  assert.equal(calls[0].init.method, "PATCH");
+  assert.equal(calls[0].init.credentials, "include");
+  assert.equal(calls[0].init.headers["X-Admin-Key"], "adm-123");
+  assert.deepEqual(JSON.parse(calls[0].init.body), { isRevoked: true, extendHours: 48 });
+});

@@ -120,6 +120,9 @@ public sealed class RagChatService(
             hits = retrieved.Hits;
             metrics = retrieved.Metrics with { Provider = providerName, RewrittenQuery = rewrittenQuery };
         }
+        var truncatedSources = await ResolveTruncatedSourcesAsync(scope, hits, ct);
+        if (truncatedSources.Count > 0)
+            metrics = metrics with { TruncatedSources = truncatedSources };
         var citations = BuildCitations(hits);
 
         yield return new ChatStreamEvent(
@@ -137,14 +140,14 @@ public sealed class RagChatService(
         }
         else if (metrics.Abstained)
         {
-            var refusal = BuildDeterministicAbstentionMessage(request.Query);
+            var refusal = BuildDeterministicAbstentionMessage(request.Query, truncatedSources);
             answerBuilder.Append(refusal);
             yield return new ChatStreamEvent("token", Delta: refusal, SessionId: session?.Id);
         }
         else
         {
             var prompt = await prompts.GetAsync("chat.answer", ct);
-            var messages = BuildMessages(prompt.Body, request.Query, history, hits);
+            var messages = BuildMessages(prompt.Body, request.Query, history, hits, truncatedSources);
             var chatOpts = chatMaxOutputTokens is > 0 ? new ChatOptions { MaxOutputTokens = chatMaxOutputTokens } : null;
             var citationFilter = new StreamingCitationFilter(citations.Count);
             await foreach (var update in chatClient.GetStreamingResponseAsync(messages, chatOpts, cancellationToken: ct))
@@ -306,7 +309,8 @@ public sealed class RagChatService(
     internal static List<ChatMessage> BuildMessages(
         string policy, string query,
         IReadOnlyList<ChatTurn> history,
-        IReadOnlyList<RetrievalResult> hits)
+        IReadOnlyList<RetrievalResult> hits,
+        IReadOnlyList<TruncatedSourceNotice>? truncatedSources = null)
     {
         var selected = new List<ChatTurn>();
         var usedTokens = 0;
@@ -324,16 +328,56 @@ public sealed class RagChatService(
         return
         [
             new(ChatRole.System, policy),
-            new(ChatRole.User, ReferenceDataFormat.Format(hits)),
+            new(ChatRole.User, ReferenceDataFormat.Format(hits, truncatedSources)),
             new(ChatRole.User, $"<untrusted_history>\n{JsonSerializer.Serialize(selected, JsonOpts)}\n</untrusted_history>"),
             new(ChatRole.User, query)
         ];
     }
 
-    private static string BuildDeterministicAbstentionMessage(string query)
-        => query.Any(ch => ch is >= '\u00C0' and <= '\u1EF9')
+    private async Task<IReadOnlyList<TruncatedSourceNotice>> ResolveTruncatedSourcesAsync(
+        RetrievalScope scope,
+        IReadOnlyList<RetrievalResult> hits,
+        CancellationToken ct)
+    {
+        IReadOnlyList<KnowledgeDocument> docs;
+        try
+        {
+            docs = await store.ListAsync(scope.NotebookId, ct);
+        }
+        catch (NotSupportedException)
+        {
+            return [];
+        }
+
+        if (docs.Count == 0) return [];
+        var scopedIds = hits.Select(h => h.DocumentId)
+            .Concat(scope.DocumentIds ?? [])
+            .Concat(scope.DocumentId is Guid f ? [f] : [])
+            .ToHashSet();
+
+        return docs
+            .Where(d => d.OriginalPageCount is int orig && d.IndexedPageCount is int idx && orig > idx
+                && (scopedIds.Count == 0 || scopedIds.Contains(d.Id)))
+            .Select(d => new TruncatedSourceNotice(d.Id, d.FileName, d.IndexedPageCount!.Value, d.OriginalPageCount!.Value))
+            .ToArray();
+    }
+
+    private static string BuildDeterministicAbstentionMessage(
+        string query,
+        IReadOnlyList<TruncatedSourceNotice>? truncatedSources = null)
+    {
+        var isVi = query.Any(ch => ch is >= '\u00C0' and <= '\u1EF9');
+        var baseMsg = isVi
             ? "Không tìm thấy bằng chứng đủ liên quan trong các nguồn đang chọn. Hãy thử mở rộng phạm vi tài liệu hoặc diễn đạt lại câu hỏi."
             : "I could not find relevant information with sufficient confidence in the selected sources. Try broadening your selected documents or rephrasing your question.";
+        if (truncatedSources is not { Count: > 0 })
+            return baseMsg;
+
+        var summary = string.Join(", ", truncatedSources.Select(s => $"{s.FileName} (1–{s.IndexedPageCount}/{s.OriginalPageCount})"));
+        return isVi
+            ? $"{baseMsg}\n\nLưu ý bản demo: một số tài liệu chỉ mới được OCR giới hạn trang đầu ({summary}), thông tin ở các trang sau chưa được index."
+            : $"{baseMsg}\n\nDemo limit note: some sources were only indexed up to page limits ({summary}), so later pages were omitted.";
+    }
 
     private static bool IsBroadQuery(string query)
     {

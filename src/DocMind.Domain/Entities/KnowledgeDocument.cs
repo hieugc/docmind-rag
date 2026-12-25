@@ -49,6 +49,8 @@ public sealed class KnowledgeDocument
     public DocumentStatus Status { get; set; } = DocumentStatus.Processing;
     public bool IsSelected { get; set; } = true;
     public int ChunkCount { get; set; }
+    public int? OriginalPageCount { get; set; }
+    public int? IndexedPageCount { get; set; }
     public string? ErrorMessage { get; set; }
     public DateTimeOffset? DeletedFromWorkspaceAtUtc { get; set; }
     public DateTimeOffset CreatedAtUtc { get; init; } = DateTimeOffset.UtcNow;
@@ -104,6 +106,8 @@ public sealed class ProvisionedAccount
     public int MaxRequestsPerDay { get; set; } = 50;
     public int? MaxOcrPagesPerFile { get; set; }
     public int? MaxOcrPagesPerDay { get; set; }
+    public int? MaxTotalOcrPages { get; set; }
+    public int TotalOcrPagesUsed { get; set; }
     public int RequestsUsedToday { get; set; }
     public DateTimeOffset QuotaResetAtUtc { get; set; } = new DateTimeOffset(DateTime.UtcNow.Date.AddDays(1), TimeSpan.Zero);
     public DateTimeOffset ExpiresAtUtc { get; set; } = DateTimeOffset.UtcNow.AddHours(72);

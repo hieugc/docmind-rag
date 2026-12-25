@@ -167,27 +167,85 @@ public static class AuthAndAdminEndpoints
             return Results.NoContent();
         });
 
-        app.MapGet("/api/admin/accounts", async (IDocumentStore store, CancellationToken ct) =>
+        app.MapGet("/api/admin/accounts", async (
+            IDocumentStore store,
+            TimeProvider clock,
+            IOptions<IngestionOptions> ingestionOpts,
+            IAccountUsageStore? usageStore = null,
+            CancellationToken ct = default) =>
         {
             var accounts = await store.ListAccountsAsync(ct);
-            return Results.Ok(accounts.Select(a => new
+            var today = DateOnly.FromDateTime(clock.GetUtcNow().UtcDateTime);
+            var usageByAccount = usageStore is not null
+                ? await usageStore.GetAccountSummariesAsync(today, ct)
+                : new Dictionary<Guid, AccountUsageSummary>();
+            var defaultMaxTotalOcr = ingestionOpts.Value.DefaultMaxTotalOcrPagesPerAccount;
+
+            return Results.Ok(accounts.Select(a =>
             {
-                a.Id,
-                a.Label,
-                email = a.Email,
-                hasPassword = !string.IsNullOrEmpty(a.PasswordHash),
-                role = a.Role.ToString(),
-                a.TenantId,
-                a.MaxNotebooks,
-                a.MaxDocuments,
-                a.MaxFileSizeBytes,
-                a.MaxRequestsPerDay,
-                a.RequestsUsedToday,
-                a.QuotaResetAtUtc,
-                a.ExpiresAtUtc,
-                a.IsRevoked,
-                a.InviteRedeemedAtUtc,
-                a.CreatedAtUtc
+                usageByAccount.TryGetValue(a.Id, out var u);
+                return new
+                {
+                    a.Id,
+                    a.Label,
+                    email = a.Email,
+                    hasPassword = !string.IsNullOrEmpty(a.PasswordHash),
+                    role = a.Role.ToString(),
+                    a.TenantId,
+                    a.MaxNotebooks,
+                    a.MaxDocuments,
+                    a.MaxFileSizeBytes,
+                    a.MaxRequestsPerDay,
+                    a.MaxOcrPagesPerFile,
+                    a.MaxOcrPagesPerDay,
+                    maxTotalOcrPages = a.MaxTotalOcrPages ?? defaultMaxTotalOcr,
+                    a.TotalOcrPagesUsed,
+                    a.RequestsUsedToday,
+                    a.QuotaResetAtUtc,
+                    a.ExpiresAtUtc,
+                    a.IsRevoked,
+                    a.InviteRedeemedAtUtc,
+                    a.CreatedAtUtc,
+                    usage = u is null
+                        ? new
+                        {
+                            ocrPagesToday = 0,
+                            ocrApiCallsToday = 0,
+                            ocrInputTokensToday = 0L,
+                            ocrOutputTokensToday = 0L,
+                            chatCallsToday = 0,
+                            chatInputTokensToday = 0L,
+                            chatOutputTokensToday = 0L,
+                            embeddingCallsToday = 0,
+                            embeddingTokensToday = 0L,
+                            totalOcrApiCalls = 0,
+                            totalOcrInputTokens = 0L,
+                            totalOcrOutputTokens = 0L,
+                            totalChatCalls = 0,
+                            totalChatInputTokens = 0L,
+                            totalChatOutputTokens = 0L,
+                            totalEmbeddingTokens = 0L
+                        }
+                        : new
+                        {
+                            ocrPagesToday = u.OcrPagesToday,
+                            ocrApiCallsToday = u.OcrApiCallsToday,
+                            ocrInputTokensToday = u.OcrInputTokensToday,
+                            ocrOutputTokensToday = u.OcrOutputTokensToday,
+                            chatCallsToday = u.ChatCallsToday,
+                            chatInputTokensToday = u.ChatInputTokensToday,
+                            chatOutputTokensToday = u.ChatOutputTokensToday,
+                            embeddingCallsToday = u.EmbeddingCallsToday,
+                            embeddingTokensToday = u.EmbeddingTokensToday,
+                            totalOcrApiCalls = u.TotalOcrApiCalls,
+                            totalOcrInputTokens = u.TotalOcrInputTokens,
+                            totalOcrOutputTokens = u.TotalOcrOutputTokens,
+                            totalChatCalls = u.TotalChatCalls,
+                            totalChatInputTokens = u.TotalChatInputTokens,
+                            totalChatOutputTokens = u.TotalChatOutputTokens,
+                            totalEmbeddingTokens = u.TotalEmbeddingTokens
+                        }
+                };
             }));
         });
 
@@ -203,7 +261,7 @@ public static class AuthAndAdminEndpoints
         {
             if (string.IsNullOrWhiteSpace(req.Label))
                 return Results.BadRequest(new { error = "Account label is required." });
-            if (req.MaxOcrPagesPerFile is < 0 || req.MaxOcrPagesPerDay is < 0)
+            if (req.MaxOcrPagesPerFile is < 0 || req.MaxOcrPagesPerDay is < 0 || req.MaxTotalOcrPages is < 0)
                 return Results.BadRequest(new { error = "OCR page limits cannot be negative." });
 
             var normalizedEmail = PasswordHasher.NormalizeEmail(req.Email);
@@ -245,6 +303,7 @@ public static class AuthAndAdminEndpoints
                 MaxRequestsPerDay = Math.Clamp(req.MaxRequestsPerDay, 1, 1000),
                 MaxOcrPagesPerFile = req.MaxOcrPagesPerFile,
                 MaxOcrPagesPerDay = req.MaxOcrPagesPerDay,
+                MaxTotalOcrPages = req.MaxTotalOcrPages,
                 ExpiresAtUtc = DateTimeOffset.UtcNow.AddHours(Math.Clamp(req.TtlHours, 1, 24 * 30))
             };
 
@@ -252,8 +311,8 @@ public static class AuthAndAdminEndpoints
 
             if (req.SeedSampleDocs)
             {
-                var sampleDir = Path.GetFullPath(Path.Combine(env.ContentRootPath, "..", "..", "docs", "sample-docs"));
-                if (Directory.Exists(sampleDir))
+                var sampleDir = EndpointHelpers.ResolveSampleDocsDirectory(env);
+                if (sampleDir is not null)
                 {
                     var hadClaims = httpContext.Items.TryGetValue(AuthItemKeys.Claims, out var originalClaims);
                     httpContext.Items[AuthItemKeys.Claims] = new AuthClaimPayload(account.Id, account.TenantId,
@@ -287,7 +346,56 @@ public static class AuthAndAdminEndpoints
                 account.MaxDocuments,
                 account.MaxFileSizeBytes,
                 account.MaxRequestsPerDay,
+                account.MaxOcrPagesPerFile,
+                account.MaxOcrPagesPerDay,
+                account.MaxTotalOcrPages,
+                account.TotalOcrPagesUsed,
                 account.ExpiresAtUtc
+            });
+        });
+
+        app.MapPatch("/api/admin/accounts/{id:guid}", async (
+            Guid id,
+            UpdateAccountRequest req,
+            IDocumentStore store,
+            CancellationToken ct) =>
+        {
+            var account = await store.GetAccountByIdAsync(id, ct);
+            if (account is null) return Results.NotFound();
+
+            if (req.MaxOcrPagesPerFile is < 0 || req.MaxOcrPagesPerDay is < 0 || req.MaxTotalOcrPages is < 0
+                || req.MaxDocuments is <= 0 || req.MaxRequestsPerDay is <= 0)
+            {
+                return Results.BadRequest(new { error = "Account quota limits are out of range." });
+            }
+
+            var now = DateTimeOffset.UtcNow;
+            if (req.IsRevoked is bool revoked) account.IsRevoked = revoked;
+            if (req.ExpiresAtUtc is DateTimeOffset exactExpires)
+                account.ExpiresAtUtc = exactExpires;
+            else if (req.ExtendHours is int extendHours && extendHours > 0)
+            {
+                var baseTime = account.ExpiresAtUtc > now ? account.ExpiresAtUtc : now;
+                account.ExpiresAtUtc = baseTime.AddHours(Math.Clamp(extendHours, 1, 24 * 365));
+            }
+            if (req.MaxDocuments is int maxDocs) account.MaxDocuments = Math.Clamp(maxDocs, 1, 1000);
+            if (req.MaxRequestsPerDay is int maxReqs) account.MaxRequestsPerDay = Math.Clamp(maxReqs, 1, 1000);
+            if (req.MaxOcrPagesPerFile.HasValue) account.MaxOcrPagesPerFile = req.MaxOcrPagesPerFile.Value;
+            if (req.MaxOcrPagesPerDay.HasValue) account.MaxOcrPagesPerDay = req.MaxOcrPagesPerDay.Value;
+            if (req.MaxTotalOcrPages.HasValue) account.MaxTotalOcrPages = req.MaxTotalOcrPages.Value;
+
+            await store.SaveAccountAsync(account, ct);
+            return Results.Ok(new
+            {
+                account.Id,
+                account.IsRevoked,
+                account.ExpiresAtUtc,
+                account.MaxDocuments,
+                account.MaxRequestsPerDay,
+                account.MaxOcrPagesPerFile,
+                account.MaxOcrPagesPerDay,
+                account.MaxTotalOcrPages,
+                account.TotalOcrPagesUsed
             });
         });
 

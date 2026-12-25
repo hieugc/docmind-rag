@@ -133,9 +133,9 @@ public static class ChatAndEvalEndpoints
             if (!check.Allowed) return EndpointHelpers.MapQuotaFailure(check);
 
             var targetNotebookId = notebookId ?? (await store.EnsureDefaultNotebookAsync(ct)).Id;
-            var sampleDir = Path.GetFullPath(Path.Combine(env.ContentRootPath, "..", "..", "docs", "sample-docs"));
-            if (!Directory.Exists(sampleDir))
-                return Results.NotFound(new { error = $"Sample directory not found at {sampleDir}" });
+            var sampleDir = EndpointHelpers.ResolveSampleDocsDirectory(env);
+            if (sampleDir is null)
+                return Results.NotFound(new { error = "Sample directory not found." });
 
             var seeded = new List<object>();
             foreach (var path in Directory.GetFiles(sampleDir, "*.md"))

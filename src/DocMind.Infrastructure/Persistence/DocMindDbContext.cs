@@ -43,6 +43,14 @@ public sealed class DocMindDbContext(
             entity.HasQueryFilter(x => x.TenantId == tenantContext.TenantId);
         });
 
+        modelBuilder.Entity<AccountDailyUsage>(entity =>
+        {
+            entity.ToTable("account_daily_usage");
+            entity.HasKey(x => new { x.ScopeId, x.UtcDay });
+            entity.HasIndex(x => new { x.AccountId, x.UtcDay });
+            entity.HasQueryFilter(x => x.TenantId == tenantContext.TenantId);
+        });
+
         modelBuilder.Entity<Notebook>(entity =>
         {
             entity.ToTable("notebooks");
@@ -259,6 +267,24 @@ internal sealed class OcrDailyUsage
     public Guid TenantId { get; init; }
     public DateOnly UtcDay { get; init; }
     public int PagesUsed { get; init; }
+    public int OcrCallsUsed { get; init; }
+}
+
+internal sealed class AccountDailyUsage
+{
+    public Guid ScopeId { get; init; }
+    public Guid? AccountId { get; init; }
+    public Guid TenantId { get; init; }
+    public DateOnly UtcDay { get; init; }
+    public int OcrPagesReserved { get; init; }
+    public int OcrApiCalls { get; init; }
+    public long OcrInputTokens { get; init; }
+    public long OcrOutputTokens { get; init; }
+    public int ChatCalls { get; init; }
+    public long ChatInputTokens { get; init; }
+    public long ChatOutputTokens { get; init; }
+    public int EmbeddingCalls { get; init; }
+    public long EmbeddingTokens { get; init; }
 }
 
 public sealed class DocumentChunkEntity

@@ -167,9 +167,12 @@ public sealed class DbQuotaService(
     public async Task<QuotaStatus?> GetCurrentQuotaAsync(CancellationToken ct = default)
     {
         var isBypass = authOptions.Value.Mode.Equals("DemoBypass", StringComparison.OrdinalIgnoreCase);
-        var defaultMaxDocs = settingsProvider is not null
-            ? (await settingsProvider.GetCurrentAsync(ct)).DefaultMaxDocumentsPerAccount
-            : Math.Clamp(ingestionOptions?.Value.DefaultMaxDocumentsPerAccount ?? 10, 1, 1000);
+        var effectiveSettings = settingsProvider is not null ? await settingsProvider.GetCurrentAsync(ct) : null;
+        var defaultMaxDocs = effectiveSettings?.DefaultMaxDocumentsPerAccount
+            ?? Math.Clamp(ingestionOptions?.Value.DefaultMaxDocumentsPerAccount ?? 10, 1, 1000);
+        var defaultMaxTotalOcr = ingestionOptions?.Value.DefaultMaxTotalOcrPagesPerAccount ?? 100;
+        var defaultMaxPerFile = effectiveSettings?.MaxOcrPagesPerFile ?? ingestionOptions?.Value.MaxOcrPagesPerFile ?? 30;
+        var defaultMaxPerDay = effectiveSettings?.MaxOcrPagesPerDay ?? ingestionOptions?.Value.MaxOcrPagesPerDay ?? 100;
         var defaultMaxFileBytes = ingestionOptions?.Value.MaxFileSizeBytes ?? 25L * 1024 * 1024;
 
         if (tenantContext.AccountId is Guid accountId)
@@ -190,7 +193,11 @@ public sealed class DbQuotaService(
                 QuotaResetAtUtc: acct.QuotaResetAtUtc,
                 ExpiresAtUtc: acct.ExpiresAtUtc,
                 IsBypass: false,
-                DocumentsUsed: accountDocsUsed);
+                DocumentsUsed: accountDocsUsed,
+                TotalOcrPagesUsed: acct.TotalOcrPagesUsed,
+                MaxTotalOcrPages: acct.MaxTotalOcrPages ?? defaultMaxTotalOcr,
+                MaxOcrPagesPerFile: acct.MaxOcrPagesPerFile ?? defaultMaxPerFile,
+                MaxOcrPagesPerDay: acct.MaxOcrPagesPerDay ?? defaultMaxPerDay);
         }
 
         if (!isBypass && !tenantContext.IsAuthenticated)
@@ -209,6 +216,10 @@ public sealed class DbQuotaService(
             QuotaResetAtUtc: new DateTimeOffset(DateTime.UtcNow.Date.AddDays(1), TimeSpan.Zero),
             ExpiresAtUtc: DateTimeOffset.UtcNow.AddYears(1),
             IsBypass: isBypass,
-            DocumentsUsed: docsUsed);
+            DocumentsUsed: docsUsed,
+            TotalOcrPagesUsed: 0,
+            MaxTotalOcrPages: null,
+            MaxOcrPagesPerFile: defaultMaxPerFile,
+            MaxOcrPagesPerDay: defaultMaxPerDay);
     }
 }

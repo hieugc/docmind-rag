@@ -6,6 +6,16 @@ namespace DocMind.Api.Endpoints;
 
 public static class EndpointHelpers
 {
+    public static string? ResolveSampleDocsDirectory(IHostEnvironment env)
+    {
+        string[] candidates =
+        [
+            Path.GetFullPath(Path.Combine(env.ContentRootPath, "docs", "sample-docs")),
+            Path.GetFullPath(Path.Combine(env.ContentRootPath, "..", "..", "docs", "sample-docs")),
+            Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "docs", "sample-docs"))
+        ];
+        return candidates.FirstOrDefault(Directory.Exists);
+    }
     public static void SetPrivateContentHeaders(HttpResponse response)
     {
         response.Headers.XContentTypeOptions = "nosniff";
@@ -14,6 +24,9 @@ public static class EndpointHelpers
 
     public static IResult MapReOcrException(Exception ex) => ex switch
     {
+        AccountTotalOcrQuotaException totalQuota => Results.Json(
+            new { error = totalQuota.Message, code = "account_ocr_limit_exceeded" },
+            statusCode: StatusCodes.Status429TooManyRequests),
         OcrQuotaExceededException quota => Results.Json(
             new { error = quota.Message, code = "ocr_quota_exceeded", quota.ResetAtUtc },
             statusCode: StatusCodes.Status429TooManyRequests),

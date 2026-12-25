@@ -8,6 +8,7 @@ using DocMind.Application.Services;
 using DocMind.Domain.Models;
 using DocMind.Infrastructure.Ocr;
 using DocMind.Infrastructure.Options;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Options;
 using SkiaSharp;
 using UglyToad.PdfPig;
@@ -17,7 +18,8 @@ namespace DocMind.Infrastructure.Parsing;
 public sealed class LayoutDecoupledPdfParser(ILayoutDetector detector, IOcrService ocr,
     IPdfPageRenderer renderer, PdfEngineReadiness readiness, IOcrPageStorage storage,
     IOptions<IngestionOptions> options, IOcrPageDiagnosticsStore? diagnostics = null,
-    ISystemSettingsProvider? settingsProvider = null, IOptions<AiOptions>? aiOptions = null) : IStageAwarePdfParser
+    ISystemSettingsProvider? settingsProvider = null, IOptions<AiOptions>? aiOptions = null,
+    IServiceScopeFactory? scopeFactory = null) : IStageAwarePdfParser
 {
     private static readonly ConcurrentDictionary<(string Path, long Length, long LastWriteTicks), string> ModelHashCache = new();
     private static readonly string[] OcrPromptTasks =
@@ -70,7 +72,14 @@ public sealed class LayoutDecoupledPdfParser(ILayoutDetector detector, IOcrServi
             var source = Path.Combine(work.FullName, "input.pdf");
             await using (var output = File.Create(source)) await content.CopyToAsync(output, ct);
             using var pdf = PdfDocument.Open(source);
-            var totalPages = pdf.NumberOfPages;
+            var originalTotalPages = pdf.NumberOfPages;
+            var maxPagesAllowed = policy.MaxOcrPagesPerFile;
+            if (maxPagesAllowed <= 0)
+                OcrIngestionScope.CheckFileAllowance(0);
+
+            OcrIngestionScope.MarkLayoutPipeline();
+            var totalPages = Math.Min(originalTotalPages, maxPagesAllowed);
+            OcrIngestionScope.RecordPageBounds(originalTotalPages, totalPages);
             // PdfPig is used only for geometry, never embedded text extraction.
             var geometry = Enumerable.Range(1, totalPages).Select(n =>
             {
@@ -126,7 +135,8 @@ public sealed class LayoutDecoupledPdfParser(ILayoutDetector detector, IOcrServi
             if (stageStore is not null && stageCtx is not null)
             {
                 var manifest = new Stage3SegmentsManifest(
-                    totalPages, stage2Hash, stage3Hash, DateTimeOffset.UtcNow, stage3Artifacts);
+                    totalPages, stage2Hash, stage3Hash, DateTimeOffset.UtcNow, stage3Artifacts,
+                    originalTotalPages, totalPages);
                 await stageStore.SaveStage3ManifestAsync(stageCtx.TenantId, stageCtx.ContentHash, stage3Hash, manifest, ct);
             }
 
@@ -739,6 +749,13 @@ public sealed class LayoutDecoupledPdfParser(ILayoutDetector detector, IOcrServi
         var maxRegionsPerPage = effective?.MaxRegionsPerPage ?? limits.MaxRegionsPerPage;
         var needsReviewThreshold = effective?.NeedsReviewThreshold ?? limits.NeedsReviewThreshold;
         var maxOcrPagesPerFile = effective?.MaxOcrPagesPerFile ?? limits.MaxOcrPagesPerFile;
+        if (OcrIngestionScope.CurrentAccountId is Guid acctId && scopeFactory is not null)
+        {
+            using var scope = scopeFactory.CreateScope();
+            var account = await scope.ServiceProvider.GetRequiredService<IDocumentStore>().GetAccountByIdAsync(acctId, ct);
+            if (account?.MaxOcrPagesPerFile is int acctMaxPages)
+                maxOcrPagesPerFile = Math.Min(maxOcrPagesPerFile, acctMaxPages);
+        }
         var ocrParallelism = effective?.OcrParallelism ?? limits.OcrParallelism;
         var renderScalePx = effective?.RenderScalePx ?? limits.RenderScalePx;
         var highDpiScalePx = limits.HighDpiRegionScalePx <= renderScalePx

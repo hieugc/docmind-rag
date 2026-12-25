@@ -240,6 +240,9 @@ namespace DocMind.Infrastructure.Persistence.Migrations
                     b.Property<long>("FileSizeBytes")
                         .HasColumnType("bigint");
 
+                    b.Property<int?>("IndexedPageCount")
+                        .HasColumnType("integer");
+
                     b.Property<bool>("IsActive")
                         .ValueGeneratedOnAdd()
                         .HasColumnType("boolean")
@@ -258,6 +261,9 @@ namespace DocMind.Infrastructure.Persistence.Migrations
                     b.Property<string>("OriginalObjectKey")
                         .HasMaxLength(512)
                         .HasColumnType("character varying(512)");
+
+                    b.Property<int?>("OriginalPageCount")
+                        .HasColumnType("integer");
 
                     b.Property<Guid?>("ReplacesDocumentId")
                         .HasColumnType("uuid");
@@ -473,6 +479,9 @@ namespace DocMind.Infrastructure.Persistence.Migrations
                     b.Property<int>("MaxRequestsPerDay")
                         .HasColumnType("integer");
 
+                    b.Property<int?>("MaxTotalOcrPages")
+                        .HasColumnType("integer");
+
                     b.Property<string>("PasswordHash")
                         .HasMaxLength(512)
                         .HasColumnType("character varying(512)");
@@ -488,6 +497,9 @@ namespace DocMind.Infrastructure.Persistence.Migrations
 
                     b.Property<Guid>("TenantId")
                         .HasColumnType("uuid");
+
+                    b.Property<int>("TotalOcrPagesUsed")
+                        .HasColumnType("integer");
 
                     b.HasKey("Id");
 
@@ -727,6 +739,54 @@ namespace DocMind.Infrastructure.Persistence.Migrations
                         });
                 });
 
+            modelBuilder.Entity("DocMind.Infrastructure.Persistence.AccountDailyUsage", b =>
+                {
+                    b.Property<Guid>("ScopeId")
+                        .HasColumnType("uuid");
+
+                    b.Property<DateOnly>("UtcDay")
+                        .HasColumnType("date");
+
+                    b.Property<Guid?>("AccountId")
+                        .HasColumnType("uuid");
+
+                    b.Property<int>("ChatCalls")
+                        .HasColumnType("integer");
+
+                    b.Property<long>("ChatInputTokens")
+                        .HasColumnType("bigint");
+
+                    b.Property<long>("ChatOutputTokens")
+                        .HasColumnType("bigint");
+
+                    b.Property<int>("EmbeddingCalls")
+                        .HasColumnType("integer");
+
+                    b.Property<long>("EmbeddingTokens")
+                        .HasColumnType("bigint");
+
+                    b.Property<int>("OcrApiCalls")
+                        .HasColumnType("integer");
+
+                    b.Property<long>("OcrInputTokens")
+                        .HasColumnType("bigint");
+
+                    b.Property<long>("OcrOutputTokens")
+                        .HasColumnType("bigint");
+
+                    b.Property<int>("OcrPagesReserved")
+                        .HasColumnType("integer");
+
+                    b.Property<Guid>("TenantId")
+                        .HasColumnType("uuid");
+
+                    b.HasKey("ScopeId", "UtcDay");
+
+                    b.HasIndex("AccountId", "UtcDay");
+
+                    b.ToTable("account_daily_usage", (string)null);
+                });
+
             modelBuilder.Entity("DocMind.Infrastructure.Persistence.DocumentChunkEntity", b =>
                 {
                     b.Property<Guid>("Id")
@@ -850,6 +910,9 @@ namespace DocMind.Infrastructure.Persistence.Migrations
 
                     b.Property<DateOnly>("UtcDay")
                         .HasColumnType("date");
+
+                    b.Property<int>("OcrCallsUsed")
+                        .HasColumnType("integer");
 
                     b.Property<int>("PagesUsed")
                         .HasColumnType("integer");

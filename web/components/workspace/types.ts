@@ -33,6 +33,8 @@ export interface SourceDocument {
   isActive: boolean;
   version: number;
   chunkCount: number;
+  originalPageCount?: number | null;
+  indexedPageCount?: number | null;
   errorMessage?: string | null;
   jobId?: string | null;
   jobStatus?: string | null;
@@ -96,6 +98,14 @@ export interface RetrievalMetrics {
   topRerankScore?: number | null;
   filteredByCutoffCount?: number;
   cachedInputTokens?: number | null;
+  truncatedSources?: TruncatedSourceNotice[] | null;
+}
+
+export interface TruncatedSourceNotice {
+  documentId: string;
+  fileName: string;
+  originalPageCount: number;
+  indexedPageCount: number;
 }
 
 export interface LayoutStats {
@@ -136,6 +146,10 @@ export interface Quota {
   maxDocuments?: number;
   documentsUsed?: number;
   maxFileSizeBytes?: number;
+  maxOcrPagesPerFile?: number;
+  maxOcrPagesPerDay?: number;
+  maxTotalOcrPages?: number;
+  totalOcrPagesUsed?: number;
   expiresAtUtc: string;
   isBypass: boolean;
 }

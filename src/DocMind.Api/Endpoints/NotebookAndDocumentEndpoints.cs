@@ -82,6 +82,8 @@ public static class NotebookAndDocumentEndpoints
                     d.LogicalDocKey,
                     d.ReplacesDocumentId,
                     d.ChunkCount,
+                    d.OriginalPageCount,
+                    d.IndexedPageCount,
                     errorMessage = d.ErrorMessage ?? job?.ErrorMessage,
                     d.CreatedAtUtc,
                     jobId = job?.Id,
@@ -120,11 +122,25 @@ public static class NotebookAndDocumentEndpoints
             if (!validSig)
                 return Results.BadRequest(new { error = sigError, code = "invalid_file_signature" });
 
-            if ((Path.GetExtension(file.FileName).Equals(".pdf", StringComparison.OrdinalIgnoreCase)
-                || file.ContentType.Equals("application/pdf", StringComparison.OrdinalIgnoreCase))
-                && engine.UnavailableReason is { } reason)
+            var ext = Path.GetExtension(file.FileName);
+            var isPdf = ext.Equals(".pdf", StringComparison.OrdinalIgnoreCase)
+                || file.ContentType.Equals("application/pdf", StringComparison.OrdinalIgnoreCase);
+            var isOcrImage = ext.Equals(".png", StringComparison.OrdinalIgnoreCase)
+                || ext.Equals(".jpg", StringComparison.OrdinalIgnoreCase)
+                || ext.Equals(".jpeg", StringComparison.OrdinalIgnoreCase)
+                || ext.Equals(".webp", StringComparison.OrdinalIgnoreCase);
+            if (isPdf && engine.UnavailableReason is { } reason)
                 return Results.Json(new { code = "OCR_ENGINE_UNAVAILABLE", error =
                     "Vision OCR Engine chưa sẵn sàng — vui lòng cấu hình AI Provider và Layout Model trước khi tải PDF.", reason }, statusCode: 503);
+
+            if ((isPdf || isOcrImage) && quota is { IsBypass: false, MaxTotalOcrPages: int totalCap } && quota.TotalOcrPagesUsed >= totalCap)
+            {
+                return Results.Json(new
+                {
+                    error = $"Account OCR total page limit ({totalCap} pages) reached.",
+                    code = "account_ocr_limit_exceeded"
+                }, statusCode: 429);
+            }
 
             var check = await quotaService.TryConsumeRequestAsync(ct);
             if (!check.Allowed)
@@ -161,6 +177,8 @@ public static class NotebookAndDocumentEndpoints
                     d.FileName,
                     d.IsSelected, d.Version, d.IsActive, d.LogicalDocKey, d.ReplacesDocumentId,
                     d.ChunkCount,
+                    d.OriginalPageCount,
+                    d.IndexedPageCount,
                     status = d.Status.ToString(),
                     deduplicated = true,
                     jobId = (Guid?)null
@@ -174,6 +192,8 @@ public static class NotebookAndDocumentEndpoints
                 d.FileName,
                 d.IsSelected, d.Version, d.IsActive, d.LogicalDocKey, d.ReplacesDocumentId,
                 d.ChunkCount,
+                d.OriginalPageCount,
+                d.IndexedPageCount,
                 status = outcome.Job.Status.ToString(),
                 deduplicated = outcome.Deduplicated,
                 jobId = outcome.Job.Id
