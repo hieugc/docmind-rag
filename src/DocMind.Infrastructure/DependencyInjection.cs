@@ -95,6 +95,7 @@ public static class DependencyInjection
         services.AddSingleton<ObjectOcrPageStorage>();
         services.AddSingleton<IOcrPageStorage>(sp => sp.GetRequiredService<ObjectOcrPageStorage>());
         services.AddSingleton<IOcrPageDiagnosticsStore>(sp => sp.GetRequiredService<ObjectOcrPageStorage>());
+        services.AddSingleton<IPdfStageStore, ObjectPdfStageStore>();
         services.AddSingleton<IIngestionLeaseRunner, IngestionLeaseRunner>();
 
         services.AddSingleton(new IngestionQueue(ingestionOptions.ChannelCapacity));
@@ -110,7 +111,8 @@ public static class DependencyInjection
             sp.GetRequiredService<IPdfPageRenderer>(), sp.GetRequiredService<PdfEngineReadiness>(),
             sp.GetRequiredService<IOcrPageStorage>(), sp.GetRequiredService<Microsoft.Extensions.Options.IOptions<IngestionOptions>>(),
             sp.GetService<IOcrPageDiagnosticsStore>(),
-            sp.GetService<ISystemSettingsProvider>()));
+            sp.GetService<ISystemSettingsProvider>(),
+            sp.GetService<Microsoft.Extensions.Options.IOptions<AiOptions>>()));
         services.AddSingleton<DocxDocumentParser>();
         services.AddSingleton<IDocumentParser>(sp => sp.GetRequiredService<DocxDocumentParser>());
         services.AddSingleton<IDocumentParser, LegacyDocParser>();
@@ -152,6 +154,8 @@ public static class DependencyInjection
             services.AddSingleton<IOcrService>(sp => ActivatorUtilities.CreateInstance<VisionLlmOcrService>(sp, sp.GetRequiredKeyedService<IChatClient>("bounded-retry")));
         }
 
+        var resolvedEmb = ResolvedEmbeddingSettings.Resolve(aiOptions, embeddingOptions);
+        var modelSig = $"{resolvedEmb.Provider}:{resolvedEmb.Model}:{resolvedEmb.Dimensions}";
         var maxBatchInputs = Math.Clamp(embeddingOptions.MaxBatchInputs, 1, EmbeddingBatchExecutor.ApiMaxBatchInputs);
         var maxInputTokens = Math.Clamp(embeddingOptions.MaxInputTokens, 256, EmbeddingBatchExecutor.ApiMaxInputTokens);
         var maxBatchTokens = Math.Max(
@@ -161,7 +165,8 @@ public static class DependencyInjection
             embeddingOptions.ContextualPrefix,
             maxBatchInputs,
             maxBatchTokens,
-            maxInputTokens));
+            maxInputTokens,
+            modelSig));
         services.AddSingleton(new RagContextPolicy(Math.Max(0, configuration.GetValue("Rag:FullContextMaxTokens", 40000))));
         var provider = configuration["Rerank:Provider"]?.Trim().ToLowerInvariant();
         if (string.IsNullOrEmpty(provider))

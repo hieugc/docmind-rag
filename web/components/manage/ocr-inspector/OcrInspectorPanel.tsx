@@ -14,11 +14,13 @@ import {
 } from "./adminApi";
 import { PageDetectionCanvas } from "./PageDetectionCanvas";
 import { RegionDiagnosticsDrawer } from "./RegionDiagnosticsDrawer";
+import { PipelineStagePills, REPROCESS_STAGE_OPTIONS } from "../PipelineStagePills";
 import type {
   AdminInspectedDocumentSummary,
   AdminInspectorChunk,
   AdminInspectorNotebookOption,
   AdminInspectorPageResponse,
+  IngestionStageName,
   OcrInspectedRegion,
   OverlayBox,
 } from "./types";
@@ -49,6 +51,7 @@ export function OcrInspectorPanel({ initialDocumentId, initialPage }: OcrInspect
   const [orderMode, setOrderMode] = useState<"xycut" | "onnx">("xycut");
 
   const [draftMarkdown, setDraftMarkdown] = useState("");
+  const [reprocessStage, setReprocessStage] = useState<IngestionStageName>("auto");
   const [loadingList, setLoadingList] = useState(false);
   const [loadingPage, setLoadingPage] = useState(false);
   const [workingAction, setWorkingAction] = useState<string | null>(null);
@@ -131,6 +134,17 @@ export function OcrInspectorPanel({ initialDocumentId, initialPage }: OcrInspect
     [documents, pageData, selectedDocId],
   );
 
+  const hasActiveInspectorJob =
+    selectedDoc?.jobStatus === "Queued" ||
+    selectedDoc?.jobStatus === "Processing" ||
+    documents.some((d) => d.jobStatus === "Queued" || d.jobStatus === "Processing");
+
+  useEffect(() => {
+    if (!hasActiveInspectorJob) return;
+    const timer = window.setInterval(() => setReloadTick((t) => t + 1), 3000);
+    return () => window.clearInterval(timer);
+  }, [hasActiveInspectorJob]);
+
   const matchedChunk = useMemo(() => {
     if (!pageData || selectedBox?.orderIndex == null) return null;
     const reg = pageData.pageDiagnostics.regions.find((r) => r.orderIndex === selectedBox.orderIndex);
@@ -176,10 +190,10 @@ export function OcrInspectorPanel({ initialDocumentId, initialPage }: OcrInspect
     setError(null);
     setActionFeedback(null);
     try {
-      const res = await adminReprocessDocument(adminKey, selectedDocId);
+      const res = await adminReprocessDocument(adminKey, selectedDocId, reprocessStage);
       setSelectedDocId(res.id);
       setPageNumber(1);
-      setActionFeedback(`Queued v${res.version} (${res.status}). Refreshing pipeline trace…`);
+      setActionFeedback(`Queued v${res.version} (${reprocessStage} · ${res.status}). Refreshing pipeline trace…`);
       setReloadTick((t) => t + 1);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Reprocess request failed.");
@@ -352,16 +366,30 @@ export function OcrInspectorPanel({ initialDocumentId, initialPage }: OcrInspect
             </button>
           </div>
 
-          <button
-            type="button"
-            disabled={!selectedDocId || workingAction !== null}
-            onClick={() => void handleReprocess()}
-            className="dm-button"
-            title="Queue a fresh ingestion job from the stored original"
-          >
-            <RotateCcw className={`size-3.5 ${workingAction === "reprocess" ? "animate-spin" : ""}`} />
-            Reprocess
-          </button>
+          <div className="flex flex-wrap items-center gap-1.5">
+            <select
+              aria-label="Reprocess from stage"
+              value={reprocessStage}
+              onChange={(e) => setReprocessStage(e.target.value as IngestionStageName)}
+              className="dm-field h-8 !py-0 text-xs"
+            >
+              {REPROCESS_STAGE_OPTIONS.map((opt) => (
+                <option key={opt.value} value={opt.value}>
+                  {opt.label}
+                </option>
+              ))}
+            </select>
+            <button
+              type="button"
+              disabled={!selectedDocId || workingAction !== null}
+              onClick={() => void handleReprocess()}
+              className="dm-button"
+              title="Queue a fresh ingestion job from the selected stage"
+            >
+              <RotateCcw className={`size-3.5 ${workingAction === "reprocess" ? "animate-spin" : ""}`} />
+              {selectedDoc?.jobStatus === "Failed" ? "Resume" : "Reprocess"}
+            </button>
+          </div>
 
           <button
             type="button"
@@ -409,9 +437,12 @@ export function OcrInspectorPanel({ initialDocumentId, initialPage }: OcrInspect
           <>
             <section aria-label="Full-Trace OCR Pipeline Telemetry" className="dm-card flex flex-col gap-3 p-3 sm:p-4">
               <div className="flex flex-wrap items-center justify-between gap-2">
-                <h2 className="text-xs font-semibold text-zinc-100 sm:text-sm">
-                  6-Stage Pipeline Trace (Page {pageData.pageNumber})
-                </h2>
+                <div className="flex flex-wrap items-center gap-2">
+                  <h2 className="text-xs font-semibold text-zinc-100 sm:text-sm">
+                    6-Stage Pipeline Trace (Page {pageData.pageNumber})
+                  </h2>
+                  <PipelineStagePills stages={selectedDoc?.stages ?? pageData.document.stages} showTitles />
+                </div>
                 <span className="font-mono text-[11px] text-zinc-400 tabular-nums">
                   {pageData.pageDiagnostics.totalDetected} detected → {pageData.pageDiagnostics.keptRegionCount} active ·{" "}
                   {pageData.pageDiagnostics.timings.popplerMs +

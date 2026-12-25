@@ -250,3 +250,33 @@ test("createUploadQueueController runs 1 active FIFO, auto-clears Ready items, k
   assert.equal(remaining[0].statusCode, 429);
   controller.dispose();
 });
+
+test("reprocessDocument forwards fromStage query and preserves API origin and cookies", async (t) => {
+  const api = await import("../components/workspace/api.ts");
+  assert.equal(typeof api.reprocessDocument, "function");
+  const fetchMock = t.mock.method(globalThis, "fetch", async () =>
+    Response.json({ id: "doc-v2", version: 2, jobId: "job-v2", status: "Queued", startStage: "embed" }, { status: 202 }));
+
+  const res = await api.reprocessDocument("doc-v1", "embed");
+  assert.equal(res.version, 2);
+  assert.equal(res.startStage, "embed");
+  const [url, init] = fetchMock.mock.calls[0].arguments;
+  assert.equal(url, origin + "/api/documents/doc-v1/reprocess?fromStage=embed");
+  assert.equal(init.method, "POST");
+  assert.equal(init.credentials, "include");
+
+  const label = api.formatJobProgress({
+    status: "Processing",
+    currentStage: "Ocr",
+    totalPages: 29,
+    processedPages: 14,
+    stages: {
+      render: { status: "Ready", completed: 29, total: 29, cached: 29, durationMs: 12 },
+      layout: { status: "Ready", completed: 29, total: 29, cached: 29, durationMs: 25 },
+      ocr: { status: "Processing", completed: 14, total: 29, cached: 4, durationMs: 8000 },
+      embed: { status: "Pending", completed: 0, total: 0, cached: 0, durationMs: 0 },
+    },
+  });
+  assert.match(label, /OCR/i);
+  assert.match(label, /14\/29/);
+});

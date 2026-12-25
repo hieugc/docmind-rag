@@ -303,6 +303,59 @@ public sealed class AdminOcrInspectorTests
     }
 
     [PostgresFact]
+    public async Task VisionLlmOcrService_RecordsSafeUnreachableMessage_WhenProviderConnectionFails()
+    {
+        var rawRegions = new[] { new LayoutRegion("plain_text", 10, 15, 190, 90, 0.96) };
+        using var handler = new ThrowingHttpHandler(() => new HttpRequestException("Connection refused (127.0.0.1:11434)"));
+        using var http = new HttpClient(handler);
+        var openAiOptions = new OpenAI.OpenAIClientOptions
+        {
+            Endpoint = new Uri("https://example.test/v1/"),
+            Transport = new System.ClientModel.Primitives.HttpClientPipelineTransport(http),
+            RetryPolicy = new System.ClientModel.Primitives.ClientRetryPolicy(0)
+        };
+        var failingChatClient = Microsoft.Extensions.AI.OpenAIClientExtensions.AsIChatClient(
+            new OpenAI.OpenAIClient(new System.ClientModel.ApiKeyCredential("fake-test-key"), openAiOptions)
+                .GetChatClient("docmind-benchmark-vision:latest"));
+
+        using var root = new DocMindWebFactory();
+        using var factory = root.WithWebHostBuilder(builder =>
+        {
+            builder.UseSetting("Ai:Provider", "Ollama");
+            builder.UseSetting("Ai:ApiKey", "ollama");
+            builder.UseSetting("Ai:ChatModel", "docmind-benchmark-vision:latest");
+            builder.ConfigureTestServices(services =>
+            {
+                services.RemoveAll<PdfEngineReadiness>();
+                services.RemoveAll<IDocumentParser>();
+                services.RemoveAll<ILayoutDetector>();
+                services.RemoveAll<IPdfPageRenderer>();
+                services.RemoveAll<IOcrService>();
+
+                services.AddSingleton<PdfEngineReadiness, ReadyPdfEngine>();
+                services.AddSingleton<ILayoutDetector>(new StubDetector(_ => rawRegions));
+                services.AddSingleton<IPdfPageRenderer>(new StubRenderer());
+                services.AddSingleton<IOcrService>(sp => ActivatorUtilities.CreateInstance<DocMind.Infrastructure.AI.VisionLlmOcrService>(sp, failingChatClient));
+                services.AddSingleton<IDocumentParser, MarkdownAndTextParser>();
+                services.AddSingleton<IDocumentParser>(sp => ActivatorUtilities.CreateInstance<LayoutDecoupledPdfParser>(sp));
+            });
+        });
+        using var client = factory.CreateClient();
+
+        using var form = CreatePdfForm("ollama-down.pdf", CreateSinglePagePdf());
+        var upload = await client.PostAsync("/api/documents", form);
+        Assert.Equal(HttpStatusCode.Accepted, upload.StatusCode);
+        var uploaded = await upload.Content.ReadFromJsonAsync<JsonElement>();
+        var jobId = uploaded.GetProperty("jobId").GetGuid();
+
+        var job = await WaitForJobTerminalAsync(client, jobId);
+        Assert.Equal("Failed", job.GetProperty("status").GetString());
+        var jobErr = job.GetProperty("errorMessage").GetString() ?? "";
+        Assert.Contains("unreachable", jobErr, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("11434", jobErr, StringComparison.Ordinal);
+    }
+
+    [PostgresFact]
     public async Task AdminSettings_TestAiEndpoint_ReportsChatEmbeddingAndReadinessState()
     {
         using var root = new EnforcedAuthWebFactory();
@@ -348,6 +401,12 @@ public sealed class AdminOcrInspectorTests
     {
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
             => Task.FromResult(new HttpResponseMessage(status) { Content = new StringContent(body) });
+    }
+
+    private sealed class ThrowingHttpHandler(Func<Exception> createException) : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
+            => Task.FromException<HttpResponseMessage>(createException());
     }
 
     private static void ReplaceWithLayoutPipeline(

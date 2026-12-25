@@ -42,7 +42,8 @@ public static class NotebookAndDocumentEndpoints
             return Results.Created($"/api/notebooks/{notebook.Id}", notebook);
         });
 
-        app.MapDelete("/api/notebooks/{id:guid}", async (Guid id, IDocumentStore store, IOcrPageStorage pageStorage, CancellationToken ct) =>
+        app.MapDelete("/api/notebooks/{id:guid}", async (Guid id, IDocumentStore store,
+            IDurableIngestionStore durableStore, IOcrPageStorage pageStorage, IPdfStageStore stageStore, CancellationToken ct) =>
         {
             var docs = await store.ListAsync(id, ct);
             var deleted = await store.DeleteNotebookAsync(id, ct);
@@ -51,28 +52,46 @@ public static class NotebookAndDocumentEndpoints
             foreach (var doc in docs)
                 await pageStorage.DeleteDocumentPagesAsync(doc.Id, ct);
 
+            foreach (var pair in docs.Select(d => (d.TenantId, d.ContentHash)).Distinct())
+            {
+                if (!await durableStore.HasContentHashReferenceAsync(pair.TenantId, pair.ContentHash, ct))
+                    await stageStore.DeleteContentStagesAsync(pair.TenantId, pair.ContentHash, ct);
+            }
+
             return Results.NoContent();
         });
 
         app.MapGet("/api/documents", async (Guid? notebookId, IDocumentStore store, CancellationToken ct) =>
         {
             var docs = await store.ListAsync(notebookId, ct);
-            return Results.Ok(docs.Select(d => new
+            var jobs = await store.GetLatestJobsByDocumentIdsAsync(docs.Select(d => d.Id).ToArray(), ct);
+            return Results.Ok(docs.Select(d =>
             {
-                d.Id,
-                d.NotebookId,
-                d.FileName,
-                d.ContentType,
-                d.FileSizeBytes,
-                status = d.Status.ToString(),
-                d.IsSelected,
-                d.IsActive,
-                d.Version,
-                d.LogicalDocKey,
-                d.ReplacesDocumentId,
-                d.ChunkCount,
-                d.ErrorMessage,
-                d.CreatedAtUtc
+                jobs.TryGetValue(d.Id, out var job);
+                return new
+                {
+                    d.Id,
+                    d.NotebookId,
+                    d.FileName,
+                    d.ContentType,
+                    d.FileSizeBytes,
+                    status = d.Status.ToString(),
+                    d.IsSelected,
+                    d.IsActive,
+                    d.Version,
+                    d.LogicalDocKey,
+                    d.ReplacesDocumentId,
+                    d.ChunkCount,
+                    errorMessage = d.ErrorMessage ?? job?.ErrorMessage,
+                    d.CreatedAtUtc,
+                    jobId = job?.Id,
+                    jobStatus = job?.Status.ToString(),
+                    processedPages = job?.ProcessedPages,
+                    totalPages = job?.TotalPages,
+                    startStage = job?.StartStage,
+                    currentStage = job?.CurrentStage,
+                    stages = PdfStageProgressTracker.Parse(job?.StageProgressJson)
+                };
             }));
         });
 
@@ -161,9 +180,11 @@ public static class NotebookAndDocumentEndpoints
             });
         }).DisableAntiforgery().RequireRateLimiting("rag-api");
 
-        app.MapPost("/api/documents/{id:guid}/reprocess", async (Guid id, IDocumentStore store,
+        app.MapPost("/api/documents/{id:guid}/reprocess", async (Guid id, string? fromStage, IDocumentStore store,
             DocumentIngestionService ingestion, IQuotaService quotaService, IOptions<IngestionOptions> limits, CancellationToken ct) =>
         {
+            if (!IngestionStageExtensions.TryParseWire(fromStage, out var stage))
+                return Results.BadRequest(new { error = "Invalid fromStage. Expected auto, render, layout, ocr, or embed.", code = "invalid_stage" });
             var source = await store.GetAsync(id, ct);
             if (source is null || await store.GetNotebookAsync(source.NotebookId, ct) is null) return Results.NotFound();
             var quota = await quotaService.GetCurrentQuotaAsync(ct);
@@ -173,11 +194,12 @@ public static class NotebookAndDocumentEndpoints
             if (!check.Allowed) return EndpointHelpers.MapQuotaFailure(check);
             try
             {
-                var outcome = await ingestion.ReprocessAsync(source, ct);
+                var outcome = await ingestion.ReprocessAsync(source, stage, ct);
                 var job = outcome.Job!;
                 return Results.Accepted($"/api/jobs/{job.Id}", new
                 {
-                    outcome.Document.Id, outcome.Document.Version, jobId = job.Id, status = job.Status.ToString()
+                    outcome.Document.Id, outcome.Document.Version, jobId = job.Id, status = job.Status.ToString(),
+                    startStage = stage.ToWireName()
                 });
             }
             catch (DocumentVersionConflictException ex)
@@ -207,6 +229,9 @@ public static class NotebookAndDocumentEndpoints
                 job.Attempts,
                 job.ProcessedPages,
                 job.TotalPages,
+                startStage = job.StartStage ?? "auto",
+                currentStage = job.CurrentStage,
+                stages = PdfStageProgressTracker.Parse(job.StageProgressJson),
                 routes = progress?.Routes,
                 reviewPages = progress?.ReviewPages,
                 layoutStats,
@@ -226,11 +251,15 @@ public static class NotebookAndDocumentEndpoints
             return updated ? Results.Ok(new { id, isSelected }) : Results.NotFound();
         });
 
-        app.MapDelete("/api/documents/{id:guid}", async (Guid id, IDocumentStore store, IOcrPageStorage pageStorage, CancellationToken ct) =>
+        app.MapDelete("/api/documents/{id:guid}", async (Guid id, IDocumentStore store,
+            IDurableIngestionStore durableStore, IOcrPageStorage pageStorage, IPdfStageStore stageStore, CancellationToken ct) =>
         {
+            var existing = await store.GetAsync(id, ct);
             var removed = await store.DeleteAsync(id, ct);
             if (!removed) return Results.NotFound();
             await pageStorage.DeleteDocumentPagesAsync(id, ct);
+            if (existing is not null && !await durableStore.HasContentHashReferenceAsync(existing.TenantId, existing.ContentHash, ct))
+                await stageStore.DeleteContentStagesAsync(existing.TenantId, existing.ContentHash, ct);
             return Results.NoContent();
         });
 

@@ -2,12 +2,13 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import Link from "next/link";
-import { FileText, FolderPlus, Loader2, RefreshCw, ScanSearch, ShieldAlert, Trash2, Upload, X } from "lucide-react";
+import { FileText, FolderPlus, Loader2, RefreshCw, RotateCcw, ScanSearch, ShieldAlert, Trash2, Upload, X } from "lucide-react";
 
-import { API_URL, checkEngineReadiness } from "../workspace/api";
-import type { EngineStatus, UploadQueueItem } from "../workspace/types";
+import { API_URL, checkEngineReadiness, reprocessDocument } from "../workspace/api";
+import type { EngineStatus, IngestionStageName, PdfStageSummary, UploadQueueItem } from "../workspace/types";
 import { createNotebookUploadController } from "../workspace/notebookUpload";
 import { formatUploadQueueHeader, type UploadQueueController } from "../workspace/uploadQueue";
+import { PipelineStagePills, REPROCESS_STAGE_OPTIONS } from "./PipelineStagePills";
 
 interface Notebook {
   id: string;
@@ -25,6 +26,13 @@ interface DocItem {
   chunkCount: number;
   errorMessage?: string | null;
   createdAtUtc: string;
+  jobId?: string | null;
+  jobStatus?: string | null;
+  processedPages?: number | null;
+  totalPages?: number | null;
+  startStage?: string | null;
+  currentStage?: string | null;
+  stages?: PdfStageSummary | null;
 }
 
 interface ChunkItem {
@@ -60,6 +68,8 @@ export function NotebooksPanel() {
   const [editContent, setEditContent] = useState("");
   const [isSavingChunk, setIsSavingChunk] = useState(false);
   const [isReOcring, setIsReOcring] = useState(false);
+  const [reprocessingDocId, setReprocessingDocId] = useState<string | null>(null);
+  const [stageByDoc, setStageByDoc] = useState<Record<string, IngestionStageName>>({});
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [engineStatus, setEngineStatus] = useState<EngineStatus>();
@@ -326,6 +336,42 @@ export function NotebooksPanel() {
   const activeChunk = chunks.find((c) => c.id === activeChunkId) ?? null;
   const canReOcrActivePage = activeChunk?.pageNumber != null && ocrPages.includes(activeChunk.pageNumber);
   const queueBusy = uploadQueue.some((item) => item.status === "queued" || item.status === "uploading" || item.status === "processing");
+  const hasRunningJobs = docs.some(
+    (doc) => doc.status === "Processing" || doc.jobStatus === "Queued" || doc.jobStatus === "Processing",
+  );
+
+  useEffect(() => {
+    if (!hasRunningJobs || !activeNotebookId) return;
+    const timer = window.setInterval(() => {
+      if (notebookIdRef.current !== activeNotebookId) return;
+      void fetch(`${API_URL}/api/documents?notebookId=${activeNotebookId}`, { credentials: "include" })
+        .then(async (res) => {
+          if (res.ok && notebookIdRef.current === activeNotebookId) {
+            const list: DocItem[] = await res.json();
+            setDocs(list);
+          }
+        })
+        .catch(() => {});
+    }, 3000);
+    return () => window.clearInterval(timer);
+  }, [hasRunningJobs, activeNotebookId]);
+
+  const handleReprocessDoc = async (doc: DocItem) => {
+    const selectedStage = stageByDoc[doc.id] ?? "auto";
+    setReprocessingDocId(doc.id);
+    setError(null);
+    setStatusMsg(null);
+    try {
+      const queued = await reprocessDocument(doc.id, selectedStage);
+      setStatusMsg(`Queued ${doc.fileName} v${queued.version} (${selectedStage}).`);
+      await loadDocs(doc.notebookId);
+      setActiveDocId(queued.id);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Failed to reprocess document");
+    } finally {
+      setReprocessingDocId(null);
+    }
+  };
 
   return (
     <div className="flex min-h-0 min-w-0 flex-1 flex-col">
@@ -482,22 +528,39 @@ export function NotebooksPanel() {
                         </button>
                       </td>
                       <td className="px-2 tabular-nums text-zinc-300">{doc.chunkCount}</td>
-                      <td className="px-2">
-                        <span className={`inline-flex rounded px-2 py-0.5 text-[11px] font-medium ${doc.status === "Indexed" ? "bg-emerald-500/15 text-emerald-300" : doc.status === "Failed" ? "bg-rose-500/15 text-rose-300" : "bg-indigo-500/15 text-indigo-200"}`}>
-                          {doc.status}
-                        </span>
+                      <td className="px-2 py-2">
+                        <div className="flex flex-col gap-1">
+                          <span className={`inline-flex w-fit rounded px-2 py-0.5 text-[11px] font-medium ${doc.status === "Indexed" ? "bg-emerald-500/15 text-emerald-300" : doc.status === "Failed" ? "bg-rose-500/15 text-rose-300" : "bg-indigo-500/15 text-indigo-200"}`}>
+                            {doc.status}
+                          </span>
+                          {doc.fileName.toLowerCase().endsWith(".pdf") && <PipelineStagePills stages={doc.stages} />}
+                        </div>
                       </td>
                       <td className="px-2">
                         <input type="checkbox" checked={doc.isSelected} onChange={() => void handleToggleDoc(doc)} aria-label={`Use ${doc.fileName} as a source`} className="size-4 accent-indigo-500" />
                       </td>
                       <td className="px-2">
-                        <Link
-                          href={`/manage?tab=ocr&documentId=${doc.id}&page=1`}
-                          aria-label={`Inspect OCR layout for ${doc.fileName}`}
-                          className="dm-icon size-7 text-indigo-300 hover:text-indigo-200"
-                        >
-                          <ScanSearch className="size-3.5" />
-                        </Link>
+                        <div className="flex items-center gap-1">
+                          <Link
+                            href={`/manage?tab=ocr&documentId=${doc.id}&page=1`}
+                            aria-label={`Inspect OCR layout for ${doc.fileName}`}
+                            className="dm-icon size-7 text-indigo-300 hover:text-indigo-200"
+                          >
+                            <ScanSearch className="size-3.5" />
+                          </Link>
+                          {doc.status === "Failed" && (
+                            <button
+                              type="button"
+                              disabled={reprocessingDocId !== null}
+                              onClick={() => void handleReprocessDoc(doc)}
+                              aria-label={`Resume ${doc.fileName}`}
+                              title="Resume from saved stages"
+                              className="dm-icon size-7 text-amber-300 hover:text-amber-200"
+                            >
+                              <RotateCcw className={`size-3.5 ${reprocessingDocId === doc.id ? "animate-spin" : ""}`} />
+                            </button>
+                          )}
+                        </div>
                       </td>
                       <td className="px-2">
                         <button type="button" onClick={() => void handleDeleteDoc(doc.id)} aria-label={`Delete ${doc.fileName}`} className="dm-icon size-7 hover:text-rose-400">
@@ -519,7 +582,44 @@ export function NotebooksPanel() {
         <aside aria-label="Chunks and OCR inspector" className="flex min-w-0 flex-col bg-panel-low p-4 lg:overflow-y-auto">
           <h2 className="flex items-center gap-2 text-sm font-semibold"><FileText className="size-4 text-indigo-300" /> Chunks &amp; OCR Inspector</h2>
           {activeDoc && (
-            <p className="mt-1 break-words text-xs text-zinc-400">{activeDoc.fileName}</p>
+            <div className="mt-1.5 flex flex-col gap-2 border-b border-zinc-800 pb-3">
+              <p className="break-words text-xs text-zinc-400">{activeDoc.fileName}</p>
+              {activeDoc.fileName.toLowerCase().endsWith(".pdf") && (
+                <>
+                  <PipelineStagePills stages={activeDoc.stages} showTitles />
+                  {activeDoc.status !== "Processing" && (
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <select
+                        aria-label={`Reprocess stage for ${activeDoc.fileName}`}
+                        value={stageByDoc[activeDoc.id] ?? "auto"}
+                        onChange={(e) =>
+                          setStageByDoc((prev) => ({
+                            ...prev,
+                            [activeDoc.id]: e.target.value as IngestionStageName,
+                          }))
+                        }
+                        className="dm-field h-8 min-w-0 flex-1 !py-0 text-[11px]"
+                      >
+                        {REPROCESS_STAGE_OPTIONS.map((opt) => (
+                          <option key={opt.value} value={opt.value}>
+                            {opt.label}
+                          </option>
+                        ))}
+                      </select>
+                      <button
+                        type="button"
+                        disabled={reprocessingDocId !== null}
+                        onClick={() => void handleReprocessDoc(activeDoc)}
+                        className="dm-button h-8 px-2.5 text-[11px]"
+                      >
+                        <RotateCcw className={`size-3.5 ${reprocessingDocId === activeDoc.id ? "animate-spin" : ""}`} />
+                        {activeDoc.status === "Failed" ? "Resume" : "Reprocess"}
+                      </button>
+                    </div>
+                  )}
+                </>
+              )}
+            </div>
           )}
 
           {chunks.length > 0 && (
@@ -580,6 +680,34 @@ export function NotebooksPanel() {
               <p className="mt-1.5 break-words leading-relaxed">
                 {activeDoc.errorMessage || "Document ingestion failed."}
               </p>
+              <div className="mt-3 flex flex-wrap items-center gap-1.5">
+                <select
+                  aria-label={`Inspector reprocess stage for ${activeDoc.fileName}`}
+                  value={stageByDoc[activeDoc.id] ?? "auto"}
+                  onChange={(e) =>
+                    setStageByDoc((prev) => ({
+                      ...prev,
+                      [activeDoc.id]: e.target.value as IngestionStageName,
+                    }))
+                  }
+                  className="dm-field h-8 min-w-0 flex-1 !py-0 text-[11px]"
+                >
+                  {REPROCESS_STAGE_OPTIONS.map((opt) => (
+                    <option key={opt.value} value={opt.value}>
+                      {opt.label}
+                    </option>
+                  ))}
+                </select>
+                <button
+                  type="button"
+                  disabled={reprocessingDocId !== null}
+                  onClick={() => void handleReprocessDoc(activeDoc)}
+                  className="dm-button dm-primary h-8 px-3 text-[11px]"
+                >
+                  <RotateCcw className={`size-3.5 ${reprocessingDocId === activeDoc.id ? "animate-spin" : ""}`} />
+                  Resume
+                </button>
+              </div>
             </div>
           ) : (
             <p className="mt-4 rounded-lg border border-dashed border-zinc-800 p-4 text-center text-xs text-zinc-400">

@@ -12,7 +12,8 @@ public sealed record EmbeddingPolicy(
     bool ContextualPrefix,
     int MaxBatchInputs = EmbeddingBatchExecutor.DefaultMaxBatchInputs,
     int MaxBatchTokens = EmbeddingBatchExecutor.DefaultMaxBatchTokens,
-    int MaxInputTokens = EmbeddingBatchExecutor.DefaultMaxInputTokens);
+    int MaxInputTokens = EmbeddingBatchExecutor.DefaultMaxInputTokens,
+    string ModelSignature = "default");
 
 public sealed record RagContextPolicy(int FullContextMaxTokens = 0);
 

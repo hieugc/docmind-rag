@@ -166,6 +166,8 @@ public sealed class DocMindDbContext(
             entity.Property(x => x.ContentType).HasMaxLength(128).IsRequired();
             entity.Property(x => x.ContentHash).HasMaxLength(128).IsRequired();
             entity.Property(x => x.StagingPath).HasMaxLength(1024).IsRequired();
+            entity.Property(x => x.StartStage).HasMaxLength(16);
+            entity.Property(x => x.CurrentStage).HasMaxLength(16);
             entity.HasIndex(x => new { x.TenantId, x.Status });
             entity.HasIndex(x => new { x.Status, x.LockedUntilUtc, x.CreatedAtUtc });
             entity.HasQueryFilter(x => x.TenantId == tenantContext.TenantId);

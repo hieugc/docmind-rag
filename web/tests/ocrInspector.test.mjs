@@ -4,6 +4,7 @@ import { test } from "node:test";
 const origin = "https://api.example.invalid";
 process.env.NEXT_PUBLIC_API_URL = origin;
 const {
+  adminReprocessDocument,
   adminRequest,
   buildOverlayBoxes,
   buildPipelineStages,
@@ -14,6 +15,19 @@ const {
 } = await import(
   "../components/manage/ocr-inspector/adminApi.ts"
 );
+
+test("adminReprocessDocument sends selected fromStage query and X-Admin-Key", async (t) => {
+  const fetchMock = t.mock.method(globalThis, "fetch", async () =>
+    Response.json({ id: "doc-v2", version: 2, jobId: "job-v2", status: "Queued", startStage: "ocr" }, { status: 202 }));
+
+  const res = await adminReprocessDocument("adm-1", "doc-v1", "ocr");
+  assert.equal(res.startStage, "ocr");
+  const [url, init] = fetchMock.mock.calls[0].arguments;
+  assert.equal(url, origin + "/api/admin/ocr-inspector/documents/doc-v1/reprocess?fromStage=ocr");
+  assert.equal(init.method, "POST");
+  assert.equal(init.credentials, "include");
+  assert.equal(new Headers(init.headers).get("X-Admin-Key"), "adm-1");
+});
 
 test("adminRequest sends X-Admin-Key, cookies, and handles 401/403/429", async (t) => {
   const fetch = t.mock.method(globalThis, "fetch", async () => Response.json({ documents: [] }));

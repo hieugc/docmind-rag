@@ -1,8 +1,12 @@
+using System.Diagnostics;
 using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
 using DocMind.Application.Abstractions;
 using DocMind.Domain.Entities;
 using DocMind.Domain.Models;
 using Microsoft.Extensions.AI;
+using Microsoft.Extensions.Logging;
 
 namespace DocMind.Application.Services;
 
@@ -23,7 +27,9 @@ public sealed partial class DocumentIngestionService(
     PromptSession? prompts = null,
     EmbeddingPolicy? embeddingPolicy = null,
     ChunkingPolicy? chunkingPolicy = null,
-    ISystemSettingsProvider? settingsProvider = null)
+    ISystemSettingsProvider? settingsProvider = null,
+    IPdfStageStore? stageStore = null,
+    ILogger<DocumentIngestionService>? logger = null)
 {
     public async Task<IngestionOutcome> IngestAsync(
         Stream content,
@@ -214,22 +220,51 @@ public sealed partial class DocumentIngestionService(
         Guid documentId,
         Guid? accountId,
         CancellationToken ct,
-        Guid? assetAttemptId = null, PdfCheckpoints? checkpoints = null)
+        Guid? assetAttemptId = null,
+        PdfCheckpoints? checkpoints = null,
+        PdfStageRunContext? stageContext = null)
     {
-        IReadOnlyList<ParsedSegment> segments;
+        IReadOnlyList<ParsedSegment> segments = [];
         IReadOnlyList<ParsedSheet> sheets = [];
-        using (OcrIngestionScope.Begin(documentId, tenantId, accountId, assetAttemptId, prompts, checkpoints))
+        PageProgress? stage3FinalProgress = null;
+        using (OcrIngestionScope.Begin(documentId, tenantId, accountId, assetAttemptId, prompts, checkpoints, stageContext))
         {
-            if (parser is ISpreadsheetParser spreadsheet)
+            var reusedStage3 = false;
+            if (stageContext?.StageStore is { } activeStore
+                && parser is IStageAwarePdfParser stageParser
+                && stageContext.StartStage is IngestionStage.Auto or IngestionStage.Embed)
             {
-                var parsed = await spreadsheet.ParseSpreadsheetAsync(stream, fileName, ct);
-                segments = parsed.Segments;
-                sheets = parsed.Sheets;
+                var expectedStage3Hash = await stageParser.ComputeStage3ConfigHashAsync(prompts, ct);
+                var manifest = await activeStore.TryGetStage3ManifestAsync(
+                    tenantId, hash, expectedStage3Hash,
+                    allowLatestFallback: stageContext.StartStage == IngestionStage.Embed, ct);
+                if (manifest is not null)
+                {
+                    reusedStage3 = true;
+                    stageContext.ResolvedStage3ConfigHash = manifest.Stage3ConfigHash;
+                    stageContext.Tracker.InitializeTotalPages(manifest.TotalPages);
+                    stageContext.Tracker.MarkStageSkippedReady(IngestionStage.Render, manifest.TotalPages, manifest.TotalPages);
+                    stageContext.Tracker.MarkStageSkippedReady(IngestionStage.Layout, manifest.TotalPages, manifest.TotalPages);
+                    stageContext.Tracker.MarkStageSkippedReady(IngestionStage.Ocr, manifest.TotalPages, manifest.TotalPages);
+                    stage3FinalProgress = BuildStage3SummaryProgress(manifest);
+                    segments = await stageParser.HydrateReusedStage3Async(activeStore, tenantId, documentId, hash, manifest, ct);
+                    await stageContext.ReportAsync(stage3FinalProgress, ct);
+                }
             }
-            else
+
+            if (!reusedStage3)
             {
-                segments = await parser.ParseAsync(stream, fileName, ct);
-                sheets = segments.Select(s => s.Table).OfType<ParsedSheet>().ToArray();
+                if (parser is ISpreadsheetParser spreadsheet)
+                {
+                    var parsed = await spreadsheet.ParseSpreadsheetAsync(stream, fileName, ct);
+                    segments = parsed.Segments;
+                    sheets = parsed.Sheets;
+                }
+                else
+                {
+                    segments = await parser.ParseAsync(stream, fileName, ct);
+                    sheets = segments.Select(s => s.Table).OfType<ParsedSheet>().ToArray();
+                }
             }
         }
         var doc = new KnowledgeDocument
@@ -262,11 +297,61 @@ public sealed partial class DocumentIngestionService(
 
         doc.Nodes.AddRange(builder.Build());
         doc.ChunkCount = drafts.Count;
-        var embeddings = await EmbeddingBatchExecutor.GenerateInBatchesAsync(
-            embeddingGenerator,
-            drafts.Select(d => EmbeddingText(doc.FileName, d)).ToArray(),
-            embeddingPolicy,
-            ct);
+
+        var embedSw = Stopwatch.StartNew();
+        var stage3Ref = stageContext?.ResolvedStage3ConfigHash ?? hash;
+        var stage4Hash = ComputeStage4ConfigHash(stage3Ref, maxChars, overlapChars, embeddingPolicy);
+        var activeStageStore = stageContext?.StageStore ?? stageStore;
+        var embedInputs = drafts.Select(d => EmbeddingText(doc.FileName, d)).ToArray();
+        var inputHashes = embedInputs.Select(HashTextHex).ToArray();
+
+        stageContext?.Tracker.UpdateEmbed("Processing", 0, drafts.Count, 0, 0);
+        if (stageContext is not null)
+            await stageContext.ReportAsync(stage3FinalProgress, ct);
+
+        var cachedByChunk = new Dictionary<(int ChunkIndex, string InputHash), float[]>();
+        if (activeStageStore is not null)
+        {
+            var cachedStage4 = await activeStageStore.TryGetStage4Async(tenantId, hash, stage4Hash, ct);
+            if (cachedStage4 is not null)
+            {
+                foreach (var entry in cachedStage4.Chunks)
+                    cachedByChunk[(entry.ChunkIndex, entry.InputSha256)] = entry.Embedding;
+            }
+        }
+
+        var embeddings = new float[drafts.Count][];
+        var missingIndices = new List<int>();
+        var missingInputs = new List<string>();
+        for (var i = 0; i < drafts.Count; i++)
+        {
+            if (cachedByChunk.TryGetValue((i, inputHashes[i]), out var hit))
+                embeddings[i] = hit;
+            else
+            {
+                missingIndices.Add(i);
+                missingInputs.Add(embedInputs[i]);
+            }
+        }
+
+        if (missingInputs.Count > 0)
+        {
+            var generated = await EmbeddingBatchExecutor.GenerateInBatchesAsync(
+                embeddingGenerator, missingInputs, embeddingPolicy, ct);
+            for (var k = 0; k < missingIndices.Count; k++)
+                embeddings[missingIndices[k]] = generated[k];
+        }
+
+        var cachedEmbedCount = drafts.Count - missingInputs.Count;
+        if (activeStageStore is not null && drafts.Count > 0)
+        {
+            var vectors = Enumerable.Range(0, drafts.Count)
+                .Select(i => new Stage4ChunkVector(i, inputHashes[i], embeddings[i]))
+                .ToArray();
+            await activeStageStore.SaveStage4Async(
+                tenantId, hash, stage4Hash,
+                new Stage4EmbedManifest(stage3Ref, stage4Hash, DateTimeOffset.UtcNow, vectors), ct);
+        }
 
         for (var i = 0; i < drafts.Count; i++)
         {
@@ -304,7 +389,48 @@ public sealed partial class DocumentIngestionService(
                 System.Diagnostics.Activity.Current?.AddEvent(new("document.summary.deferred"));
             }
         }
+        embedSw.Stop();
+        if (stageContext is not null)
+        {
+            stageContext.Tracker.UpdateEmbed("Ready", drafts.Count, drafts.Count, cachedEmbedCount, embedSw.ElapsedMilliseconds);
+            await stageContext.ReportAsync(stage3FinalProgress, ct);
+        }
         return doc;
+    }
+
+    private static string ComputeStage4ConfigHash(
+        string stage3Hash, int maxChars, int overlapChars, EmbeddingPolicy? policy)
+    {
+        var modelSig = policy?.ModelSignature ?? "default";
+        var prefix = policy?.ContextualPrefix ?? false;
+        var raw = FormattableString.Invariant($"s4|v1|{stage3Hash}|{maxChars}|{overlapChars}|{prefix}|{modelSig}");
+        return HashTextHex(raw)[..32];
+    }
+
+    private static string HashTextHex(string text)
+        => Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(text)));
+
+    private static PageProgress BuildStage3SummaryProgress(Stage3SegmentsManifest manifest)
+    {
+        var routes = manifest.Pages
+            .GroupBy(p => p.RouteName)
+            .ToDictionary(g => g.Key, g => g.Count(), StringComparer.Ordinal);
+        var reviewPages = manifest.Pages
+            .Where(p => p.NeedsReview)
+            .Select(p => p.PageNumber)
+            .Order()
+            .ToArray();
+        var stats = new PdfLayoutStats(
+            manifest.Pages.Sum(p => p.Diagnostics.TotalDetected),
+            manifest.Pages.Sum(p => p.Diagnostics.DiscardedNoiseCount),
+            manifest.Pages.Sum(p => p.Diagnostics.KeptRegionCount),
+            manifest.Pages.Sum(p => p.Diagnostics.CacheHits),
+            manifest.Pages.Sum(p => p.Diagnostics.DuplicateCount));
+        return new PageProgress(
+            manifest.TotalPages,
+            manifest.TotalPages,
+            JsonSerializer.Serialize(new PdfRouteSummary(routes, reviewPages)),
+            JsonSerializer.Serialize(stats));
     }
 
     public async Task<DocumentTreeSnapshot?> BuildReconstructedTreeAsync(

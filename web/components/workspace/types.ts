@@ -4,6 +4,24 @@ export interface Notebook {
   description?: string | null;
 }
 
+export type IngestionStageName = "auto" | "render" | "layout" | "ocr" | "embed";
+
+export interface PdfStageMetric {
+  status: string;
+  completed: number;
+  total: number;
+  cached: number;
+  durationMs: number;
+  error?: string | null;
+}
+
+export interface PdfStageSummary {
+  render: PdfStageMetric;
+  layout: PdfStageMetric;
+  ocr: PdfStageMetric;
+  embed: PdfStageMetric;
+}
+
 export interface SourceDocument {
   id: string;
   notebookId: string;
@@ -16,6 +34,13 @@ export interface SourceDocument {
   version: number;
   chunkCount: number;
   errorMessage?: string | null;
+  jobId?: string | null;
+  jobStatus?: string | null;
+  processedPages?: number | null;
+  totalPages?: number | null;
+  startStage?: string | null;
+  currentStage?: string | null;
+  stages?: PdfStageSummary | null;
 }
 
 export interface SourceMeta {

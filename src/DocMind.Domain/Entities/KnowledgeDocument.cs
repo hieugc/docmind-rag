@@ -74,6 +74,9 @@ public sealed class IngestionJob
     public int Attempts { get; set; }
     public int? ProcessedPages { get; set; }
     public int? TotalPages { get; set; }
+    public string? StartStage { get; set; }
+    public string? CurrentStage { get; set; }
+    public string? StageProgressJson { get; set; }
     public string? RouteSummaryJson { get; set; }
     public string? LayoutStatsJson { get; set; }
     public string? CheckpointJson { get; set; }

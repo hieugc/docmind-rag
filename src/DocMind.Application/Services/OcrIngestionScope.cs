@@ -15,13 +15,15 @@ public static class OcrIngestionScope
 
     public static PdfCheckpoints? Checkpoints => Document.Value?.Checkpoints;
     public static PromptSession? Prompts => Document.Value?.Prompts;
+    public static PdfStageRunContext? StageContext => Document.Value?.StageContext;
     public static OcrBatchTelemetry? CurrentBatchTelemetry => BatchTelemetry.Value;
 
     public static IDisposable Begin(Guid documentId, Guid? tenantId = null, Guid? accountId = null,
-        Guid? assetAttemptId = null, PromptSession? prompts = null, PdfCheckpoints? checkpoints = null)
+        Guid? assetAttemptId = null, PromptSession? prompts = null, PdfCheckpoints? checkpoints = null,
+        PdfStageRunContext? stageContext = null)
     {
         var previous = Document.Value;
-        Document.Value = new DocumentScope(documentId, tenantId, accountId, assetAttemptId, prompts, checkpoints);
+        Document.Value = new DocumentScope(documentId, tenantId, accountId, assetAttemptId, prompts, checkpoints, stageContext);
         return new RestoreScope(() => Document.Value = previous);
     }
 
@@ -58,7 +60,8 @@ public static class OcrIngestionScope
     private static OcrQuotaExceededException PageLimitExceeded(int limit)
         => new($"OCR file limit of {limit} pages exceeded.");
 
-    private sealed record DocumentScope(Guid Id, Guid? TenantId, Guid? AccountId, Guid? AssetAttemptId, PromptSession? Prompts, PdfCheckpoints? Checkpoints)
+    private sealed record DocumentScope(Guid Id, Guid? TenantId, Guid? AccountId, Guid? AssetAttemptId,
+        PromptSession? Prompts, PdfCheckpoints? Checkpoints, PdfStageRunContext? StageContext = null)
     {
         public HashSet<int> Pages { get; } = [];
     }

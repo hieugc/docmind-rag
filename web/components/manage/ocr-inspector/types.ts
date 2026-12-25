@@ -1,3 +1,7 @@
+import type { IngestionStageName, PdfStageSummary } from "../../workspace/types";
+
+export type { IngestionStageName, PdfStageSummary };
+
 export interface PdfLayoutStats {
   totalRegionsDetected: number;
   discardedNoiseRegions: number;
@@ -34,6 +38,9 @@ export interface AdminInspectedDocumentSummary {
   routes?: Record<string, number> | null;
   layoutStats?: PdfLayoutStats | null;
   jobCompletedAtUtc?: string | null;
+  startStage?: string | null;
+  currentStage?: string | null;
+  stages?: PdfStageSummary | null;
 }
 
 export interface AdminInspectorListResponse {

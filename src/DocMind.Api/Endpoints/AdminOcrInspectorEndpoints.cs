@@ -53,7 +53,10 @@ public static class AdminOcrInspectorEndpoints
                     layoutStats = string.IsNullOrWhiteSpace(d.LayoutStatsJson)
                         ? null
                         : JsonSerializer.Deserialize<PdfLayoutStats>(d.LayoutStatsJson),
-                    d.JobCompletedAtUtc
+                    d.JobCompletedAtUtc,
+                    d.StartStage,
+                    d.CurrentStage,
+                    stages = PdfStageProgressTracker.Parse(d.StageProgressJson)
                 })
             });
         });
@@ -131,7 +134,10 @@ public static class AdminOcrInspectorEndpoints
                     routes = routeSummary?.Routes,
                     reviewPages = routeSummary?.ReviewPages,
                     layoutStats,
-                    jobCompletedAtUtc = latestJob?.CompletedAtUtc
+                    jobCompletedAtUtc = latestJob?.CompletedAtUtc,
+                    startStage = latestJob?.StartStage,
+                    currentStage = latestJob?.CurrentStage,
+                    stages = PdfStageProgressTracker.Parse(latestJob?.StageProgressJson)
                 },
                 pageNumber,
                 availablePages,
@@ -250,6 +256,7 @@ public static class AdminOcrInspectorEndpoints
 
         app.MapPost("/api/admin/ocr-inspector/documents/{documentId:guid}/reprocess", async (
             Guid documentId,
+            string? fromStage,
             HttpContext httpContext,
             IAdminOcrInspectorStore inspector,
             MutableTenantContext mutableTenant,
@@ -257,6 +264,9 @@ public static class AdminOcrInspectorEndpoints
             IOptions<IngestionOptions> limits,
             CancellationToken ct) =>
         {
+            if (!IngestionStageExtensions.TryParseWire(fromStage, out var stage))
+                return Results.BadRequest(new { error = "Invalid fromStage. Expected auto, render, layout, ocr, or embed.", code = "invalid_stage" });
+
             var found = await inspector.GetInspectorDocumentAsync(documentId, ct);
             if (found is null)
                 return Results.NotFound();
@@ -268,14 +278,15 @@ public static class AdminOcrInspectorEndpoints
             using var _ = BeginAdminTenantScope(httpContext, mutableTenant, doc.TenantId);
             try
             {
-                var outcome = await ingestion.AdminReprocessAsync(doc, ct);
+                var outcome = await ingestion.AdminReprocessAsync(doc, stage, ct);
                 var job = outcome.Job!;
                 return Results.Accepted($"/api/jobs/{job.Id}", new
                 {
                     outcome.Document.Id,
                     outcome.Document.Version,
                     jobId = job.Id,
-                    status = job.Status.ToString()
+                    status = job.Status.ToString(),
+                    startStage = stage.ToWireName()
                 });
             }
             catch (DocumentVersionConflictException ex)

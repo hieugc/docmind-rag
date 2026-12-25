@@ -4,6 +4,7 @@ import type {
   AdminInspectorListResponse,
   AdminInspectorPageResponse,
   AdminAiDiagnosticsResult,
+  IngestionStageName,
   OcrPageDiagnostics,
   OverlayBox,
   PipelineStageCard,
@@ -111,10 +112,13 @@ export async function adminReOcrPage(
 export async function adminReprocessDocument(
   adminKey: string,
   documentId: string,
-): Promise<{ id: string; version: number; jobId: string; status: string }> {
-  const res = await adminRequest(`/api/admin/ocr-inspector/documents/${documentId}/reprocess`, adminKey, {
-    method: "POST",
-  });
+  fromStage: IngestionStageName = "auto",
+): Promise<{ id: string; version: number; jobId: string; status: string; startStage?: string }> {
+  const res = await adminRequest(
+    `/api/admin/ocr-inspector/documents/${documentId}/reprocess?fromStage=${encodeURIComponent(fromStage)}`,
+    adminKey,
+    { method: "POST" },
+  );
   return res.json();
 }
 

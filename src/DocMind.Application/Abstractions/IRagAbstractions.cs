@@ -125,6 +125,8 @@ public interface IDocumentStore
 
     Task SaveJobAsync(IngestionJob job, CancellationToken ct = default);
     Task<IngestionJob?> GetJobAsync(Guid jobId, CancellationToken ct = default);
+    Task<IReadOnlyDictionary<Guid, IngestionJob>> GetLatestJobsByDocumentIdsAsync(
+        IReadOnlyCollection<Guid> documentIds, CancellationToken ct = default);
     Task<IReadOnlyList<IngestionJob>> ListPendingJobsAsync(CancellationToken ct = default);
 
     Task SaveAccountAsync(ProvisionedAccount account, CancellationToken ct = default);

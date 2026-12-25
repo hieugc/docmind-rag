@@ -96,9 +96,11 @@ internal sealed class TestPostgresDatabase : IDisposable
     public static void ConfigureWebHost(IWebHostBuilder builder, bool enforcedAuth)
     {
         var db = Create();
+        var objectRoot = Directory.CreateTempSubdirectory("docmind-test-objects-");
         builder.UseSetting("Ai:Provider", "Mock");
         builder.UseSetting("Ai:ApiKey", "");
         builder.UseSetting("Persistence:AutoMigrateOnStartup", "false");
+        builder.UseSetting("Storage:LocalRoot", objectRoot.FullName);
         builder.UseSetting("ConnectionStrings:DefaultConnection", db.ConnectionString);
         if (enforcedAuth)
         {
@@ -110,7 +112,7 @@ internal sealed class TestPostgresDatabase : IDisposable
             TestPdfEngine.Configure(services);
             services.AddSingleton(db);
             // DI does not dispose pre-built AddSingleton instances; hosted service ensures WebApplicationFactory teardown disposes db.
-            services.AddSingleton<IHostedService>(_ => new DatabaseLifetimeGuard(db));
+            services.AddSingleton<IHostedService>(_ => new DatabaseLifetimeGuard(db, objectRoot.FullName));
         });
     }
 
@@ -271,11 +273,19 @@ internal sealed class TestPostgresDatabase : IDisposable
         }
     }
 
-    private sealed class DatabaseLifetimeGuard(TestPostgresDatabase database) : IHostedService, IDisposable
+    private sealed class DatabaseLifetimeGuard(TestPostgresDatabase database, string? objectRoot = null) : IHostedService, IDisposable
     {
         public Task StartAsync(CancellationToken cancellationToken) => Task.CompletedTask;
         public Task StopAsync(CancellationToken cancellationToken) => Task.CompletedTask;
-        public void Dispose() => database.Dispose();
+        public void Dispose()
+        {
+            database.Dispose();
+            if (!string.IsNullOrWhiteSpace(objectRoot) && Directory.Exists(objectRoot))
+            {
+                try { Directory.Delete(objectRoot, recursive: true); }
+                catch { /* best-effort temp cleanup */ }
+            }
+        }
     }
 
     private sealed class MigrationTenant : ITenantContext

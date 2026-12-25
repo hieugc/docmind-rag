@@ -16,4 +16,6 @@ public static class DocumentObjectKeys
 
     public static string DiagnosticPage(Guid tenantId, Guid documentId, int page)
         => Diagnostics(tenantId, documentId) + FormattableString.Invariant($"page-{page}/");
+    public static string PdfStages(Guid tenantId, string contentHash)
+        => $"tenants/{tenantId:N}/pdf-stages/{contentHash}/";
 }

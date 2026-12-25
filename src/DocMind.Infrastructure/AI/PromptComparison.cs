@@ -282,6 +282,8 @@ public static class PromptComparison
         public Task<DocumentChunk?> UpdateChunkAsync(Guid chunkId, string content, float[] embedding, int tokenEstimate, bool needsReview, CancellationToken ct = default) => throw new NotSupportedException();
         public Task SaveJobAsync(IngestionJob job, CancellationToken ct = default) => throw new NotSupportedException();
         public Task<IngestionJob?> GetJobAsync(Guid jobId, CancellationToken ct = default) => throw new NotSupportedException();
+        public Task<IReadOnlyDictionary<Guid, IngestionJob>> GetLatestJobsByDocumentIdsAsync(
+            IReadOnlyCollection<Guid> documentIds, CancellationToken ct = default) => throw new NotSupportedException();
         public Task<IReadOnlyList<IngestionJob>> ListPendingJobsAsync(CancellationToken ct = default) => throw new NotSupportedException();
         public Task SaveAccountAsync(ProvisionedAccount account, CancellationToken ct = default) => throw new NotSupportedException();
         public Task<ProvisionedAccount?> GetAccountByIdAsync(Guid accountId, CancellationToken ct = default) => throw new NotSupportedException();

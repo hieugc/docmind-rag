@@ -135,6 +135,10 @@ namespace DocMind.Infrastructure.Persistence.Migrations
                     b.Property<DateTimeOffset>("CreatedAtUtc")
                         .HasColumnType("timestamp with time zone");
 
+                    b.Property<string>("CurrentStage")
+                        .HasMaxLength(16)
+                        .HasColumnType("character varying(16)");
+
                     b.Property<Guid>("DocumentId")
                         .HasColumnType("uuid");
 
@@ -167,10 +171,17 @@ namespace DocMind.Infrastructure.Persistence.Migrations
                     b.Property<string>("RouteSummaryJson")
                         .HasColumnType("text");
 
+                    b.Property<string>("StageProgressJson")
+                        .HasColumnType("text");
+
                     b.Property<string>("StagingPath")
                         .IsRequired()
                         .HasMaxLength(1024)
                         .HasColumnType("character varying(1024)");
+
+                    b.Property<string>("StartStage")
+                        .HasMaxLength(16)
+                        .HasColumnType("character varying(16)");
 
                     b.Property<int>("Status")
                         .HasColumnType("integer");

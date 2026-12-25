@@ -1,5 +1,12 @@
 import { API_URL } from "../../lib/apiOrigin.mjs";
-import type { EngineStatus, LayoutStats, Message, WorkspaceFailure } from "./types";
+import type {
+  EngineStatus,
+  IngestionStageName,
+  LayoutStats,
+  Message,
+  PdfStageSummary,
+  WorkspaceFailure,
+} from "./types";
 
 export { API_URL };
 
@@ -70,14 +77,36 @@ type IngestionJob = {
   errorMessage?: string;
   processedPages?: number;
   totalPages?: number;
+  startStage?: string | null;
+  currentStage?: string | null;
+  stages?: PdfStageSummary | null;
   routes?: Record<string, number>;
   reviewPages?: number[];
   layoutStats?: LayoutStats | null;
 };
 
+const STAGE_LABEL_PREFIX: Record<string, string> = {
+  Render: "S1 Render",
+  Layout: "S2 Layout",
+  Ocr: "S3 OCR",
+  Embed: "S4 Embed",
+};
+
 export function formatJobProgress(job: IngestionJob): string {
-  if (!job.totalPages && !job.layoutStats) return job.status;
   const parts: string[] = [];
+  if (job.currentStage) {
+    const label = STAGE_LABEL_PREFIX[job.currentStage] ?? job.currentStage;
+    const key = job.currentStage.toLowerCase() as keyof PdfStageSummary;
+    const metric = job.stages?.[key];
+    if (metric && metric.total > 0) {
+      parts.push(`${label} ${metric.completed}/${metric.total}`);
+    } else {
+      parts.push(label);
+    }
+  }
+  if (!job.totalPages && !job.layoutStats) {
+    return parts.length > 0 ? parts.join(" · ") : job.status;
+  }
   if (job.totalPages) {
     parts.push(`${job.processedPages ?? 0}/${job.totalPages} pages`);
     for (const [route, count] of Object.entries(job.routes ?? {})) parts.push(`${route} ${count}`);
@@ -90,6 +119,15 @@ export function formatJobProgress(job: IngestionJob): string {
     if (job.layoutStats.duplicateSegments > 0) parts.push(`${job.layoutStats.duplicateSegments} dupes`);
   }
   return parts.join(" · ");
+}
+
+export async function reprocessDocument(
+  documentId: string,
+  fromStage: IngestionStageName = "auto",
+): Promise<{ id: string; version: number; jobId: string; status: string; startStage?: string }> {
+  return apiJson(`/api/documents/${documentId}/reprocess?fromStage=${encodeURIComponent(fromStage)}`, {
+    method: "POST",
+  });
 }
 
 export async function waitForJob(jobId: string, update: (label: string) => void,

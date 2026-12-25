@@ -96,7 +96,10 @@ public sealed record AdminInspectedDocumentSummary(
     string? ErrorMessage,
     string? RouteSummaryJson,
     string? LayoutStatsJson,
-    DateTimeOffset? JobCompletedAtUtc);
+    DateTimeOffset? JobCompletedAtUtc,
+    string? StartStage = null,
+    string? CurrentStage = null,
+    string? StageProgressJson = null);
 
 public sealed record AdminInspectorNotebookOption(Guid Id, Guid TenantId, string Title);
 

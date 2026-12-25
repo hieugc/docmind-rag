@@ -1,6 +1,7 @@
 using System.Security.Cryptography;
 using DocMind.Application.Abstractions;
 using DocMind.Domain.Entities;
+using Microsoft.Extensions.Logging;
 
 namespace DocMind.Application.Services;
 
@@ -11,43 +12,54 @@ public sealed partial class DocumentIngestionService
     private const long MaxSpoolBytes = 50L * 1024 * 1024;
 
     public Task<QueuedIngestionOutcome> ReprocessAsync(KnowledgeDocument source, CancellationToken ct)
-        => ReprocessInternalAsync(source, allowFailed: false, ct);
+        => ReprocessAsync(source, IngestionStage.Auto, ct);
+
+    public Task<QueuedIngestionOutcome> ReprocessAsync(
+        KnowledgeDocument source, IngestionStage startStage, CancellationToken ct = default)
+        => ReprocessInternalAsync(source, allowFailedLatest: true, startStage, ct);
 
     public Task<QueuedIngestionOutcome> AdminReprocessAsync(KnowledgeDocument source, CancellationToken ct)
-        => ReprocessInternalAsync(source, allowFailed: true, ct);
+        => AdminReprocessAsync(source, IngestionStage.Auto, ct);
 
-    private async Task<QueuedIngestionOutcome> ReprocessInternalAsync(KnowledgeDocument source, bool allowFailed, CancellationToken ct)
+    public Task<QueuedIngestionOutcome> AdminReprocessAsync(
+        KnowledgeDocument source, IngestionStage startStage, CancellationToken ct = default)
+        => ReprocessInternalAsync(source, allowFailedLatest: true, startStage, ct);
+
+    private async Task<QueuedIngestionOutcome> ReprocessInternalAsync(
+        KnowledgeDocument source, bool allowFailedLatest, IngestionStage startStage, CancellationToken ct)
     {
         var key = DocumentObjectKeys.Original(tenantContext.TenantId, source.Id);
-        var validStatus = source.Status == DocumentStatus.Indexed && source.IsActive
-            || allowFailed && source.Status == DocumentStatus.Failed;
         if (source.TenantId != tenantContext.TenantId || source.OriginalObjectKey != key ||
-            !validStatus || objectStorage is null || durableStore is null)
-            throw new DocumentVersionConflictException("Reprocessing requires an active indexed version with a stored original.");
+            objectStorage is null || durableStore is null)
+            throw new DocumentVersionConflictException("Reprocessing requires an active indexed or latest failed version with a stored original.");
+
+        var siblings = await store.ListAsync(source.NotebookId, ct);
+        var family = siblings.Where(d => d.LogicalDocKey == source.LogicalDocKey).ToArray();
+        var latestVersion = family.OrderByDescending(d => d.Version).FirstOrDefault();
+        var validStatus = (source.Status == DocumentStatus.Indexed && source.IsActive)
+            || (allowFailedLatest && source.Status == DocumentStatus.Failed && latestVersion?.Id == source.Id);
+        if (!validStatus)
+            throw new DocumentVersionConflictException("Reprocessing requires the active indexed version or latest failed attempt.");
+
         await using var original = await objectStorage.OpenReadAsync(key, ct: ct)
             ?? throw new DocumentVersionConflictException("The original is unavailable.");
 
-        Guid? replacesId = source.IsActive ? source.Id : null;
-        var reprocessFlag = source.IsActive;
+        var replacesId = source.IsActive ? source.Id : source.Id;
+        var reprocessFlag = true;
         if (!source.IsActive)
         {
-            var siblings = await store.ListAsync(source.NotebookId, ct);
-            var activeSibling = siblings.FirstOrDefault(d =>
-                d.LogicalDocKey == source.LogicalDocKey && d.IsActive && d.Status == DocumentStatus.Indexed);
+            var activeSibling = family.FirstOrDefault(d => d.IsActive && d.Status == DocumentStatus.Indexed);
             if (activeSibling is not null && activeSibling.ContentHash == source.ContentHash)
-            {
                 replacesId = activeSibling.Id;
-                reprocessFlag = true;
-            }
         }
 
         return await UploadDurablyAsync(original.Stream, source.FileName, source.ContentType, source.FileSizeBytes,
-            source.NotebookId, replacesId, null, ct, source.ContentHash, reprocessFlag);
+            source.NotebookId, replacesId, null, ct, source.ContentHash, reprocessFlag, startStage);
     }
 
     private async Task<QueuedIngestionOutcome> UploadDurablyAsync(Stream content, string fileName, string contentType,
         long fileSizeBytes, Guid? notebookId, Guid? replacesDocumentId, int? maxLogicalDocuments, CancellationToken ct,
-        string? reprocessHash = null, bool? reprocessOverride = null)
+        string? reprocessHash = null, bool? reprocessOverride = null, IngestionStage startStage = IngestionStage.Auto)
     {
         _ = ResolveParser(fileName, contentType);
         var target = notebookId ?? (await store.EnsureDefaultNotebookAsync(ct)).Id;
@@ -69,7 +81,8 @@ public sealed partial class DocumentIngestionService
         {
             TenantId = tenant, NotebookId = target, DocumentId = id,
             FileName = fileName, ContentType = contentType, ContentHash = hash, FileSizeBytes = fileSizeBytes,
-            StagingPath = "", Status = IngestionJobStatus.Uploading, AccountId = tenantContext.AccountId
+            StagingPath = "", Status = IngestionJobStatus.Uploading, AccountId = tenantContext.AccountId,
+            StartStage = startStage.ToWireName()
         };
         var reserved = await durableStore!.ReserveUploadAsync(
             doc, job, replacesDocumentId, maxLogicalDocuments, ct, reprocessOverride ?? reprocessHash is not null);
@@ -117,8 +130,53 @@ public sealed partial class DocumentIngestionService
                 throw new InvalidDataException("The stored upload no longer matches the accepted content.");
 
             var parser = ResolveParser(job.FileName, job.ContentType);
+            var startStage = IngestionStageExtensions.TryParseWire(job.StartStage, out var parsedStage)
+                ? parsedStage
+                : IngestionStage.Auto;
+            var tracker = new PdfStageProgressTracker(job.TotalPages ?? 0);
+            object progressLock = new();
+            var latestProgress = new PageProgress(
+                job.ProcessedPages ?? 0,
+                job.TotalPages ?? 0,
+                job.RouteSummaryJson ?? "{}",
+                job.LayoutStatsJson);
+
+            var stageContext = new PdfStageRunContext(
+                tenant,
+                document.Id,
+                job.ContentHash,
+                startStage,
+                stageStore,
+                tracker,
+                async (activeStage, _, stageJson, pageProgress, reportCt) =>
+                {
+                    bool saved;
+                    if (pageProgress is null)
+                    {
+                        saved = await durableStore.SaveStageProgressAsync(
+                            lease, activeStage.ToDisplayName(), stageJson, reportCt);
+                    }
+                    else
+                    {
+                        var snapshot = pageProgress with
+                        {
+                            CurrentStage = activeStage.ToDisplayName(),
+                            StageProgressJson = stageJson
+                        };
+                        saved = await durableStore.SaveProgressAsync(
+                            lease, snapshot, job.CheckpointJson ?? "{}", reportCt);
+                    }
+                    if (!saved)
+                        throw new DocumentVersionConflictException("The ingestion lease expired.");
+                });
+
+            // Only invalidate requested downstream stages once before the first stage starts on this job,
+            // so a reclaimed lease mid-run preserves newly written partial stage artifacts.
+            if (string.IsNullOrEmpty(job.CurrentStage) && startStage != IngestionStage.Auto && stageStore is not null)
+                await stageStore.InvalidateFromStageAsync(tenant, job.ContentHash, startStage, ct);
+
             var indexed = await BuildIndexedDocumentAsync(parser, spool, job.FileName, job.ContentType, job.FileSizeBytes,
-                job.ContentHash, job.NotebookId, tenant, document.Id, job.AccountId, ct, lease.LeaseId, checkpoints);
+                job.ContentHash, job.NotebookId, tenant, document.Id, job.AccountId, ct, lease.LeaseId, checkpoints, stageContext);
             indexed.OriginalObjectKey = original;
             if (await durableStore.FinalizeAsync(lease, indexed, ct))
             {
@@ -131,8 +189,11 @@ public sealed partial class DocumentIngestionService
         catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested)
         {
             ct.ThrowIfCancellationRequested();
+            logger?.LogError(ex, "Durable ingestion failed for job {JobId} (doc {DocumentId}, stage {Stage}).",
+                lease.JobId, job.DocumentId, job.CurrentStage ?? job.StartStage ?? "unknown");
             // Never expose raw upstream response bodies, secrets, or stack traces through the job API.
-            var safeError = ex switch
+            var rootEx = ex is AggregateException agg ? agg.Flatten().InnerExceptions.FirstOrDefault() ?? ex : ex;
+            var safeError = rootEx switch
             {
                 OcrQuotaExceededException { ResetAtUtc: null } => "OCR file limit exceeded.",
                 OcrQuotaExceededException => "OCR daily limit exceeded.",
@@ -144,6 +205,8 @@ public sealed partial class DocumentIngestionService
                     => ide.Message.Length > 200 ? ide.Message[..200] : ide.Message,
                 System.ClientModel.ClientResultException cre when cre.Status > 0
                     => $"AI provider rejected the request (HTTP {cre.Status}). Check API key, model, or Settings -> Test AI.",
+                System.ClientModel.ClientResultException { InnerException: HttpRequestException }
+                    => "AI provider endpoint is unreachable. Check BaseUrl / Ollama status.",
                 HttpRequestException hre when hre.StatusCode is { } sc
                     => $"AI provider request failed (HTTP {(int)sc}).",
                 HttpRequestException => "AI provider endpoint is unreachable. Check BaseUrl / Ollama status.",

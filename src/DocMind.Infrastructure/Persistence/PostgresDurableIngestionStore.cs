@@ -27,10 +27,18 @@ public sealed partial class PostgresDocumentStore : IDurableIngestionStore
 
         var family = db.Documents.AsNoTracking().Where(doc => doc.NotebookId == document.NotebookId
             && doc.LogicalDocKey == document.LogicalDocKey);
-        if (reprocess && (!await family.AnyAsync(doc => doc.Id == replacesDocumentId && doc.IsActive &&
-                doc.Status == DocumentStatus.Indexed && doc.ContentHash == document.ContentHash, ct)
-            || await family.AnyAsync(doc => doc.Status == DocumentStatus.Processing, ct)))
-            throw new DocumentVersionConflictException("Reprocessing requires the active version and no pending replacement.");
+        var latest = await family.OrderByDescending(doc => doc.Version).FirstOrDefaultAsync(ct);
+        if (reprocess)
+        {
+            var latestId = latest?.Id;
+            var hasProcessing = await family.AnyAsync(doc => doc.Status == DocumentStatus.Processing, ct);
+            var validTarget = await family.AnyAsync(doc => doc.Id == replacesDocumentId
+                && doc.ContentHash == document.ContentHash
+                && ((doc.IsActive && doc.Status == DocumentStatus.Indexed)
+                    || (latestId != null && doc.Id == latestId && doc.Status == DocumentStatus.Failed)), ct);
+            if (hasProcessing || !validTarget)
+                throw new DocumentVersionConflictException("Reprocessing requires the active version or latest failed attempt with no pending replacement.");
+        }
         var duplicate = await family.Where(doc => doc.ContentHash == document.ContentHash
                 && ((!reprocess && doc.IsActive) || doc.Status == DocumentStatus.Processing))
             .OrderByDescending(doc => doc.Version).FirstOrDefaultAsync(ct);
@@ -40,7 +48,6 @@ public sealed partial class PostgresDocumentStore : IDurableIngestionStore
             return new(duplicate, existingJob, true);
         }
 
-        var latest = await family.OrderByDescending(doc => doc.Version).FirstOrDefaultAsync(ct);
         if (latest is null && maxLogicalDocuments is int limit)
         {
             var count = await db.Documents.Select(doc => new { doc.NotebookId, doc.LogicalDocKey }).Distinct().CountAsync(ct);
@@ -121,11 +128,27 @@ public sealed partial class PostgresDocumentStore : IDurableIngestionStore
         => lease.TenantId == tenantContext.TenantId && await db.Database.ExecuteSqlInterpolatedAsync($"""
             UPDATE ingestion_jobs SET "ProcessedPages" = {progress.ProcessedPages}, "TotalPages" = {progress.TotalPages},
                 "RouteSummaryJson" = {progress.RouteSummaryJson}, "LayoutStatsJson" = {progress.LayoutStatsJson},
+                "CurrentStage" = COALESCE({progress.CurrentStage}, "CurrentStage"),
+                "StageProgressJson" = COALESCE({progress.StageProgressJson}, "StageProgressJson"),
                 "CheckpointJson" = {checkpoint}
             WHERE "Id" = {lease.JobId} AND "TenantId" = {tenantContext.TenantId}
                 AND "LeaseId" = {lease.LeaseId} AND "Status" = {(int)IngestionJobStatus.Processing}
                 AND "LockedUntilUtc" > clock_timestamp()
             """, ct) == 1;
+
+    public async Task<bool> SaveStageProgressAsync(IngestionLease lease, string currentStage, string stageProgressJson, CancellationToken ct = default)
+        => lease.TenantId == tenantContext.TenantId && await db.Database.ExecuteSqlInterpolatedAsync($"""
+            UPDATE ingestion_jobs
+            SET "CurrentStage" = {currentStage},
+                "StageProgressJson" = {stageProgressJson}
+            WHERE "Id" = {lease.JobId} AND "TenantId" = {tenantContext.TenantId}
+                AND "LeaseId" = {lease.LeaseId} AND "Status" = {(int)IngestionJobStatus.Processing}
+                AND "LockedUntilUtc" > clock_timestamp()
+            """, ct) == 1;
+
+    public async Task<bool> HasContentHashReferenceAsync(Guid tenantId, string contentHash, CancellationToken ct = default)
+        => await db.Documents.IgnoreQueryFilters().AnyAsync(d => d.TenantId == tenantId && d.ContentHash == contentHash, ct)
+           || await db.IngestionJobs.IgnoreQueryFilters().AnyAsync(j => j.TenantId == tenantId && j.ContentHash == contentHash, ct);
 
     public async Task<bool> FinalizeAsync(IngestionLease lease, KnowledgeDocument document, CancellationToken ct = default)
     {
@@ -166,6 +189,9 @@ public sealed partial class PostgresDocumentStore : IDurableIngestionStore
         var job = await LockOwnedJobAsync(lease, ct);
         if (job is null) return false;
 
+        var updatedStageJson = PdfStageProgressTracker.MarkSummaryFailedJson(job.StageProgressJson, job.CurrentStage, error);
+        if (updatedStageJson is not null)
+            job.StageProgressJson = updatedStageJson;
         EndJob(job, IngestionJobStatus.Failed, error);
         await UpdateDocumentStatusAsync(job.DocumentId, DocumentStatus.Failed, 0, error, ct);
         await db.SaveChangesAsync(ct);

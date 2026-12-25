@@ -408,6 +408,20 @@ public sealed partial class PostgresDocumentStore(
     public Task<IngestionJob?> GetJobAsync(Guid jobId, CancellationToken ct = default)
         => db.IngestionJobs.AsNoTracking().FirstOrDefaultAsync(j => j.Id == jobId, ct);
 
+    public async Task<IReadOnlyDictionary<Guid, IngestionJob>> GetLatestJobsByDocumentIdsAsync(
+        IReadOnlyCollection<Guid> documentIds, CancellationToken ct = default)
+    {
+        if (documentIds.Count == 0) return new Dictionary<Guid, IngestionJob>();
+        var jobs = await db.IngestionJobs.AsNoTracking()
+            .Where(j => documentIds.Contains(j.DocumentId))
+            .OrderByDescending(j => j.CreatedAtUtc)
+            .ToListAsync(ct);
+        var latest = new Dictionary<Guid, IngestionJob>();
+        foreach (var job in jobs)
+            latest.TryAdd(job.DocumentId, job);
+        return latest;
+    }
+
     public async Task<IReadOnlyList<IngestionJob>> ListPendingJobsAsync(CancellationToken ct = default)
         => await db.IngestionJobs
             .IgnoreQueryFilters()
@@ -747,7 +761,10 @@ public sealed partial class PostgresDocumentStore(
                 job?.ErrorMessage ?? d.ErrorMessage,
                 job?.RouteSummaryJson,
                 job?.LayoutStatsJson,
-                job?.CompletedAtUtc));
+                job?.CompletedAtUtc,
+                job?.StartStage,
+                job?.CurrentStage,
+                job?.StageProgressJson));
         }
 
         return new AdminInspectorFilterData(tenantIds, notebookOptions, summaries);
