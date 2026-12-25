@@ -131,12 +131,22 @@ public sealed partial class DocumentIngestionService
         catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested)
         {
             ct.ThrowIfCancellationRequested();
-            // Never expose provider or storage exception text through the job API.
+            // Never expose raw upstream response bodies, secrets, or stack traces through the job API.
             var safeError = ex switch
             {
                 OcrQuotaExceededException { ResetAtUtc: null } => "OCR file limit exceeded.",
                 OcrQuotaExceededException => "OCR daily limit exceeded.",
                 System.Xml.XmlException => "Invalid XML or DTD is prohibited.",
+                TimeoutException => "OCR processing timed out. Try lowering MaxRegionsPerBatch or increasing VisionOcrTimeoutSeconds.",
+                InvalidOperationException ioe when ioe.Message.StartsWith("OCR_ENGINE_UNAVAILABLE:", StringComparison.Ordinal)
+                    => ioe.Message.Length > 200 ? ioe.Message[..200] : ioe.Message,
+                InvalidDataException ide when ide.Message.Length > 0
+                    => ide.Message.Length > 200 ? ide.Message[..200] : ide.Message,
+                System.ClientModel.ClientResultException cre when cre.Status > 0
+                    => $"AI provider rejected the request (HTTP {cre.Status}). Check API key, model, or Settings -> Test AI.",
+                HttpRequestException hre when hre.StatusCode is { } sc
+                    => $"AI provider request failed (HTTP {(int)sc}).",
+                HttpRequestException => "AI provider endpoint is unreachable. Check BaseUrl / Ollama status.",
                 _ => "Document processing failed."
             };
             // Delete this attempt only when ownership was conclusively failed in the database.

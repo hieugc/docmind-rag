@@ -194,6 +194,7 @@ public sealed class AdminOcrInspectorTests
 
         var job = await WaitForJobTerminalAsync(client, jobId);
         Assert.Equal("Failed", job.GetProperty("status").GetString());
+        Assert.NotEqual("Document processing failed.", job.GetProperty("errorMessage").GetString());
 
         // Failed job diagnostics & preview remain inspectable by Admin
         var inspectRes = await client.GetAsync($"/api/admin/ocr-inspector/documents/{docId:D}/pages/1");
@@ -287,6 +288,9 @@ public sealed class AdminOcrInspectorTests
 
         var job = await WaitForJobTerminalAsync(client, jobId);
         Assert.Equal("Failed", job.GetProperty("status").GetString());
+        var jobErr = job.GetProperty("errorMessage").GetString() ?? "";
+        Assert.Contains("HTTP 404", jobErr, StringComparison.Ordinal);
+        Assert.DoesNotContain("secret-upstream-detail", jobErr, StringComparison.Ordinal);
 
         var inspectRes = await client.GetAsync($"/api/admin/ocr-inspector/documents/{docId:D}/pages/1");
         Assert.Equal(HttpStatusCode.OK, inspectRes.StatusCode);

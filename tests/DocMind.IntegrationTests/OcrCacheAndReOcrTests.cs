@@ -341,6 +341,119 @@ public sealed class OcrCacheAndReOcrTests
         }
     }
 
+    [PostgresFact]
+    public async Task VisionLlmOcrService_BisectsFailedMultiImageBatch_AndRecoversAllRegions()
+    {
+        var recordedBatchSizes = new List<int>();
+        var scripted = new BatchAwareChatClient(messages =>
+        {
+            var imgCount = messages[1].Contents.OfType<DataContent>().Count();
+            recordedBatchSizes.Add(imgCount);
+            if (imgCount == 4)
+                return """[{"image":1,"markdown":"Incomplete batch"}]""";
+            if (imgCount == 2 && recordedBatchSizes.Count(s => s == 2) == 1)
+                return """[{"image":1,"markdown":"Region 1","confidence":0.92},{"image":2,"markdown":"Region 2","confidence":0.91}]""";
+            if (imgCount == 2)
+                return "Malformed non-array output for 2 images";
+            var singleCallIndex = recordedBatchSizes.Count(s => s == 1);
+            return singleCallIndex == 1
+                ? """{"markdown":"Region 3","confidence":0.88}"""
+                : "Region 4 unstructured fallback";
+        });
+
+        using var testDb = TestPostgresDatabase.Create();
+        var services = new ServiceCollection();
+        services.AddScoped<MutableTenantContext>();
+        services.AddScoped<ITenantContext>(sp => sp.GetRequiredService<MutableTenantContext>());
+        services.AddScoped(_ => PromptBaselineTests.Session());
+        services.AddSingleton(TimeProvider.System);
+        TestPostgresDatabase.AddPostgresStores(services, testDb.ConnectionString);
+        services.Configure<AiOptions>(o => { o.Provider = "Ollama"; o.ChatModel = "docmind-benchmark-vision:latest"; });
+        services.Configure<AuthOptions>(_ => { });
+        services.Configure<IngestionOptions>(o => { o.MaxOcrPagesPerDay = 20; o.MaxOcrPagesPerFile = 10; });
+        services.AddSingleton<IChatClient>(scripted);
+        services.AddSingleton<VisionLlmOcrService>();
+
+        await using var sp = services.BuildServiceProvider();
+        var ocr = sp.GetRequiredService<VisionLlmOcrService>();
+        var images = Enumerable.Range(1, 4)
+            .Select(i => new OcrPageImageData([(byte)(10 + i)], "image/png"))
+            .ToArray();
+
+        using (OcrIngestionScope.Begin(Guid.NewGuid(), Guid.NewGuid()))
+        {
+            var results = await OcrPageProcessor.ExtractAsync(ocr, images, 3, "turing-p3", CancellationToken.None);
+            Assert.Equal(4, results.Count);
+            Assert.Equal("Region 1", results[0].MarkdownText);
+            Assert.Equal("Region 2", results[1].MarkdownText);
+            Assert.Equal("Region 3", results[2].MarkdownText);
+            Assert.Contains("Region 4 unstructured fallback", results[3].MarkdownText);
+            Assert.Equal([4, 2, 2, 1, 1, 1], recordedBatchSizes);
+        }
+    }
+
+    [PostgresFact]
+    public async Task VisionLlmOcrService_RecoversFromSdkArgumentOutOfRangeException_ViaBisectAndRetry()
+    {
+        var recordedBatchSizes = new List<int>();
+        var scripted = new BatchAwareChatClient(messages =>
+        {
+            var imgCount = messages[1].Contents.OfType<DataContent>().Count();
+            recordedBatchSizes.Add(imgCount);
+            if (imgCount > 1)
+                throw new ArgumentOutOfRangeException("index");
+            return recordedBatchSizes.Count(s => s == 1) == 1
+                ? """{"markdown":"Recovered single A","confidence":0.91}"""
+                : """{"markdown":"Recovered single B","confidence":0.89}""";
+        });
+
+        using var testDb = TestPostgresDatabase.Create();
+        var services = new ServiceCollection();
+        services.AddScoped<MutableTenantContext>();
+        services.AddScoped<ITenantContext>(sp => sp.GetRequiredService<MutableTenantContext>());
+        services.AddScoped(_ => PromptBaselineTests.Session());
+        services.AddSingleton(TimeProvider.System);
+        TestPostgresDatabase.AddPostgresStores(services, testDb.ConnectionString);
+        services.Configure<AiOptions>(o => { o.Provider = "Ollama"; o.ChatModel = "docmind-benchmark-vision:latest"; });
+        services.Configure<AuthOptions>(_ => { });
+        services.Configure<IngestionOptions>(o => { o.MaxOcrPagesPerDay = 20; o.MaxOcrPagesPerFile = 10; });
+        services.AddSingleton<IChatClient>(scripted);
+        services.AddSingleton<VisionLlmOcrService>();
+
+        await using var sp = services.BuildServiceProvider();
+        var ocr = sp.GetRequiredService<VisionLlmOcrService>();
+        var images = new[]
+        {
+            new OcrPageImageData([21], "image/png"),
+            new OcrPageImageData([22], "image/png")
+        };
+
+        using (OcrIngestionScope.Begin(Guid.NewGuid(), Guid.NewGuid()))
+        {
+            var results = await OcrPageProcessor.ExtractAsync(ocr, images, 7, "turing-p7", CancellationToken.None);
+            Assert.Equal(["Recovered single A", "Recovered single B"], results.Select(r => r.MarkdownText));
+            Assert.Equal([2, 1, 1], recordedBatchSizes);
+        }
+    }
+
+    private sealed class BatchAwareChatClient(Func<ChatMessage[], string> respond) : IChatClient
+    {
+        public Task<ChatResponse> GetResponseAsync(
+            IEnumerable<ChatMessage> messages,
+            ChatOptions? options = null,
+            CancellationToken cancellationToken = default)
+            => Task.FromResult(new ChatResponse(new ChatMessage(ChatRole.Assistant, respond(messages.ToArray()))));
+
+        public IAsyncEnumerable<ChatResponseUpdate> GetStreamingResponseAsync(
+            IEnumerable<ChatMessage> messages,
+            ChatOptions? options = null,
+            CancellationToken cancellationToken = default)
+            => throw new NotSupportedException();
+
+        public object? GetService(Type serviceType, object? serviceKey = null) => null;
+        public void Dispose() { }
+    }
+
     private sealed class TestTenantContext : ITenantContext
     {
         public Guid TenantId => Guid.Parse("11111111-1111-1111-1111-111111111111");

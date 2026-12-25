@@ -102,7 +102,7 @@ public sealed class VisionLlmOcrService(
         var telemetry = OcrIngestionScope.CurrentBatchTelemetry;
         var cache = services.GetRequiredService<IOcrCacheStore>();
         var results = new OcrResult[images.Count];
-        var pending = new List<(int Index, string Hash, OcrPageImageData Image, string TaskName, PromptVersion Policy)>();
+        var pending = new List<PendingOcrItem>();
 
         for (var i = 0; i < images.Count; i++)
         {
@@ -116,7 +116,7 @@ public sealed class VisionLlmOcrService(
             var hash = Convert.ToHexStringLower(digest.GetHashAndReset());
             var entry = bypassCache ? null : await cache.GetAsync(tenantId, hash, provider, model, ct);
             if (entry is null)
-                pending.Add((i, hash, image, taskName, policy));
+                pending.Add(new PendingOcrItem(i, hash, image, taskName, policy));
             else
             {
                 results[i] = new OcrResult(entry.MarkdownText, entry.Confidence, entry.Warning, CacheHit: true);
@@ -130,107 +130,148 @@ public sealed class VisionLlmOcrService(
 
         var today = DateOnly.FromDateTime(now.UtcDateTime);
         var limit = Math.Min(maxPagesPerDay, account?.MaxOcrPagesPerDay ?? int.MaxValue);
+        var usageStore = services.GetRequiredService<IOcrUsageStore>();
 
-        var distinctPolicies = pending.Select(p => (p.TaskName, p.Policy.Template.Body))
-            .DistinctBy(p => p.TaskName).ToArray();
-        var systemPolicy = distinctPolicies.Length == 1
-            ? distinctPolicies[0].Body
-            : string.Join("\n\n", distinctPolicies.Select(p => $"[{p.TaskName}]\n{p.Body}"));
-        var messages = BuildMessages(systemPolicy, pending.Select(p => p.Image).ToArray());
-        IReadOnlyList<OcrResult>? extracted = null;
-        var operationId = Guid.NewGuid();
-        var usedAttempts = 0;
-        for (var attempt = 1; attempt <= 2; attempt++)
+        async Task ProcessSliceAsync(IReadOnlyList<PendingOcrItem> slice, int priorAttempts)
         {
-            usedAttempts = attempt;
-            if (telemetry is not null) telemetry.Attempts = attempt;
-            ct.ThrowIfCancellationRequested();
-            try
+            var distinctPolicies = slice.Select(p => (p.TaskName, p.Policy.Template.Body))
+                .DistinctBy(p => p.TaskName).ToArray();
+            var systemPolicy = distinctPolicies.Length == 1
+                ? distinctPolicies[0].Body
+                : string.Join("\n\n", distinctPolicies.Select(p => $"[{p.TaskName}]\n{p.Body}"));
+            var messages = BuildMessages(systemPolicy, slice.Select(p => p.Image).ToArray());
+
+            IReadOnlyList<OcrResult>? extracted = null;
+            var operationId = Guid.NewGuid();
+            var maxAttempts = slice.Count == 1 ? 2 : 1;
+            var usedAttempts = 0;
+
+            for (var attempt = 1; attempt <= maxAttempts; attempt++)
             {
-                if (!await services.GetRequiredService<IOcrUsageStore>().TryReservePageAsync(today, limit, ct))
-                {
-                    var reset = new DateTimeOffset(today.AddDays(1).ToDateTime(TimeOnly.MinValue), TimeSpan.Zero);
-                    throw new OcrQuotaExceededException($"OCR daily limit of {limit} pages exceeded.", reset);
-                }
-                using var callTimeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
-                callTimeout.CancelAfter(TimeSpan.FromSeconds(Math.Clamp(visionTimeoutSec, 1, 300)));
-                var response = await chatClient.GetResponseAsync(
-                    messages, cancellationToken: callTimeout.Token);
+                usedAttempts = attempt;
+                var totalAttempts = priorAttempts + attempt;
+                if (telemetry is not null) telemetry.Attempts = Math.Max(telemetry.Attempts, totalAttempts);
                 ct.ThrowIfCancellationRequested();
-                extracted = ParseResponse(response.Text ?? string.Empty, pending.Count);
-                if (!extracted.Any(result => result.Warning == "Unstructured Vision OCR response"))
+                try
                 {
-                    if (attempt > 1) logger?.LogWarning(new EventId(42701, "Retry"), "Vision OCR {OperationId} attempt {Attempt} {Outcome}", operationId, attempt, "success");
-                    break;
+                    if (!await usageStore.TryReservePageAsync(today, limit, ct))
+                    {
+                        var reset = new DateTimeOffset(today.AddDays(1).ToDateTime(TimeOnly.MinValue), TimeSpan.Zero);
+                        throw new OcrQuotaExceededException($"OCR daily limit of {limit} pages exceeded.", reset);
+                    }
+                    using var callTimeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                    callTimeout.CancelAfter(TimeSpan.FromSeconds(Math.Clamp(visionTimeoutSec, 1, 300)));
+                    var response = await chatClient.GetResponseAsync(messages, cancellationToken: callTimeout.Token);
+                    ct.ThrowIfCancellationRequested();
+                    extracted = ParseResponse(response.Text ?? string.Empty, slice.Count);
+                    if (!extracted.Any(result => result.Warning == "Unstructured Vision OCR response"))
+                    {
+                        if (totalAttempts > 1)
+                            logger?.LogWarning(new EventId(42701, "Retry"), "Vision OCR {OperationId} attempt {Attempt} {Outcome}", operationId, totalAttempts, "success");
+                        break;
+                    }
+                    logger?.LogWarning(new EventId(42701, "Retry"), "Vision OCR {OperationId} attempt {Attempt} {Outcome} ({FailureType})", operationId, totalAttempts, attempt == maxAttempts ? "exhausted" : "retry", "InvalidData");
                 }
-                logger?.LogWarning(new EventId(42701, "Retry"), "Vision OCR {OperationId} attempt {Attempt} {Outcome} ({FailureType})", operationId, attempt, attempt == 2 ? "exhausted" : "retry", "InvalidData");
-            }
-            catch (OperationCanceledException ex) when (!ct.IsCancellationRequested)
-            {
-                logger?.LogWarning(new EventId(42701, "Retry"), "Vision OCR {OperationId} attempt {Attempt} {Outcome} ({FailureType})", operationId, attempt, attempt == 2 ? "exhausted" : "retry", "Timeout");
-                if (attempt == 2)
+                catch (OperationCanceledException ex) when (!ct.IsCancellationRequested)
                 {
-                    RecordBatchFailure(telemetry, pending, attempt, "TimeoutException: Vision OCR call timed out.");
-                    throw new TimeoutException("Vision OCR call timed out.", ex);
+                    logger?.LogWarning(new EventId(42701, "Retry"), "Vision OCR {OperationId} attempt {Attempt} {Outcome} ({FailureType})", operationId, totalAttempts, slice.Count == 1 && attempt == maxAttempts ? "exhausted" : "retry", "Timeout");
+                    if (slice.Count > 1)
+                    {
+                        await BisectSliceAsync(slice, totalAttempts);
+                        return;
+                    }
+                    if (attempt == maxAttempts)
+                    {
+                        RecordBatchFailure(telemetry, slice, totalAttempts, "TimeoutException: Vision OCR call timed out.");
+                        throw new TimeoutException("Vision OCR call timed out.", ex);
+                    }
+                    await RetryPolicy.DelayAsync(ct);
                 }
-                await RetryPolicy.DelayAsync(ct);
-            }
-            catch (Exception ex) when (!ct.IsCancellationRequested && (ex is InvalidDataException || RetryPolicy.IsTransient(ex)))
-            {
-                logger?.LogWarning(new EventId(42701, "Retry"), "Vision OCR {OperationId} attempt {Attempt} {Outcome} ({FailureType})", operationId, attempt, attempt == 2 ? "exhausted" : "retry", FormatExceptionType(ex));
-                if (attempt == 2)
+                catch (Exception ex) when (!ct.IsCancellationRequested && (ex is InvalidDataException or ArgumentOutOfRangeException || RetryPolicy.IsTransient(ex)))
                 {
-                    RecordBatchFailure(telemetry, pending, attempt, SafeDiagnosticError(ex));
+                    logger?.LogWarning(new EventId(42701, "Retry"), ex is System.ClientModel.ClientResultException ? null : ex,
+                        "Vision OCR {OperationId} attempt {Attempt} {Outcome} ({FailureType})",
+                        operationId, totalAttempts, slice.Count == 1 && attempt == maxAttempts ? "exhausted" : "retry", FormatExceptionType(ex));
+                    if (slice.Count > 1)
+                    {
+                        // Small local VLMs frequently drop JSON array indices or emit malformed completions on multi-image batches; split down toward 1-image calls instead of failing the document.
+                        if (RetryPolicy.IsTransient(ex)) await RetryPolicy.DelayAsync(ct);
+                        await BisectSliceAsync(slice, totalAttempts);
+                        return;
+                    }
+                    if (attempt == maxAttempts)
+                    {
+                        if (ex is ArgumentOutOfRangeException)
+                        {
+                            // Tolerate an isolated SDK/provider indexing anomaly on a single small crop rather than failing an entire multi-page PDF.
+                            extracted = [new OcrResult(string.Empty, 0, "Unreadable OCR response")];
+                            break;
+                        }
+                        RecordBatchFailure(telemetry, slice, totalAttempts, SafeDiagnosticError(ex));
+                        throw;
+                    }
+                    if (RetryPolicy.IsTransient(ex) || ex is ArgumentOutOfRangeException) await RetryPolicy.DelayAsync(ct);
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested)
+                {
+                    ct.ThrowIfCancellationRequested();
+                    logger?.LogWarning(new EventId(42701, "Retry"), ex is System.ClientModel.ClientResultException ? null : ex,
+                        "Vision OCR {OperationId} attempt {Attempt} {Outcome} ({FailureType})", operationId, totalAttempts, "failed", FormatExceptionType(ex));
+                    RecordBatchFailure(telemetry, slice, totalAttempts, SafeDiagnosticError(ex));
                     throw;
                 }
-                if (RetryPolicy.IsTransient(ex)) await RetryPolicy.DelayAsync(ct);
             }
-            catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested)
+
+            if (extracted is null)
             {
-                ct.ThrowIfCancellationRequested();
-                logger?.LogWarning(new EventId(42701, "Retry"), "Vision OCR {OperationId} attempt {Attempt} {Outcome} ({FailureType})", operationId, attempt, "failed", FormatExceptionType(ex));
-                RecordBatchFailure(telemetry, pending, attempt, SafeDiagnosticError(ex));
-                throw;
+                RecordBatchFailure(telemetry, slice, priorAttempts + usedAttempts, "InvalidDataException: Vision OCR did not produce a result.");
+                throw new InvalidDataException("Vision OCR did not produce a result.");
             }
-        }
-        if (extracted is null)
-        {
-            RecordBatchFailure(telemetry, pending, usedAttempts, "InvalidDataException: Vision OCR did not produce a result.");
-            throw new InvalidDataException("Vision OCR did not produce a result.");
-        }
-        for (var i = 0; i < pending.Count; i++)
-        {
-            var item = pending[i];
-            var result = results[item.Index] = extracted[i];
-            if (telemetry is not null && item.Index < telemetry.Regions.Length)
+
+            for (var i = 0; i < slice.Count; i++)
             {
-                var outcome = result.Warning == "Unstructured Vision OCR response"
-                    ? "Unstructured"
-                    : string.IsNullOrWhiteSpace(result.MarkdownText) ? "Empty" : "Pass";
-                telemetry.Regions[item.Index] = new OcrRegionTelemetry(
-                    item.TaskName, item.Policy.Version, item.Policy.Hash,
-                    CacheHit: false, Attempts: usedAttempts, Outcome: outcome,
-                    ErrorMessage: outcome == "Unstructured" ? result.Warning : null);
+                var item = slice[i];
+                var result = results[item.Index] = extracted[i];
+                if (telemetry is not null && item.Index < telemetry.Regions.Length)
+                {
+                    var outcome = result.Warning == "Unstructured Vision OCR response"
+                        ? "Unstructured"
+                        : string.IsNullOrWhiteSpace(result.MarkdownText) ? "Empty" : "Pass";
+                    telemetry.Regions[item.Index] = new OcrRegionTelemetry(
+                        item.TaskName, item.Policy.Version, item.Policy.Hash,
+                        CacheHit: false, Attempts: priorAttempts + usedAttempts, Outcome: outcome,
+                        ErrorMessage: outcome == "Unstructured" ? result.Warning : null);
+                }
+                if (string.IsNullOrWhiteSpace(result.MarkdownText) || result.Warning == "Unstructured Vision OCR response") continue;
+                await cache.SetAsync(new OcrCacheEntry
+                {
+                    TenantId = tenantId,
+                    ImageHash = item.Hash,
+                    Provider = provider,
+                    Model = model,
+                    MarkdownText = result.MarkdownText,
+                    Confidence = result.Confidence,
+                    Warning = result.Warning
+                }, ct);
             }
-            if (string.IsNullOrWhiteSpace(result.MarkdownText) || result.Warning == "Unstructured Vision OCR response") continue;
-            await cache.SetAsync(new OcrCacheEntry
-            {
-                TenantId = tenantId,
-                ImageHash = item.Hash,
-                Provider = provider,
-                Model = model,
-                MarkdownText = result.MarkdownText,
-                Confidence = result.Confidence,
-                Warning = result.Warning
-            }, ct);
         }
 
+        async Task BisectSliceAsync(IReadOnlyList<PendingOcrItem> slice, int attemptsSoFar)
+        {
+            var mid = slice.Count / 2;
+            await ProcessSliceAsync(slice.Take(mid).ToArray(), attemptsSoFar);
+            await ProcessSliceAsync(slice.Skip(mid).ToArray(), attemptsSoFar);
+        }
+
+        await ProcessSliceAsync(pending, 0);
         return results;
     }
 
+    private sealed record PendingOcrItem(int Index, string Hash, OcrPageImageData Image, string TaskName, PromptVersion Policy);
+
     private static void RecordBatchFailure(
         OcrBatchTelemetry? telemetry,
-        IReadOnlyList<(int Index, string Hash, OcrPageImageData Image, string TaskName, PromptVersion Policy)> pending,
+        IReadOnlyList<PendingOcrItem> pending,
         int attempts,
         string safeError)
     {

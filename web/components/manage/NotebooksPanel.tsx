@@ -322,6 +322,7 @@ export function NotebooksPanel() {
     }
   };
 
+  const activeDoc = docs.find((d) => d.id === activeDocId) ?? null;
   const activeChunk = chunks.find((c) => c.id === activeChunkId) ?? null;
   const canReOcrActivePage = activeChunk?.pageNumber != null && ocrPages.includes(activeChunk.pageNumber);
   const queueBusy = uploadQueue.some((item) => item.status === "queued" || item.status === "uploading" || item.status === "processing");
@@ -474,6 +475,9 @@ export function NotebooksPanel() {
                           <span className="min-w-0">
                             <span className="block max-w-[16rem] truncate font-medium text-zinc-100" title={doc.fileName}>{doc.fileName}</span>
                             <span className="mt-0.5 block text-[11px] text-zinc-400">{(doc.fileSizeBytes / 1024).toFixed(1)} KB</span>
+                            {doc.status === "Failed" && doc.errorMessage && (
+                              <span className="mt-1 block max-w-[16rem] break-words text-[11px] text-rose-400">{doc.errorMessage}</span>
+                            )}
                           </span>
                         </button>
                       </td>
@@ -514,8 +518,8 @@ export function NotebooksPanel() {
 
         <aside aria-label="Chunks and OCR inspector" className="flex min-w-0 flex-col bg-panel-low p-4 lg:overflow-y-auto">
           <h2 className="flex items-center gap-2 text-sm font-semibold"><FileText className="size-4 text-indigo-300" /> Chunks &amp; OCR Inspector</h2>
-          {activeDocId && (
-            <p className="mt-1 break-words text-xs text-zinc-400">{docs.find((doc) => doc.id === activeDocId)?.fileName}</p>
+          {activeDoc && (
+            <p className="mt-1 break-words text-xs text-zinc-400">{activeDoc.fileName}</p>
           )}
 
           {chunks.length > 0 && (
@@ -566,6 +570,16 @@ export function NotebooksPanel() {
                   </button>
                 )}
               </div>
+            </div>
+          ) : activeDoc?.status === "Failed" ? (
+            <div role="alert" className="mt-4 rounded-lg border border-rose-500/30 bg-rose-500/10 p-3 text-xs text-rose-200">
+              <div className="flex items-center justify-between gap-2 font-medium text-rose-300">
+                <span className="truncate">{activeDoc.fileName}</span>
+                <span className="shrink-0 tabular-nums">0 chunks</span>
+              </div>
+              <p className="mt-1.5 break-words leading-relaxed">
+                {activeDoc.errorMessage || "Document ingestion failed."}
+              </p>
             </div>
           ) : (
             <p className="mt-4 rounded-lg border border-dashed border-zinc-800 p-4 text-center text-xs text-zinc-400">
