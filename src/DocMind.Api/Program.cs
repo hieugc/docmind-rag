@@ -41,7 +41,11 @@ DotEnvLoader.LoadEnvLocal(Directory.GetCurrentDirectory());
 var builder = WebApplication.CreateBuilder(args);
 builder.Logging.AddProvider(new DocMind.Api.RetryFileLoggerProvider(string.IsNullOrWhiteSpace(builder.Configuration["RetryLog:Path"]) ? Path.Combine(builder.Environment.ContentRootPath, "logs", "retry.jsonl") : builder.Configuration["RetryLog:Path"]!));
 
-const long maxUploadBytes = 50L * 1024 * 1024;
+var apiOptions = new ApiOptions();
+builder.Configuration.GetSection(ApiOptions.SectionName).Bind(apiOptions);
+var maxUploadBytes = Math.Clamp(apiOptions.MaxUploadBytes, 1024L, 512L * 1024 * 1024);
+var ragPermitsPerMin = Math.Clamp(apiOptions.RagRateLimitPermitsPerMinute, 1, 10_000);
+var redeemPermitsPerMin = Math.Clamp(apiOptions.AuthRedeemRateLimitPermitsPerMinute, 1, 1000);
 builder.WebHost.ConfigureKestrel(k => k.Limits.MaxRequestBodySize = maxUploadBytes);
 builder.Services.Configure<FormOptions>(o => o.MultipartBodyLengthLimit = maxUploadBytes);
 
@@ -73,7 +77,7 @@ builder.Services.AddRateLimiter(options =>
             ?? "anon";
         return RateLimitPartition.GetSlidingWindowLimiter(tenant, _ => new SlidingWindowRateLimiterOptions
         {
-            PermitLimit = 60,
+            PermitLimit = ragPermitsPerMin,
             Window = TimeSpan.FromMinutes(1),
             SegmentsPerWindow = 4,
             QueueLimit = 0
@@ -81,7 +85,7 @@ builder.Services.AddRateLimiter(options =>
     });
     options.AddFixedWindowLimiter("auth-redeem", o =>
     {
-        o.PermitLimit = 10;
+        o.PermitLimit = redeemPermitsPerMin;
         o.Window = TimeSpan.FromMinutes(1);
         o.QueueLimit = 0;
     });
@@ -91,24 +95,23 @@ var app = builder.Build();
 
 ValidateProductionSecurity(app.Configuration, app.Environment);
 
-if (!app.Configuration.GetValue<bool>("Persistence:UseInMemoryStore"))
+const int postgresEmbeddingDimensions = 1536;
+var aiOptions = app.Services.GetRequiredService<IOptions<AiOptions>>().Value;
+var embeddingOptions = app.Services.GetRequiredService<IOptions<EmbeddingOptions>>().Value;
+var resolvedEmbedding = ResolvedEmbeddingSettings.Resolve(aiOptions, embeddingOptions);
+if (resolvedEmbedding.Dimensions != postgresEmbeddingDimensions)
 {
-    const int postgresEmbeddingDimensions = 1536;
-    var aiOptions = app.Services.GetRequiredService<IOptions<AiOptions>>().Value;
-    if (aiOptions.EmbeddingDimensions != postgresEmbeddingDimensions)
-    {
-        app.Logger.LogWarning(
-            "Ai:EmbeddingDimensions is configured as {ConfiguredDimensions}. PostgreSQL document chunks require embeddings with {RequiredDimensions} dimensions.",
-            aiOptions.EmbeddingDimensions,
-            postgresEmbeddingDimensions);
-    }
+    app.Logger.LogWarning(
+        "Embedding dimensions are configured as {ConfiguredDimensions}. PostgreSQL document chunks require embeddings with {RequiredDimensions} dimensions.",
+        resolvedEmbedding.Dimensions,
+        postgresEmbeddingDimensions);
+}
 
-    if (Program.ShouldMigrateOnStartup(app.Configuration, app.Environment))
-    {
-        using var scope = app.Services.CreateScope();
-        var db = scope.ServiceProvider.GetRequiredService<DocMindDbContext>();
-        await db.Database.MigrateAsync();
-    }
+if (Program.ShouldMigrateOnStartup(app.Configuration, app.Environment))
+{
+    using var scope = app.Services.CreateScope();
+    var db = scope.ServiceProvider.GetRequiredService<DocMindDbContext>();
+    await db.Database.MigrateAsync();
 }
 
 if (app.Environment.IsDevelopment())
@@ -127,6 +130,8 @@ if (app.Environment.IsDevelopment() || app.Configuration.GetValue<bool>("OpenApi
 }
 
 app.MapAuthAndAdminEndpoints();
+app.MapAdminSettingsEndpoints();
+app.MapAdminOcrInspectorEndpoints();
 app.MapOperationalProbes();
 app.MapNotebookAndDocumentEndpoints();
 app.MapDocumentTreeEndpoints();

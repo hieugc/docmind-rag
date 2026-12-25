@@ -1,4 +1,5 @@
 @import "tailwindcss";
+@import "driver.js/dist/driver.css";
 
 @font-face {
   font-family: Inter;
@@ -107,6 +108,9 @@ body {
   --workspace-line: light-dark(#dedee4, #2b2b30);
   --workspace-hover: light-dark(#efeff6, #222226);
   --workspace-muted: light-dark(#575761, #a1a1aa);
+  --tour-surface: light-dark(#ffffff, #222226);
+  --tour-primary: light-dark(#494bd6, #494bd6);
+  --tour-accent: light-dark(#494bd6, #6366f1);
 }
 
 @theme inline {
@@ -133,4 +137,82 @@ body {
   .ws-field {
     @apply min-w-0 rounded-lg border border-ws-line bg-background px-3 py-2 text-sm text-foreground placeholder:text-ws-muted;
   }
+}
+
+div.driver-popover.docmind-tour-popover {
+  background-color: var(--tour-surface);
+  color: var(--foreground);
+  border: 1px solid var(--tour-accent);
+  border-radius: 0.75rem;
+  box-shadow: 0 20px 25px -5px rgb(0 0 0 / 0.55);
+  max-width: 22rem;
+}
+
+div.driver-popover.docmind-tour-popover .driver-popover-title {
+  color: var(--foreground);
+  font-size: 0.875rem;
+  font-weight: 600;
+}
+
+div.driver-popover.docmind-tour-popover .driver-popover-description {
+  color: var(--workspace-muted);
+  font-size: 0.75rem;
+  line-height: 1.5;
+}
+
+div.driver-popover.docmind-tour-popover .driver-popover-progress-text {
+  color: var(--workspace-muted);
+  font-family: var(--font-mono);
+  font-size: 0.75rem;
+}
+
+div.driver-popover.docmind-tour-popover .driver-popover-close-btn {
+  color: var(--workspace-muted);
+}
+
+div.driver-popover.docmind-tour-popover .driver-popover-close-btn:hover {
+  color: var(--foreground);
+}
+
+div.driver-popover.docmind-tour-popover .driver-popover-prev-btn,
+div.driver-popover.docmind-tour-popover .driver-popover-next-btn {
+  text-shadow: none;
+  border-radius: 0.375rem;
+  padding: 0.35rem 0.75rem;
+  font-size: 0.75rem;
+  font-weight: 500;
+}
+
+div.driver-popover.docmind-tour-popover .driver-popover-next-btn {
+  background-color: var(--tour-primary);
+  border: 1px solid var(--tour-primary);
+  color: var(--foreground-dark);
+}
+
+div.driver-popover.docmind-tour-popover .driver-popover-next-btn:hover {
+  background-color: var(--tour-accent);
+  border-color: var(--tour-accent);
+}
+
+div.driver-popover.docmind-tour-popover .driver-popover-prev-btn {
+  background-color: var(--workspace-card);
+  border: 1px solid var(--workspace-line);
+  color: var(--foreground);
+}
+
+div.driver-popover.docmind-tour-popover .driver-popover-prev-btn:hover {
+  background-color: var(--workspace-hover);
+}
+
+div.driver-popover.docmind-tour-popover .driver-popover-arrow-side-left.driver-popover-arrow {
+  border-left-color: var(--tour-surface);
+}
+div.driver-popover.docmind-tour-popover .driver-popover-arrow-side-right.driver-popover-arrow {
+  border-right-color: var(--tour-surface);
+}
+div.driver-popover.docmind-tour-popover .driver-popover-arrow-side-top.driver-popover-arrow {
+  border-top-color: var(--tour-surface);
+}
+div.driver-popover.docmind-tour-popover .driver-popover-arrow-side-bottom.driver-popover-arrow {
+  border-bottom-color: var(--tour-surface);
 }

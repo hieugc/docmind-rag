@@ -1,9 +1,9 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
-import { apiJson, apiRequest, failureFrom, formatCitation, jsonBody, messagesAfterChatError } from "./api";
+import { apiJson, apiRequest, checkEngineReadiness, failureFrom, formatCitation, jsonBody, messagesAfterChatError, waitForJob } from "./api";
 import { readChatStream, type ChatEvent } from "./chatStream";
-import type { ChatSession, Citation, Message, Notebook, Quota, SourceDocument, SourceScope, WorkspaceFailure } from "./types";
+import type { ChatSession, Citation, EngineStatus, Message, Notebook, Quota, SourceDocument, SourceScope, WorkspaceFailure } from "./types";
 
 export function useWorkspace() {
   const [notebooks, setNotebooks] = useState<Notebook[]>([]);
@@ -13,8 +13,10 @@ export function useWorkspace() {
   const [docs, setDocs] = useState<SourceDocument[]>([]);
   const [messages, setMessages] = useState<Message[]>([]);
   const [quota, setQuota] = useState<Quota>();
+  const [engineStatus, setEngineStatus] = useState<EngineStatus>();
   const [failure, setFailure] = useState<WorkspaceFailure>();
   const [busy, setBusy] = useState<"upload" | "chat" | null>(null);
+  const [uploadProgress, setUploadProgress] = useState("");
   const [loading, setLoading] = useState(true);
   const notebookRef = useRef("");
   const sessionRequests = useRef<AbortController | null>(null);
@@ -53,6 +55,7 @@ export function useWorkspace() {
     scopeRequests.current = request;
     notebookRef.current = id;
     setNotebookId(id);
+    setUploadProgress("");
     setDocs([]);
     setSessions([]);
     setSessionId("");
@@ -68,6 +71,9 @@ export function useWorkspace() {
 
   useEffect(() => {
     const init = new AbortController();
+    void checkEngineReadiness(init.signal).then((status) => {
+      if (!init.signal.aborted) setEngineStatus(status);
+    }).catch(() => {});
     void apiJson<Notebook[]>("/api/notebooks", { signal: init.signal }).then(async (items) => {
       setNotebooks(items);
       if (items.length) await selectNotebook(items[0].id);
@@ -97,7 +103,7 @@ export function useWorkspace() {
     stream.current = null;
     setSessionId("");
     setMessages([]);
-    setBusy(null);
+    setBusy((current) => current === "upload" ? current : null);
   }
 
   async function selectSession(id: string) {
@@ -128,24 +134,25 @@ export function useWorkspace() {
     setFailure(undefined);
     try {
       for (const file of files) {
+        setUploadProgress("");
         const body = new FormData();
         body.append("file", file);
         const upload = await apiJson<{ jobId?: string }>(`/api/documents?notebookId=${id}`, { method: "POST", body, signal });
         await reload(id, signal);
         if (!upload.jobId) continue;
-        for (let retry = 0; retry < 150; retry++) {
-          await new Promise((resolve) => setTimeout(resolve, 500));
-          if (signal?.aborted) return;
-          const job = await apiJson<{ status: string; errorMessage?: string }>(`/api/jobs/${upload.jobId}`, { signal });
-          if (job.status === "Ready") break;
-          if (job.status === "Failed") throw new Error(job.errorMessage ?? "Ingestion failed.");
-        }
+        await waitForJob(upload.jobId, setUploadProgress, signal);
         await reload(id, signal);
       }
     } catch (error) {
-      report(error);
+      if (!signal?.aborted) {
+        report(error);
+        await reload(id, signal).catch(report);
+      }
     } finally {
-      if (notebookRef.current === id) setBusy(null);
+      if (!signal?.aborted && notebookRef.current === id) {
+        setBusy(null);
+        setUploadProgress("");
+      }
       void refreshQuota();
     }
   }
@@ -225,7 +232,7 @@ export function useWorkspace() {
   }
 
   return {
-    notebooks, notebookId, sessionId, sessions, docs, messages, quota, failure, busy, loading, report, setFailure,
+    notebooks, notebookId, sessionId, sessions, docs, messages, quota, engineStatus, failure, busy, loading, uploadProgress, report, setFailure,
     refreshQuota, selectNotebook, createNotebook, selectSession, deleteSession, newChat, upload, seedDemo, send,
     noteFromAnswer, reload,
   };

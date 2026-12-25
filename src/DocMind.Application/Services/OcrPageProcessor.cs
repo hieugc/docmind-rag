@@ -8,15 +8,17 @@ public static class OcrPageProcessor
     public const int MaxImages = 16;
     public const int MaxImageBytes = 20 * 1024 * 1024;
 
-    public static ParsedSegment? ToSegment(OcrResult result, OcrPageImageData image, int pageNumber)
+    public static ParsedSegment? ToSegment(OcrResult result, OcrPageImageData image, int pageNumber, double needsReviewThreshold = 0.75)
     {
         var text = TextNormalizer.Normalize(result.MarkdownText);
         if (string.IsNullOrWhiteSpace(text)) return null;
+        if (image.SourceMeta?.ExtractionMethod == DocumentTextPostProcessor.LayoutOcr)
+            text = DocumentTextPostProcessor.RepairProse(text);
         var title = image.SourceMeta?.FigureIndex is int figure
             ? $"Page {pageNumber} Figure {figure}"
             : $"Page {pageNumber} (OCR)";
         return new ParsedSegment(text, pageNumber, title, IsOcr: true, OcrConfidence: result.Confidence,
-            NeedsReview: result.Confidence < 0.75, SourceMeta: image.SourceMeta ?? new DocumentSourceMeta(Page: pageNumber));
+            NeedsReview: result.Confidence < needsReviewThreshold, SourceMeta: image.SourceMeta ?? new DocumentSourceMeta(Page: pageNumber));
     }
 
     public static async Task<IReadOnlyList<OcrResult>> ExtractAsync(

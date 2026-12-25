@@ -81,7 +81,7 @@ export function ChatWorkspacePanel({ notebookId, messages, scope, busy, failure,
   }
 
   return (
-    <main aria-label="Chat workspace" className="flex h-full min-h-0 min-w-0 flex-col bg-background">
+    <main data-tour="ws-chat" aria-label="Chat workspace" className="flex h-full min-h-0 min-w-0 flex-col bg-background">
       <div className="border-b border-ws-line bg-ws-card px-3 sm:px-5">
         <nav aria-label="Chat and Studio" className="flex flex-wrap items-center gap-x-3 gap-y-0">
           <button type="button" aria-pressed={tab === null} onClick={() => setTab(null)}
@@ -149,8 +149,8 @@ export function ChatWorkspacePanel({ notebookId, messages, scope, busy, failure,
                   )}
                   <article className="ws-card p-3 sm:p-4">
                     <div className="mb-2 flex flex-wrap items-center justify-between gap-1.5">
-                      <span className="inline-flex items-center gap-1 font-mono text-[11px] text-indigo-400">
-                        <Sparkles size={14} /> {message.metrics ? `${message.metrics.provider} · ${message.metrics.retrievalMs} ms${message.metrics.reranked ? " · LlmReranker" : ""}` : "DocMind"}
+                      <span className="inline-flex items-center gap-1 rounded border border-indigo-500/40 bg-indigo-500/10 px-2 py-0.5 font-mono text-[11px] tabular-nums text-indigo-400">
+                        <Sparkles size={13} /> {message.metrics ? `${message.metrics.provider} · ${message.metrics.retrievalMs} ms${message.metrics.fullContextUsed ? " · Full context" : message.metrics.reranked ? " · Reranked" : ""}` : "DocMind"}
                       </span>
                       {message.content && <button type="button" className="ws-button" disabled={pinned.has(message.id)}
                         onClick={() => void pin(message.id, message.content, message.citations)}>

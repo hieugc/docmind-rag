@@ -10,8 +10,44 @@ public sealed partial class DocumentIngestionService
     private static readonly TimeSpan UploadDeadline = TimeSpan.FromMinutes(2);
     private const long MaxSpoolBytes = 50L * 1024 * 1024;
 
+    public Task<QueuedIngestionOutcome> ReprocessAsync(KnowledgeDocument source, CancellationToken ct)
+        => ReprocessInternalAsync(source, allowFailed: false, ct);
+
+    public Task<QueuedIngestionOutcome> AdminReprocessAsync(KnowledgeDocument source, CancellationToken ct)
+        => ReprocessInternalAsync(source, allowFailed: true, ct);
+
+    private async Task<QueuedIngestionOutcome> ReprocessInternalAsync(KnowledgeDocument source, bool allowFailed, CancellationToken ct)
+    {
+        var key = DocumentObjectKeys.Original(tenantContext.TenantId, source.Id);
+        var validStatus = source.Status == DocumentStatus.Indexed && source.IsActive
+            || allowFailed && source.Status == DocumentStatus.Failed;
+        if (source.TenantId != tenantContext.TenantId || source.OriginalObjectKey != key ||
+            !validStatus || objectStorage is null || durableStore is null)
+            throw new DocumentVersionConflictException("Reprocessing requires an active indexed version with a stored original.");
+        await using var original = await objectStorage.OpenReadAsync(key, ct: ct)
+            ?? throw new DocumentVersionConflictException("The original is unavailable.");
+
+        Guid? replacesId = source.IsActive ? source.Id : null;
+        var reprocessFlag = source.IsActive;
+        if (!source.IsActive)
+        {
+            var siblings = await store.ListAsync(source.NotebookId, ct);
+            var activeSibling = siblings.FirstOrDefault(d =>
+                d.LogicalDocKey == source.LogicalDocKey && d.IsActive && d.Status == DocumentStatus.Indexed);
+            if (activeSibling is not null && activeSibling.ContentHash == source.ContentHash)
+            {
+                replacesId = activeSibling.Id;
+                reprocessFlag = true;
+            }
+        }
+
+        return await UploadDurablyAsync(original.Stream, source.FileName, source.ContentType, source.FileSizeBytes,
+            source.NotebookId, replacesId, null, ct, source.ContentHash, reprocessFlag);
+    }
+
     private async Task<QueuedIngestionOutcome> UploadDurablyAsync(Stream content, string fileName, string contentType,
-        long fileSizeBytes, Guid? notebookId, Guid? replacesDocumentId, int? maxLogicalDocuments, CancellationToken ct)
+        long fileSizeBytes, Guid? notebookId, Guid? replacesDocumentId, int? maxLogicalDocuments, CancellationToken ct,
+        string? reprocessHash = null, bool? reprocessOverride = null)
     {
         _ = ResolveParser(fileName, contentType);
         var target = notebookId ?? (await store.EnsureDefaultNotebookAsync(ct)).Id;
@@ -20,6 +56,8 @@ public sealed partial class DocumentIngestionService
         var key = DocumentObjectKeys.Original(tenant, id);
         await using var spool = CreateScratchFile();
         var hash = await SpoolAndHashAsync(content, spool, fileSizeBytes, ct);
+        if (reprocessHash is not null && !hash.Equals(reprocessHash, StringComparison.OrdinalIgnoreCase))
+            throw new DocumentVersionConflictException("The stored original failed verification.");
         var doc = new KnowledgeDocument
         {
             Id = id, TenantId = tenant, NotebookId = target,
@@ -33,7 +71,8 @@ public sealed partial class DocumentIngestionService
             FileName = fileName, ContentType = contentType, ContentHash = hash, FileSizeBytes = fileSizeBytes,
             StagingPath = "", Status = IngestionJobStatus.Uploading, AccountId = tenantContext.AccountId
         };
-        var reserved = await durableStore!.ReserveUploadAsync(doc, job, replacesDocumentId, maxLogicalDocuments, ct);
+        var reserved = await durableStore!.ReserveUploadAsync(
+            doc, job, replacesDocumentId, maxLogicalDocuments, ct, reprocessOverride ?? reprocessHash is not null);
         if (reserved.Deduplicated)
             return new QueuedIngestionOutcome(reserved.Document, reserved.Job, Deduplicated: true);
 
@@ -56,6 +95,7 @@ public sealed partial class DocumentIngestionService
 
         // The replica-facing worker renews the lease in a separate context while parser and provider calls are in flight.
         var tenant = tenantContext.TenantId;
+        var checkpoints = new PdfCheckpoints(job, lease, durableStore, objectStorage);
         var attemptPrefix = DocumentObjectKeys.Figures(tenant, job.DocumentId, lease.LeaseId);
         try
         {
@@ -72,28 +112,21 @@ public sealed partial class DocumentIngestionService
             await using var stored = await objectStorage.OpenReadAsync(original, ct: ct)
                 ?? throw new FileNotFoundException("The stored upload is missing.");
             await using var spool = CreateScratchFile();
-            var input = stored.Stream;
-            if (!input.CanSeek)
-            {
-                var hash = await SpoolAndHashAsync(input, spool, job.FileSizeBytes, ct);
-                if (!hash.Equals(job.ContentHash, StringComparison.OrdinalIgnoreCase))
-                    throw new InvalidDataException("The stored upload no longer matches the accepted content.");
-                input = spool;
-            }
+            var hash = await SpoolAndHashAsync(stored.Stream, spool, job.FileSizeBytes, ct);
+            if (!hash.Equals(job.ContentHash, StringComparison.OrdinalIgnoreCase))
+                throw new InvalidDataException("The stored upload no longer matches the accepted content.");
 
             var parser = ResolveParser(job.FileName, job.ContentType);
-            var indexed = await BuildIndexedDocumentAsync(parser, input, job.FileName, job.ContentType, job.FileSizeBytes,
-                job.ContentHash, job.NotebookId, tenant, document.Id, job.AccountId, ct, lease.LeaseId);
+            var indexed = await BuildIndexedDocumentAsync(parser, spool, job.FileName, job.ContentType, job.FileSizeBytes,
+                job.ContentHash, job.NotebookId, tenant, document.Id, job.AccountId, ct, lease.LeaseId, checkpoints);
             indexed.OriginalObjectKey = original;
             if (await durableStore.FinalizeAsync(lease, indexed, ct))
             {
                 if (IsLegacyPath(job, legacyStagingRoot))
                     TryDeleteFile(job.StagingPath);
+                await checkpoints.CleanupAsync(true, ct);
             }
-            else
-            {
-                await objectStorage.DeletePrefixAsync(attemptPrefix, ct);
-            }
+            // A successor may still need objects from a fenced attempt.
         }
         catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested)
         {
@@ -108,7 +141,10 @@ public sealed partial class DocumentIngestionService
             };
             // Delete this attempt only when ownership was conclusively failed in the database.
             if (await durableStore.FailAsync(lease, safeError, ct))
+            {
                 await objectStorage.DeletePrefixAsync(attemptPrefix, ct);
+                await checkpoints.CleanupAsync(false, ct);
+            }
         }
     }
 

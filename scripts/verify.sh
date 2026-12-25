@@ -18,6 +18,22 @@ if [[ -n "$tracked_local" ]]; then
 fi
 
 if [[ "$scope" != frontend ]]; then
+  if [[ -z "${DOCMIND_TEST_POSTGRES:-}" ]]; then
+    db_addr="$(docker compose port db 5432 2>/dev/null | head -n 1 || true)"
+    if [[ -z "$db_addr" ]]; then
+      echo "Shared Docker Compose PostgreSQL container (db) is not running." >&2
+      echo "Start it first: DOCMIND_DB_PORT=5434 docker compose up -d --wait db" >&2
+      exit 1
+    fi
+    if ! docker compose exec -T db pg_isready -U docmind -d docmind >/dev/null 2>&1; then
+      echo "PostgreSQL container (db) is not healthy yet. Wait or inspect 'docker compose logs db'." >&2
+      exit 1
+    fi
+    db_port="${db_addr##*:}"
+    export DOCMIND_TEST_POSTGRES="Host=127.0.0.1;Port=${db_port};Database=docmind;Username=docmind;Password=${DOCMIND_DB_PASSWORD:-docmind_dev_password}"
+    echo "==> Using running compose PostgreSQL (127.0.0.1:${db_port}) for IntegrationTests..."
+  fi
+
   echo "==> [2/4] Building and testing .NET backend (Release)..."
   dotnet restore
   dotnet build --configuration Release --no-restore

@@ -404,7 +404,7 @@ public sealed class RetrievalQualityTests
     }
 
     [PostgresFact]
-    public async Task PostgreSqlAccentFoldAndExactTablesMatchInMemoryAndMigrationRollsBack()
+    public async Task PostgreSqlAccentFoldAndExactTablesWorkAndMigrationRollsBack()
     {
         var database = $"docmind_retrieval_{Guid.NewGuid():N}";
         var settings = new NpgsqlConnectionStringBuilder(Environment.GetEnvironmentVariable("DOCMIND_TEST_POSTGRES")) { Pooling = false };
@@ -425,8 +425,22 @@ public sealed class RetrievalQualityTests
             const string prior = "20261222000300_AddKnowledgeTree";
             await migrator.MigrateAsync(prior);
             await db.Database.ExecuteSqlRawAsync("CREATE EXTENSION unaccent");
+            await db.Database.ExecuteSqlRawAsync("CREATE EXTENSION pg_trgm");
             await migrator.MigrateAsync();
+            await using (var trigrams = new NpgsqlConnection(settings.ConnectionString))
+            {
+                await trigrams.OpenAsync();
+                await using var explainCjk = new NpgsqlCommand("""
+                    SET enable_seqscan = off;
+                    EXPLAIN (COSTS OFF) SELECT "Id" FROM document_chunks WHERE "Content" ILIKE '%勤怠管理%';
+                    """, trigrams);
+                await using var rows = await explainCjk.ExecuteReaderAsync();
+                var planLines = new List<string>();
+                while (await rows.ReadAsync()) planLines.Add(rows.GetString(0));
+                Assert.Contains(planLines, line => line.Contains("IX_document_chunks_Cjk", StringComparison.Ordinal));
+            }
             await migrator.MigrateAsync(prior);
+            await db.Database.ExecuteSqlRawAsync("DROP EXTENSION pg_trgm");
             await db.Database.ExecuteSqlRawAsync("SELECT unaccent('điều khoản')");
             await db.Database.ExecuteSqlRawAsync("DROP EXTENSION unaccent");
             await migrator.MigrateAsync();
@@ -456,22 +470,25 @@ public sealed class RetrievalQualityTests
             }
 
             var postgres = new PostgresDocumentStore(db, tenant);
-            var memory = new InMemoryDocumentStore(tenant, new InMemoryStoreState());
             var notebook = await postgres.EnsureDefaultNotebookAsync();
             var relevant = BuildDocument(tenant.TenantId, notebook.Id, "Điều khoản hợp đồng lao động.");
             var distractor = BuildDocument(tenant.TenantId, notebook.Id, "Điều khoản của hợp tác xã.", "different.md");
-            foreach (var store in new IDocumentStore[] { postgres, memory })
+            await postgres.SaveAsync(relevant);
+            await postgres.SaveAsync(distractor);
+            var embedding = new float[1536];
+            embedding[0] = 1;
+            foreach (var query in new[] { "dieu khoan hop dong", "điều khoản hợp đồng", "ĐIỀU KHOẢN hợp đồng".Normalize(NormalizationForm.FormD) })
             {
-                await store.SaveAsync(relevant);
-                await store.SaveAsync(distractor);
-                var embedding = new float[1536];
-                embedding[0] = 1;
-                foreach (var query in new[] { "dieu khoan hop dong", "điều khoản hợp đồng", "ĐIỀU KHOẢN hợp đồng".Normalize(NormalizationForm.FormD) })
-                {
-                    Assert.Equal(relevant.Id, Assert.Single(await store.HybridSearchAsync(query, embedding, 5, notebookId: notebook.Id)).DocumentId);
-                }
+                Assert.Equal(relevant.Id, Assert.Single(await postgres.HybridSearchAsync(query, embedding, 5, notebookId: notebook.Id)).DocumentId);
             }
 
+            var japanese = BuildDocument(tenant.TenantId, notebook.Id, "東京都の勤怠管理システム", "clock.md");
+            await postgres.SaveAsync(japanese);
+            var vector = new float[1536];
+            vector[0] = 1;
+            Assert.Equal(japanese.Id, Assert.Single(await postgres.HybridSearchAsync("勤怠管理", vector, 4)).DocumentId);
+            Assert.Empty(await postgres.HybridSearchAsync("勤怠管理", vector, 4, notebookId: Guid.NewGuid()));
+            Assert.Empty(await postgres.HybridSearchAsync("勤怠管理", vector, 4, vectorOnly: true));
             var table = BuildDocument(tenant.TenantId, notebook.Id, "Amount 10", "orders.xlsx");
             var node = DocumentTreeBuilder.CreateRoot(table);
             table.Nodes.Add(node);
@@ -488,14 +505,11 @@ public sealed class RetrievalQualityTests
                     CellsJson = """[{"text":"10","number":10,"boolean":null}]"""
                 }]
             });
-            foreach (var store in new IDocumentStore[] { postgres, memory })
-            {
-                await store.SaveAsync(table);
-                var service = new StructuredTableQueryService(Assert.IsAssignableFrom<IStructuredTableStore>(store));
-                var answer = await service.TryAnswerAsync("SUM(Amount)", new RetrievalScope(notebook.Id, table.Id, null, [node.Id]));
-                Assert.Contains("SUM(Amount) = 10", answer?.Text);
-                Assert.Equal(2, Assert.Single(answer!.Evidence).SourceMeta?.RowStart);
-            }
+            await postgres.SaveAsync(table);
+            var service = new StructuredTableQueryService(postgres);
+            var answer = await service.TryAnswerAsync("SUM(Amount)", new RetrievalScope(notebook.Id, table.Id, null, [node.Id]));
+            Assert.Contains("SUM(Amount) = 10", answer?.Text);
+            Assert.Equal(2, Assert.Single(answer!.Evidence).SourceMeta?.RowStart);
         }
         finally
         {

@@ -6,16 +6,22 @@ public static class OcrIngestionScope
 {
     private static readonly AsyncLocal<DocumentScope?> Document = new();
     private static readonly AsyncLocal<int?> Page = new();
+    private static readonly AsyncLocal<OcrBatchTelemetry?> BatchTelemetry = new();
 
     public static Guid? CurrentDocumentId => Document.Value?.Id;
     public static Guid? CurrentTenantId => Document.Value?.TenantId;
     public static Guid? CurrentAccountId => Document.Value?.AccountId;
     public static Guid? CurrentAssetAttemptId => Document.Value?.AssetAttemptId;
 
-    public static IDisposable Begin(Guid documentId, Guid? tenantId = null, Guid? accountId = null, Guid? assetAttemptId = null)
+    public static PdfCheckpoints? Checkpoints => Document.Value?.Checkpoints;
+    public static PromptSession? Prompts => Document.Value?.Prompts;
+    public static OcrBatchTelemetry? CurrentBatchTelemetry => BatchTelemetry.Value;
+
+    public static IDisposable Begin(Guid documentId, Guid? tenantId = null, Guid? accountId = null,
+        Guid? assetAttemptId = null, PromptSession? prompts = null, PdfCheckpoints? checkpoints = null)
     {
         var previous = Document.Value;
-        Document.Value = new DocumentScope(documentId, tenantId, accountId, assetAttemptId);
+        Document.Value = new DocumentScope(documentId, tenantId, accountId, assetAttemptId, prompts, checkpoints);
         return new RestoreScope(() => Document.Value = previous);
     }
 
@@ -24,6 +30,13 @@ public static class OcrIngestionScope
         var previous = Page.Value;
         Page.Value = pageNumber;
         return new RestoreScope(() => Page.Value = previous);
+    }
+
+    public static IDisposable BeginBatchTelemetry(OcrBatchTelemetry telemetry)
+    {
+        var previous = BatchTelemetry.Value;
+        BatchTelemetry.Value = telemetry;
+        return new RestoreScope(() => BatchTelemetry.Value = previous);
     }
 
     public static void CheckFileAllowance(int limit)
@@ -45,7 +58,7 @@ public static class OcrIngestionScope
     private static OcrQuotaExceededException PageLimitExceeded(int limit)
         => new($"OCR file limit of {limit} pages exceeded.");
 
-    private sealed record DocumentScope(Guid Id, Guid? TenantId, Guid? AccountId, Guid? AssetAttemptId)
+    private sealed record DocumentScope(Guid Id, Guid? TenantId, Guid? AccountId, Guid? AssetAttemptId, PromptSession? Prompts, PdfCheckpoints? Checkpoints)
     {
         public HashSet<int> Pages { get; } = [];
     }
@@ -54,4 +67,20 @@ public static class OcrIngestionScope
     {
         public void Dispose() => restore();
     }
+}
+
+public sealed record OcrRegionTelemetry(
+    string? PromptTask,
+    long? PromptVersion,
+    string? PromptHash,
+    bool CacheHit,
+    int Attempts,
+    string Outcome,
+    string? ErrorMessage);
+
+public sealed class OcrBatchTelemetry(int count)
+{
+    public int Attempts { get; set; }
+    public string? BatchError { get; set; }
+    public OcrRegionTelemetry?[] Regions { get; } = new OcrRegionTelemetry?[count];
 }

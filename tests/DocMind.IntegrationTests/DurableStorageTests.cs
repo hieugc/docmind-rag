@@ -116,26 +116,91 @@ public sealed class DurableStorageTests
         }
     }
 
-    [Fact]
-    public async Task InMemoryClaimExpiryRecoversAndFencesOldAttempts()
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    public async Task ReclaimedWorkerReusesOnlyIntactCompletedPages(bool corrupt, bool changePolicy)
     {
-        var tenant = SetTenant(Guid.NewGuid());
-        var clock = new ControlledTime(DateTimeOffset.UtcNow);
-        var store = new InMemoryDocumentStore(tenant, new InMemoryStoreState(), clock);
-        var notebook = await store.EnsureDefaultNotebookAsync();
-        var (doc, job) = await ReserveAsync(store, tenant.TenantId, notebook.Id, "hash-v1");
-        Assert.True(await store.PublishUploadAsync(job.Id));
-        var first = Assert.IsType<IngestionLease>(await store.ClaimAsync(TimeSpan.FromSeconds(2)));
-        Assert.Null(await store.ClaimAsync(TimeSpan.FromSeconds(2)));
-        clock.Now = clock.Now.AddSeconds(3);
-        var recovered = Assert.IsType<IngestionLease>(await store.ClaimAsync(TimeSpan.FromSeconds(5)));
-        Assert.NotEqual(first.LeaseId, recovered.LeaseId);
-        Assert.False(await store.FinalizeAsync(first, doc));
-        Assert.False(await store.FailAsync(first, "stale worker"));
-        Assert.True(await store.RenewAsync(recovered, TimeSpan.FromSeconds(5)));
-        Assert.True(await store.FinalizeAsync(recovered, doc));
-        Assert.False(await store.FailAsync(recovered, "late failure"));
-        Assert.True((await store.GetAsync(doc.Id))!.IsActive);
+        var folder = Directory.CreateTempSubdirectory("docmind-resume-");
+        try
+        {
+            using var cancel = new CancellationTokenSource();
+            var clock = new ControlledTime(DateTimeOffset.UtcNow);
+            var ocr = new InterruptSecondPage(cancel);
+            using var factory = Factory(builder => builder.UseSetting("Storage:LocalRoot", folder.FullName)
+                .UseSetting("Ingestion:MaxOcrParallelism", "1")
+                .ConfigureTestServices(services =>
+                {
+                    services.RemoveAll<IHostedService>();
+                    services.AddSingleton<TimeProvider>(clock);
+                    services.AddSingleton<IOcrService>(ocr);
+                }));
+            using var scope = factory.Services.CreateScope();
+            var services = scope.ServiceProvider;
+            var tenant = Guid.NewGuid();
+            services.GetRequiredService<MutableTenantContext>().Set(tenant, null, "System", true);
+            var ingestion = services.GetRequiredService<DocumentIngestionService>();
+            var jobs = services.GetRequiredService<IDurableIngestionStore>();
+            var store = services.GetRequiredService<IDocumentStore>();
+            var bytes = AdaptivePdfTests.TwoHybridPages();
+            var upload = await ingestion.EnqueueAsync(new MemoryStream(bytes), "resume.pdf", "application/pdf", bytes.Length, "");
+            var job = upload.Job!;
+            var lease = (await jobs.ClaimAsync(TimeSpan.FromMinutes(1), job.Id))!;
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => ingestion.ProcessClaimedJobAsync(lease, null, cancel.Token));
+            Assert.Equal(2, ocr.Calls);
+            var pausedJob = (await store.GetJobAsync(job.Id))!;
+            Assert.Equal(1, pausedJob.ProcessedPages);
+            Assert.Equal(2, pausedJob.TotalPages);
+            Assert.False((await store.GetAsync(job.DocumentId))!.IsActive);
+            if (corrupt)
+            {
+                var objects = services.GetRequiredService<IObjectStorage>();
+                var prefix = DocumentObjectKeys.Figures(tenant, job.DocumentId, lease.LeaseId);
+                var image = Assert.Single(await objects.ListKeysAsync(prefix), k => k.EndsWith(".png"));
+                await objects.PutAsync(image, new MemoryStream([1, 2]), "image/png");
+            }
+            if (changePolicy)
+                services.GetRequiredService<Microsoft.Extensions.Options.IOptions<DocMind.Infrastructure.Options.IngestionOptions>>()
+                    .Value.MinCleanNativeCharsPerPage++;
+            clock.Now = clock.Now.AddMinutes(2);
+            var db = services.GetRequiredService<DocMindDbContext>();
+            await db.Database.ExecuteSqlInterpolatedAsync($"""
+                UPDATE ingestion_jobs SET "LockedUntilUtc" = clock_timestamp() - interval '1 second' WHERE "Id" = {job.Id}
+                """);
+            var next = (await jobs.ClaimAsync(TimeSpan.FromMinutes(1), job.Id))!;
+            await ingestion.ProcessClaimedJobAsync(next, null, default);
+            Assert.Equal(corrupt || changePolicy ? 4 : 3, ocr.Calls);
+            Assert.Equal(IngestionJobStatus.Ready, (await store.GetJobAsync(job.Id))!.Status);
+            var current = await store.GetAsync(job.DocumentId);
+            Assert.Equal(next.LeaseId, current!.AssetAttemptId);
+            var storage = services.GetRequiredService<IObjectStorage>();
+            var cleanup = DocumentObjectKeys.Prefix(tenant, job.DocumentId);
+            Assert.Empty(await storage.ListKeysAsync(cleanup + "checkpoints/"));
+            Assert.Empty(await storage.ListKeysAsync(DocumentObjectKeys.Figures(tenant, job.DocumentId, lease.LeaseId)));
+            var published = await storage.ListKeysAsync(DocumentObjectKeys.Figures(tenant, job.DocumentId, next.LeaseId));
+            Assert.Equal(2, published.Count(k => k.EndsWith("/manifest.json")));
+            var first = Assert.Single(published, k => k.Contains("/page-1/") && k.EndsWith(".png"));
+            Assert.True((await storage.GetInfoAsync(first))!.Length > 2);
+            var completedJob = (await store.GetJobAsync(job.Id))!;
+            Assert.Equal(new[] { 1, 2 }, JsonSerializer.Deserialize<PdfRouteSummary>(completedJob.RouteSummaryJson!)!.ReviewPages);
+            await storage.PutAsync(current.OriginalObjectKey!, new MemoryStream(new byte[bytes.Length]), "application/pdf");
+            await Assert.ThrowsAsync<DocumentVersionConflictException>(() => ingestion.ReprocessAsync(current, default));
+            Assert.True(Assert.Single(await store.ListAsync(job.NotebookId)).IsActive);
+        }
+        finally { folder.Delete(true); }
+    }
+
+    private sealed class InterruptSecondPage(CancellationTokenSource cancellation) : IOcrService
+    {
+        public int Calls;
+        public Task<OcrResult> ExtractMarkdownAsync(byte[] imageBytes, string mimeType,
+            string contextHint, CancellationToken ct = default)
+        {
+            if (++Calls == 2) cancellation.Cancel();
+            ct.ThrowIfCancellationRequested();
+            return Task.FromResult(new OcrResult("Synthetic figure", 0.6));
+        }
     }
 
     [Fact]
@@ -255,6 +320,8 @@ public sealed class DurableStorageTests
                 UPDATE ingestion_jobs SET "LockedUntilUtc" = clock_timestamp() - interval '1 second' WHERE "Id" = {two.Id}
                 """);
             var recovered = Assert.IsType<IngestionLease>(await store.ClaimAsync(TimeSpan.FromSeconds(30), two.Id));
+            Assert.False(await store.SaveProgressAsync(stale, new PageProgress(1, 2, "{}"), "{}"));
+            Assert.True(await store.SaveProgressAsync(recovered, new PageProgress(1, 2, "{}"), "{}"));
             Assert.False(await store.FinalizeAsync(stale, second));
             Assert.False(await store.RenewAsync(stale, TimeSpan.FromSeconds(30)));
             Assert.True((await store.GetAsync(first.Id))!.IsActive);
@@ -268,7 +335,10 @@ public sealed class DurableStorageTests
             Assert.True((await store.GetAsync(third.Id))!.IsActive);
             Assert.False((await store.GetAsync(second.Id))!.IsActive);
             Assert.False((await store.GetAsync(first.Id))!.IsActive);
-            Assert.Equal(2, (await store.GetJobAsync(two.Id))!.Attempts);
+            var completed = (await store.GetJobAsync(two.Id))!;
+            Assert.Equal(2, completed.Attempts);
+            Assert.Equal(1, completed.ProcessedPages);
+            Assert.Null(completed.CheckpointJson);
             var vector = new float[1536];
             vector[0] = 1;
             Assert.Equal(third.Id, Assert.Single(await store.HybridSearchAsync("annual allowance", vector, 5, notebookId: notebookId)).DocumentId);
@@ -299,6 +369,13 @@ public sealed class DurableStorageTests
         var bytes = IngestionSecurityTests.CreateHybridPdf();
         var upload = await UploadAsync(owner, "source.pdf", bytes, "application/pdf");
         await WaitForJobAsync(owner, upload.JobId, "Ready");
+
+        var status = await owner.GetFromJsonAsync<JsonElement>($"/api/jobs/{upload.JobId}");
+        Assert.Equal(1, status.GetProperty("processedPages").GetInt32());
+        Assert.Equal(1, status.GetProperty("totalPages").GetInt32());
+        Assert.Equal(1, status.GetProperty("routes").GetProperty("hybrid").GetInt32());
+        Assert.False(status.TryGetProperty("checkpointJson", out _));
+        Assert.Equal(HttpStatusCode.NotFound, (await outsider.GetAsync($"/api/jobs/{upload.JobId}")).StatusCode);
 
         var path = $"/api/documents/{upload.Id}/content";
         using var original = await owner.GetAsync(path);
@@ -332,6 +409,15 @@ public sealed class DurableStorageTests
         Assert.Equal(await image.Content.ReadAsByteArrayAsync(), await legacyImage.Content.ReadAsByteArrayAsync());
         Assert.Equal(HttpStatusCode.NotFound, (await outsider.GetAsync(legacyImageUrl)).StatusCode);
 
+        var retry = $"/api/documents/{upload.Id}/reprocess";
+        Assert.Equal(HttpStatusCode.NotFound, (await outsider.PostAsync(retry, null)).StatusCode);
+        using var response = await owner.PostAsync(retry, null);
+        Assert.Equal(HttpStatusCode.Accepted, response.StatusCode);
+        var replacement = await response.Content.ReadFromJsonAsync<JsonElement>();
+        Assert.NotEqual(upload.Id, replacement.GetProperty("id").GetGuid());
+        Assert.Equal(2, replacement.GetProperty("version").GetInt32());
+        await WaitForJobAsync(owner, replacement.GetProperty("jobId").GetGuid(), "Ready");
+        Assert.Equal(HttpStatusCode.Conflict, (await owner.PostAsync(retry, null)).StatusCode);
         Assert.Equal(HttpStatusCode.NoContent, (await owner.DeleteAsync($"/api/documents/{upload.Id}")).StatusCode);
         Assert.Equal(HttpStatusCode.NotFound, (await owner.GetAsync(path)).StatusCode);
         Assert.Equal(HttpStatusCode.NotFound, (await owner.GetAsync(assetUrl)).StatusCode);

@@ -19,7 +19,11 @@ public sealed partial class DocumentIngestionService(
     DocumentTreeSummaryService? summaryService = null,
     IObjectStorage? objectStorage = null,
     IDurableIngestionStore? durableStore = null,
-    IIngestionLeaseRunner? leaseRunner = null)
+    IIngestionLeaseRunner? leaseRunner = null,
+    PromptSession? prompts = null,
+    EmbeddingPolicy? embeddingPolicy = null,
+    ChunkingPolicy? chunkingPolicy = null,
+    ISystemSettingsProvider? settingsProvider = null)
 {
     public async Task<IngestionOutcome> IngestAsync(
         Stream content,
@@ -210,11 +214,11 @@ public sealed partial class DocumentIngestionService(
         Guid documentId,
         Guid? accountId,
         CancellationToken ct,
-        Guid? assetAttemptId = null)
+        Guid? assetAttemptId = null, PdfCheckpoints? checkpoints = null)
     {
         IReadOnlyList<ParsedSegment> segments;
         IReadOnlyList<ParsedSheet> sheets = [];
-        using (OcrIngestionScope.Begin(documentId, tenantId, accountId, assetAttemptId))
+        using (OcrIngestionScope.Begin(documentId, tenantId, accountId, assetAttemptId, prompts, checkpoints))
         {
             if (parser is ISpreadsheetParser spreadsheet)
             {
@@ -225,6 +229,7 @@ public sealed partial class DocumentIngestionService(
             else
             {
                 segments = await parser.ParseAsync(stream, fileName, ct);
+                sheets = segments.Select(s => s.Table).OfType<ParsedSheet>().ToArray();
             }
         }
         var doc = new KnowledgeDocument
@@ -243,11 +248,13 @@ public sealed partial class DocumentIngestionService(
         };
         var builder = new DocumentTreeBuilder(doc);
         var drafts = new List<ChunkDraft>();
+        var maxChars = chunkingPolicy?.MaxChars ?? 800;
+        var overlapChars = chunkingPolicy?.OverlapChars ?? 150;
         for (var segmentIndex = 0; segmentIndex < segments.Count; segmentIndex++)
         {
             var segment = segments[segmentIndex];
             var nodeId = builder.Add(segment, segmentIndex);
-            foreach (var draft in chunker.Chunk([segment]))
+            foreach (var draft in chunker.Chunk([segment], maxChars, overlapChars))
                 drafts.Add(draft with { NodeId = nodeId, Index = drafts.Count });
         }
         if (drafts.Count == 0)
@@ -255,7 +262,7 @@ public sealed partial class DocumentIngestionService(
 
         doc.Nodes.AddRange(builder.Build());
         doc.ChunkCount = drafts.Count;
-        var embeddings = await embeddingGenerator.GenerateAsync(drafts.Select(d => d.Content), cancellationToken: ct);
+        var embeddings = await embeddingGenerator.GenerateAsync(drafts.Select(d => EmbeddingText(doc.FileName, d)), cancellationToken: ct);
 
         for (var i = 0; i < drafts.Count; i++)
         {
@@ -315,7 +322,7 @@ public sealed partial class DocumentIngestionService(
         var parser = ResolveParser(document.FileName, document.ContentType);
         IReadOnlyList<ParsedSegment> segments;
         IReadOnlyList<ParsedSheet>? sheets = null;
-        using (OcrIngestionScope.Begin(document.Id, document.TenantId, tenantContext.AccountId))
+        using (OcrIngestionScope.Begin(document.Id, document.TenantId, tenantContext.AccountId, prompts: prompts))
         {
             if (parser is ISpreadsheetParser spreadsheet)
             {
@@ -326,33 +333,38 @@ public sealed partial class DocumentIngestionService(
             else
             {
                 segments = await parser.ParseAsync(original, document.FileName, ct);
+                if (segments.Any(s => s.Table is not null))
+                    sheets = segments.Select(s => s.Table).OfType<ParsedSheet>().ToArray();
             }
         }
 
         var tree = new DocumentTreeBuilder(document);
-        var assignments = new Dictionary<string, Queue<(Guid Node, DocumentSourceMeta? Source)>>(StringComparer.Ordinal);
-        var byLocation = new Dictionary<(int?, string?), (Guid Node, DocumentSourceMeta? Source)>();
+        var assignments = new Dictionary<(SourceLocation, string), Queue<(Guid Node, DocumentSourceMeta? Source)>>();
+        var byLocation = new Dictionary<(SourceLocation, string?), (Guid Node, DocumentSourceMeta? Source)>();
         for (var index = 0; index < segments.Count; index++)
         {
             var segment = segments[index];
             var node = tree.Add(segment, index);
             var binding = (node, segment.SourceMeta);
-            byLocation.TryAdd((segment.PageNumber, segment.SectionTitle), binding);
-            foreach (var draft in chunker.Chunk([segment]))
+            var location = SourceLocation.From(segment.PageNumber, segment.IsOcr, segment.SourceMeta);
+            byLocation.TryAdd((location, segment.SectionTitle), binding);
+            foreach (var draft in chunker.Chunk([segment], chunkingPolicy?.MaxChars ?? 800, chunkingPolicy?.OverlapChars ?? 150))
             {
-                if (!assignments.TryGetValue(draft.Content, out var ids))
+                if (!assignments.TryGetValue((location, draft.Content), out var ids))
                 {
                     ids = new Queue<(Guid, DocumentSourceMeta?)>();
-                    assignments.Add(draft.Content, ids);
+                    assignments.Add((location, draft.Content), ids);
                 }
                 ids.Enqueue(binding);
             }
         }
         foreach (var chunk in snapshot.Chunks)
         {
-            var binding = assignments.TryGetValue(chunk.Content, out var ids) && ids.TryDequeue(out var match)
+            var location = SourceLocation.From(chunk.PageNumber, chunk.IsOcr,
+                DocumentSourceMeta.Deserialize(chunk.SourceMetaJson));
+            var binding = assignments.TryGetValue((location, chunk.Content), out var ids) && ids.TryDequeue(out var match)
                 ? match
-                : byLocation.GetValueOrDefault((chunk.PageNumber, chunk.SectionTitle), (document.Id, null));
+                : byLocation.GetValueOrDefault((location, chunk.SectionTitle), (document.Id, null));
             chunk.NodeId = binding.Node;
             if (binding.Source is not null)
                 chunk.SourceMetaJson = DocumentSourceMeta.Serialize(binding.Source);
@@ -365,6 +377,20 @@ public sealed partial class DocumentIngestionService(
         };
     }
 
+    // Repeated text can occur in multiple columns or pages. Asset URLs change
+    // between attempts, so compare stable geometry instead of the manifest URL.
+    private readonly record struct SourceLocation(int? Page, bool Ocr, string? Region)
+    {
+        public static SourceLocation From(int? page, bool ocr, DocumentSourceMeta? meta)
+            => new(page, ocr, meta?.ExtractionMethod is null ? null :
+                DocumentSourceMeta.Serialize(meta with { FigureUrl = null }));
+    }
+
+    private string EmbeddingText(string fileName, ChunkDraft draft)
+        => embeddingPolicy?.ContextualPrefix == true
+            ? new EmbeddingContext(fileName, draft.PageNumber, draft.SectionTitle).Prefix(draft.Content)
+            : draft.Content;
+
     public async Task<DocumentChunk?> ReindexChunkAsync(
         Guid chunkId,
         string updatedContent,
@@ -375,7 +401,14 @@ public sealed partial class DocumentIngestionService(
         if (string.IsNullOrWhiteSpace(normalized))
             throw new InvalidOperationException("Chunk content cannot be empty.");
 
-        var embedding = await embeddingGenerator.GenerateVectorAsync(normalized, cancellationToken: ct);
+        var input = normalized;
+        if (embeddingPolicy?.ContextualPrefix == true)
+        {
+            var context = await store.GetEmbeddingContextAsync(chunkId, ct);
+            if (context is null) return null;
+            input = context.Prefix(normalized);
+        }
+        var embedding = await embeddingGenerator.GenerateVectorAsync(input, cancellationToken: ct);
         var tokenEstimate = Math.Max(1, (int)Math.Ceiling(normalized.Length / 4.0));
         return await store.UpdateChunkAsync(chunkId, normalized, embedding.ToArray(), tokenEstimate, !markReviewed, ct);
     }
@@ -395,32 +428,48 @@ public sealed partial class DocumentIngestionService(
         if (images.Count == 0) return null;
 
         IReadOnlyList<OcrResult> results;
-        using (OcrIngestionScope.Begin(documentId, tenantContext.TenantId, tenantContext.AccountId))
+        using (OcrIngestionScope.Begin(documentId, tenantContext.TenantId, tenantContext.AccountId, prompts: prompts))
         {
             results = await OcrPageProcessor.ExtractAsync(
                 ocrService, images, pageNumber, $"{doc.FileName} Page {pageNumber}", ct, bypassCache: true);
         }
 
-        var segments = results.Select((result, i) => OcrPageProcessor.ToSegment(result, images[i], pageNumber))
+        var needsReviewThreshold = settingsProvider is not null
+            ? (await settingsProvider.GetCurrentAsync(ct)).NeedsReviewThreshold
+            : 0.75;
+        var segments = results.Select((result, i) => OcrPageProcessor.ToSegment(result, images[i], pageNumber, needsReviewThreshold))
             .OfType<ParsedSegment>().ToArray();
         if (segments.Length == 0)
             throw new InvalidOperationException($"Re-OCR produced empty text for '{doc.FileName}' page {pageNumber}.");
+
+        if (segments.Any(s => s.SourceMeta is { ExtractionMethod: DocumentTextPostProcessor.LayoutOcr, Bbox: not null }))
+        {
+            var existing = await store.ListChunksByDocumentAsync(documentId, ct);
+            var native = existing.Where(c => c.PageNumber == pageNumber && !c.IsOcr)
+                .Select(c => new ParsedSegment(c.Content, pageNumber, c.SectionTitle,
+                    SourceMeta: DocumentSourceMeta.Deserialize(c.SourceMetaJson))).ToArray();
+            segments = segments.Where(s => !DocumentTextPostProcessor.DuplicatesNative(s, native)).ToArray();
+            if (segments.Length == 0)
+                throw new InvalidOperationException("Re-OCR duplicated existing native text. The indexed page was preserved.");
+        }
 
         var minConfidence = segments.Min(segment => segment.OcrConfidence ?? 0);
         var needsReview = segments.Any(segment => segment.NeedsReview);
         var tree = new DocumentTreeBuilder(doc);
         var drafts = new List<ChunkDraft>();
+        var maxChars = chunkingPolicy?.MaxChars ?? 800;
+        var overlapChars = chunkingPolicy?.OverlapChars ?? 150;
         for (var index = 0; index < segments.Length; index++)
         {
             var nodeId = tree.Add(segments[index], index);
-            foreach (var draft in chunker.Chunk([segments[index]]))
+            foreach (var draft in chunker.Chunk([segments[index]], maxChars, overlapChars))
                 drafts.Add(draft with { NodeId = nodeId, Index = drafts.Count });
         }
         if (drafts.Count == 0)
             throw new InvalidOperationException($"No chunks generated after Re-OCR for page {pageNumber}.");
 
         var embeddings = await embeddingGenerator.GenerateAsync(
-            drafts.Select(d => d.Content),
+            drafts.Select(d => EmbeddingText(doc.FileName, d)),
             cancellationToken: ct);
 
         var newChunks = new List<DocumentChunk>(drafts.Count);

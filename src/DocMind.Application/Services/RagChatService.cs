@@ -20,7 +20,8 @@ public sealed class RagChatService(
     PromptSession prompts,
     IDocumentTreeStore? treeStore = null,
     IQueryRewriter? queryRewriter = null,
-    IStructuredTableQueryService? tableQuery = null)
+    IStructuredTableQueryService? tableQuery = null,
+    RagContextPolicy? ragPolicy = null)
 {
     private const int MaxHistoryTokens = 2000;
     private static readonly JsonSerializerOptions JsonOpts = new(JsonSerializerDefaults.Web);
@@ -99,6 +100,14 @@ public sealed class RagChatService(
             hits = exact.Evidence;
             metrics = new RetrievalMetrics(retrievalSw.ElapsedMilliseconds, 0, hits.Count, providerName,
                 RewrittenQuery: rewrittenQuery);
+        }
+        else if (ragPolicy is { FullContextMaxTokens: > 0 }
+            && await (store.TryGetScopedFullContextAsync(scope, ragPolicy.FullContextMaxTokens, ct)
+                ?? Task.FromResult<IReadOnlyList<RetrievalResult>?>(null)) is { } fullHits)
+        {
+            hits = fullHits;
+            metrics = new RetrievalMetrics(retrievalSw.ElapsedMilliseconds, 0, hits.Count, providerName,
+                RewrittenQuery: rewrittenQuery, FullContextUsed: true);
         }
         else
         {

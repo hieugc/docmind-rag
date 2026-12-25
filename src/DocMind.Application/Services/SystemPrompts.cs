@@ -13,7 +13,8 @@ public sealed record PromptTemplate(string Body, string? Correction = null)
     public static readonly FrozenSet<string> Tasks = new[]
     {
         "chat.answer", "query.rewrite", "retrieval.rerank", "tree.summary", "eval.grounding",
-        "studio.summary", "studio.faq", "studio.studyGuide", "studio.mindmap", "studio.audio"
+        "studio.summary", "studio.faq", "studio.studyGuide", "studio.mindmap", "studio.audio",
+        "ocr.vision", "ocr.vision.text", "ocr.vision.table", "ocr.vision.formula", "ocr.vision.figure"
     }.ToFrozenSet(StringComparer.Ordinal);
 
     public string ValidateAndHash(string task)
@@ -70,12 +71,15 @@ public sealed class PromptSession(IPromptSource source, ILogger<PromptSession> l
     private Task<FrozenDictionary<string, PromptVersion>>? pinned;
 
     public async Task<PromptTemplate> GetAsync(string task, CancellationToken ct)
+        => (await PinAsync(task, ct)).Template;
+
+    public async Task<PromptVersion> PinAsync(string task, CancellationToken ct)
     {
         ct.ThrowIfCancellationRequested();
         Task<FrozenDictionary<string, PromptVersion>> snapshot;
         lock (sync) snapshot = pinned ??= source.ReadAsync(ct);
         var versions = await snapshot.WaitAsync(ct);
-        if (!versions.TryGetValue(task, out var entry))
+        if (!versions.TryGetValue(task, out var entry) || entry.Task != task || !entry.IsValid())
         {
             logger.LogWarning("Prompt unavailable for {Task} on {Provider} {Model}", task, provider, model);
             throw new PromptUnavailableException();
@@ -88,6 +92,6 @@ public sealed class PromptSession(IPromptSource source, ILogger<PromptSession> l
         }));
         logger.LogInformation("Prompt {Task} version {Version} hash {Hash} revision {Revision} on {Provider} {Model}",
             task, entry.Version, entry.Hash, entry.Revision, provider, model);
-        return entry.Template;
+        return entry;
     }
 }

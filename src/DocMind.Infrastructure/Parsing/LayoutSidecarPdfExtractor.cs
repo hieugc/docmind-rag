@@ -2,24 +2,21 @@ using System.Buffers;
 using System.Net.Http.Headers;
 using System.Text.Json;
 using System.Text.Json.Serialization;
-using DocMind.Application.Abstractions;
-using DocMind.Application.Services;
-using DocMind.Domain.Models;
 using DocMind.Infrastructure.Options;
 using Microsoft.Extensions.Options;
 
 namespace DocMind.Infrastructure.Parsing;
 
 public sealed class LayoutSidecarPdfExtractor(IHttpClientFactory clients, IOptions<IngestionOptions> options)
-    : ILayoutPdfExtractor
 {
     private const int MaxResponseBytes = 16 * 1024 * 1024;
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web);
 
-    public async Task<IReadOnlyList<ParsedSegment>> ExtractAsync(Stream content, string fileName, CancellationToken ct = default)
+    internal async Task<Layout> ConvertAsync(Stream content, CancellationToken ct)
     {
         var endpoint = options.Value.PdfLayoutSidecarUrl;
-        if (endpoint is null || !endpoint.IsAbsoluteUri || endpoint.Scheme is not ("http" or "https"))
+        if (endpoint is null || !endpoint.IsAbsoluteUri || endpoint.Scheme is not ("http" or "https")
+            || endpoint.UserInfo.Length > 0 || endpoint.Fragment.Length > 0)
             throw new InvalidOperationException("Ingestion:PdfLayoutSidecarUrl must be a Docling HTTP conversion endpoint.");
 
         using var client = clients.CreateClient(nameof(LayoutSidecarPdfExtractor));
@@ -28,10 +25,10 @@ public sealed class LayoutSidecarPdfExtractor(IHttpClientFactory clients, IOptio
         try
         {
             using var pdf = new StreamContent(content);
-            pdf.Headers.ContentType = new MediaTypeHeaderValue("application/pdf");
+            pdf.Headers.ContentType = new MediaTypeHeaderValue("image/png");
             using var body = new MultipartFormDataContent
             {
-                { pdf, "files", "input.pdf" },
+                { pdf, "files", "input.png" },
                 { new StringContent("json"), "to_formats" },
                 { new StringContent("placeholder"), "image_export_mode" }
             };
@@ -41,22 +38,10 @@ public sealed class LayoutSidecarPdfExtractor(IHttpClientFactory clients, IOptio
             await using var stream = await response.Content.ReadAsStreamAsync(deadline.Token);
             using var buffer = await ReadBoundedAsync(stream, deadline.Token);
             var result = await JsonSerializer.DeserializeAsync<ConversionResult>(buffer, JsonOptions, deadline.Token);
-            if (result?.Status is not ("success" or "partial_success") || result.Document?.JsonContent is not { } layout)
+            if (result?.Status != "success" || result.Document?.JsonContent is not { } layout)
                 throw new InvalidDataException("PDF layout sidecar did not return a converted document.");
 
-            var segments = new List<ParsedSegment>();
-            foreach (var item in layout.Texts ?? [])
-            {
-                deadline.Token.ThrowIfCancellationRequested();
-                var text = TextNormalizer.Normalize(item.Text ?? string.Empty);
-                if (string.IsNullOrWhiteSpace(text)) continue;
-                var provenance = item.Prov?.FirstOrDefault();
-                var page = provenance?.Page;
-                var bbox = provenance?.Box;
-                segments.Add(new ParsedSegment(text, page, page is int number ? $"Page {number}" : null,
-                    SourceMeta: new DocumentSourceMeta(Page: page, Bbox: bbox is null ? null : [bbox.Left, bbox.Bottom, bbox.Right, bbox.Top])));
-            }
-            return segments;
+            return layout;
         }
         catch (OperationCanceledException) when (!ct.IsCancellationRequested)
         {
@@ -97,11 +82,21 @@ public sealed class LayoutSidecarPdfExtractor(IHttpClientFactory clients, IOptio
 
     private sealed record ConversionResult(string? Status, ConvertedDocument? Document);
     private sealed record ConvertedDocument([property: JsonPropertyName("json_content")] Layout? JsonContent);
-    private sealed record Layout(LayoutText[]? Texts);
-    private sealed record LayoutText(string? Text, Provenance[]? Prov);
-    private sealed record Provenance([property: JsonPropertyName("page_no")] int Page,
+    internal sealed record Layout(LayoutText[]? Texts, LayoutText[]? Pictures, LayoutText[]? Tables,
+        Dictionary<int, LayoutPage>? Pages);
+    internal sealed record LayoutPage(LayoutSize Size);
+    internal sealed record LayoutSize(double Width, double Height);
+    internal sealed record LayoutText(string? Text, Provenance[]? Prov, string? Label, TableData? Data);
+    internal sealed record TableData([property: JsonPropertyName("num_rows")] int Rows,
+        [property: JsonPropertyName("num_cols")] int Columns, [property: JsonPropertyName("table_cells")] Cell[] Cells);
+    internal sealed record Cell(string? Text, [property: JsonPropertyName("start_row_offset_idx")] int Row,
+        [property: JsonPropertyName("start_col_offset_idx")] int Column,
+        [property: JsonPropertyName("column_header")] bool Header,
+        [property: JsonPropertyName("row_span")] int RowSpan = 1,
+        [property: JsonPropertyName("col_span")] int ColumnSpan = 1);
+    internal sealed record Provenance([property: JsonPropertyName("page_no")] int Page,
         [property: JsonPropertyName("bbox")] BoundingBox? Box);
-    private sealed record BoundingBox([property: JsonPropertyName("l")] double Left,
+    internal sealed record BoundingBox([property: JsonPropertyName("l")] double Left,
         [property: JsonPropertyName("b")] double Bottom, [property: JsonPropertyName("r")] double Right,
-        [property: JsonPropertyName("t")] double Top);
+        [property: JsonPropertyName("t")] double Top, [property: JsonPropertyName("coord_origin")] string? Origin);
 }

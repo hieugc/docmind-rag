@@ -39,7 +39,7 @@ public interface IQuotaService
     Task<QuotaStatus?> GetCurrentQuotaAsync(CancellationToken ct = default);
 }
 
-public sealed record OcrResult(string MarkdownText, double Confidence, string? Warning = null);
+public sealed record OcrResult(string MarkdownText, double Confidence, string? Warning = null, bool CacheHit = false);
 
 public interface IOcrService
 {
@@ -56,11 +56,6 @@ public interface IDocumentParser
     Task<IReadOnlyList<ParsedSegment>> ParseAsync(Stream content, string fileName, CancellationToken ct = default);
 }
 
-public interface ILayoutPdfExtractor
-{
-    Task<IReadOnlyList<ParsedSegment>> ExtractAsync(Stream content, string fileName, CancellationToken ct = default);
-}
-
 public sealed record ParsedSegment(
     string Text,
     int? PageNumber,
@@ -69,7 +64,8 @@ public sealed record ParsedSegment(
     double? OcrConfidence = null,
     bool NeedsReview = false,
     DocumentSourceMeta? SourceMeta = null,
-    IReadOnlyList<DocumentBranch>? TreePath = null);
+    IReadOnlyList<DocumentBranch>? TreePath = null,
+    ParsedSheet? Table = null);
 
 public interface ITextChunker
 {
@@ -116,6 +112,7 @@ public interface IDocumentStore
         CancellationToken ct = default,
         IReadOnlyList<Guid>? selectedNodeIds = null);
     Task<IReadOnlyList<DocumentChunk>> ListChunksByDocumentAsync(Guid documentId, CancellationToken ct = default);
+    Task<Services.EmbeddingContext?> GetEmbeddingContextAsync(Guid chunkId, CancellationToken ct = default);
     Task<DocumentChunk?> UpdateChunkAsync(
         Guid chunkId,
         string content,
@@ -162,4 +159,9 @@ public interface IDocumentStore
         CancellationToken ct = default,
         IReadOnlyList<Guid>? selectedNodeIds = null,
         bool vectorOnly = false);
+
+    Task<IReadOnlyList<RetrievalResult>?> TryGetScopedFullContextAsync(
+        RetrievalScope scope,
+        int maxTokens,
+        CancellationToken ct = default);
 }

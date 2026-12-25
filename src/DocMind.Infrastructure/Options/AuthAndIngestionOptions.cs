@@ -22,7 +22,7 @@ public sealed class IngestionOptions
     public long MaxFileSizeBytes { get; set; } = 25 * 1024 * 1024;
     public int MinImageDimensionPx { get; set; } = 64;
     public int MinImageBytes { get; set; } = 2048;
-    public PdfLayoutMode PdfLayoutMode { get; set; } = PdfLayoutMode.HybridPdfPig;
+    public bool PdfLayoutRegions { get; set; }
     public Uri? PdfLayoutSidecarUrl { get; set; }
     public long MaxDecompressedBytes { get; set; } = 100L * 1024 * 1024;
     public int MaxArchiveEntries { get; set; } = 2000;
@@ -30,6 +30,34 @@ public sealed class IngestionOptions
     public int MaxOcrPagesPerFile { get; set; } = 30;
     public int MaxOcrPagesPerDay { get; set; } = 100;
     public int VisionOcrTimeoutSeconds { get; set; } = 45;
+
+    public string LayoutModelPath { get; set; } = "doclayout_yolo.onnx";
+    public int RegionCropPaddingPx { get; set; } = 10;
+    public int MaxRegionsPerBatch { get; set; } = 6;
+    public int MaxRegionsPerPage { get; set; } = 500;
+    public int RenderScalePx { get; set; } = 2000;
+    public int PopplerTimeoutSeconds { get; set; } = 15;
+    public int PopplerConcurrency { get; set; } = 2;
+    public double LayoutConfidenceThreshold { get; set; } = 0.25;
+    public double NeedsReviewThreshold { get; set; } = 0.75;
+    public int InspectorListLimit { get; set; } = 200;
+    public long MaxDiagnosticsBytes { get; set; } = 4L * 1024 * 1024;
+    public int ChunkMaxChars { get; set; } = 800;
+    public int ChunkOverlapChars { get; set; } = 150;
+    public bool AllowMockInDevelopment { get; set; }
+    public int MaxOcrParallelism { get; set; } = 3;
+    public double ScanCoverageThreshold { get; set; } = 0.85;
+    public int MinCleanNativeCharsPerPage { get; set; } = 40;
+    public double MaxNativeTextNoiseRatio { get; set; } = 0.18;
+
+    internal int OcrParallelism => Math.Clamp(MaxOcrParallelism, 1, 4);
 }
 
-public enum PdfLayoutMode { HybridPdfPig, LayoutSidecar, FullPageVision }
+public sealed class ApiOptions
+{
+    public const string SectionName = "Api";
+
+    public long MaxUploadBytes { get; set; } = 50L * 1024 * 1024;
+    public int RagRateLimitPermitsPerMinute { get; set; } = 60;
+    public int AuthRedeemRateLimitPermitsPerMinute { get; set; } = 10;
+}

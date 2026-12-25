@@ -5,7 +5,7 @@ import { useRouter } from "next/navigation";
 import Link from "next/link";
 import { ArrowRight, Gauge, KeyRound, Lock, ShieldCheck, Timer } from "lucide-react";
 
-const API_URL = process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:5080";
+import { API_URL } from "@/lib/apiOrigin.mjs";
 
 export default function RecruiterInvitePage() {
   const router = useRouter();

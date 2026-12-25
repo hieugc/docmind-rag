@@ -52,7 +52,37 @@ those slash commands. Recheck discovery after upgrades or a workspace change.
   explicitly. [IDE workflows](https://antigravity.google/docs/ide/workflows/)
   are deprecated.
 
+## Phase-Scoped Skill & MCP Matrix
+
+Keep the active tool set small. Unused MCP servers and skills bloat context and degrade tool selection. Load only the `2–3` skills matching your active phase:
+
+| Phase / Scope | MCP Servers | Required Reads / Skills |
+| --- | --- | --- |
+| **Phase 1 / Ingestion (Backend)** | **0** (local CLI: `dotnet`, `git`, `psql`, `bash scripts/verify.sh`) | `docmind-change`, `docmind-ingestion-security`, `google-coding-best-practices` |
+| **Phase 2 / Retrieval, Chat & Migration (Backend)** | **0** (local CLI: `dotnet`, `git`, `psql`, `bash scripts/verify.sh`) | `docmind-change`, `rag-retrieval-eval`, `ef-pgvector-migration` |
+| **Phase 3 / Frontend (`web/`) & CJK** | **Stitch MCP only** | `docmind-change`, `web/AGENTS.md`, `stitch-nextjs-ui` (+ `ef-pgvector-migration` if DB schema changes) |
+
+**Role split:**
+- **Antigravity App:** interactive `/plan`, Stitch UI, browser checks, and final review.
+- **Headless CLI (`codex exec`):** autonomous backend tasks run by the Outer Harness below.
+
+## Outer harness loop
+
+Autonomous runs use `[LOOP_MODE]` from [AGENTS.md §1](../AGENTS.md#1-execution-modes).
+Templates are in [docs/loop-templates](loop-templates/).
+
+1. **Isolate:** create a `git worktree` per run, for example `git worktree add ../docmind-loop -b loop/run-1`. The main checkout is never edited. The harness merges accepted commits afterwards.
+2. **State:** keep `.loop/tasks.json`, `.loop/progress.md` and `.loop/last_error.log` in the ignored `.loop/` directory ([tasks.example.json](loop-templates/tasks.example.json)).
+3. **One task, one fresh session:** pick the first `pending` task, start a new `codex exec` with `[LOOP_MODE]` plus that task JSON, using the task's `mcp_profile` and `skills`.
+4. **Hard timeout:** wrap each session in a timeout, for example `timeout 1800 codex exec ...`. A timeout counts as a failed attempt.
+5. **Verify:** run the task's `verify_cmd`. On failure write the output to `last_error.log`, increment `retries`, and retry in a fresh session with the sanitized error. Stop at `MAX_RETRIES=3` and mark the task `blocked`.
+6. **Diff guard:** reject the attempt if the diff touches paths outside `allowed_paths`, or touches `scripts/verify.sh`, `.githooks/` or `tests/DocMind.UnitTests/ArchitectureTests.cs`, or removes or skips tests.
+7. **Independent review:** run a separate read-only session with [reviewer-prompt.md](loop-templates/reviewer-prompt.md). Only `"verdict": "approve"` proceeds.
+8. **Commit:** the harness makes the local commit in the worktree. Nothing is pushed; a person approves any push.
+
 ## Connect Stitch
+
+Only needed for frontend sessions. Backend sessions should not load it.
 
 Create a key in Stitch settings and make it available as `STITCH_API_KEY` in the environment that launches Codex. Back up `~/.codex/config.toml` before adding these tables. Keep the key out of the file and out of Git.
 

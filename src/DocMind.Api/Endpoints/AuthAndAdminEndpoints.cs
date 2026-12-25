@@ -13,16 +13,18 @@ public static class AuthAndAdminEndpoints
 {
     public static void MapAuthAndAdminEndpoints(this IEndpointRouteBuilder app)
     {
-        app.MapGet("/api/health", (IOptions<AiOptions> ai, IOptions<AuthOptions> auth, IReranker reranker, IConfiguration cfg) =>
+        app.MapGet("/api/health", (IOptions<AiOptions> ai, IOptions<EmbeddingOptions> embedding, IOptions<AuthOptions> auth, IReranker reranker) =>
         {
             var effectiveProvider = string.IsNullOrWhiteSpace(ai.Value.ApiKey) ? "Mock" : ai.Value.Provider;
-            var storeType = cfg.GetValue<bool>("Persistence:UseInMemoryStore") ? "InMemory" : "PostgreSQL+pgvector";
+            var resolvedEmb = ResolvedEmbeddingSettings.Resolve(ai.Value, embedding.Value);
+            const string storeType = "PostgreSQL+pgvector";
             return Results.Ok(new
             {
                 status = "healthy",
                 provider = effectiveProvider,
                 chatModel = ai.Value.ChatModel,
-                embeddingModel = ai.Value.EmbeddingModel,
+                embeddingProvider = resolvedEmb.Provider,
+                embeddingModel = resolvedEmb.Model,
                 store = storeType,
                 authMode = auth.Value.Mode,
                 rerankEnabled = reranker.IsEnabled
@@ -114,6 +116,7 @@ public static class AuthAndAdminEndpoints
             CreateAccountRequest req,
             IDocumentStore store,
             DocumentIngestionService ingestion,
+            IOptions<ApiOptions> apiOptions,
             HttpContext httpContext,
             IWebHostEnvironment env,
             CancellationToken ct) =>
@@ -124,6 +127,7 @@ public static class AuthAndAdminEndpoints
                 return Results.BadRequest(new { error = "OCR page limits cannot be negative." });
 
             var rawToken = $"dm_{Convert.ToHexStringLower(RandomNumberGenerator.GetBytes(16))}";
+            var maxUploadBytes = Math.Clamp(apiOptions.Value.MaxUploadBytes, 1024L, 512L * 1024 * 1024);
             var account = new ProvisionedAccount
             {
                 Label = req.Label.Trim(),
@@ -131,7 +135,7 @@ public static class AuthAndAdminEndpoints
                 InviteTokenHash = AuthTokenService.HashToken(rawToken),
                 MaxNotebooks = Math.Clamp(req.MaxNotebooks, 1, 50),
                 MaxDocuments = Math.Clamp(req.MaxDocuments, 1, 200),
-                MaxFileSizeBytes = Math.Clamp(req.MaxFileSizeBytes, 1024, 50 * 1024 * 1024),
+                MaxFileSizeBytes = Math.Clamp(req.MaxFileSizeBytes, 1024, maxUploadBytes),
                 MaxRequestsPerDay = Math.Clamp(req.MaxRequestsPerDay, 1, 1000),
                 MaxOcrPagesPerFile = req.MaxOcrPagesPerFile,
                 MaxOcrPagesPerDay = req.MaxOcrPagesPerDay,

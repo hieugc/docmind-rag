@@ -19,7 +19,7 @@ internal static class BoundedParserProcess
         }
         catch (Win32Exception ex)
         {
-            throw new InvalidOperationException($"{tool} is unavailable.", ex);
+            throw new ParserToolUnavailableException(tool, ex);
         }
 
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
@@ -48,3 +48,6 @@ internal static class BoundedParserProcess
             throw new InvalidOperationException($"{tool} failed with exit code {process.ExitCode}.");
     }
 }
+
+internal sealed class ParserToolUnavailableException(string tool, Win32Exception inner)
+    : InvalidOperationException($"{tool} is unavailable.", inner);

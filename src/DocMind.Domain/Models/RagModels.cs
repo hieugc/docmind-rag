@@ -57,7 +57,8 @@ public sealed record RetrievalMetrics(
     long RerankMs = 0,
     bool Reranked = false,
     bool RerankFallback = false,
-    string? RewrittenQuery = null);
+    string? RewrittenQuery = null,
+    bool FullContextUsed = false);
 
 public sealed record ChatStreamEvent(
     string Type,

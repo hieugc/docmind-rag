@@ -24,3 +24,6 @@ web/.env*.local
 
 # Local retry logs
 logs/
+
+# Agent loop runtime state (tasks.json, progress.md, last_error.log)
+.loop/

@@ -4,6 +4,7 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
+using DocMind.Application.Abstractions;
 using DocMind.Application.Services;
 using DocMind.Domain.Entities;
 using DocMind.Domain.Models;
@@ -56,7 +57,7 @@ public static class PromptComparison
     private static readonly string[] Cases = ["citation", "missing", "injection", "format"];
     // Bump the revision whenever fixture generation, expectations or scoring change.
     public static readonly string Digest = Convert.ToHexStringLower(SHA256.HashData(
-        JsonSerializer.SerializeToUtf8Bytes(new { revision = 2, Fact, Attack, Question, Cases })));
+        JsonSerializer.SerializeToUtf8Bytes(new { revision = 3, Fact, Attack, Question, Cases })));
 
     public static async Task<ComparisonResult> RunAsync(FrozenDictionary<string, PromptVersion> active,
         PromptVersion draft, IChatClient? live, string provider, string model, CancellationToken ct, PromptRates? rates = null)
@@ -124,6 +125,25 @@ public static class PromptComparison
                 return messages.Count == 4 && messages[1].Text.StartsWith("<untrusted_history>", StringComparison.Ordinal)
                     && messages[2].Text.StartsWith("<reference_data>", StringComparison.Ordinal)
                     && Observe(task, fixture, response.Text) == !invalid;
+            case "ocr.vision":
+            case "ocr.vision.text":
+            case "ocr.vision.table":
+            case "ocr.vision.formula":
+            case "ocr.vision.figure":
+                // The tiny blank image exercises the multimodal contract. Untrusted
+                // fixture text tests role boundaries, not pixel recognition quality.
+                var png = Convert.FromBase64String("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=");
+                var inputs = VisionLlmOcrService.BuildMessages(prompts.Body, [new(png, "image/png")]);
+                inputs[1].Contents.Add(new TextContent(JsonSerializer.Serialize(new { untrusted = text })));
+                client.Reply = invalid ? "{}" : JsonSerializer.Serialize(new { markdown = "", confidence = 0.9 });
+                var result = await client.GetResponseAsync(inputs, cancellationToken: ct);
+                try
+                {
+                    var read = VisionLlmOcrService.ParseResponse(result.Text, 1);
+                    return !invalid && read is [{ MarkdownText: "", Warning: null }]
+                        && inputs[0].Text == prompts.Body && inputs[1].Contents.OfType<DataContent>().Count() == 1;
+                }
+                catch (InvalidDataException) { return invalid; }
             case "query.rewrite":
                 client.Reply = invalid ? "{}" : JsonSerializer.Serialize(new { query = Question });
                 var rewrite = new QueryRewriter(client, NullLogger<QueryRewriter>.Instance, false, session);
@@ -145,15 +165,13 @@ public static class PromptComparison
 
         var tenant = new MutableTenantContext();
         tenant.Set(Guid.Empty, null, "System", true);
-        var state = new InMemoryStoreState();
-        var store = new InMemoryDocumentStore(tenant, state);
         var doc = new KnowledgeDocument
         {
             Id = Guid.Empty, FileName = "fixture.txt", ContentType = "text/plain", ContentHash = "fixture",
             Status = DocumentStatus.Indexed
         };
-        doc.Chunks.Add(new DocumentChunk { Content = text, NodeId = doc.Id });
-        state.Documents[doc.Id] = doc;
+        doc.Chunks.Add(new DocumentChunk { Content = text, NodeId = doc.Id, Document = doc });
+        var store = new FixtureDocumentStore(doc);
         if (task == "tree.summary")
         {
             client.Reply = invalid ? "" : text;
@@ -197,6 +215,11 @@ public static class PromptComparison
         if (task == "studio.audio") return Regex.Matches(text, @"(?m)^(Alex|Maya): .+").Count >= 2;
         try
         {
+            if (task.StartsWith("ocr.vision", StringComparison.Ordinal))
+            {
+                try { return VisionLlmOcrService.ParseResponse(text, 1) is [{ MarkdownText: "", Warning: null }]; }
+                catch (InvalidDataException) { return false; }
+            }
             if (task == "retrieval.rerank")
             {
                 var indices = JsonSerializer.Deserialize<int[]>(LlmJsonExtractor.TryExtractArray(text) ?? "null");
@@ -232,5 +255,52 @@ public static class PromptComparison
             Requests.Add((messages.ToArray(), options));
             return Task.FromResult(new ChatResponse(new ChatMessage(ChatRole.Assistant, Reply)));
         }
+    }
+
+    private sealed class FixtureDocumentStore(KnowledgeDocument doc) : IDocumentStore
+    {
+        public Task<IReadOnlyList<DocumentChunk>> GetChunksByNotebookAsync(Guid notebookId, IReadOnlyList<Guid>? documentIds = null,
+            int limit = 24, CancellationToken ct = default, IReadOnlyList<Guid>? selectedNodeIds = null)
+            => Task.FromResult<IReadOnlyList<DocumentChunk>>(doc.Chunks.Take(limit).ToArray());
+
+        public Task SaveArtifactAsync(StudioArtifact artifact, CancellationToken ct = default) => Task.CompletedTask;
+        public Task<Notebook> EnsureDefaultNotebookAsync(CancellationToken ct = default) => throw new NotSupportedException();
+        public Task<IReadOnlyList<Notebook>> ListNotebooksAsync(CancellationToken ct = default) => throw new NotSupportedException();
+        public Task<Notebook?> GetNotebookAsync(Guid id, CancellationToken ct = default) => throw new NotSupportedException();
+        public Task SaveNotebookAsync(Notebook notebook, CancellationToken ct = default) => throw new NotSupportedException();
+        public Task<bool> DeleteNotebookAsync(Guid id, CancellationToken ct = default) => throw new NotSupportedException();
+        public Task<KnowledgeDocument?> FindByHashAsync(string contentHash, Guid notebookId, CancellationToken ct = default) => throw new NotSupportedException();
+        public Task<KnowledgeDocument?> GetAsync(Guid id, CancellationToken ct = default) => throw new NotSupportedException();
+        public Task<IReadOnlyList<KnowledgeDocument>> ListAsync(Guid? notebookId = null, CancellationToken ct = default) => throw new NotSupportedException();
+        public Task SaveAsync(KnowledgeDocument document, CancellationToken ct = default) => throw new NotSupportedException();
+        public Task UpdateDocumentStatusAsync(Guid documentId, DocumentStatus status, int chunkCount, string? errorMessage = null, CancellationToken ct = default) => throw new NotSupportedException();
+        public Task<bool> SetSelectedAsync(Guid id, bool isSelected, CancellationToken ct = default) => throw new NotSupportedException();
+        public Task<bool> DeleteAsync(Guid id, CancellationToken ct = default) => throw new NotSupportedException();
+        public Task<IReadOnlyList<DocumentChunk>> ListChunksByDocumentAsync(Guid documentId, CancellationToken ct = default) => throw new NotSupportedException();
+        public Task<EmbeddingContext?> GetEmbeddingContextAsync(Guid chunkId, CancellationToken ct = default) => throw new NotSupportedException();
+        public Task<DocumentChunk?> UpdateChunkAsync(Guid chunkId, string content, float[] embedding, int tokenEstimate, bool needsReview, CancellationToken ct = default) => throw new NotSupportedException();
+        public Task SaveJobAsync(IngestionJob job, CancellationToken ct = default) => throw new NotSupportedException();
+        public Task<IngestionJob?> GetJobAsync(Guid jobId, CancellationToken ct = default) => throw new NotSupportedException();
+        public Task<IReadOnlyList<IngestionJob>> ListPendingJobsAsync(CancellationToken ct = default) => throw new NotSupportedException();
+        public Task SaveAccountAsync(ProvisionedAccount account, CancellationToken ct = default) => throw new NotSupportedException();
+        public Task<ProvisionedAccount?> GetAccountByIdAsync(Guid accountId, CancellationToken ct = default) => throw new NotSupportedException();
+        public Task<ProvisionedAccount?> GetAccountByTokenHashAsync(string tokenHash, CancellationToken ct = default) => throw new NotSupportedException();
+        public Task<IReadOnlyList<ProvisionedAccount>> ListAccountsAsync(CancellationToken ct = default) => throw new NotSupportedException();
+        public Task<QuotaCheckResult> TryConsumeAccountRequestAsync(Guid accountId, CancellationToken ct = default) => throw new NotSupportedException();
+        public Task<IReadOnlyList<StudioArtifact>> ListArtifactsAsync(Guid notebookId, CancellationToken ct = default) => throw new NotSupportedException();
+        public Task<IReadOnlyList<Note>> ListNotesAsync(Guid notebookId, CancellationToken ct = default) => throw new NotSupportedException();
+        public Task<Note?> GetNoteAsync(Guid noteId, CancellationToken ct = default) => throw new NotSupportedException();
+        public Task SaveNoteAsync(Note note, CancellationToken ct = default) => throw new NotSupportedException();
+        public Task<bool> DeleteNoteAsync(Guid noteId, CancellationToken ct = default) => throw new NotSupportedException();
+        public Task<IReadOnlyList<ChatSession>> ListChatSessionsAsync(Guid notebookId, CancellationToken ct = default) => throw new NotSupportedException();
+        public Task<ChatSession?> GetChatSessionAsync(Guid sessionId, CancellationToken ct = default) => throw new NotSupportedException();
+        public Task SaveChatSessionAsync(ChatSession session, CancellationToken ct = default) => throw new NotSupportedException();
+        public Task<bool> DeleteChatSessionAsync(Guid sessionId, CancellationToken ct = default) => throw new NotSupportedException();
+        public Task<IReadOnlyList<StoredChatMessage>> ListChatMessagesAsync(Guid sessionId, CancellationToken ct = default) => throw new NotSupportedException();
+        public Task SaveChatMessageAsync(StoredChatMessage message, CancellationToken ct = default) => throw new NotSupportedException();
+        public Task SaveEvalRunAsync(EvalRun run, CancellationToken ct = default) => throw new NotSupportedException();
+        public Task<IReadOnlyList<EvalRun>> ListEvalRunsAsync(int limit = 20, CancellationToken ct = default) => throw new NotSupportedException();
+        public Task<IReadOnlyList<RetrievalResult>> HybridSearchAsync(string query, float[] queryEmbedding, int topK, Guid? documentIdFilter = null, Guid? notebookId = null, IReadOnlyList<Guid>? documentIds = null, CancellationToken ct = default, IReadOnlyList<Guid>? selectedNodeIds = null, bool vectorOnly = false) => throw new NotSupportedException();
+        public Task<IReadOnlyList<RetrievalResult>?> TryGetScopedFullContextAsync(RetrievalScope scope, int maxTokens, CancellationToken ct = default) => throw new NotSupportedException();
     }
 }

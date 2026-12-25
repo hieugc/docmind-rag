@@ -143,7 +143,7 @@ public sealed class DocumentTreeTests
     }
 
     [PostgresFact]
-    public async Task PostgreSqlTreeMatchesInMemoryScopeAndRejectsForeignTenant()
+    public async Task PostgreSqlTreeRespectsScopeAndRejectsForeignTenant()
     {
         var database = $"docmind_tree_{Guid.NewGuid():N}";
         var settings = new NpgsqlConnectionStringBuilder(Environment.GetEnvironmentVariable("DOCMIND_TEST_POSTGRES")) { Pooling = false };
@@ -175,25 +175,19 @@ public sealed class DocumentTreeTests
             Assert.True(await db.Notebooks.AnyAsync(row => row.Id == notebook));
 
             var postgres = new PostgresDocumentStore(db, tenant);
-            var memory = new InMemoryDocumentStore(tenant, new InMemoryStoreState());
             var document = await BuildDocumentAsync(tenant.TenantId, notebook);
-            await memory.SaveAsync(document);
             await postgres.SaveAsync(document);
             var scope = new RetrievalScope(notebook, null, null, [document.Nodes[1].Id]);
             var vector = document.Chunks[0].Embedding!;
-            foreach (var store in new IDocumentStore[] { memory, postgres })
-            {
-                var hits = await store.HybridSearchAsync("Wednesday", vector, 10, notebookId: notebook,
-                    selectedNodeIds: scope.NodeIds);
-                Assert.Equal(document.Chunks[0].Id, Assert.Single(hits).ChunkId);
-                var treeStore = Assert.IsAssignableFrom<IDocumentTreeStore>(store);
-                var expanded = Assert.Single(await treeStore.ExpandContextAsync(hits, scope, 3));
-                Assert.Contains("Interview", expanded.Breadcrumb);
-                Assert.Empty(await store.HybridSearchAsync("Wednesday", vector, 5, selectedNodeIds: []));
-                Assert.Empty(await treeStore.SearchSummariesAsync(vector, scope, 5));
-                Assert.NotEmpty(await treeStore.SearchSummariesAsync(vector, scope with { NodeIds = null }, 5));
-                await VerifyBroadQueryEvidenceAsync(store, treeStore, tenant, document);
-            }
+            var hits = await postgres.HybridSearchAsync("Wednesday", vector, 10, notebookId: notebook,
+                selectedNodeIds: scope.NodeIds);
+            Assert.Equal(document.Chunks[0].Id, Assert.Single(hits).ChunkId);
+            var expanded = Assert.Single(await postgres.ExpandContextAsync(hits, scope, 3));
+            Assert.Contains("Interview", expanded.Breadcrumb);
+            Assert.Empty(await postgres.HybridSearchAsync("Wednesday", vector, 5, selectedNodeIds: []));
+            Assert.Empty(await postgres.SearchSummariesAsync(vector, scope, 5));
+            Assert.NotEmpty(await postgres.SearchSummariesAsync(vector, scope with { NodeIds = null }, 5));
+            await VerifyBroadQueryEvidenceAsync(postgres, postgres, tenant, document);
 
             db.ChangeTracker.Clear();
             var before = Assert.IsType<DocumentTreeSnapshot>(await postgres.GetTreeAsync(document.Id));
@@ -222,9 +216,13 @@ public sealed class DocumentTreeTests
     [Fact]
     public async Task BroadQueryUsesRankedLeafEvidenceAndScopedSummaries()
     {
+        using var testDb = TestPostgresDatabase.Create();
         var tenant = new MutableTenantContext();
         tenant.Set(Guid.NewGuid(), null, "Admin", true);
-        var store = new InMemoryDocumentStore(tenant, new InMemoryStoreState());
+        var options = new DbContextOptionsBuilder<DocMindDbContext>()
+            .UseNpgsql(testDb.ConnectionString, npgsql => npgsql.UseVector()).Options;
+        await using var db = new DocMindDbContext(options, tenant);
+        var store = new PostgresDocumentStore(db, tenant);
         var notebook = await store.EnsureDefaultNotebookAsync();
         var document = await BuildDocumentAsync(tenant.TenantId, notebook.Id);
         await store.SaveAsync(document);

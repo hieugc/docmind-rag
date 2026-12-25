@@ -1,9 +1,11 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
-import { FileText, FolderPlus, Loader2, RefreshCw, Trash2, Upload } from "lucide-react";
+import Link from "next/link";
+import { FileText, FolderPlus, Loader2, RefreshCw, ScanSearch, ShieldAlert, Trash2, Upload } from "lucide-react";
 
-const API_URL = process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:5080";
+import { API_URL, apiRequest, checkEngineReadiness, waitForJob } from "../workspace/api";
+import type { EngineStatus } from "../workspace/types";
 
 interface Notebook {
   id: string;
@@ -45,6 +47,8 @@ export function NotebooksPanel() {
 
   const [docs, setDocs] = useState<DocItem[]>([]);
   const [activeDocId, setActiveDocId] = useState("");
+  const uploadRequest = useRef<AbortController | null>(null);
+  const [uploadProgress, setUploadProgress] = useState("");
   const [isUploading, setIsUploading] = useState(false);
 
   const [chunks, setChunks] = useState<ChunkItem[]>([]);
@@ -55,6 +59,7 @@ export function NotebooksPanel() {
   const [isReOcring, setIsReOcring] = useState(false);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [engineStatus, setEngineStatus] = useState<EngineStatus>();
   const fileInputRef = useRef<HTMLInputElement>(null);
 
   const loadChunks = useCallback(async (docId: string) => {
@@ -109,6 +114,9 @@ export function NotebooksPanel() {
 
   useEffect(() => {
     let active = true;
+    void checkEngineReadiness().then((status) => {
+      if (active) setEngineStatus(status);
+    }).catch(() => {});
     fetch(`${API_URL}/api/notebooks`, { credentials: "include" })
       .then(async (res) => {
         if (!active || !res.ok) return;
@@ -148,10 +156,13 @@ export function NotebooksPanel() {
       });
     return () => {
       active = false;
+      uploadRequest.current?.abort();
     };
   }, []);
 
   const handleSelectNotebook = async (nbId: string) => {
+    uploadRequest.current?.abort();
+    setIsUploading(false);
     setActiveNotebookId(nbId);
     setStatusMsg(null);
     await loadDocs(nbId);
@@ -202,39 +213,29 @@ export function NotebooksPanel() {
   const handleUpload = async (file: File) => {
     if (!activeNotebookId) return;
     setError(null);
+    const request = new AbortController();
+    uploadRequest.current = request;
+    setUploadProgress("");
+    setStatusMsg(null);
     setIsUploading(true);
     try {
       const form = new FormData();
       form.append("file", file);
-      const res = await fetch(`${API_URL}/api/documents?notebookId=${activeNotebookId}`, {
-        method: "POST",
-        credentials: "include",
-        body: form,
+      const res = await apiRequest(`/api/documents?notebookId=${activeNotebookId}`, {
+        method: "POST", body: form, signal: request.signal,
       });
-      if (!res.ok) {
-        const body = await res.json().catch(() => ({}));
-        throw new Error(body.error ?? "Upload failed");
-      }
-      const uploadJson = await res.json();
-      await loadDocs(activeNotebookId);
-
-      if (res.status === 202 && uploadJson.jobId) {
-        for (let i = 0; i < 60; i++) {
-          await new Promise((r) => setTimeout(r, 400));
-          const jobRes = await fetch(`${API_URL}/api/jobs/${uploadJson.jobId}`, { credentials: "include" });
-          if (!jobRes.ok) break;
-          const jobJson = await jobRes.json();
-          if (jobJson.status === "Ready") break;
-          if (jobJson.status === "Failed") {
-            throw new Error(jobJson.errorMessage ?? "Background ingestion failed");
-          }
-        }
-        await loadDocs(activeNotebookId);
+      const upload = await res.json();
+      if (res.status === 202 && upload.jobId) {
+        const summary = await waitForJob(upload.jobId, setUploadProgress, request.signal);
+        setStatusMsg(summary);
       }
     } catch (e) {
-      setError(e instanceof Error ? e.message : "Upload failed");
+      if (!request.signal.aborted) setError(e instanceof Error ? e.message : "Upload failed");
     } finally {
-      setIsUploading(false);
+      if (!request.signal.aborted) {
+        setIsUploading(false);
+        await loadDocs(activeNotebookId).catch(() => setError("Could not refresh documents."));
+      }
     }
   };
 
@@ -323,6 +324,15 @@ export function NotebooksPanel() {
 
   return (
     <div className="flex min-h-0 min-w-0 flex-1 flex-col">
+      {engineStatus && !engineStatus.ready && engineStatus.code === "OCR_ENGINE_UNAVAILABLE" && (
+        <div role="alert" className="flex flex-wrap items-center gap-2 border-b border-rose-500/40 bg-rose-500/10 px-4 py-2 text-xs text-rose-300">
+          <ShieldAlert className="size-4 shrink-0" />
+          <span className="min-w-0 flex-1 break-words">
+            <strong>OCR_ENGINE_UNAVAILABLE:</strong> Vision OCR Engine unavailable — configure AI Provider, <code className="font-mono">doclayout_yolo.onnx</code>, and <code className="font-mono">pdftoppm</code> before uploading PDFs.
+            {engineStatus.error ? ` (${engineStatus.error})` : ""}
+          </span>
+        </div>
+      )}
       {error && (
         <div role="alert" className="border-b border-rose-500/30 bg-rose-500/10 px-4 py-2 text-xs text-rose-300">{error}</div>
       )}
@@ -378,7 +388,7 @@ export function NotebooksPanel() {
               />
               <button type="button" disabled={isUploading || !activeNotebookId} onClick={() => fileInputRef.current?.click()} className="dm-button">
                 {isUploading ? <Loader2 className="size-3.5 animate-spin" /> : <Upload className="size-3.5" />}
-                Upload File
+                <span aria-live="polite" className="font-mono tabular-nums">{isUploading ? uploadProgress || "Uploading…" : "Upload File"}</span>
               </button>
             </div>
           </header>
@@ -392,6 +402,7 @@ export function NotebooksPanel() {
                     <th scope="col" className="px-2 font-medium">Chunks</th>
                     <th scope="col" className="px-2 font-medium">Status</th>
                     <th scope="col" className="px-2 font-medium">Active</th>
+                    <th scope="col" className="px-2 font-medium">Inspect</th>
                     <th scope="col" aria-label="Delete" className="px-2 font-medium" />
                   </tr>
                 </thead>
@@ -424,6 +435,15 @@ export function NotebooksPanel() {
                       </td>
                       <td className="px-2">
                         <input type="checkbox" checked={doc.isSelected} onChange={() => void handleToggleDoc(doc)} aria-label={`Use ${doc.fileName} as a source`} className="size-4 accent-indigo-500" />
+                      </td>
+                      <td className="px-2">
+                        <Link
+                          href={`/manage?tab=ocr&documentId=${doc.id}&page=1`}
+                          aria-label={`Inspect OCR layout for ${doc.fileName}`}
+                          className="dm-icon size-7 text-indigo-300 hover:text-indigo-200"
+                        >
+                          <ScanSearch className="size-3.5" />
+                        </Link>
                       </td>
                       <td className="px-2">
                         <button type="button" onClick={() => void handleDeleteDoc(doc.id)} aria-label={`Delete ${doc.fileName}`} className="dm-icon size-7 hover:text-rose-400">

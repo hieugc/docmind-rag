@@ -3,7 +3,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { Pin, Plus, StickyNote, Trash2 } from "lucide-react";
 
-const API_URL = process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:5080";
+import { API_URL } from "@/lib/apiOrigin.mjs";
 
 interface Notebook {
   id: string;

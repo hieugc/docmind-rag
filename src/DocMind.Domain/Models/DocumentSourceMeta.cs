@@ -11,7 +11,9 @@ public sealed record DocumentSourceMeta(
     int? RowEnd = null,
     string? Xpath = null,
     string? FigureUrl = null,
-    int? FigureIndex = null)
+    int? FigureIndex = null,
+    string? ExtractionMethod = null,
+    string? RegionType = null)
 {
     private static readonly JsonSerializerOptions Options = new(JsonSerializerDefaults.Web)
     {

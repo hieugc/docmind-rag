@@ -1,0 +1,40 @@
+{
+  "tasks": [
+    {
+      "id": "T-001",
+      "title": "Reject unknown session ID with a generic 404",
+      "scope": "backend",
+      "mcp_profile": "none",
+      "skills": ["docmind-change", "rag-retrieval-eval"],
+      "allowed_paths": [
+        "src/DocMind.Application/**",
+        "src/DocMind.Api/Endpoints/**",
+        "tests/DocMind.IntegrationTests/**"
+      ],
+      "verify_cmd": "bash scripts/verify.sh backend",
+      "acceptance": [
+        "POST /api/chat/stream with an unknown session ID returns 404 before SSE starts",
+        "Quota, sessions and messages are unchanged after the rejected request",
+        "A True Red test on the HTTP endpoint failed on assertion before the fix"
+      ],
+      "status": "pending",
+      "retries": 0
+    },
+    {
+      "id": "T-002",
+      "title": "Example frontend task",
+      "scope": "frontend",
+      "mcp_profile": "stitch",
+      "skills": ["stitch-nextjs-ui"],
+      "allowed_paths": ["web/components/**", "web/tests/**"],
+      "verify_cmd": "bash scripts/verify.sh frontend",
+      "acceptance": [
+        "pnpm lint reports 0 warnings",
+        "legacy-scan reports 0 findings",
+        "SSE and 401/403/429 handling are unchanged"
+      ],
+      "status": "pending",
+      "retries": 0
+    }
+  ]
+}

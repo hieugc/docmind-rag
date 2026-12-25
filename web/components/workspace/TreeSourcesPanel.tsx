@@ -32,7 +32,7 @@ function Checkbox({ label, selected, total, disabled, onChange }: {
     className="mt-1 size-3.5 shrink-0 accent-indigo-500" checked={total > 0 && selected === total} disabled={disabled} onChange={onChange} />;
 }
 
-export function TreeSourcesPanel({ documents, choices, onChoice, onUpload, onSeed, onFailure, uploading, onPreview }: {
+export function TreeSourcesPanel({ documents, choices, onChoice, onUpload, onSeed, onFailure, uploading, uploadProgress, onPreview }: {
   documents: SourceDocument[];
   choices: TreeSelections;
   onChoice: (document: string, leaves: string[]) => void;
@@ -40,6 +40,7 @@ export function TreeSourcesPanel({ documents, choices, onChoice, onUpload, onSee
   onSeed: () => void;
   onFailure: (error: unknown) => void;
   uploading: boolean;
+  uploadProgress: string;
   onPreview: (document: SourceDocument) => void;
 }) {
   const [trees, setTrees] = useState<Record<string, SourceTree>>({});
@@ -180,7 +181,7 @@ export function TreeSourcesPanel({ documents, choices, onChoice, onUpload, onSee
         onDrop={(event) => { event.preventDefault(); setDragging(false); onUpload(Array.from(event.dataTransfer.files)); }}
         className={`mt-3 grid w-full shrink-0 justify-items-center gap-1 rounded-xl border border-dashed p-3 text-xs ${dragging ? "border-indigo-500 bg-indigo-500/10" : "border-ws-line bg-ws-card"}`}>
         <Upload size={17} className="text-indigo-400" />
-        {uploading ? "Processing sources…" : "Drop files or browse"}
+        <span aria-live="polite" className="font-mono text-[11px] tabular-nums text-ws-muted">{uploading ? uploadProgress || "Processing sources…" : "Drop files or browse"}</span>
       </button>
     </aside>
   );

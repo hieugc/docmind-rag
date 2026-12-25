@@ -49,3 +49,47 @@ for (const [status, code] of [[409, "session_notebook_mismatch"], [404, "session
     assert.deepEqual(messagesAfterChatError(partial, "user", "assistant", new Error("Interrupted")), partial);
   });
 }
+
+test("job polling displays page routes and review count until indexing is ready", async (t) => {
+  const { waitForJob } = await import("../components/workspace/api.ts");
+  const progress = {
+    totalPages: 8,
+    processedPages: 3,
+    routes: { native: 2, vision: 1 },
+    reviewPages: [2],
+    layoutStats: { totalRegionsDetected: 12, discardedNoiseRegions: 3, ocrRegionsProcessed: 9, ocrCacheHits: 4, duplicateSegments: 0 },
+  };
+  const updates = [];
+  const fetch = t.mock.method(globalThis, "fetch", async () => Response.json({
+    ...progress, status: updates.length ? "Ready" : "Processing",
+  }));
+  const finalLabel = await waitForJob("job", (value) => updates.push(value), undefined, 2, 0);
+  assert.match(updates[0], /3\/8 pages · native 2 · vision 1 · review 1/);
+  assert.match(finalLabel, /9 regions/);
+  assert.match(finalLabel, /3 noise/);
+  assert.match(finalLabel, /4 cached/);
+  assert.equal(fetch.mock.calls.length, 2);
+  assert.equal(fetch.mock.calls[0].arguments[0], origin + "/api/jobs/job");
+  assert.equal(fetch.mock.calls[0].arguments[1].credentials, "include");
+});
+
+test("unfinished, failed, or cancelled jobs do not report success", async (t) => {
+  const { waitForJob } = await import("../components/workspace/api.ts");
+  let job = { status: "Queued" };
+  const fetch = t.mock.method(globalThis, "fetch", async () => Response.json(job));
+  await assert.rejects(waitForJob("job", () => {}, undefined, 1, 0), /still processing/i);
+  job = { status: "Failed", errorMessage: "OCR file limit exceeded." };
+  await assert.rejects(waitForJob("job", () => {}, undefined, 1, 0), /OCR file limit/);
+  await assert.rejects(waitForJob("job", () => {}, AbortSignal.abort(), 1, 0), { name: "AbortError" });
+  assert.equal(fetch.mock.calls.length, 2);
+});
+
+test("checkEngineReadiness returns OCR_ENGINE_UNAVAILABLE when /health/ready returns 503", async (t) => {
+  const { checkEngineReadiness } = await import("../components/workspace/api.ts");
+  t.mock.method(globalThis, "fetch", async () =>
+    Response.json({ code: "OCR_ENGINE_UNAVAILABLE", error: "Layout model doclayout_yolo.onnx is missing." }, { status: 503 }));
+  const status = await checkEngineReadiness();
+  assert.equal(status.ready, false);
+  assert.equal(status.code, "OCR_ENGINE_UNAVAILABLE");
+  assert.match(status.error, /doclayout_yolo\.onnx/);
+});

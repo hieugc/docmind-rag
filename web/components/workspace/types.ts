@@ -66,6 +66,22 @@ export interface RetrievalMetrics {
   reranked?: boolean;
   rerankFallback?: boolean;
   rewrittenQuery?: string | null;
+  fullContextUsed?: boolean;
+}
+
+export interface LayoutStats {
+  totalRegionsDetected: number;
+  discardedNoiseRegions: number;
+  ocrRegionsProcessed: number;
+  ocrCacheHits: number;
+  duplicateSegments: number;
+}
+
+export interface EngineStatus {
+  ready: boolean;
+  code?: string;
+  error?: string;
+  reason?: string;
 }
 
 export interface Message {

@@ -1,0 +1,367 @@
+using System.Net;
+using System.Net.Http.Headers;
+using System.Net.Http.Json;
+using System.Text;
+using System.Text.Json;
+using DocMind.Application.Abstractions;
+using DocMind.Domain.Models;
+using DocMind.Infrastructure.Options;
+using DocMind.Infrastructure.Parsing;
+using Microsoft.AspNetCore.Hosting;
+using Microsoft.AspNetCore.Mvc.Testing;
+using Microsoft.AspNetCore.TestHost;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.DependencyInjection.Extensions;
+using Microsoft.Extensions.Options;
+using SkiaSharp;
+
+namespace DocMind.IntegrationTests;
+
+public sealed class SystemSettingsTests
+{
+    [PostgresFact]
+    public async Task EnforcedAdminSettings_RequireAuth_PersistOverrides_ValidateBounds_AndReset()
+    {
+        using var root = new EnforcedAuthWebFactory();
+        using var client = root.CreateClient();
+
+        var unauth = await client.GetAsync("/api/admin/settings");
+        Assert.Equal(HttpStatusCode.Unauthorized, unauth.StatusCode);
+
+        var recruiterRes = await SendAdminPostAsync(client, "/api/admin/accounts", new
+        {
+            label = "Settings Guard Recruiter",
+            maxNotebooks = 2,
+            maxDocuments = 10,
+            maxFileSizeBytes = 1024 * 1024,
+            maxRequestsPerDay = 20,
+            ttlHours = 24,
+            seedSampleDocs = false
+        });
+        Assert.Equal(HttpStatusCode.Created, recruiterRes.StatusCode);
+        var inviteToken = (await recruiterRes.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("inviteToken").GetString()!;
+
+        var redeemRes = await client.PostAsJsonAsync("/api/auth/redeem", new { inviteToken });
+        Assert.Equal(HttpStatusCode.OK, redeemRes.StatusCode);
+        var jwt = (await redeemRes.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("token").GetString()!;
+
+        using (var forbiddenReq = new HttpRequestMessage(HttpMethod.Get, "/api/admin/settings"))
+        {
+            forbiddenReq.Headers.Authorization = new AuthenticationHeaderValue("Bearer", jwt);
+            var forbidden = await client.SendAsync(forbiddenReq);
+            Assert.Equal(HttpStatusCode.Forbidden, forbidden.StatusCode);
+        }
+
+        using (var getReq = new HttpRequestMessage(HttpMethod.Get, "/api/admin/settings"))
+        {
+            getReq.Headers.Add("X-Admin-Key", "test-admin-key");
+            var res = await client.SendAsync(getReq);
+            Assert.Equal(HttpStatusCode.OK, res.StatusCode);
+            var payload = await res.Content.ReadFromJsonAsync<JsonElement>();
+            var settings = payload.GetProperty("settings");
+            Assert.Equal(2000, settings.GetProperty("renderScalePx").GetInt32());
+            Assert.Equal(0.25, settings.GetProperty("layoutConfidenceThreshold").GetDouble(), 3);
+            Assert.Equal(6, settings.GetProperty("maxRegionsPerBatch").GetInt32());
+            Assert.Equal(0.75, settings.GetProperty("needsReviewThreshold").GetDouble(), 3);
+            Assert.Equal(200, settings.GetProperty("inspectorListLimit").GetInt32());
+            Assert.Equal(4L * 1024 * 1024, settings.GetProperty("maxDiagnosticsBytes").GetInt64());
+            var baseline = payload.GetProperty("baseline");
+            Assert.Equal(800, baseline.GetProperty("chunkMaxChars").GetInt32());
+            Assert.Equal(150, baseline.GetProperty("chunkOverlapChars").GetInt32());
+        }
+
+        // Invalid range -> 400
+        using (var badReq = new HttpRequestMessage(HttpMethod.Put, "/api/admin/settings"))
+        {
+            badReq.Headers.Add("X-Admin-Key", "test-admin-key");
+            badReq.Content = JsonContent.Create(new { maxRegionsPerBatch = 99, layoutConfidenceThreshold = 2.5 });
+            var badRes = await client.SendAsync(badReq);
+            Assert.Equal(HttpStatusCode.BadRequest, badRes.StatusCode);
+        }
+
+        // Upload 2 documents to verify InspectorListLimit live override
+        await UploadMarkdownAsync(client, jwt, "doc-one.md", "# First\n\nAlpha document.");
+        await UploadMarkdownAsync(client, jwt, "doc-two.md", "# Second\n\nBeta document.");
+
+        using (var putReq = new HttpRequestMessage(HttpMethod.Put, "/api/admin/settings"))
+        {
+            putReq.Headers.Add("X-Admin-Key", "test-admin-key");
+            putReq.Content = JsonContent.Create(new
+            {
+                renderScalePx = 1600,
+                inspectorListLimit = 1,
+                layoutConfidenceThreshold = 0.4,
+                needsReviewThreshold = 0.85
+            });
+            var putRes = await client.SendAsync(putReq);
+            Assert.Equal(HttpStatusCode.OK, putRes.StatusCode);
+            var updated = await putRes.Content.ReadFromJsonAsync<JsonElement>();
+            Assert.Equal(1600, updated.GetProperty("settings").GetProperty("renderScalePx").GetInt32());
+            Assert.Equal(1, updated.GetProperty("settings").GetProperty("inspectorListLimit").GetInt32());
+            Assert.Equal(1600, updated.GetProperty("overrides").GetProperty("renderScalePx").GetInt32());
+        }
+
+        using (var listReq = new HttpRequestMessage(HttpMethod.Get, "/api/admin/ocr-inspector/documents"))
+        {
+            listReq.Headers.Add("X-Admin-Key", "test-admin-key");
+            var listRes = await client.SendAsync(listReq);
+            Assert.Equal(HttpStatusCode.OK, listRes.StatusCode);
+            var docs = (await listRes.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("documents").EnumerateArray().ToArray();
+            Assert.Single(docs);
+        }
+
+        using (var resetReq = new HttpRequestMessage(HttpMethod.Post, "/api/admin/settings/reset"))
+        {
+            resetReq.Headers.Add("X-Admin-Key", "test-admin-key");
+            var resetRes = await client.SendAsync(resetReq);
+            Assert.Equal(HttpStatusCode.OK, resetRes.StatusCode);
+            var body = await resetRes.Content.ReadFromJsonAsync<JsonElement>();
+            Assert.Equal(2000, body.GetProperty("settings").GetProperty("renderScalePx").GetInt32());
+            Assert.Equal(200, body.GetProperty("settings").GetProperty("inspectorListLimit").GetInt32());
+            Assert.Equal(JsonValueKind.Null, body.GetProperty("overrides").GetProperty("renderScalePx").ValueKind);
+        }
+
+        using (var listAfterResetReq = new HttpRequestMessage(HttpMethod.Get, "/api/admin/ocr-inspector/documents"))
+        {
+            listAfterResetReq.Headers.Add("X-Admin-Key", "test-admin-key");
+            var listRes = await client.SendAsync(listAfterResetReq);
+            Assert.Equal(HttpStatusCode.OK, listRes.StatusCode);
+            var docs = (await listRes.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("documents").EnumerateArray().ToArray();
+            Assert.Equal(2, docs.Length);
+        }
+    }
+
+    [PostgresFact]
+    public async Task EmbeddingOptions_DecouplesFromVisionProvider_AndDefaultsToOpenAiCheapestModel()
+    {
+        using var root = new EnforcedAuthWebFactory();
+        using var splitFactory = root.WithWebHostBuilder(b => b
+            .UseSetting("Ai:Provider", "Gemini")
+            .UseSetting("Ai:ApiKey", "gemini-only-key")
+            .UseSetting("Ai:ChatModel", "gemini-3.8-flash")
+            .UseSetting("Embedding:ApiKey", "openai-emb-key"));
+        using var client = splitFactory.CreateClient();
+
+        var health = await client.GetFromJsonAsync<JsonElement>("/api/health");
+        Assert.Equal("Gemini", health.GetProperty("provider").GetString());
+        Assert.Equal("gemini-3.8-flash", health.GetProperty("chatModel").GetString());
+        Assert.Equal("OpenAI", health.GetProperty("embeddingProvider").GetString());
+        Assert.Equal("text-embedding-3-small", health.GetProperty("embeddingModel").GetString());
+
+        // Missing separate Embedding:ApiKey while OCR uses non-OpenAI provider must fail-fast instead of sending Gemini key to OpenAI.
+        using var db = TestPostgresDatabase.Create();
+        using var missingEmbKeyFactory = new WebApplicationFactory<Program>().WithWebHostBuilder(b => b
+            .UseEnvironment("Development")
+            .UseSetting("Persistence:AutoMigrateOnStartup", "false")
+            .UseSetting("ConnectionStrings:DefaultConnection", db.ConnectionString)
+            .UseSetting("Ai:Provider", "Gemini")
+            .UseSetting("Ai:ApiKey", "gemini-only-key")
+            .UseSetting("Ai:ChatModel", "gemini-3.8-flash")
+            .UseSetting("Embedding:ApiKey", "")
+            .ConfigureTestServices(services =>
+            {
+                services.RemoveAll<ILayoutDetector>();
+                services.AddSingleton<ILayoutDetector>(new ReadyLayoutDetector());
+            }));
+        var readiness = missingEmbKeyFactory.Services.GetRequiredService<PdfEngineReadiness>();
+        Assert.NotNull(readiness.UnavailableReason);
+        Assert.Contains("Embedding", readiness.UnavailableReason, StringComparison.OrdinalIgnoreCase);
+
+        // Mock provider preserves Mock embeddings cleanly
+        using var mockClient = root.CreateClient();
+        var mockHealth = await mockClient.GetFromJsonAsync<JsonElement>("/api/health");
+        Assert.Equal("Mock", mockHealth.GetProperty("provider").GetString());
+        Assert.Equal("Mock", mockHealth.GetProperty("embeddingProvider").GetString());
+    }
+
+    [PostgresFact]
+    public async Task IngestionOptions_ChunkMaxCharsAndOverlap_AppliedByDocumentIngestionService()
+    {
+        using var root = new DocMindWebFactory();
+        using var factory = root.WithWebHostBuilder(b => b
+            .UseSetting("Ingestion:ChunkMaxChars", "180")
+            .UseSetting("Ingestion:ChunkOverlapChars", "30"));
+        using var client = factory.CreateClient();
+
+        var sentences = string.Join(" ", Enumerable.Range(1, 20)
+            .Select(i => $"Sentence number {i} describes configurable chunk budgets across DocMind."));
+        using var form = new MultipartFormDataContent();
+        using var content = new ByteArrayContent(Encoding.UTF8.GetBytes($"# Config\n\n{sentences}"));
+        content.Headers.ContentType = new MediaTypeHeaderValue("text/markdown");
+        form.Add(content, "file", "chunk-budget.md");
+
+        var upload = await client.PostAsync("/api/documents", form);
+        Assert.Equal(HttpStatusCode.Accepted, upload.StatusCode);
+        var uploaded = await upload.Content.ReadFromJsonAsync<JsonElement>();
+        var docId = uploaded.GetProperty("id").GetGuid();
+        var jobId = uploaded.GetProperty("jobId").GetGuid();
+
+        for (var i = 0; i < 60; i++)
+        {
+            var job = await client.GetFromJsonAsync<JsonElement>($"/api/jobs/{jobId}");
+            var status = job.GetProperty("status").GetString();
+            if (status == "Ready") break;
+            if (status == "Failed")
+                Assert.Fail($"Upload failed: {job.GetProperty("errorMessage").GetString()}");
+            await Task.Delay(50);
+        }
+
+        var chunks = await client.GetFromJsonAsync<JsonElement[]>($"/api/documents/{docId}/chunks");
+        Assert.NotNull(chunks);
+        Assert.True(chunks.Length >= 4, $"Expected >= 4 chunks at maxChars=180, got {chunks.Length}.");
+        Assert.All(chunks, c =>
+        {
+            var text = c.GetProperty("content").GetString()!;
+            Assert.True(text.Length <= 180, $"Chunk length {text.Length} exceeded configured maxChars 180.");
+        });
+    }
+
+    private static async Task<HttpResponseMessage> SendAdminPostAsync(HttpClient client, string url, object body)
+    {
+        using var req = new HttpRequestMessage(HttpMethod.Post, url) { Content = JsonContent.Create(body) };
+        req.Headers.Add("X-Admin-Key", "test-admin-key");
+        return await client.SendAsync(req);
+    }
+
+    private static async Task UploadMarkdownAsync(HttpClient client, string jwt, string fileName, string markdown)
+    {
+        using var form = new MultipartFormDataContent();
+        using var content = new ByteArrayContent(Encoding.UTF8.GetBytes(markdown));
+        content.Headers.ContentType = new MediaTypeHeaderValue("text/markdown");
+        form.Add(content, "file", fileName);
+        using var req = new HttpRequestMessage(HttpMethod.Post, "/api/documents") { Content = form };
+        req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", jwt);
+        var upload = await client.SendAsync(req);
+        Assert.Equal(HttpStatusCode.Accepted, upload.StatusCode);
+        var jobId = (await upload.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("jobId").GetGuid();
+
+        for (var i = 0; i < 60; i++)
+        {
+            using var jobReq = new HttpRequestMessage(HttpMethod.Get, $"/api/jobs/{jobId}");
+            jobReq.Headers.Authorization = new AuthenticationHeaderValue("Bearer", jwt);
+            var job = await (await client.SendAsync(jobReq)).Content.ReadFromJsonAsync<JsonElement>();
+            var st = job.GetProperty("status").GetString();
+            if (st == "Ready") return;
+            if (st == "Failed")
+                Assert.Fail($"Upload failed: {job.GetProperty("errorMessage").GetString()}");
+            await Task.Delay(50);
+        }
+    }
+
+    [PostgresFact]
+    public async Task SystemSettingsProvider_HotUpdatesParserDiagnosticsAndNeedsReviewThreshold()
+    {
+        using var root = new DocMindWebFactory();
+        using var client = root.CreateClient();
+
+        using var putRes = await client.PutAsJsonAsync("/api/admin/settings", new
+        {
+            renderScalePx = 1440,
+            needsReviewThreshold = 0.98,
+            regionCropPaddingPx = 4,
+            maxRegionsPerBatch = 2
+        });
+        Assert.Equal(HttpStatusCode.OK, putRes.StatusCode);
+
+        var provider = root.Services.GetRequiredService<ISystemSettingsProvider>();
+        var current = await provider.GetCurrentAsync();
+        Assert.Equal(1440, current.RenderScalePx);
+        Assert.Equal(0.98, current.NeedsReviewThreshold, 3);
+        Assert.Equal(4, current.RegionCropPaddingPx);
+        Assert.Equal(2, current.MaxRegionsPerBatch);
+
+        var ocr = new StubLowConfidenceOcr();
+        var renderer = new StubRenderer();
+        var detector = new StubSingleDetector();
+        var parser = new LayoutDecoupledPdfParser(
+            detector,
+            ocr,
+            renderer,
+            new ReadyEngine(),
+            new NoOpStorage(),
+            Options.Create(new IngestionOptions()),
+            diagnostics: null,
+            settingsProvider: provider);
+
+        await using var pdf = new MemoryStream(CreateTinyPdf());
+        var segments = await parser.ParseAsync(pdf, "settings-parser.pdf");
+        var segment = Assert.Single(segments);
+        Assert.True(segment.NeedsReview); // 0.88 < hot-tuned 0.98 threshold
+
+        using var resetRes = await client.PostAsync("/api/admin/settings/reset", null);
+        Assert.Equal(HttpStatusCode.OK, resetRes.StatusCode);
+    }
+
+    private sealed class ReadyLayoutDetector : ILayoutDetector
+    {
+        public string? UnavailableReason => null;
+        public Task<IReadOnlyList<LayoutRegion>> DetectAsync(byte[] pagePng, CancellationToken ct = default)
+            => Task.FromResult<IReadOnlyList<LayoutRegion>>([]);
+    }
+
+    private sealed class ReadyEngine() : PdfEngineReadiness(null!, null!, Options.Create(new AiOptions()))
+    {
+        public override string? UnavailableReason => null;
+    }
+
+    private sealed class StubRenderer : IPdfPageRenderer
+    {
+        public Task<OcrPageImageData> RenderPageAsync(string directory, string source, int page, CancellationToken ct,
+            (int X, int Y, int Width, int Height)? crop = null)
+        {
+            using var bitmap = new SKBitmap(200, 200);
+            using var canvas = new SKCanvas(bitmap);
+            canvas.Clear(SKColors.White);
+            using var encoded = bitmap.Encode(SKEncodedImageFormat.Png, 100);
+            return Task.FromResult(new OcrPageImageData(encoded.ToArray(), "image/png"));
+        }
+    }
+
+    private sealed class StubSingleDetector : ILayoutDetector
+    {
+        public string? UnavailableReason => null;
+        public Task<IReadOnlyList<LayoutRegion>> DetectAsync(byte[] pagePng, CancellationToken ct = default)
+            => Task.FromResult<IReadOnlyList<LayoutRegion>>([new LayoutRegion("plain_text", 10, 10, 150, 80, 0.92)]);
+    }
+
+    private sealed class StubLowConfidenceOcr : IOcrService
+    {
+        public Task<OcrResult> ExtractMarkdownAsync(byte[] imageBytes, string mimeType, string contextHint, CancellationToken ct = default)
+            => Task.FromResult(new OcrResult("Threshold test content.", 0.88));
+    }
+
+    private sealed class NoOpStorage : IOcrPageStorage
+    {
+        public Task SavePageImagesAsync(Guid documentId, int pageNumber, IReadOnlyList<OcrPageImageData> images, CancellationToken ct = default)
+            => Task.CompletedTask;
+        public Task<IReadOnlyList<OcrPageImageData>> GetPageImagesAsync(Guid documentId, int pageNumber, CancellationToken ct = default)
+            => Task.FromResult<IReadOnlyList<OcrPageImageData>>([]);
+        public Task<IReadOnlyList<int>> ListStoredPageNumbersAsync(Guid documentId, CancellationToken ct = default)
+            => Task.FromResult<IReadOnlyList<int>>([]);
+        public Task DeleteDocumentPagesAsync(Guid documentId, CancellationToken ct = default)
+            => Task.CompletedTask;
+    }
+
+    private static byte[] CreateTinyPdf()
+    {
+        using var pdf = new MemoryStream();
+        var offsets = new List<long>();
+        void Write(string text) => pdf.Write(Encoding.ASCII.GetBytes(text));
+        void Object(string text)
+        {
+            offsets.Add(pdf.Position);
+            Write($"{offsets.Count} 0 obj\n{text}\nendobj\n");
+        }
+        Write("%PDF-1.4\n");
+        Object("<< /Type /Catalog /Pages 2 0 R >>");
+        Object("<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+        const string content = "q 1 0 0 1 0 0 cm Q\n";
+        Object("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 400] /Contents 4 0 R >>");
+        Object($"<< /Length {content.Length} >>\nstream\n{content}endstream");
+        var xref = pdf.Position;
+        Write($"xref\n0 {offsets.Count + 1}\n0000000000 65535 f \n");
+        foreach (var offset in offsets) Write($"{offset:D10} 00000 n \n");
+        Write($"trailer\n<< /Size {offsets.Count + 1} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n");
+        return pdf.ToArray();
+    }
+}

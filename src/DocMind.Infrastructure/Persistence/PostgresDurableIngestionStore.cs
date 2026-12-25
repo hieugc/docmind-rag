@@ -8,7 +8,7 @@ namespace DocMind.Infrastructure.Persistence;
 public sealed partial class PostgresDocumentStore : IDurableIngestionStore
 {
     public async Task<UploadReservation> ReserveUploadAsync(KnowledgeDocument document, IngestionJob job,
-        Guid? replacesDocumentId, int? maxLogicalDocuments, CancellationToken ct = default)
+        Guid? replacesDocumentId, int? maxLogicalDocuments, CancellationToken ct = default, bool reprocess = false)
     {
         if (document.TenantId != tenantContext.TenantId || job.TenantId != document.TenantId || job.DocumentId != document.Id)
             throw new InvalidOperationException("The ingestion reservation does not match the tenant document.");
@@ -27,8 +27,12 @@ public sealed partial class PostgresDocumentStore : IDurableIngestionStore
 
         var family = db.Documents.AsNoTracking().Where(doc => doc.NotebookId == document.NotebookId
             && doc.LogicalDocKey == document.LogicalDocKey);
+        if (reprocess && (!await family.AnyAsync(doc => doc.Id == replacesDocumentId && doc.IsActive &&
+                doc.Status == DocumentStatus.Indexed && doc.ContentHash == document.ContentHash, ct)
+            || await family.AnyAsync(doc => doc.Status == DocumentStatus.Processing, ct)))
+            throw new DocumentVersionConflictException("Reprocessing requires the active version and no pending replacement.");
         var duplicate = await family.Where(doc => doc.ContentHash == document.ContentHash
-                && (doc.IsActive || doc.Status == DocumentStatus.Processing))
+                && ((!reprocess && doc.IsActive) || doc.Status == DocumentStatus.Processing))
             .OrderByDescending(doc => doc.Version).FirstOrDefaultAsync(ct);
         if (duplicate is not null)
         {
@@ -108,6 +112,16 @@ public sealed partial class PostgresDocumentStore : IDurableIngestionStore
     public async Task<bool> RenewAsync(IngestionLease lease, TimeSpan duration, CancellationToken ct = default)
         => await db.Database.ExecuteSqlInterpolatedAsync($"""
             UPDATE ingestion_jobs SET "LockedUntilUtc" = clock_timestamp() + {duration}
+            WHERE "Id" = {lease.JobId} AND "TenantId" = {tenantContext.TenantId}
+                AND "LeaseId" = {lease.LeaseId} AND "Status" = {(int)IngestionJobStatus.Processing}
+                AND "LockedUntilUtc" > clock_timestamp()
+            """, ct) == 1;
+
+    public async Task<bool> SaveProgressAsync(IngestionLease lease, PageProgress progress, string checkpoint, CancellationToken ct = default)
+        => lease.TenantId == tenantContext.TenantId && await db.Database.ExecuteSqlInterpolatedAsync($"""
+            UPDATE ingestion_jobs SET "ProcessedPages" = {progress.ProcessedPages}, "TotalPages" = {progress.TotalPages},
+                "RouteSummaryJson" = {progress.RouteSummaryJson}, "LayoutStatsJson" = {progress.LayoutStatsJson},
+                "CheckpointJson" = {checkpoint}
             WHERE "Id" = {lease.JobId} AND "TenantId" = {tenantContext.TenantId}
                 AND "LeaseId" = {lease.LeaseId} AND "Status" = {(int)IngestionJobStatus.Processing}
                 AND "LockedUntilUtc" > clock_timestamp()
@@ -193,6 +207,7 @@ public sealed partial class PostgresDocumentStore : IDurableIngestionStore
 
     private static void EndJob(IngestionJob job, IngestionJobStatus status, string? error)
     {
+        job.CheckpointJson = null;
         job.Status = status;
         job.ErrorMessage = error;
         job.CompletedAtUtc = DateTimeOffset.UtcNow;

@@ -5,36 +5,14 @@ description: Use when planning, implementing or verifying a DocMind-RAG behavior
 
 # Change DocMind-RAG
 
-[Root AGENTS](../../../AGENTS.md) owns scope, approval and delivery policy.
-For frontend work also read [web/AGENTS](../../../web/AGENTS.md).
+[Root AGENTS](../../../AGENTS.md) owns scope, execution modes, the 7-step checklist, and delivery policy.
+For `web/` work, read [web/AGENTS.md](../../../web/AGENTS.md) and [stitch-nextjs-ui](../stitch-nextjs-ui/SKILL.md) first.
 Select only the matching entry in the [task index](references/task-index.md).
 
-1. Verify the intended branch, HEAD, index and dirty files. Start with the
-   [README](../../../README.md), relevant [SPEC](../../../docs/SPEC.md)
-   section and existing plans. Trace the entry point, callers, boundary and
-   tests. Map requirements to observable acceptance criteria with file and
-   line evidence. Follow root §1 for clarification, plan and approval before
-   coding. Reuse existing approval within scope. Coordinate writes and
-   leave unrelated files and local processes intact.
-2. For behavior changes, add or identify a narrow acceptance assertion.
-   Run it against the unchanged behavior before implementation. Save the command,
-   test name and sanitized expected vs actual result immediately. Confirm the
-   failure comes from the missing behavior. Record an environment blocker
-   separately and run independent checks. If code already exists,
-   characterize it and mark historical Red as reported rather than reverting
-   the worktree. For a behavior-preserving refactor, capture passing
-   characterization before and after. For docs, check consistency and links.
-   Record why Red was inapplicable or unavailable in each exception.
-3. Make the smallest approved change. Rerun the same assertion for Green,
-   then rerun after refactoring if any. Use deterministic fixtures; don't
-   open live provider or deployment paths just to get a passing test.
-4. Run the affected section of [verify.sh](../../../scripts/verify.sh), and
-   run the full gate when required and allowed. For browser changes verify
-   the real built client against the relevant local API or an explicit stub.
-   Never conflate a stub with API or database evidence. If an existing tool
-   cannot run without an unapproved install, report the gap and run the
-   available equivalent commands without hiding the difference.
-5. Add commands, SHA, pass/fail/skip counts, reasons and residual risks to
-   [the walkthrough](../../../docs/walkthrough.md). Report worktree state,
-   identify the next unfinished step, and honor any no-stage,
-   no-commit, no-push or no-install instruction.
+1. **Bootstrap:** Check branch, HEAD, `git status`, and `git diff`, and verify `.env.local` and secrets are untracked. Read [docs/BUSINESS-SPEC.md](../../../docs/BUSINESS-SPEC.md) and the relevant [docs/SPEC.md](../../../docs/SPEC.md) section as immutable read-only references. Load only the `2–3` skills matching the active phase.
+2. **Trace Real Code:** Use the Feature Map in [root AGENTS](../../../AGENTS.md#feature-map) to trace `DocMind.Api/Endpoints -> Application -> Infrastructure/DependencyInjection.cs -> web/`. Preserve `TenantId` filters, quota checks (`OcrIngestionScope`, `IQuotaService`), and inward project dependencies.
+3. **Plan:** Map requirements to exact file scope, API/DTO contracts (`web/components/workspace/types.ts`), and EF migration impact. In Interactive Mode, obtain plan approval before editing; in `[LOOP_MODE]`, stay strictly within `allowed_paths` and `acceptance`.
+4. **True Red Test:** For behavior changes and bug fixes, first write a test on the public contract (interface method or HTTP endpoint) with deterministic fakes. It must compile cleanly and fail on an `Assert` before the fix. Compile errors do NOT count as Red. Mark `Red = N/A` only for pure docs, config, visual, or refactor tasks, and state why. Record the exact Red command, test name, and expected vs. actual failure. If code already exists in the worktree, characterize it rather than reverting existing edits.
+5. **Minimal Green:** Apply the smallest scoped change to pass the Red test. Use deterministic fakes and fixtures only—never invoke live AI APIs or download `.onnx` models in automated tests. **NEVER** delete, skip, or weaken existing tests to force a pass. Write comments only for non-obvious *Why* (concurrency, retry/quota ordering, security invariants, external quirks) or public contract XML docs.
+6. **Verify Gate & Protected Files:** Never modify or weaken `scripts/verify.sh`, `.githooks/`, `tests/DocMind.UnitTests/ArchitectureTests.cs`, `docs/BUSINESS-SPEC.md`, or `docs/SPEC.md`. Run focused tests, then `bash scripts/verify.sh backend` (Phases 1–2) or `bash scripts/verify.sh` (Phase 3) with `0` Release build warnings. For EF migrations, run `dotnet ef migrations has-pending-model-changes` and `dotnet ef migrations script --idempotent`. For `web/`, run Stitch first, `pnpm lint` (`0` warnings), `legacy-scan` (`0` findings), and verify the real built UI in browser.
+7. **Audit & Handoff:** Check `git diff --stat` for scope creep or secrets. Append exact commands, SHA, pass/fail/skip counts, and residual risks or live-acceptance gaps to [docs/walkthrough.md](../../../docs/walkthrough.md); never claim full completion when live acceptance is still pending. Honor no-stage, no-commit, and no-push constraints; under `[LOOP_MODE]`, stop after verification without committing.

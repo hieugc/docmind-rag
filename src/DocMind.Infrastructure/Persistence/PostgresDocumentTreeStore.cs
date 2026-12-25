@@ -162,6 +162,36 @@ public sealed partial class PostgresDocumentStore
         return results.DistinctBy(hit => hit.ChunkId).ToArray();
     }
 
+    public async Task<IReadOnlyList<RetrievalResult>?> TryGetScopedFullContextAsync(
+        RetrievalScope scope, int maxTokens, CancellationToken ct = default)
+    {
+        if (maxTokens <= 0) return null;
+        var chunks = ScopedChunks(scope);
+        var totalTokens = await chunks.SumAsync(
+            c => (long)(c.TokenEstimate > 0 ? c.TokenEstimate : Math.Max(1, c.Content.Length / 4)), ct);
+        if (totalTokens <= 0 || totalTokens > maxTokens) return null;
+
+        var rows = await chunks
+            .Include(c => c.Document)
+            .OrderBy(c => c.DocumentId)
+            .ThenBy(c => c.PageNumber ?? int.MaxValue)
+            .ThenBy(c => c.ChunkIndex)
+            .ToListAsync(ct);
+        if (rows.Count == 0) return null;
+
+        var docIds = rows.Select(r => r.DocumentId).Distinct().ToArray();
+        var nodes = await db.Nodes.AsNoTracking()
+            .Where(n => docIds.Contains(n.DocumentId))
+            .ToListAsync(ct);
+        var lookup = nodes.Select(n => n.ToDomain()).ToDictionary(n => n.Id);
+        return rows.Select(r =>
+        {
+            var evidence = ToEvidence(r);
+            var breadcrumb = DocumentTreeContext.BuildBreadcrumb(evidence.NodeId, lookup);
+            return breadcrumb is null ? evidence : evidence with { Breadcrumb = breadcrumb };
+        }).ToArray();
+    }
+
     private IQueryable<KnowledgeDocument> ScopedDocuments(RetrievalScope scope)
     {
         var query = db.Documents.AsNoTracking().Where(doc => doc.Status == DocumentStatus.Indexed && doc.IsActive);

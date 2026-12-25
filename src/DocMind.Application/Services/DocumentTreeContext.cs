@@ -38,13 +38,7 @@ public static class DocumentTreeContext
                 continue;
             }
 
-            var titles = new Stack<string>();
-            for (DocumentNode? ancestor = node; ancestor is not null;
-                 ancestor = ancestor.ParentId is Guid parent ? lookup.GetValueOrDefault(parent) : null)
-            {
-                titles.Push(ancestor.Title);
-            }
-            var breadcrumb = DocumentTreeBuilder.Truncate(string.Join(" / ", titles), 512);
+            var breadcrumb = BuildBreadcrumb(id, lookup);
             expanded.Add(hit with { Breadcrumb = breadcrumb });
 
             if (remaining == 0 || budget == 0 || node.ParentId is not Guid parentId
@@ -66,6 +60,18 @@ public static class DocumentTreeContext
             budget -= content.Length;
         }
         return expanded;
+    }
+
+    public static string? BuildBreadcrumb(Guid? nodeId, IReadOnlyDictionary<Guid, DocumentNode> lookup)
+    {
+        if (nodeId is not Guid id || !lookup.TryGetValue(id, out var node)) return null;
+        var titles = new Stack<string>();
+        for (DocumentNode? ancestor = node; ancestor is not null;
+             ancestor = ancestor.ParentId is Guid parent ? lookup.GetValueOrDefault(parent) : null)
+        {
+            titles.Push(ancestor.Title);
+        }
+        return DocumentTreeBuilder.Truncate(string.Join(" / ", titles), 512);
     }
 
     public static RetrievalResult AsEvidence(KnowledgeDocument document, DocumentChunk chunk, double score = 0)

@@ -2,12 +2,13 @@
 
 import Link from "next/link";
 import { useState } from "react";
-import { Activity, BookOpen, FolderPlus, History, Layers3, Settings2, StickyNote, Trash2, X } from "lucide-react";
+import { Activity, BookOpen, FolderPlus, History, Layers3, Settings2, ShieldAlert, StickyNote, Trash2, X } from "lucide-react";
 import { AudioPlayer } from "@/components/workspace/AudioPlayer";
 import { ChatWorkspacePanel } from "@/components/workspace/ChatWorkspacePanel";
 import { NotesDrawer } from "@/components/workspace/NotesDrawer";
 import { SourceViewerPanel } from "@/components/workspace/SourceViewerPanel";
 import { sourceScope, TreeSourcesPanel, type TreeSelections } from "@/components/workspace/TreeSourcesPanel";
+import { AppTourButton } from "@/components/tour/AppTourButton";
 import type { AudioOverview, Citation, SourceDocument } from "@/components/workspace/types";
 import { useWorkspace } from "@/components/workspace/useWorkspace";
 
@@ -17,12 +18,12 @@ export default function Home() {
   const workspace = useWorkspace();
   const [adding, setAdding] = useState(false);
   const [title, setTitle] = useState("");
-  const { notebookId, quota, failure } = workspace;
+  const { notebookId, quota, failure, engineStatus } = workspace;
 
   return (
     <div className="flex h-dvh min-w-0 flex-col overflow-hidden bg-background text-foreground">
       <header className="flex shrink-0 flex-wrap items-center justify-between gap-x-4 gap-y-2 border-b border-ws-line bg-ws-rail px-3 py-2.5 sm:px-6">
-        <div className="flex min-w-0 flex-wrap items-center gap-2.5">
+        <div data-tour="ws-notebook" className="flex min-w-0 flex-wrap items-center gap-2.5">
           <Link href="/" className="flex shrink-0 items-center gap-2 font-medium">
             <span className="dm-brand"><BookOpen size={16} /></span>
             <span className="text-sm">DocMind RAG</span>
@@ -47,15 +48,25 @@ export default function Home() {
             </form>
           )}
         </div>
-        <div className="flex min-w-0 flex-wrap items-center gap-2">
+        <div data-tour="ws-manage" className="flex min-w-0 flex-wrap items-center gap-2">
           {quota && <span title={quota.isBypass ? undefined : `Session expires ${quota.expiresAtUtc}`} className={`rounded-full border px-2.5 py-1 text-[11px] tabular-nums ${failure?.status === 429 ? "border-rose-500/50 text-rose-400" : "border-ws-line text-ws-muted"}`}>
             <span className="mr-1 inline-block size-1.5 rounded-full bg-indigo-500" />
             {quota.isBypass ? "Demo workspace" : `${quota.role} · ${Math.max(0, quota.maxRequestsPerDay - quota.requestsUsedToday)}/${quota.maxRequestsPerDay} left`}
           </span>}
           <Link className="ws-button" href="/manage"><Settings2 size={13} /> Manage</Link>
           <Link className="ws-button" href="/manage?tab=eval"><Activity size={13} /> Eval</Link>
+          <AppTourButton surface="workspace" />
         </div>
       </header>
+      {engineStatus && !engineStatus.ready && engineStatus.code === "OCR_ENGINE_UNAVAILABLE" && (
+        <div role="alert" className="flex shrink-0 flex-wrap items-center gap-2 border-b border-rose-500/40 bg-rose-500/10 px-3 py-2 text-xs text-rose-400 sm:px-6">
+          <ShieldAlert size={15} className="shrink-0" />
+          <span className="min-w-0 flex-1 break-words">
+            <strong>OCR_ENGINE_UNAVAILABLE:</strong> Vision OCR Engine unavailable — configure AI Provider, <code className="font-mono">doclayout_yolo.onnx</code>, and <code className="font-mono">pdftoppm</code> before uploading PDFs.
+            {engineStatus.error ? ` (${engineStatus.error})` : ""}
+          </span>
+        </div>
+      )}
       <NotebookWorkspace key={notebookId} workspace={workspace} />
     </div>
   );
@@ -105,7 +116,7 @@ function NotebookWorkspace({ workspace }: { workspace: Workspace }) {
       </div>
 
       <div className="relative grid min-h-0 min-w-0 flex-1 grid-cols-1 lg:grid-cols-[minmax(210px,260px)_minmax(0,1fr)_minmax(265px,340px)] xl:grid-cols-[300px_minmax(0,1fr)_minmax(340px,400px)]">
-        <div className={`${left ? "absolute inset-y-0 left-0 z-20 w-[min(320px,100%)] shadow-xl" : "hidden"} min-h-0 min-w-0 flex-col bg-ws-rail lg:static lg:flex lg:w-auto`}>
+        <div data-tour="ws-sources" className={`${left ? "absolute inset-y-0 left-0 z-20 w-[min(320px,100%)] shadow-xl" : "hidden"} min-h-0 min-w-0 flex-col bg-ws-rail lg:static lg:flex lg:w-auto`}>
           <div className="flex shrink-0 flex-wrap items-center gap-1.5 border-b border-ws-line px-3 py-1.5">
             <button type="button" className="ws-button" onClick={() => setLeft(left === "history" ? "sources" : "history")}>
               {left === "history" ? <Layers3 size={14} /> : <History size={14} />} {left === "history" ? "Sources" : "History"}
@@ -129,7 +140,7 @@ function NotebookWorkspace({ workspace }: { workspace: Workspace }) {
               <TreeSourcesPanel documents={docs} choices={choices}
                 onChoice={(id, selection) => setChoices((current) => ({ ...current, [id]: selection }))}
                 onFailure={report} onUpload={(files) => void workspace.upload(files)}
-                onSeed={() => void workspace.seedDemo()} uploading={busy === "upload"} onPreview={preview} />
+                onSeed={() => void workspace.seedDemo()} uploading={busy === "upload"} uploadProgress={workspace.uploadProgress} onPreview={preview} />
             </div>
           )}
         </div>

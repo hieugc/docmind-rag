@@ -1,0 +1,498 @@
+using System.Collections.Concurrent;
+using System.Collections.Frozen;
+using System.Net.Http.Json;
+using System.Runtime.CompilerServices;
+using System.Text;
+using DocMind.Application.Abstractions;
+using DocMind.Application.Services;
+using DocMind.Domain.Models;
+using DocMind.Infrastructure.AI;
+using DocMind.Infrastructure.Auth;
+using DocMind.Infrastructure.Ocr;
+using DocMind.Infrastructure.Options;
+using DocMind.Infrastructure.Parsing;
+using DocMind.Infrastructure.Persistence;
+using Microsoft.AspNetCore.Hosting;
+using Microsoft.AspNetCore.TestHost;
+using Microsoft.Extensions.AI;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.DependencyInjection.Extensions;
+using Microsoft.Extensions.Logging.Abstractions;
+using Microsoft.Extensions.Options;
+using SkiaSharp;
+
+namespace DocMind.IntegrationTests;
+
+public sealed class LayoutDecoupledPdfParserTests
+{
+    [Fact]
+    public async Task ParsesRegionsWithBoundedBatchesNoiseFilteringDeduplicationBboxMappingAndPageOrder()
+    {
+        var page1Regions = Enumerable.Range(0, 13)
+            .Select(i => new LayoutRegion("plain_text", 10 + i * 12, 10, 20 + i * 12, 30, 0.95))
+            .Concat([
+                new LayoutRegion("abandon", 0, 0, 20, 20, 0.99),
+                new LayoutRegion("header", 0, 0, 200, 10, 0.98),
+                new LayoutRegion("footer", 0, 190, 200, 200, 0.97),
+                new LayoutRegion("plain_text", 10, 10, 20, 30, 0.95) // Exact duplicate of region 0
+            ])
+            .ToArray();
+        var page2Regions = new[] { new LayoutRegion("figure", 50, 40, 150, 100, 0.96) };
+        var page3Regions = new[] { new LayoutRegion("table", 20, 20, 180, 80, 0.94) };
+
+        var renderer = new StubRenderer(delayPageOneMs: 60);
+        var detector = new StubDetector(page => page switch
+        {
+            1 => page1Regions,
+            2 => page2Regions,
+            3 => page3Regions,
+            _ => []
+        });
+        var ocr = new RecordingBatchOcrService();
+        var parser = new LayoutDecoupledPdfParser(
+            detector,
+            ocr,
+            renderer,
+            new ReadyPdfEngine(),
+            new NoOpOcrPageStorage(),
+            Options.Create(new IngestionOptions { MaxRegionsPerBatch = 6, RegionCropPaddingPx = 10, MaxOcrParallelism = 3 }));
+
+        var pdfBytes = CreateThreePagePdf();
+        await using var stream = new MemoryStream(pdfBytes);
+        var segments = await parser.ParseAsync(stream, "phase1-fixture.pdf");
+
+        Assert.Equal(15, segments.Count);
+        Assert.Equal(Enumerable.Repeat(1, 13).Concat([2, 3]), segments.Select(s => s.PageNumber!.Value));
+        Assert.DoesNotContain(segments, s => s.SourceMeta?.RegionType is "abandon" or "header" or "footer");
+
+        var page1Batches = ocr.Batches.Where(b => b.ContextHint.Contains("page 1", StringComparison.Ordinal)).Select(b => b.Count).ToArray();
+        Assert.Equal([6, 6, 1], page1Batches);
+        Assert.All(ocr.Batches, b => Assert.InRange(b.Count, 1, 6));
+
+        var figure = Assert.Single(segments, s => s.PageNumber == 2);
+        Assert.Equal("figure", figure.SourceMeta?.RegionType);
+        Assert.Equal(1, figure.SourceMeta?.FigureIndex);
+        Assert.Equal("LayoutDecoupledVision", figure.SourceMeta?.ExtractionMethod);
+        // 200x200 image on /MediaBox [0 0 400 400], region (50, 40, 150, 100) -> [100, 200, 300, 320]
+        Assert.Equal([100d, 200d, 300d, 320d], figure.SourceMeta?.Bbox);
+
+        var table = Assert.Single(segments, s => s.PageNumber == 3);
+        Assert.Equal("table", table.SourceMeta?.RegionType);
+        Assert.Equal(1, table.SourceMeta?.FigureIndex);
+        // 200x200 image on /CropBox [100 50 350 300] (width 250, height 250), region (20, 20, 180, 80) -> [125, 200, 325, 275]
+        Assert.Equal([125d, 200d, 325d, 275d], table.SourceMeta?.Bbox);
+    }
+
+    [Fact]
+    public async Task VisionOcrCacheKeyDiscriminatesBytesRegionTypeAndPromptVersion()
+    {
+        var chat = new SequentialJsonChatClient(
+            """{"markdown":"First plain text","confidence":0.95}""",
+            """{"markdown":"Changed region bytes","confidence":0.95}""",
+            """{"markdown":"<table><tr><td>Table</td></tr></table>","confidence":0.95}""",
+            """{"markdown":"Updated prompt v2","confidence":0.95}""");
+
+        using var testDb = TestPostgresDatabase.Create();
+        var services = new ServiceCollection();
+        services.AddScoped<MutableTenantContext>();
+        services.AddScoped<ITenantContext>(sp => sp.GetRequiredService<MutableTenantContext>());
+        services.AddSingleton<TimeProvider>(TimeProvider.System);
+        TestPostgresDatabase.AddPostgresStores(services, testDb.ConnectionString);
+        services.Configure<AiOptions>(o => { o.Provider = "Gemini"; o.ChatModel = "gemini-test"; });
+        services.Configure<AuthOptions>(_ => { });
+        services.Configure<IngestionOptions>(o => { o.MaxOcrPagesPerDay = 20; o.MaxOcrPagesPerFile = 20; });
+        services.AddSingleton<IChatClient>(chat);
+        services.AddSingleton<VisionLlmOcrService>();
+        await using var provider = services.BuildServiceProvider();
+
+        var ocr = provider.GetRequiredService<VisionLlmOcrService>();
+        var renderer = new StubRenderer(delayPageOneMs: 0);
+        var regionType = "plain_text";
+        var regionBox = new LayoutRegion(regionType, 20, 20, 100, 80, 0.95);
+        var detector = new StubDetector(_ => [regionBox with { RegionType = regionType }]);
+        var parser = new LayoutDecoupledPdfParser(
+            detector,
+            ocr,
+            renderer,
+            new ReadyPdfEngine(),
+            new NoOpOcrPageStorage(),
+            Options.Create(new IngestionOptions { RegionCropPaddingPx = 0 }));
+
+        var pdfBytes = CreateSinglePagePdf();
+        var promptSource = new MutablePromptSource(CreateVisionPrompt(version: 1, "Extract markdown v1."));
+
+        using (OcrIngestionScope.Begin(Guid.NewGuid(), Guid.NewGuid(), prompts: new PromptSession(promptSource, NullLogger<PromptSession>.Instance, "Gemini", "gemini-test")))
+        {
+            var first = await parser.ParseAsync(new MemoryStream(pdfBytes), "cache.pdf");
+            Assert.Equal("First plain text", Assert.Single(first).Text);
+            Assert.Equal(1, chat.Calls);
+
+            // Identical bytes + regionType + promptVersion => cache hit
+            var hit = await parser.ParseAsync(new MemoryStream(pdfBytes), "cache.pdf");
+            Assert.Equal("First plain text", Assert.Single(hit).Text);
+            Assert.Equal(1, chat.Calls);
+
+            // Different bytes (renderer draws a different pixel) + same regionType + same promptVersion => cache miss
+            renderer.PixelSeed = 2;
+            var diffBytes = await parser.ParseAsync(new MemoryStream(pdfBytes), "cache.pdf");
+            Assert.Equal("Changed region bytes", Assert.Single(diffBytes).Text);
+            Assert.Equal(2, chat.Calls);
+
+            // Same bytes + different regionType => cache miss
+            regionType = "table";
+            var diffType = await parser.ParseAsync(new MemoryStream(pdfBytes), "cache.pdf");
+            Assert.Contains("Table", Assert.Single(diffType).Text);
+            Assert.Equal(3, chat.Calls);
+        }
+
+        // Same bytes + same regionType ("table") + different promptVersion => cache miss
+        promptSource.Current = CreateVisionPrompt(version: 2, "Extract markdown v2.");
+        using (OcrIngestionScope.Begin(Guid.NewGuid(), Guid.NewGuid(), prompts: new PromptSession(promptSource, NullLogger<PromptSession>.Instance, "Gemini", "gemini-test")))
+        {
+            var diffPrompt = await parser.ParseAsync(new MemoryStream(pdfBytes), "cache.pdf");
+            Assert.Equal("Updated prompt v2", Assert.Single(diffPrompt).Text);
+            Assert.Equal(4, chat.Calls);
+        }
+    }
+
+    [Fact]
+    public async Task RegionPromptTasks_PinPerRegionPromptAndSeparateCache()
+    {
+        var seed = await FixedPromptSource.FromSeed().ReadAsync(default);
+        Assert.True(seed.ContainsKey("ocr.vision.text"));
+        Assert.True(seed.ContainsKey("ocr.vision.table"));
+        Assert.True(seed.ContainsKey("ocr.vision.formula"));
+        Assert.True(seed.ContainsKey("ocr.vision.figure"));
+
+        var seenSystemPrompts = new List<string>();
+        var chat = new CapturingJsonChatClient(seenSystemPrompts,
+            """{"markdown":"<table><tr><td>10</td></tr></table>","confidence":0.95}""",
+            """{"markdown":"Figure description","confidence":0.95}""",
+            """{"markdown":"<table><tr><td>20</td></tr></table>","confidence":0.95}""");
+
+        using var testDb = TestPostgresDatabase.Create();
+        var services = new ServiceCollection();
+        services.AddScoped<MutableTenantContext>();
+        services.AddScoped<ITenantContext>(sp => sp.GetRequiredService<MutableTenantContext>());
+        services.AddSingleton<TimeProvider>(TimeProvider.System);
+        TestPostgresDatabase.AddPostgresStores(services, testDb.ConnectionString);
+        services.Configure<AiOptions>(o => { o.Provider = "Gemini"; o.ChatModel = "gemini-test"; });
+        services.Configure<AuthOptions>(_ => { });
+        services.Configure<IngestionOptions>(o => { o.MaxOcrPagesPerDay = 20; o.MaxOcrPagesPerFile = 20; });
+        services.AddSingleton<IChatClient>(chat);
+        services.AddSingleton<VisionLlmOcrService>();
+        await using var provider = services.BuildServiceProvider();
+
+        var ocr = provider.GetRequiredService<VisionLlmOcrService>();
+        var renderer = new StubRenderer(delayPageOneMs: 0);
+        var activeType = "table";
+        var detector = new StubDetector(_ => [new LayoutRegion(activeType, 20, 20, 100, 80, 0.95)]);
+        var parser = new LayoutDecoupledPdfParser(detector, ocr, renderer, new ReadyPdfEngine(),
+            new NoOpOcrPageStorage(), Options.Create(new IngestionOptions { RegionCropPaddingPx = 0 }));
+        var pdfBytes = CreateSinglePagePdf();
+
+        var promptsMap = new Dictionary<string, PromptVersion>(seed, StringComparer.Ordinal);
+        PromptVersion MakePrompt(string task, long version, string body)
+        {
+            var template = new PromptTemplate(body);
+            return new PromptVersion(task, version, template.ValidateAndHash(task), version, template);
+        }
+        promptsMap["ocr.vision.table"] = MakePrompt("ocr.vision.table", 1, "table-policy-v1");
+        promptsMap["ocr.vision.figure"] = MakePrompt("ocr.vision.figure", 1, "figure-policy-v1");
+        var promptSource = new MutableMapPromptSource(promptsMap.ToFrozenDictionary(StringComparer.Ordinal));
+
+        var tenantId = Guid.NewGuid();
+        using (OcrIngestionScope.Begin(Guid.NewGuid(), tenantId,
+            prompts: new PromptSession(promptSource, NullLogger<PromptSession>.Instance, "Gemini", "gemini-test")))
+        {
+            await parser.ParseAsync(new MemoryStream(pdfBytes), "region-prompt.pdf");
+            activeType = "figure";
+            await parser.ParseAsync(new MemoryStream(pdfBytes), "region-prompt.pdf");
+        }
+
+        Assert.Equal("table-policy-v1", seenSystemPrompts[0]);
+        Assert.Equal("figure-policy-v1", seenSystemPrompts[1]);
+
+        promptsMap["ocr.vision.table"] = MakePrompt("ocr.vision.table", 2, "table-policy-v2");
+        promptSource.Current = promptsMap.ToFrozenDictionary(StringComparer.Ordinal);
+
+        using (OcrIngestionScope.Begin(Guid.NewGuid(), tenantId,
+            prompts: new PromptSession(promptSource, NullLogger<PromptSession>.Instance, "Gemini", "gemini-test")))
+        {
+            activeType = "table";
+            await parser.ParseAsync(new MemoryStream(pdfBytes), "region-prompt.pdf");
+            activeType = "figure";
+            await parser.ParseAsync(new MemoryStream(pdfBytes), "region-prompt.pdf");
+        }
+
+        // Updating ocr.vision.table invalidates table cache without invalidating figure cache.
+        Assert.Equal(3, seenSystemPrompts.Count);
+        Assert.Equal("table-policy-v2", seenSystemPrompts[2]);
+    }
+
+    [Fact]
+    public async Task LayoutDecoupledJob_ReportsLayoutStatsThroughJobsEndpoint()
+    {
+        var regions = new[]
+        {
+            new LayoutRegion("plain_text", 10, 10, 80, 40, 0.95),
+            new LayoutRegion("plain_text", 10, 50, 80, 80, 0.95),
+            new LayoutRegion("abandon", 0, 0, 10, 10, 0.99),
+            new LayoutRegion("plain_text", 10, 10, 80, 40, 0.95)
+        };
+        using var root = new DocMindWebFactory();
+        using var factory = root.WithWebHostBuilder(b => b.ConfigureTestServices(services =>
+        {
+            services.RemoveAll<IDocumentParser>();
+            services.AddSingleton<IDocumentParser, MarkdownAndTextParser>();
+            services.AddSingleton<ILayoutDetector>(new StubDetector(_ => regions));
+            services.AddSingleton<IPdfPageRenderer>(new StubRenderer(0));
+            services.AddSingleton<IDocumentParser>(sp => new LayoutDecoupledPdfParser(
+                sp.GetRequiredService<ILayoutDetector>(), sp.GetRequiredService<IOcrService>(),
+                sp.GetRequiredService<IPdfPageRenderer>(), sp.GetRequiredService<PdfEngineReadiness>(),
+                sp.GetRequiredService<IOcrPageStorage>(), sp.GetRequiredService<IOptions<IngestionOptions>>()));
+        }));
+        using var client = factory.CreateClient();
+        var pdfBytes = CreateSinglePagePdf();
+        using var form = new MultipartFormDataContent();
+        using var file = new ByteArrayContent(pdfBytes);
+        file.Headers.ContentType = new System.Net.Http.Headers.MediaTypeHeaderValue("application/pdf");
+        form.Add(file, "file", "stats.pdf");
+
+        using var upload = await client.PostAsync("/api/documents", form);
+        upload.EnsureSuccessStatusCode();
+        var jobId = (await upload.Content.ReadFromJsonAsync<System.Text.Json.JsonElement>()).GetProperty("jobId").GetGuid();
+
+        System.Text.Json.JsonElement job = default;
+        for (var i = 0; i < 60; i++)
+        {
+            job = await client.GetFromJsonAsync<System.Text.Json.JsonElement>($"/api/jobs/{jobId}");
+            if (job.GetProperty("status").GetString() == "Ready") break;
+            await Task.Delay(50);
+        }
+
+        Assert.Equal("Ready", job.GetProperty("status").GetString());
+        Assert.True(job.TryGetProperty("layoutStats", out var stats) && stats.ValueKind == System.Text.Json.JsonValueKind.Object);
+        Assert.Equal(4, stats.GetProperty("totalRegionsDetected").GetInt32());
+        Assert.Equal(1, stats.GetProperty("discardedNoiseRegions").GetInt32());
+        Assert.Equal(1, stats.GetProperty("duplicateSegments").GetInt32());
+        Assert.Equal(2, stats.GetProperty("ocrRegionsProcessed").GetInt32());
+    }
+
+    [Fact]
+    public async Task OnnxDetectorAcceptsDynamicOutputDimensionsAndDetectsRegions()
+    {
+        // Minimal valid ONNX graph (ir_version=7, opset=11):
+        //   input  images:  float [-1, 3, -1, -1]
+        //   output output0: float [-1, -1, -1] returning runtime [1, 1, 6] = [100, 100, 300, 200, 0.95, 0]
+        const string dynamicYoloOnnxBase64 =
+            "CAdCBAoAEAs66QIKEwoGaW1hZ2VzEgJzaCIFU2hhcGUKFwoCc2gKAnowCgJlMxICczMiBVNsaWNlChMKAnMzCgJzMxICZXEiBUVxdWFs" +
+            "ChsKAmVxEgRvbmVzIgRDYXN0KgkKAnRvoAECGAcKGwoEb25lcwoGdHNoYXBlEgZyc2hhcGUiA011bAofCgNib3gKBnJzaGFwZRIHb3V0" +
+            "cHV0MCIHUmVzaGFwZRIBZyoSCAEQB0ICejBKCAAAAAAAAAAAKhIIARAHQgJlM0oIAwAAAAAAAAAqJggDEAdCBnRzaGFwZUoYAQAAAAAA" +
+            "AAABAAAAAAAAAAYAAAAAAAAAKiMIBhABQgNib3hKGAAAyEIAAMhCAACWQwAASEMzM3M/AAAAAFopCgZpbWFnZXMSHwodCAESGQoFEgNk" +
+            "eW4KAggDCgUSA2R5bgoFEgNkeW5iJgoHb3V0cHV0MBIbChkIARIVCgUSA2R5bgoFEgNkeW4KBRIDZHlu";
+
+        var dir = Directory.CreateTempSubdirectory("docmind-onnx-test-");
+        try
+        {
+            var modelPath = Path.Combine(dir.FullName, "dynamic_yolo.onnx");
+            await File.WriteAllBytesAsync(modelPath, Convert.FromBase64String(dynamicYoloOnnxBase64));
+
+            using var detector = new OnnxDocLayoutDetector(Options.Create(new IngestionOptions
+            {
+                LayoutModelPath = modelPath
+            }));
+            Assert.Null(detector.UnavailableReason);
+
+            using var bitmap = new SKBitmap(1024, 1024);
+            using (var canvas = new SKCanvas(bitmap))
+                canvas.Clear(SKColors.White);
+            using var png = bitmap.Encode(SKEncodedImageFormat.Png, 100);
+
+            var regions = await detector.DetectAsync(png.ToArray());
+            var region = Assert.Single(regions);
+            Assert.Equal("title", region.RegionType);
+            Assert.Equal(100d, region.Left, precision: 3);
+            Assert.Equal(100d, region.Top, precision: 3);
+            Assert.Equal(300d, region.Right, precision: 3);
+            Assert.Equal(200d, region.Bottom, precision: 3);
+            Assert.InRange(region.Confidence, 0.94, 0.96);
+        }
+        finally
+        {
+            dir.Delete(recursive: true);
+        }
+    }
+
+    private static PromptVersion CreateVisionPrompt(long version, string body)
+    {
+        var template = new PromptTemplate(body);
+        var hash = template.ValidateAndHash("ocr.vision");
+        return new PromptVersion("ocr.vision", version, hash, version, template);
+    }
+
+    private static byte[] CreateSinglePagePdf() => CreatePdfWithBoxes("/MediaBox [0 0 400 400]");
+
+    private static byte[] CreateThreePagePdf() => CreatePdfWithBoxes(
+        "/MediaBox [0 0 400 400]",
+        "/MediaBox [0 0 400 400]",
+        "/MediaBox [0 0 400 400] /CropBox [100 50 350 300]");
+
+    private static byte[] CreatePdfWithBoxes(params string[] pageBoxes)
+    {
+        using var pdf = new MemoryStream();
+        var offsets = new List<long>();
+        void Write(string text) => pdf.Write(Encoding.ASCII.GetBytes(text));
+        void Object(string text)
+        {
+            offsets.Add(pdf.Position);
+            Write($"{offsets.Count} 0 obj\n{text}\nendobj\n");
+        }
+
+        Write("%PDF-1.4\n");
+        Object("<< /Type /Catalog /Pages 2 0 R >>");
+        var kids = string.Join(' ', Enumerable.Range(0, pageBoxes.Length).Select(i => $"{3 + i * 2} 0 R"));
+        Object($"<< /Type /Pages /Kids [{kids}] /Count {pageBoxes.Length} >>");
+        for (var i = 0; i < pageBoxes.Length; i++)
+        {
+            const string content = "q 1 0 0 1 0 0 cm Q\n";
+            Object($"<< /Type /Page /Parent 2 0 R {pageBoxes[i]} /Contents {4 + i * 2} 0 R >>");
+            Object($"<< /Length {content.Length} >>\nstream\n{content}endstream");
+        }
+
+        var xref = pdf.Position;
+        Write($"xref\n0 {offsets.Count + 1}\n0000000000 65535 f \n");
+        foreach (var offset in offsets) Write($"{offset:D10} 00000 n \n");
+        Write($"trailer\n<< /Size {offsets.Count + 1} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n");
+        return pdf.ToArray();
+    }
+
+    private sealed class ReadyPdfEngine : PdfEngineReadiness
+    {
+        public ReadyPdfEngine() : base(null!, null!, Options.Create(new AiOptions())) { }
+        public override string? UnavailableReason => null;
+    }
+
+    private sealed class StubRenderer(int delayPageOneMs) : IPdfPageRenderer
+    {
+        public int PixelSeed { get; set; } = 1;
+
+        public async Task<OcrPageImageData> RenderPageAsync(string directory, string source, int page, CancellationToken ct,
+            (int X, int Y, int Width, int Height)? crop = null)
+        {
+            if (page == 1 && delayPageOneMs > 0) await Task.Delay(delayPageOneMs, ct);
+            using var bitmap = new SKBitmap(200, 200);
+            using var canvas = new SKCanvas(bitmap);
+            canvas.Clear(new SKColor((byte)(page * 40), (byte)(PixelSeed * 50), 128));
+            using var paint = new SKPaint { Color = SKColors.Black };
+            canvas.DrawRect(10, 10, 10, 10, paint);
+            using var encoded = bitmap.Encode(SKEncodedImageFormat.Png, 100);
+            return new OcrPageImageData(encoded.ToArray(), "image/png", new DocumentSourceMeta(Page: page));
+        }
+    }
+
+    private sealed class StubDetector(Func<int, IReadOnlyList<LayoutRegion>> detectForPage) : ILayoutDetector
+    {
+        public string? UnavailableReason => null;
+
+        public Task<IReadOnlyList<LayoutRegion>> DetectAsync(byte[] pagePng, CancellationToken ct = default)
+        {
+            using var bitmap = SKBitmap.Decode(pagePng) ?? throw new InvalidDataException("Invalid stub PNG.");
+            var page = Math.Max(1, bitmap.GetPixel(0, 0).Red / 40);
+            return Task.FromResult(detectForPage(page));
+        }
+    }
+
+    private sealed class RecordingBatchOcrService : IOcrService, IPageOcrService
+    {
+        public ConcurrentQueue<(string ContextHint, int Count)> Batches { get; } = new();
+
+        public Task<OcrResult> ExtractMarkdownAsync(byte[] imageBytes, string mimeType, string contextHint, CancellationToken ct = default)
+            => Task.FromResult(new OcrResult($"OCR:{contextHint}", 0.95));
+
+        public Task<IReadOnlyList<OcrResult>> ExtractPageAsync(IReadOnlyList<OcrPageImageData> images, string contextHint, bool bypassCache, CancellationToken ct = default)
+        {
+            Batches.Enqueue((contextHint, images.Count));
+            IReadOnlyList<OcrResult> results = images
+                .Select((img, idx) => new OcrResult($"OCR {contextHint} #{idx + 1} ({img.SourceMeta?.RegionType})", 0.95))
+                .ToArray();
+            return Task.FromResult(results);
+        }
+    }
+
+    private sealed class NoOpOcrPageStorage : IOcrPageStorage
+    {
+        public Task SavePageImagesAsync(Guid documentId, int pageNumber, IReadOnlyList<OcrPageImageData> images, CancellationToken ct = default)
+            => Task.CompletedTask;
+        public Task<IReadOnlyList<OcrPageImageData>> GetPageImagesAsync(Guid documentId, int pageNumber, CancellationToken ct = default)
+            => Task.FromResult<IReadOnlyList<OcrPageImageData>>([]);
+        public Task<IReadOnlyList<int>> ListStoredPageNumbersAsync(Guid documentId, CancellationToken ct = default)
+            => Task.FromResult<IReadOnlyList<int>>([]);
+        public Task DeleteDocumentPagesAsync(Guid documentId, CancellationToken ct = default)
+            => Task.CompletedTask;
+    }
+
+    private sealed class MutablePromptSource(PromptVersion initial) : IPromptSource
+    {
+        public PromptVersion Current { get; set; } = initial;
+
+        public Task<FrozenDictionary<string, PromptVersion>> ReadAsync(CancellationToken ct)
+            => Task.FromResult(new Dictionary<string, PromptVersion>
+            {
+                ["ocr.vision"] = Current,
+                ["ocr.vision.text"] = Current with { Task = "ocr.vision.text", Hash = Current.Template.ValidateAndHash("ocr.vision.text") },
+                ["ocr.vision.table"] = Current with { Task = "ocr.vision.table", Hash = Current.Template.ValidateAndHash("ocr.vision.table") }
+            }.ToFrozenDictionary(StringComparer.Ordinal));
+    }
+
+    private sealed class SequentialJsonChatClient(params string[] responses) : IChatClient
+    {
+        private int _index;
+        public int Calls => _index;
+
+        public Task<ChatResponse> GetResponseAsync(IEnumerable<ChatMessage> messages, ChatOptions? options = null, CancellationToken cancellationToken = default)
+        {
+            var i = Interlocked.Increment(ref _index) - 1;
+            var text = responses[Math.Min(i, responses.Length - 1)];
+            return Task.FromResult(new ChatResponse(new ChatMessage(ChatRole.Assistant, text)));
+        }
+
+        public async IAsyncEnumerable<ChatResponseUpdate> GetStreamingResponseAsync(IEnumerable<ChatMessage> messages, ChatOptions? options = null, [EnumeratorCancellation] CancellationToken cancellationToken = default)
+        {
+            yield return new ChatResponseUpdate(ChatRole.Assistant, (await GetResponseAsync(messages, options, cancellationToken)).Text);
+        }
+
+        public object? GetService(Type serviceType, object? serviceKey = null) => null;
+        public void Dispose() { }
+    }
+
+    private sealed class MutableMapPromptSource(FrozenDictionary<string, PromptVersion> initial) : IPromptSource
+    {
+        public FrozenDictionary<string, PromptVersion> Current { get; set; } = initial;
+        public Task<FrozenDictionary<string, PromptVersion>> ReadAsync(CancellationToken ct)
+            => Task.FromResult(Current);
+    }
+
+    private sealed class CapturingJsonChatClient(List<string> seenSystemPrompts, params string[] responses) : IChatClient
+    {
+        private int _index;
+
+        public Task<ChatResponse> GetResponseAsync(IEnumerable<ChatMessage> messages, ChatOptions? options = null, CancellationToken cancellationToken = default)
+        {
+            var list = messages.ToArray();
+            lock (seenSystemPrompts)
+                seenSystemPrompts.Add(list[0].Text ?? "");
+            var i = Interlocked.Increment(ref _index) - 1;
+            var text = responses[Math.Min(i, responses.Length - 1)];
+            return Task.FromResult(new ChatResponse(new ChatMessage(ChatRole.Assistant, text)));
+        }
+
+        public async IAsyncEnumerable<ChatResponseUpdate> GetStreamingResponseAsync(IEnumerable<ChatMessage> messages, ChatOptions? options = null, [EnumeratorCancellation] CancellationToken cancellationToken = default)
+        {
+            yield return new ChatResponseUpdate(ChatRole.Assistant, (await GetResponseAsync(messages, options, cancellationToken)).Text);
+        }
+
+        public object? GetService(Type serviceType, object? serviceKey = null) => null;
+        public void Dispose() { }
+    }
+}

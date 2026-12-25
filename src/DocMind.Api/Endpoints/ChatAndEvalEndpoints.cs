@@ -163,6 +163,7 @@ public static class ChatAndEvalEndpoints
             IReranker reranker,
             IQuotaService quotaService,
             IOptions<AiOptions> ai,
+            IOptions<EmbeddingOptions> embedding,
             IReadOnlyList<EvalQuery>? queries,
             CancellationToken ct,
             EvaluationPipeline pipeline = EvaluationPipeline.Default,
@@ -194,11 +195,12 @@ public static class ChatAndEvalEndpoints
             var report = await evaluator.EvaluateAsync(evalSet, topK, ct, pipeline, notebookId);
             var isMock = ai.Value.Provider.Equals("Mock", StringComparison.OrdinalIgnoreCase) || string.IsNullOrWhiteSpace(ai.Value.ApiKey);
             var provider = isMock ? "Mock" : ai.Value.Provider;
+            var resolvedEmb = ResolvedEmbeddingSettings.Resolve(ai.Value, embedding.Value);
             report = report with
             {
                 Provider = provider,
                 ChatModel = isMock ? null : ai.Value.ChatModel,
-                EmbeddingModel = isMock ? null : ai.Value.EmbeddingModel
+                EmbeddingModel = resolvedEmb.IsMock ? null : resolvedEmb.Model
             };
             if (persist)
             {

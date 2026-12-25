@@ -20,14 +20,13 @@ public sealed class SecurityAndIdempotencyTests
     [Fact]
     public async Task ProcessStagedJobAsync_RetryAfterCrash_DoesNotDuplicateChunks()
     {
+        using var testDb = TestPostgresDatabase.Create();
         var stagingDir = Path.Combine(Path.GetTempPath(), $"docmind-idempotent-{Guid.NewGuid():N}");
         try
         {
             var services = new ServiceCollection();
             services.AddSingleton<ITenantContext>(new FixedTenantContext());
-            services.AddSingleton(new InMemoryStoreState());
-            services.AddScoped<InMemoryDocumentStore>();
-            services.AddScoped<IDocumentStore>(sp => sp.GetRequiredService<InMemoryDocumentStore>());
+            TestPostgresDatabase.AddPostgresStores(services, testDb.ConnectionString, includeDurableStore: false);
             services.AddSingleton<IDocumentParser, MarkdownAndTextParser>();
             services.AddSingleton<ITextChunker, RecursiveTextChunker>();
             services.AddSingleton<IEmbeddingGenerator<string, Embedding<float>>>(new MockEmbeddingGenerator(1536));
@@ -35,28 +34,47 @@ public sealed class SecurityAndIdempotencyTests
             services.AddScoped<DocumentIngestionService>();
 
             await using var sp = services.BuildServiceProvider();
-            using var scope = sp.CreateScope();
-            var ingestion = scope.ServiceProvider.GetRequiredService<DocumentIngestionService>();
-            var store = scope.ServiceProvider.GetRequiredService<IDocumentStore>();
-
             var md = "# Section 1\n\nDocMind idempotent retry test content.";
-            await using var stream = new MemoryStream(Encoding.UTF8.GetBytes(md));
-            var queued = await ingestion.EnqueueAsync(stream, "guide.md", "text/markdown", md.Length, stagingDir);
-            Assert.NotNull(queued.Job);
+            Guid documentId;
+            Guid jobId;
+            string jobStagingPath;
 
-            // Simulate first run
-            await ingestion.ProcessStagedJobAsync(queued.Job!.Id);
-            var afterFirst = await store.ListChunksByDocumentAsync(queued.Document.Id);
-            Assert.Single(afterFirst);
+            using (var scope = sp.CreateScope())
+            {
+                var ingestion = scope.ServiceProvider.GetRequiredService<DocumentIngestionService>();
+                var store = scope.ServiceProvider.GetRequiredService<IDocumentStore>();
+
+                await using var stream = new MemoryStream(Encoding.UTF8.GetBytes(md));
+                var queued = await ingestion.EnqueueAsync(stream, "guide.md", "text/markdown", md.Length, stagingDir);
+                Assert.NotNull(queued.Job);
+                documentId = queued.Document.Id;
+                jobId = queued.Job!.Id;
+                jobStagingPath = queued.Job.StagingPath;
+
+                // Simulate first run
+                await ingestion.ProcessStagedJobAsync(jobId);
+                var afterFirst = await store.ListChunksByDocumentAsync(documentId);
+                Assert.Single(afterFirst);
+            }
 
             // Simulate crash recovery where job was reset to Processing while chunks already existed
-            queued.Job.Status = IngestionJobStatus.Processing;
-            await File.WriteAllTextAsync(queued.Job.StagingPath, md);
-            await store.SaveJobAsync(queued.Job);
+            using (var resetScope = sp.CreateScope())
+            {
+                var store = resetScope.ServiceProvider.GetRequiredService<IDocumentStore>();
+                var job = (await store.GetJobAsync(jobId))!;
+                job.Status = IngestionJobStatus.Processing;
+                await File.WriteAllTextAsync(jobStagingPath, md);
+                await store.SaveJobAsync(job);
+            }
 
-            await ingestion.ProcessStagedJobAsync(queued.Job.Id);
-            var afterRetry = await store.ListChunksByDocumentAsync(queued.Document.Id);
-            Assert.Single(afterRetry);
+            using (var retryScope = sp.CreateScope())
+            {
+                var ingestion = retryScope.ServiceProvider.GetRequiredService<DocumentIngestionService>();
+                var store = retryScope.ServiceProvider.GetRequiredService<IDocumentStore>();
+                await ingestion.ProcessStagedJobAsync(jobId);
+                var afterRetry = await store.ListChunksByDocumentAsync(documentId);
+                Assert.Single(afterRetry);
+            }
         }
         finally
         {

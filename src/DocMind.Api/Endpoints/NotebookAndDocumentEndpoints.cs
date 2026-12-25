@@ -4,6 +4,7 @@ using DocMind.Application.Services;
 using DocMind.Domain.Entities;
 using DocMind.Domain.Models;
 using DocMind.Infrastructure.Options;
+using DocMind.Infrastructure.Parsing;
 using Microsoft.Extensions.Options;
 
 namespace DocMind.Api.Endpoints;
@@ -82,6 +83,7 @@ public static class NotebookAndDocumentEndpoints
             DocumentIngestionService ingestion,
             IQuotaService quotaService,
             IOptions<IngestionOptions> ingestionOpts,
+            PdfEngineReadiness engine,
             CancellationToken ct) =>
         {
             if (file.Length == 0)
@@ -96,6 +98,12 @@ public static class NotebookAndDocumentEndpoints
             var (validSig, sigError) = await UploadValidator.ValidateAsync(file, ct);
             if (!validSig)
                 return Results.BadRequest(new { error = sigError, code = "invalid_file_signature" });
+
+            if ((Path.GetExtension(file.FileName).Equals(".pdf", StringComparison.OrdinalIgnoreCase)
+                || file.ContentType.Equals("application/pdf", StringComparison.OrdinalIgnoreCase))
+                && engine.UnavailableReason is { } reason)
+                return Results.Json(new { code = "OCR_ENGINE_UNAVAILABLE", error =
+                    "Vision OCR Engine chưa sẵn sàng — vui lòng cấu hình AI Provider và Layout Model trước khi tải PDF.", reason }, statusCode: 503);
 
             var check = await quotaService.TryConsumeRequestAsync(ct);
             if (!check.Allowed)
@@ -151,10 +159,41 @@ public static class NotebookAndDocumentEndpoints
             });
         }).DisableAntiforgery().RequireRateLimiting("rag-api");
 
+        app.MapPost("/api/documents/{id:guid}/reprocess", async (Guid id, IDocumentStore store,
+            DocumentIngestionService ingestion, IQuotaService quotaService, IOptions<IngestionOptions> limits, CancellationToken ct) =>
+        {
+            var source = await store.GetAsync(id, ct);
+            if (source is null || await store.GetNotebookAsync(source.NotebookId, ct) is null) return Results.NotFound();
+            var quota = await quotaService.GetCurrentQuotaAsync(ct);
+            if (source.FileSizeBytes > Math.Min(limits.Value.MaxFileSizeBytes, quota is { IsBypass: false } ? quota.MaxFileSizeBytes : long.MaxValue))
+                return Results.BadRequest(new { error = "File exceeds current size limit.", code = "file_too_large" });
+            var check = await quotaService.TryConsumeRequestAsync(ct);
+            if (!check.Allowed) return EndpointHelpers.MapQuotaFailure(check);
+            try
+            {
+                var outcome = await ingestion.ReprocessAsync(source, ct);
+                var job = outcome.Job!;
+                return Results.Accepted($"/api/jobs/{job.Id}", new
+                {
+                    outcome.Document.Id, outcome.Document.Version, jobId = job.Id, status = job.Status.ToString()
+                });
+            }
+            catch (DocumentVersionConflictException ex)
+            {
+                return Results.Conflict(new { error = ex.Message, code = "version_conflict" });
+            }
+            catch (InvalidDataException)
+            {
+                return Results.Conflict(new { error = "The stored original failed verification.", code = "version_conflict" });
+            }
+        }).RequireRateLimiting("rag-api");
+
         app.MapGet("/api/jobs/{id:guid}", async (Guid id, IDocumentStore store, CancellationToken ct) =>
         {
             var job = await store.GetJobAsync(id, ct);
             if (job is null) return Results.NotFound();
+            var progress = job.RouteSummaryJson is { } json ? System.Text.Json.JsonSerializer.Deserialize<PdfRouteSummary>(json) : null;
+            var layoutStats = job.LayoutStatsJson is { } statsJson ? System.Text.Json.JsonSerializer.Deserialize<PdfLayoutStats>(statsJson) : null;
 
             return Results.Ok(new
             {
@@ -164,6 +203,11 @@ public static class NotebookAndDocumentEndpoints
                 job.FileName,
                 status = job.Status.ToString(),
                 job.Attempts,
+                job.ProcessedPages,
+                job.TotalPages,
+                routes = progress?.Routes,
+                reviewPages = progress?.ReviewPages,
+                layoutStats,
                 job.ErrorMessage,
                 job.CreatedAtUtc,
                 job.CompletedAtUtc

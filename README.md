@@ -20,17 +20,19 @@ Open [the workspace](http://localhost:3000). Use **Load sample documents** or dr
 
 - **PostgreSQL only** — `docker compose up -d db`.
 - **MinIO** — `docker compose -f docker-compose.yml -f docker-compose.minio.yml --profile full up --build`. The override builds the pinned upstream MinIO release and initializes the demo bucket.
-- **Legacy Word and full-page Vision** — Set `DOCMIND_INSTALL_LIBREOFFICE=true` to enable `.doc` conversion. Set `DOCMIND_INSTALL_POPPLER=true` and `DOCMIND_PDF_LAYOUT_MODE=FullPageVision` for the optional Poppler renderer. Set a Vision-capable provider for live OCR.
+- **Legacy Word** — Set `DOCMIND_INSTALL_LIBREOFFICE=true` for `.doc` conversion.
+- **PDF ingestion** — Single fail-fast `LayoutDecoupledVision` pipeline (Poppler rasterization -> DocLayout-YOLO ONNX -> XY-Cut ordering -> batched Vision OCR -> `MarkdownAwareTextChunker`). Set `DOCMIND_INSTALL_POPPLER=true`, mount `doclayout_yolo.onnx` (`Ingestion__LayoutModelPath`), and configure a real Vision provider for PDF ingestion. Existing indexed versions are not automatically reprocessed.
 - **Ports and API origin** — Set `DOCMIND_DB_PORT`, `DOCMIND_API_PORT`, or `DOCMIND_WEB_PORT` as needed. `DOCMIND_PUBLIC_API_URL` is the browser-visible address and is baked into the web image at build time.
 - **Deployment** — Use `DOCMIND_ENVIRONMENT=Production`, `DOCMIND_AUTH_MODE=Enforced`, and supply database, signing, and admin secrets through the environment. Deploy the web and API behind HTTPS with the deployed web origin in `Cors:AllowedOrigins`. Give worker replicas shared S3 storage or a shared volume. Follow the [migration steps](#postgresql-migrations) before starting replicas.
 - **API reference** — OpenAPI and Scalar are available in Development. Outside Development, set `OpenApi__Enabled=true` on the API or `DOCMIND_OPENAPI_ENABLED=true` in Compose to expose `/openapi/v1.json` and `/scalar/v1`.
 
 </details>
 
-For local source development, use .NET 10, Node.js 22.13 or later, and the [pinned pnpm version](web/package.json). Set local AI and database overrides using [`.env.example`](.env.example), then run the API and web in separate terminals.
+For local source development, use .NET 10, Node.js 22.13 or later, Docker PostgreSQL (`pgvector/pgvector:pg17`), and the [pinned pnpm version](web/package.json). Start the database and set local overrides using [`.env.example`](.env.example), then run the API and web in separate terminals.
 
 ```bash
-dotnet run --project src/DocMind.Api -- --Persistence:UseInMemoryStore=true --Ai:Provider=Mock
+DOCMIND_DB_PORT=5434 docker compose up -d db
+dotnet run --project src/DocMind.Api -- --Ai:Provider=Mock
 ```
 
 ```bash
@@ -38,6 +40,63 @@ cd web
 pnpm install --frozen-lockfile
 pnpm dev
 ```
+
+## PDF processing and recovery
+
+PDF ingestion uses a single fail-fast `LayoutDecoupledVision` pipeline:
+Poppler (`pdftoppm -scale-to 2000`) -> `OnnxDocLayoutDetector` (`doclayout_yolo.onnx`,
+discarding `abandon`/`header`/`footer`) -> `XyCutReadingOrder` -> granular SHA-256
+cache (`task:version:hash:mimeType:regionType:bytes`) -> batched `VisionLlmOcrService`
+(up to `MaxRegionsPerBatch=6`) -> `MarkdownAwareTextChunker`.
+
+If the real Vision AI provider (`OpenAI`, `Gemini`, or `Ollama`), `doclayout_yolo.onnx`,
+or `pdftoppm` is missing or misconfigured outside automated tests, `/health/ready` and
+PDF uploads fail fast with HTTP `503` (`OCR_ENGINE_UNAVAILABLE`) instead of falling back
+to embedded text or Mock OCR. Version per-region Vision prompts (`ocr.vision`,
+`ocr.vision.text`, `ocr.vision.table`, `ocr.vision.formula`, `ocr.vision.figure`)
+through [the operator CLI](docs/prompt-operations.md).
+
+Workspace and Manage display an `OCR_ENGINE_UNAVAILABLE` banner when readiness reports
+`503`, and show live page progress plus `layoutStats` (`ocrRegionsProcessed`,
+`discardedNoiseRegions`, `ocrCacheHits`, `duplicateSegments`) while polling.
+For a durable upload retain the returned `jobId`. Check `GET /api/jobs/{jobId}` with
+the same session. `reviewPages` contains one-based page numbers. Even at 8/8 the worker
+may still be embedding. Wait for `Ready`. After a worker interruption, PostgreSQL
+and shared durable object storage let a new lease reuse validated pages.
+A page interrupted before its checkpoint can incur repeat work and cost.
+Failed jobs are terminal. Back up PostgreSQL and object storage together.
+Checkpoints are temporary and cannot restore a lost original or database.
+
+To apply changed settings to an existing **active** source, send an authenticated
+`POST /api/documents/{id}/reprocess` with no body. It queues a new version
+using the verified original. Follow the returned job as above. The prior
+version stays searchable until publication. Resolve an existing replacement
+or missing original before retrying a 409. A normal duplicate upload still
+deduplicates. Reprocessing can incur new provider charges and creates new
+chunks from the original, without carrying over manual chunk edits.
+
+### Retrieval options
+
+- `Rag__FullContextMaxTokens=40000` enables the Full-Context Fast Path when all
+  active scoped chunks fit within the token budget, bypassing vector/FTS Top-K truncation
+  and reranking while preserving reading order and `bbox` citations.
+- `Embedding__ContextualPrefix=true` adds file, page and section to embedding
+  inputs, including edits and re-OCR. Reprocess existing versions for consistency.
+- `Rerank__Provider=None|Llm|CrossEncoder` overrides the legacy enabled switch.
+  CrossEncoder requires the full `Rerank__Endpoint` and `Rerank__Api` of
+  [tei](https://huggingface.co/docs/text-embeddings-inference/en/quick_tour#re-rankers),
+  [jina](https://jina.ai/reranker/) or
+  [cohere](https://docs.cohere.com/reference/rerank). Set `Rerank__Model`
+  for Jina or Cohere. TEI uses its served model. Only enable a service
+  authorized to receive queries and candidate text. Inject `Rerank__ApiKey`
+  at runtime if required. The default timeout is 2000 ms. On failure the
+  original hybrid ranking is retained. See [Compose settings](docker-compose.yml)
+  and [source examples](.env.example).
+- CJK lexical search works without extensions. If `pg_trgm` is already
+  available when applying `OptionalCjkTrigrams`, the migration builds a GIN
+  index. Plan for disk space and write locks on large installations.
+  Installing the extension later requires a separately planned index build.
+  A short substring or small table can still use a sequential scan.
 
 ## Workspace
 
@@ -114,7 +173,7 @@ DOCMIND_DB_PORT=55435 docker compose -p docmind-multiformat up -d db
 ASPNETCORE_ENVIRONMENT=Development ASPNETCORE_URLS=http://127.0.0.1:15086 \
   ConnectionStrings__DefaultConnection='Host=127.0.0.1;Port=55435;Database=docmind;Username=docmind;Password=docmind_dev_password' \
   Auth__Mode=DemoBypass Persistence__UseInMemoryStore=false Persistence__AutoMigrateOnStartup=true \
-  Storage__Provider=Local Storage__LocalRoot="$(mktemp -d)" Ingestion__PdfLayoutMode=HybridPdfPig \
+  Storage__Provider=Local Storage__LocalRoot="$(mktemp -d)" \
   Ai__Provider=Ollama Ai__ApiKey=ollama Ai__BaseUrl=http://127.0.0.1:11434/v1 \
   Ai__ChatModel=docmind-benchmark-vision:cpu Ai__EmbeddingModel=qwen3-embedding:4b \
   Ai__EmbeddingDimensions=1536 Ai__RequestEmbeddingDimensions=true \
@@ -166,7 +225,9 @@ connectivity and vector availability only. It cannot confirm schema currency.
 
 ## Documentation and verification
 
+- [Live Feature Inventory (`docs/FEATURES.md`)](docs/FEATURES.md)
 - [Specification](docs/SPEC.md)
+- [Business Specification (v3.1 Invariants)](docs/BUSINESS-SPEC.md)
 - [Release walkthrough](docs/walkthrough.md)
 - [v3.0.0 release notes](docs/RELEASE-NOTES-v3.0.0.md)
 - [Technical summary and CV highlights](docs/CV-HIGHLIGHTS.md)

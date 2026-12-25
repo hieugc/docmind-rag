@@ -88,7 +88,7 @@ public sealed class PromptBaselineTests
     }
 
     internal static PromptSession Session() => new(
-        DocMind.Infrastructure.Persistence.FixedPromptSource.InMemory(), NullLogger<PromptSession>.Instance, "Mock", "Mock");
+        DocMind.Infrastructure.Persistence.FixedPromptSource.FromSeed(), NullLogger<PromptSession>.Instance, "Mock", "Mock");
 
     [Fact]
     public async Task ScopedSnapshotSurvivesChangesBetweenRewriteStreamAndRetries()
@@ -97,7 +97,7 @@ public sealed class PromptBaselineTests
         using var scope = factory.Services.CreateScope();
         var services = scope.ServiceProvider;
         using var client = new CaptureClient { Reply = """{"query":"standalone"}""" };
-        var seed = await FixedPromptSource.InMemory().ReadAsync(default);
+        var seed = await FixedPromptSource.FromSeed().ReadAsync(default);
         var source = new ChangingSource(seed);
         var prompts = new PromptSession(source, NullLogger<PromptSession>.Instance, "Scripted", "fixture");
         var rewrite = new QueryRewriter(client, NullLogger<QueryRewriter>.Instance, false, prompts);
@@ -144,7 +144,7 @@ public sealed class PromptBaselineTests
         using var factory = new DocMindWebFactory();
         using var scope = factory.Services.CreateScope();
         var services = scope.ServiceProvider;
-        var seed = await FixedPromptSource.InMemory().ReadAsync(default);
+        var seed = await FixedPromptSource.FromSeed().ReadAsync(default);
         var source = new ChangingSource(seed);
         PromptSession NewSession() => new(source, NullLogger<PromptSession>.Instance, "Scripted", "fixture");
         using var client = new CaptureClient

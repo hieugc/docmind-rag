@@ -28,8 +28,12 @@ public static class DependencyInjection
         var aiOptions = new AiOptions();
         configuration.GetSection(AiOptions.SectionName).Bind(aiOptions);
         services.Configure<AiOptions>(configuration.GetSection(AiOptions.SectionName));
+        var embeddingOptions = new EmbeddingOptions();
+        configuration.GetSection(EmbeddingOptions.SectionName).Bind(embeddingOptions);
+        services.Configure<EmbeddingOptions>(configuration.GetSection(EmbeddingOptions.SectionName));
         services.Configure<AuthOptions>(configuration.GetSection(AuthOptions.SectionName));
         services.Configure<IngestionOptions>(configuration.GetSection(IngestionOptions.SectionName));
+        services.Configure<ApiOptions>(configuration.GetSection(ApiOptions.SectionName));
         services.Configure<ObjectStorageOptions>(configuration.GetSection(ObjectStorageOptions.SectionName));
         services.Configure<OcrStorageOptions>(configuration.GetSection(OcrStorageOptions.SectionName));
 
@@ -42,38 +46,24 @@ public static class DependencyInjection
         services.AddSingleton<AuthTokenService>();
         services.AddScoped<IQuotaService, DbQuotaService>();
         services.AddSingleton(TimeProvider.System);
+        services.AddSingleton<ISystemSettingsProvider, PostgresSystemSettingsProvider>();
 
-        var useInMemory = configuration.GetValue<bool>("Persistence:UseInMemoryStore");
-        if (useInMemory)
-        {
-            services.AddScoped<IDocumentStore, InMemoryDocumentStore>();
-            services.AddScoped<IOcrCacheStore>(sp => (InMemoryDocumentStore)sp.GetRequiredService<IDocumentStore>());
-            services.AddScoped<IPageChunkStore>(sp => (InMemoryDocumentStore)sp.GetRequiredService<IDocumentStore>());
-            services.AddScoped<IOcrUsageStore>(sp => (InMemoryDocumentStore)sp.GetRequiredService<IDocumentStore>());
-            services.AddScoped<IDocumentTreeStore>(sp => (InMemoryDocumentStore)sp.GetRequiredService<IDocumentStore>());
-            services.AddScoped<IDurableIngestionStore>(sp => (InMemoryDocumentStore)sp.GetRequiredService<IDocumentStore>());
-            services.AddScoped<IStructuredTableStore>(sp => (InMemoryDocumentStore)sp.GetRequiredService<IDocumentStore>());
-            services.AddSingleton<InMemoryStoreState>();
-            services.AddSingleton<IPromptSource>(FixedPromptSource.InMemory());
-        }
-        else
-        {
-            var connStr = configuration.GetConnectionString("DefaultConnection")
-                ?? throw new InvalidOperationException("ConnectionStrings:DefaultConnection is required when UseInMemoryStore is false.");
+        var connStr = configuration.GetConnectionString("DefaultConnection")
+            ?? throw new InvalidOperationException("ConnectionStrings:DefaultConnection is required.");
 
-            services.AddSingleton<IPromptSource>(sp => new PostgresPromptSource(connStr,
-                sp.GetRequiredService<TimeProvider>(), configuration.GetValue("Prompts:RefreshSeconds", 30),
-                sp.GetRequiredService<Microsoft.Extensions.Logging.ILogger<PostgresPromptSource>>()));
-            services.AddDbContext<DocMindDbContext>(options =>
-                options.UseNpgsql(connStr, npgsql => npgsql.UseVector()));
-            services.AddScoped<IDocumentStore, PostgresDocumentStore>();
-            services.AddScoped<IOcrCacheStore>(sp => (PostgresDocumentStore)sp.GetRequiredService<IDocumentStore>());
-            services.AddScoped<IPageChunkStore>(sp => (PostgresDocumentStore)sp.GetRequiredService<IDocumentStore>());
-            services.AddScoped<IOcrUsageStore>(sp => (PostgresDocumentStore)sp.GetRequiredService<IDocumentStore>());
-            services.AddScoped<IDocumentTreeStore>(sp => (PostgresDocumentStore)sp.GetRequiredService<IDocumentStore>());
-            services.AddScoped<IDurableIngestionStore>(sp => (PostgresDocumentStore)sp.GetRequiredService<IDocumentStore>());
-            services.AddScoped<IStructuredTableStore>(sp => (PostgresDocumentStore)sp.GetRequiredService<IDocumentStore>());
-        }
+        services.AddSingleton<IPromptSource>(sp => new PostgresPromptSource(connStr,
+            sp.GetRequiredService<TimeProvider>(), configuration.GetValue("Prompts:RefreshSeconds", 30),
+            sp.GetRequiredService<Microsoft.Extensions.Logging.ILogger<PostgresPromptSource>>()));
+        services.AddDbContext<DocMindDbContext>(options =>
+            options.UseNpgsql(connStr, npgsql => npgsql.UseVector()));
+        services.AddScoped<IDocumentStore, PostgresDocumentStore>();
+        services.AddScoped<IOcrCacheStore>(sp => (PostgresDocumentStore)sp.GetRequiredService<IDocumentStore>());
+        services.AddScoped<IPageChunkStore>(sp => (PostgresDocumentStore)sp.GetRequiredService<IDocumentStore>());
+        services.AddScoped<IOcrUsageStore>(sp => (PostgresDocumentStore)sp.GetRequiredService<IDocumentStore>());
+        services.AddScoped<IDocumentTreeStore>(sp => (PostgresDocumentStore)sp.GetRequiredService<IDocumentStore>());
+        services.AddScoped<IDurableIngestionStore>(sp => (PostgresDocumentStore)sp.GetRequiredService<IDocumentStore>());
+        services.AddScoped<IStructuredTableStore>(sp => (PostgresDocumentStore)sp.GetRequiredService<IDocumentStore>());
+        services.AddScoped<IAdminOcrInspectorStore>(sp => (PostgresDocumentStore)sp.GetRequiredService<IDocumentStore>());
 
         var storage = configuration.GetSection(ObjectStorageOptions.SectionName).Get<ObjectStorageOptions>() ?? new();
         if (storage.Provider.Equals("S3", StringComparison.OrdinalIgnoreCase))
@@ -104,24 +94,30 @@ public static class DependencyInjection
         services.AddSingleton<FileSystemOcrPageStorage>();
         services.AddSingleton<ObjectOcrPageStorage>();
         services.AddSingleton<IOcrPageStorage>(sp => sp.GetRequiredService<ObjectOcrPageStorage>());
+        services.AddSingleton<IOcrPageDiagnosticsStore>(sp => sp.GetRequiredService<ObjectOcrPageStorage>());
         services.AddSingleton<IIngestionLeaseRunner, IngestionLeaseRunner>();
 
         services.AddSingleton(new IngestionQueue(ingestionOptions.ChannelCapacity));
         services.AddHostedService<DurableIngestionWorker>();
         services.AddHostedService<DocumentTreeSummaryWorker>();
 
-        services.AddHttpClient(nameof(LayoutSidecarPdfExtractor));
-        services.AddSingleton<LayoutSidecarPdfExtractor>();
-        services.AddSingleton<FullPageVisionPdfExtractor>();
         services.AddSingleton<IDocumentParser, MarkdownAndTextParser>();
-        services.AddSingleton<IDocumentParser, PdfDocumentParser>();
+        services.AddSingleton<ILayoutDetector, OnnxDocLayoutDetector>();
+        services.AddSingleton<IPdfPageRenderer, PopplerPdfRenderer>();
+        services.AddSingleton<PdfEngineReadiness>();
+        services.AddSingleton<IDocumentParser>(sp => new LayoutDecoupledPdfParser(
+            sp.GetRequiredService<ILayoutDetector>(), sp.GetRequiredService<IOcrService>(),
+            sp.GetRequiredService<IPdfPageRenderer>(), sp.GetRequiredService<PdfEngineReadiness>(),
+            sp.GetRequiredService<IOcrPageStorage>(), sp.GetRequiredService<Microsoft.Extensions.Options.IOptions<IngestionOptions>>(),
+            sp.GetService<IOcrPageDiagnosticsStore>(),
+            sp.GetService<ISystemSettingsProvider>()));
         services.AddSingleton<DocxDocumentParser>();
         services.AddSingleton<IDocumentParser>(sp => sp.GetRequiredService<DocxDocumentParser>());
         services.AddSingleton<IDocumentParser, LegacyDocParser>();
         services.AddSingleton<IDocumentParser, XmlDocumentParser>();
         services.AddSingleton<IDocumentParser, SpreadsheetDocumentParser>();
         services.AddSingleton<IDocumentParser, ImageDocumentParser>();
-        services.AddSingleton<ITextChunker, RecursiveTextChunker>();
+        services.AddSingleton<ITextChunker, MarkdownAwareTextChunker>();
         services.AddScoped<DocumentIngestionService>();
         services.AddScoped<RagChatService>();
         services.AddScoped<IStructuredTableQueryService, StructuredTableQueryService>();
@@ -129,10 +125,11 @@ public static class DependencyInjection
         services.AddSingleton<StudioAudioCache>();
         services.AddScoped<StudioService>();
 
-        RegisterAiClients(services, aiOptions);
+        RegisterAiClients(services, aiOptions, embeddingOptions);
 
         var isMockAi = aiOptions.Provider.Equals("Mock", StringComparison.OrdinalIgnoreCase)
             || string.IsNullOrWhiteSpace(aiOptions.ApiKey);
+        services.AddSingleton(new ChunkingPolicy(ingestionOptions.ChunkMaxChars, ingestionOptions.ChunkOverlapChars));
         services.AddScoped(sp => new PromptSession(sp.GetRequiredService<IPromptSource>(),
             sp.GetRequiredService<Microsoft.Extensions.Logging.ILogger<PromptSession>>(),
             isMockAi ? "Mock" : aiOptions.Provider, isMockAi ? "Mock" : aiOptions.ChatModel));
@@ -151,50 +148,58 @@ public static class DependencyInjection
             services.AddSingleton<IOcrService>(sp => ActivatorUtilities.CreateInstance<VisionLlmOcrService>(sp, sp.GetRequiredKeyedService<IChatClient>("bounded-retry")));
         }
 
-        var rerankEnabled = configuration.GetValue<bool>("Rerank:Enabled");
-        if (rerankEnabled && !isMockAi)
+        services.AddSingleton(new EmbeddingPolicy(embeddingOptions.ContextualPrefix));
+        services.AddSingleton(new RagContextPolicy(Math.Max(0, configuration.GetValue("Rag:FullContextMaxTokens", 40000))));
+        var provider = configuration["Rerank:Provider"]?.Trim().ToLowerInvariant();
+        if (string.IsNullOrEmpty(provider))
+            provider = !string.IsNullOrWhiteSpace(configuration["Rerank:Endpoint"])
+                ? "crossencoder"
+                : configuration.GetValue<bool>("Rerank:Enabled") ? "llm" : "none";
+        var timeoutMs = Math.Clamp(configuration.GetValue("Rerank:TimeoutMs", 2000), 100, 60000);
+        if (provider == "crossencoder")
         {
-            var timeoutMs = Math.Clamp(configuration.GetValue("Rerank:TimeoutMs", 2000), 100, 60000);
+            var api = configuration["Rerank:Api"]?.ToLowerInvariant() ?? "tei";
+            var model = configuration["Rerank:Model"];
+            var key = configuration["Rerank:ApiKey"];
+            if (!Uri.TryCreate(configuration["Rerank:Endpoint"], UriKind.Absolute, out var endpoint)
+                || endpoint.Scheme is not ("https" or "http") || endpoint.UserInfo.Length > 0
+                || endpoint.Query.Length > 0 || endpoint.Fragment.Length > 0
+                || api is not ("tei" or "jina" or "cohere") || api != "tei" && string.IsNullOrWhiteSpace(model)
+                || !string.IsNullOrEmpty(key) && endpoint.Scheme != "https" && !endpoint.IsLoopback)
+                throw new InvalidOperationException("Invalid cross-encoder configuration.");
+            services.AddHttpClient("CrossEncoder").ConfigurePrimaryHttpMessageHandler(
+                () => new HttpClientHandler { AllowAutoRedirect = false });
+            services.AddSingleton<IReranker>(sp => new HttpCrossEncoderReranker(
+                sp.GetRequiredService<IHttpClientFactory>(), endpoint, api, model, key, timeoutMs));
+        }
+        else if (provider == "llm" && !isMockAi)
+        {
             services.AddScoped<IReranker>(sp => new LlmReranker(sp.GetRequiredKeyedService<IChatClient>("bounded-retry"),
                 sp.GetRequiredService<PromptSession>(), timeoutMs, logger: sp.GetService<Microsoft.Extensions.Logging.ILogger<LlmReranker>>()));
         }
-        else
-        {
-            services.AddSingleton<IReranker, NoOpReranker>();
-        }
+        else if (provider is "none" or "llm") services.AddSingleton<IReranker, NoOpReranker>();
+        else throw new InvalidOperationException("Unknown Rerank:Provider.");
 
         return services;
     }
 
-    internal static void RegisterAiClients(IServiceCollection services, AiOptions ai)
+    internal static void RegisterAiClients(IServiceCollection services, AiOptions ai, EmbeddingOptions? emb = null)
     {
+        var resolvedEmb = ResolvedEmbeddingSettings.Resolve(ai, emb ?? new EmbeddingOptions());
+        RegisterEmbeddingGenerator(services, resolvedEmb);
+
         if (ai.Provider.Equals("Mock", StringComparison.OrdinalIgnoreCase) ||
             string.IsNullOrWhiteSpace(ai.ApiKey))
         {
-            services.AddSingleton<IEmbeddingGenerator<string, Embedding<float>>>(
-                new MockEmbeddingGenerator(ai.EmbeddingDimensions));
             services.AddSingleton<IChatClient>(new MockChatClient());
             services.AddKeyedSingleton<IChatClient>("bounded-retry", (sp, _) => sp.GetRequiredService<IChatClient>());
             services.AddSingleton<IAudioSpeechSynthesizer>(new OpenAiAudioSynthesizer(null));
             return;
         }
 
-        var clientOptions = new OpenAIClientOptions();
+        var clientOptions = CreateOpenAiClientOptions(ai.Provider, ai.BaseUrl);
         var isOpenAiNative = ai.Provider.Equals("OpenAI", StringComparison.OrdinalIgnoreCase)
             && string.IsNullOrWhiteSpace(ai.BaseUrl);
-
-        if (!string.IsNullOrWhiteSpace(ai.BaseUrl))
-        {
-            clientOptions.Endpoint = new Uri(ai.BaseUrl);
-        }
-        else if (ai.Provider.Equals("Gemini", StringComparison.OrdinalIgnoreCase))
-        {
-            clientOptions.Endpoint = new Uri("https://generativelanguage.googleapis.com/v1beta/openai/");
-        }
-        else if (ai.Provider.Equals("Ollama", StringComparison.OrdinalIgnoreCase))
-        {
-            clientOptions.Endpoint = new Uri("http://localhost:11434/v1");
-        }
 
         var openAiClient = new OpenAIClient(new ApiKeyCredential(ai.ApiKey), clientOptions);
         // The four bounded application retries use a separate client with SDK retries disabled.
@@ -204,12 +209,51 @@ public static class DependencyInjection
 
         services.AddSingleton<IChatClient>(
             openAiClient.GetChatClient(ai.ChatModel).AsIChatClient());
-        var embeddings = openAiClient.GetEmbeddingClient(ai.EmbeddingModel).AsIEmbeddingGenerator();
-        services.AddSingleton(ai.RequestEmbeddingDimensions
-            ? new EmbeddingGeneratorBuilder<string, Embedding<float>>(embeddings)
-                .ConfigureOptions(options => options.Dimensions ??= ai.EmbeddingDimensions).Build()
-            : embeddings);
         services.AddSingleton<IAudioSpeechSynthesizer>(
             new OpenAiAudioSynthesizer(isOpenAiNative ? openAiClient : null));
+    }
+
+    private static void RegisterEmbeddingGenerator(IServiceCollection services, ResolvedEmbeddingSettings emb)
+    {
+        if (emb.IsMock)
+        {
+            services.AddSingleton<IEmbeddingGenerator<string, Embedding<float>>>(
+                new MockEmbeddingGenerator(emb.Dimensions));
+            return;
+        }
+
+        if (string.IsNullOrWhiteSpace(emb.ApiKey))
+        {
+            services.AddSingleton<IEmbeddingGenerator<string, Embedding<float>>>(
+                new UnavailableEmbeddingGenerator(
+                    $"Embedding:ApiKey is required for embedding provider '{emb.Provider}' when Ai:Provider uses a different endpoint."));
+            return;
+        }
+
+        var embClientOptions = CreateOpenAiClientOptions(emb.Provider, emb.BaseUrl);
+        var embClient = new OpenAIClient(new ApiKeyCredential(emb.ApiKey), embClientOptions);
+        var embeddings = embClient.GetEmbeddingClient(emb.Model).AsIEmbeddingGenerator();
+        services.AddSingleton(emb.RequestDimensions
+            ? new EmbeddingGeneratorBuilder<string, Embedding<float>>(embeddings)
+                .ConfigureOptions(options => options.Dimensions ??= emb.Dimensions).Build()
+            : embeddings);
+    }
+
+    private static OpenAIClientOptions CreateOpenAiClientOptions(string provider, string? baseUrl)
+    {
+        var options = new OpenAIClientOptions();
+        if (!string.IsNullOrWhiteSpace(baseUrl))
+        {
+            options.Endpoint = new Uri(baseUrl);
+        }
+        else if (provider.Equals("Gemini", StringComparison.OrdinalIgnoreCase))
+        {
+            options.Endpoint = new Uri("https://generativelanguage.googleapis.com/v1beta/openai/");
+        }
+        else if (provider.Equals("Ollama", StringComparison.OrdinalIgnoreCase))
+        {
+            options.Endpoint = new Uri("http://localhost:11434/v1");
+        }
+        return options;
     }
 }

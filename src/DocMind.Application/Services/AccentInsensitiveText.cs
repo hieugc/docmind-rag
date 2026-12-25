@@ -6,6 +6,14 @@ namespace DocMind.Application.Services;
 
 public static partial class AccentInsensitiveText
 {
+    public static bool HasCjk(string query) => query.EnumerateRunes().Any(r => r.Value is
+        >= 0x3040 and <= 0x30ff or >= 0x3400 and <= 0x9fff or >= 0xac00 and <= 0xd7af or >= 0x20000 and <= 0x323af);
+
+    public static string[] CjkTerms(string query)
+        => query.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries)
+            .Select(part => part.Trim('。', '！', '？', '、', '?', '!', ','))
+            .Where(part => part.Length > 0).Distinct(StringComparer.Ordinal).ToArray();
+
     public static string[] Terms(string value)
     {
         var normalized = new StringBuilder(value.Length);

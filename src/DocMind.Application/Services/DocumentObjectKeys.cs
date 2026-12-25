@@ -1,3 +1,5 @@
+using System.Globalization;
+
 namespace DocMind.Application.Services;
 
 public static class DocumentObjectKeys
@@ -8,4 +10,10 @@ public static class DocumentObjectKeys
 
     public static string Figures(Guid tenantId, Guid documentId, Guid attemptId)
         => Prefix(tenantId, documentId) + $"figures/{attemptId:N}/";
+
+    public static string Diagnostics(Guid tenantId, Guid documentId)
+        => Prefix(tenantId, documentId) + "diagnostics/";
+
+    public static string DiagnosticPage(Guid tenantId, Guid documentId, int page)
+        => Diagnostics(tenantId, documentId) + FormattableString.Invariant($"page-{page}/");
 }

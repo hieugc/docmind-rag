@@ -64,10 +64,13 @@ public sealed class ChatSessionScopeTests
         try
         {
             settings.Database = name;
-            using var factory = new EnforcedAuthWebFactory().WithWebHostBuilder(builder => builder
-                .UseSetting("Persistence:UseInMemoryStore", "false")
-                .UseSetting("Persistence:AutoMigrateOnStartup", "true")
-                .UseSetting("ConnectionStrings:DefaultConnection", settings.ConnectionString));
+            using var factory = new Microsoft.AspNetCore.Mvc.Testing.WebApplicationFactory<Program>().WithWebHostBuilder(builder =>
+            {
+                builder.ConfigureServices(TestPdfEngine.Configure);
+                TestPostgresDatabase.ConfigureEnforcedDefaults(builder);
+                builder.UseSetting("Persistence:AutoMigrateOnStartup", "true")
+                    .UseSetting("ConnectionStrings:DefaultConnection", settings.ConnectionString);
+            });
             await CheckScopeAsync(factory);
         }
         finally

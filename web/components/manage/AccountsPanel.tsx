@@ -2,8 +2,8 @@
 
 import { useCallback, useEffect, useState } from "react";
 import { CheckCircle2, Copy, KeyRound, ShieldAlert, Trash2, UserPlus } from "lucide-react";
-
-const API_URL = process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:5080";
+import { API_URL } from "@/lib/apiOrigin.mjs";
+import { useAdminAuth } from "@/lib/useAdminAuth";
 
 interface ProvisionedAccount {
   id: string;
@@ -23,7 +23,7 @@ interface ProvisionedAccount {
 }
 
 export function AccountsPanel() {
-  const [adminKey, setAdminKey] = useState("docmind-admin-dev-key");
+  const { isDemoBypass, adminKey, setAdminKey } = useAdminAuth();
   const [accounts, setAccounts] = useState<ProvisionedAccount[]>([]);
   const [label, setLabel] = useState("");
   const [maxNotebooks, setMaxNotebooks] = useState(3);
@@ -138,16 +138,25 @@ export function AccountsPanel() {
           <h2 className="text-2xl font-semibold tracking-tight">Provisioned Accounts &amp; Quotas</h2>
           <p className="mt-1 text-sm text-zinc-400">Issue recruiter invites and monitor daily requests.</p>
         </div>
-        <div className="flex max-w-full items-center gap-2">
-          <KeyRound className="h-3.5 w-3.5 text-zinc-500" />
-          <input
-            type="password"
-            value={adminKey}
-            onChange={(e) => setAdminKey(e.target.value)}
-            placeholder="X-Admin-Key"
-            aria-label="Admin key"
-            className="dm-field w-44 py-1.5 font-mono text-xs"
-          />
+        <div className="flex max-w-full flex-wrap items-center gap-2">
+          {isDemoBypass ? (
+            <span className="inline-flex items-center gap-1.5 rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2.5 py-1 text-[11px] text-emerald-300">
+              <span className="size-1.5 rounded-full bg-emerald-400" />
+              DemoBypass active
+            </span>
+          ) : (
+            <>
+              <KeyRound className="h-3.5 w-3.5 text-zinc-500" />
+              <input
+                type="password"
+                value={adminKey}
+                onChange={(e) => setAdminKey(e.target.value)}
+                placeholder="X-Admin-Key"
+                aria-label="Admin key"
+                className="dm-field w-44 py-1.5 font-mono text-xs"
+              />
+            </>
+          )}
           <button
             type="button"
             onClick={() => void loadAccounts()}

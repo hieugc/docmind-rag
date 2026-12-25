@@ -10,7 +10,8 @@ namespace DocMind.Infrastructure.Persistence;
 
 public sealed partial class PostgresDocumentStore(
     DocMindDbContext db,
-    ITenantContext tenantContext) : IDocumentStore, IOcrCacheStore, IPageChunkStore, IOcrUsageStore, IDocumentTreeStore, IStructuredTableStore
+    ITenantContext tenantContext,
+    ISystemSettingsProvider? settingsProvider = null) : IDocumentStore, IOcrCacheStore, IPageChunkStore, IOcrUsageStore, IDocumentTreeStore, IStructuredTableStore, IAdminOcrInspectorStore
 {
     public async Task<bool> TryReservePageAsync(DateOnly utcDay, int pageLimit, CancellationToken ct = default)
     {
@@ -69,8 +70,20 @@ public sealed partial class PostgresDocumentStore(
     public Task<KnowledgeDocument?> FindByHashAsync(string contentHash, Guid notebookId, CancellationToken ct = default)
         => db.Documents.AsNoTracking().FirstOrDefaultAsync(d => d.NotebookId == notebookId && d.ContentHash == contentHash, ct);
 
-    public Task<KnowledgeDocument?> GetAsync(Guid id, CancellationToken ct = default)
-        => db.Documents.AsNoTracking().FirstOrDefaultAsync(d => d.Id == id, ct);
+    public async Task<KnowledgeDocument?> GetAsync(Guid id, CancellationToken ct = default)
+    {
+        var document = await db.Documents.AsNoTracking().FirstOrDefaultAsync(d => d.Id == id, ct);
+        if (document is null) return null;
+
+        var nodes = await db.Nodes.AsNoTracking()
+            .Where(node => node.DocumentId == id)
+            .OrderBy(node => node.OrderIndex)
+            .ToListAsync(ct);
+        document.Nodes.AddRange(nodes.Select(node => node.ToDomain()));
+        document.Chunks.AddRange(await LoadTreeChunksAsync(
+            db.Chunks.Where(chunk => chunk.DocumentId == id), ct));
+        return document;
+    }
 
     public async Task<IReadOnlyList<KnowledgeDocument>> ListAsync(Guid? notebookId = null, CancellationToken ct = default)
     {
@@ -222,6 +235,10 @@ public sealed partial class PostgresDocumentStore(
             })
             .ToListAsync(ct);
 
+    public Task<EmbeddingContext?> GetEmbeddingContextAsync(Guid chunkId, CancellationToken ct = default)
+        => db.Chunks.AsNoTracking().Where(c => c.Id == chunkId && c.Document != null)
+            .Select(c => new EmbeddingContext(c.Document!.FileName, c.PageNumber, c.SectionTitle)).FirstOrDefaultAsync(ct);
+
     public async Task<DocumentChunk?> UpdateChunkAsync(
         Guid chunkId,
         string content,
@@ -370,10 +387,16 @@ public sealed partial class PostgresDocumentStore(
         if (job.TenantId == Guid.Empty)
             job.TenantId = tenantContext.TenantId;
 
-        var exists = await db.IngestionJobs.IgnoreQueryFilters().AnyAsync(j => j.Id == job.Id, ct);
-        if (!exists) db.IngestionJobs.Add(job);
-        else db.IngestionJobs.Update(job);
+        if (db.ChangeTracker.Entries<IngestionJob>().FirstOrDefault(e => e.Entity.Id == job.Id) is { } tracked)
+            tracked.CurrentValues.SetValues(job);
+        else
+        {
+            var exists = await db.IngestionJobs.IgnoreQueryFilters().AnyAsync(j => j.Id == job.Id, ct);
+            if (!exists) db.IngestionJobs.Add(job);
+            else db.IngestionJobs.Update(job);
+        }
         await db.SaveChangesAsync(ct);
+        db.ChangeTracker.Clear();
     }
 
     public Task<IngestionJob?> GetJobAsync(Guid jobId, CancellationToken ct = default)
@@ -579,9 +602,20 @@ public sealed partial class PostgresDocumentStore(
 
         if (vectorOnly) return vectorResults.Take(topK).ToArray();
 
+        var cjk = AccentInsensitiveText.HasCjk(query);
+        if (cjk)
+        {
+            // ILIKE uses gin_trgm_ops when available and the same predicate without the extension.
+            foreach (var term in AccentInsensitiveText.CjkTerms(query))
+            {
+                var literal = term.Replace("!", "!!").Replace("%", "!%").Replace("_", "!_");
+                var pattern = $"%{literal}%";
+                baseQuery = baseQuery.Where(c => EF.Functions.ILike(c.Content, pattern, "!"));
+            }
+        }
+        else baseQuery = baseQuery.Where(c => EF.Functions.ToTsVector("simple", DocMindDbContext.ImmutableUnaccent(c.Content))
+            .Matches(EF.Functions.PlainToTsQuery("simple", DocMindDbContext.ImmutableUnaccent(query))));
         var lexicalHits = await baseQuery
-            .Where(c => EF.Functions.ToTsVector("simple", DocMindDbContext.ImmutableUnaccent(c.Content))
-                .Matches(EF.Functions.PlainToTsQuery("simple", DocMindDbContext.ImmutableUnaccent(query))))
             .Select(c => new
             {
                 c.Id,
@@ -596,10 +630,10 @@ public sealed partial class PostgresDocumentStore(
                 c.NeedsReview,
                 c.NodeId,
                 c.SourceMetaJson,
-                Rank = (double)EF.Functions.ToTsVector("simple", DocMindDbContext.ImmutableUnaccent(c.Content))
+                Rank = cjk ? 1.0 : (double)EF.Functions.ToTsVector("simple", DocMindDbContext.ImmutableUnaccent(c.Content))
                     .Rank(EF.Functions.PlainToTsQuery("simple", DocMindDbContext.ImmutableUnaccent(query)))
             })
-            .OrderByDescending(x => x.Rank)
+            .OrderByDescending(x => x.Rank).ThenBy(x => x.Id)
             .Take(candidateLimit)
             .ToListAsync(ct);
 
@@ -623,5 +657,130 @@ public sealed partial class PostgresDocumentStore(
             .ToList();
 
         return ReciprocalRankFusion.Fuse(vectorResults, lexicalResults, topK);
+    }
+
+    public async Task<AdminInspectorFilterData> ListInspectorDocumentsAsync(
+        Guid? tenantId,
+        Guid? notebookId,
+        string? status,
+        CancellationToken ct = default)
+    {
+        var notebooks = await db.Notebooks.IgnoreQueryFilters().AsNoTracking()
+            .OrderByDescending(n => n.CreatedAtUtc)
+            .Select(n => new { n.Id, n.TenantId, n.Title })
+            .ToListAsync(ct);
+
+        var notebookTitles = notebooks.ToDictionary(n => n.Id, n => n.Title);
+
+        var docsQuery = db.Documents.IgnoreQueryFilters().AsNoTracking();
+        if (tenantId.HasValue) docsQuery = docsQuery.Where(d => d.TenantId == tenantId.Value);
+        if (notebookId.HasValue) docsQuery = docsQuery.Where(d => d.NotebookId == notebookId.Value);
+
+        var limit = settingsProvider is not null
+            ? Math.Clamp((await settingsProvider.GetCurrentAsync(ct)).InspectorListLimit, 1, 1000)
+            : 200;
+        var docs = await docsQuery
+            .OrderByDescending(d => d.CreatedAtUtc)
+            .Take(limit)
+            .ToListAsync(ct);
+
+        var docIds = docs.Select(d => d.Id).ToArray();
+        var latestJobs = docIds.Length == 0
+            ? new Dictionary<Guid, IngestionJob>()
+            : (await db.IngestionJobs.IgnoreQueryFilters().AsNoTracking()
+                .Where(j => docIds.Contains(j.DocumentId))
+                .OrderByDescending(j => j.CreatedAtUtc)
+                .ToListAsync(ct))
+                .GroupBy(j => j.DocumentId)
+                .ToDictionary(g => g.Key, g => g.First());
+
+        var tenantIds = notebooks.Select(n => n.TenantId)
+            .Concat(docs.Select(d => d.TenantId))
+            .Distinct()
+            .Order()
+            .ToArray();
+
+        var notebookOptions = notebooks
+            .Where(n => !tenantId.HasValue || n.TenantId == tenantId.Value)
+            .Select(n => new AdminInspectorNotebookOption(n.Id, n.TenantId, n.Title))
+            .ToArray();
+
+        var summaries = new List<AdminInspectedDocumentSummary>(docs.Count);
+        foreach (var d in docs)
+        {
+            latestJobs.TryGetValue(d.Id, out var job);
+            var effectiveStatus = job?.Status.ToString() ?? d.Status.ToString();
+            if (!string.IsNullOrWhiteSpace(status)
+                && !effectiveStatus.Equals(status.Trim(), StringComparison.OrdinalIgnoreCase)
+                && !d.Status.ToString().Equals(status.Trim(), StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            summaries.Add(new AdminInspectedDocumentSummary(
+                d.Id,
+                d.TenantId,
+                d.NotebookId,
+                notebookTitles.GetValueOrDefault(d.NotebookId, d.NotebookId.ToString("D")),
+                d.FileName,
+                d.ContentType,
+                d.FileSizeBytes,
+                d.Status.ToString(),
+                d.Version,
+                d.IsActive,
+                d.ChunkCount,
+                d.CreatedAtUtc,
+                job?.Id,
+                job?.Status.ToString(),
+                job?.Attempts ?? 0,
+                job?.ProcessedPages ?? 0,
+                job?.TotalPages ?? 0,
+                job?.ErrorMessage ?? d.ErrorMessage,
+                job?.RouteSummaryJson,
+                job?.LayoutStatsJson,
+                job?.CompletedAtUtc));
+        }
+
+        return new AdminInspectorFilterData(tenantIds, notebookOptions, summaries);
+    }
+
+    public async Task<(KnowledgeDocument Document, Notebook Notebook, IngestionJob? LatestJob, IReadOnlyList<DocumentChunk> Chunks)?> GetInspectorDocumentAsync(
+        Guid documentId,
+        CancellationToken ct = default)
+    {
+        var doc = await db.Documents.IgnoreQueryFilters().AsNoTracking()
+            .FirstOrDefaultAsync(d => d.Id == documentId, ct);
+        if (doc is null) return null;
+
+        var notebook = await db.Notebooks.IgnoreQueryFilters().AsNoTracking()
+            .FirstOrDefaultAsync(n => n.Id == doc.NotebookId, ct);
+        if (notebook is null) return null;
+
+        var latestJob = await db.IngestionJobs.IgnoreQueryFilters().AsNoTracking()
+            .Where(j => j.DocumentId == documentId)
+            .OrderByDescending(j => j.CreatedAtUtc)
+            .FirstOrDefaultAsync(ct);
+
+        var chunks = await db.Chunks.IgnoreQueryFilters().AsNoTracking()
+            .Where(c => c.DocumentId == documentId)
+            .OrderBy(c => c.ChunkIndex)
+            .Select(c => new DocumentChunk
+            {
+                Id = c.Id,
+                DocumentId = c.DocumentId,
+                ChunkIndex = c.ChunkIndex,
+                NodeId = c.NodeId,
+                Content = c.Content,
+                SectionTitle = c.SectionTitle,
+                PageNumber = c.PageNumber,
+                SourceMetaJson = c.SourceMetaJson,
+                TokenEstimate = c.TokenEstimate,
+                IsOcr = c.IsOcr,
+                OcrConfidence = c.OcrConfidence,
+                NeedsReview = c.NeedsReview
+            })
+            .ToListAsync(ct);
+
+        return (doc, notebook, latestJob, chunks);
     }
 }

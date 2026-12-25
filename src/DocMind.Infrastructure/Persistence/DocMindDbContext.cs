@@ -24,6 +24,7 @@ public sealed class DocMindDbContext(
     public DbSet<StoredChatMessage> ChatMessages => Set<StoredChatMessage>();
     public DbSet<EvalRun> EvalRuns => Set<EvalRun>();
     public DbSet<OcrCacheEntry> OcrCacheEntries => Set<OcrCacheEntry>();
+    public DbSet<SystemSettings> SystemSettings => Set<SystemSettings>();
 
     public static string ImmutableUnaccent(string value)
         => throw new NotSupportedException("This function is translated to PostgreSQL.");
@@ -230,6 +231,14 @@ public sealed class DocMindDbContext(
             entity.HasIndex(x => new { x.TenantId, x.ImageHash, x.Provider, x.Model }).IsUnique();
             entity.HasQueryFilter(x => x.TenantId == tenantContext.TenantId);
         });
+
+        modelBuilder.Entity<SystemSettings>(entity =>
+        {
+            entity.ToTable("system_settings", t =>
+                t.HasCheckConstraint("CK_system_settings_singleton", "\"Id\" = 1"));
+            entity.HasKey(x => x.Id);
+            entity.Property(x => x.Id).ValueGeneratedNever();
+        });
     }
 }
 
@@ -263,12 +272,32 @@ internal sealed class DesignTimeDocMindDbContextFactory : IDesignTimeDbContextFa
 {
     public DocMindDbContext CreateDbContext(string[] args)
     {
+        var connStr = Environment.GetEnvironmentVariable("ConnectionStrings__DefaultConnection")
+            ?? TryReadConnectionStringFromEnvLocal()
+            ?? "Host=localhost;Port=5433;Database=docmind;Username=docmind;Password=docmind_dev_password";
+
         var optionsBuilder = new DbContextOptionsBuilder<DocMindDbContext>();
-        optionsBuilder.UseNpgsql(
-            "Host=localhost;Port=5433;Database=docmind;Username=docmind;Password=docmind_dev_password",
-            npgsql => npgsql.UseVector());
+        optionsBuilder.UseNpgsql(connStr, npgsql => npgsql.UseVector());
 
         return new DocMindDbContext(optionsBuilder.Options, new DesignTimeTenantContext());
+    }
+
+    private static string? TryReadConnectionStringFromEnvLocal()
+    {
+        var dir = new DirectoryInfo(Directory.GetCurrentDirectory());
+        for (var i = 0; i < 4 && dir is not null; i++, dir = dir.Parent)
+        {
+            var envFile = Path.Combine(dir.FullName, ".env.local");
+            if (!File.Exists(envFile)) continue;
+            foreach (var raw in File.ReadAllLines(envFile))
+            {
+                var line = raw.Trim();
+                if (!line.StartsWith("ConnectionStrings__DefaultConnection=", StringComparison.Ordinal)) continue;
+                var value = line["ConnectionStrings__DefaultConnection=".Length..].Trim().Trim('"', '\'');
+                if (!string.IsNullOrWhiteSpace(value)) return value;
+            }
+        }
+        return null;
     }
 
     private sealed class DesignTimeTenantContext : ITenantContext

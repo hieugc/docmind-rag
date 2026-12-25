@@ -120,47 +120,20 @@ public sealed class IngestionSecurityTests : IClassFixture<DocMindWebFactory>
         Assert.Equal(HttpStatusCode.Unauthorized, (await client.GetAsync("/api/documents")).StatusCode);
     }
 
-    [Fact]
-    public async Task LayoutModeUsesSidecarConversionAndKeepsBoundingBox()
-    {
-        using var http = new HttpClient(new SidecarHandler());
-        var options = Options.Create(new IngestionOptions
-        {
-            PdfLayoutMode = PdfLayoutMode.LayoutSidecar,
-            PdfLayoutSidecarUrl = new Uri("http://docling.test/v1/convert/file")
-        });
-        var adapter = new LayoutSidecarPdfExtractor(new FixedClientFactory(http), options);
-        var parser = new PdfDocumentParser(new MockOcrService(), options: options, layoutSidecar: adapter);
-        using var input = new MemoryStream(CreateHybridPdf());
-        var segment = Assert.Single(await parser.ParseAsync(input, "layout.pdf"));
-        Assert.Equal("Sidecar text", segment.Text);
-        Assert.Equal(2, segment.PageNumber);
-        Assert.Equal([10, 20, 60, 90], segment.SourceMeta?.Bbox);
-    }
-
     [ConverterFact]
-    public async Task LegacyDocAndFullPageVisionUseRealConverters()
+    public async Task LegacyDocUsesRealConverter()
     {
         await using var document = File.OpenRead(Environment.GetEnvironmentVariable("DOCMIND_TEST_LEGACY_DOC")!);
         var legacy = new LegacyDocParser(new DocxDocumentParser(), NullLogger<LegacyDocParser>.Instance);
         var docChunks = await legacy.ParseAsync(document, "sample.doc");
         Assert.Contains(docChunks, segment => segment.Text.Contains("DocMind DOC fixture"));
 
-        var options = Options.Create(new IngestionOptions { PdfLayoutMode = PdfLayoutMode.FullPageVision });
-        var storage = new FileSystemOcrPageStorage(Options.Create(new OcrStorageOptions()));
-        var vision = new FullPageVisionPdfExtractor(new MockOcrService(), storage);
-        var parser = new PdfDocumentParser(new MockOcrService(), options: options, fullPageVision: vision);
-        using var pdf = new MemoryStream(CreateHybridPdf());
-        var segment = Assert.Single(await parser.ParseAsync(pdf, "full-page.pdf"));
-        Assert.True(segment.IsOcr);
-        Assert.Equal(1, segment.PageNumber);
     }
 
     [Fact]
     public async Task PostgreSqlOfflineLeavesLivenessAvailableAndReadinessUnavailable()
     {
         using var factory = new WebApplicationFactory<Program>().WithWebHostBuilder(builder => builder
-            .UseSetting("Persistence:UseInMemoryStore", "false")
             .UseSetting("Persistence:AutoMigrateOnStartup", "false")
             .UseSetting("ConnectionStrings:DefaultConnection", "Host=127.0.0.1;Port=1;Database=postgres;Username=docmind;Timeout=1"));
         using var client = factory.CreateClient();
@@ -226,26 +199,6 @@ public sealed class IngestionSecurityTests : IClassFixture<DocMindWebFactory>
         return pdf.ToArray();
     }
 
-    private sealed class FixedClientFactory(HttpClient client) : IHttpClientFactory
-    {
-        public HttpClient CreateClient(string name) => client;
-    }
-
-    private sealed class SidecarHandler : HttpMessageHandler
-    {
-        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
-        {
-            Assert.Equal(HttpMethod.Post, request.Method);
-            Assert.IsType<MultipartFormDataContent>(request.Content);
-            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
-            {
-                Content = new StringContent("""
-                    {"status":"success","document":{"json_content":{"texts":[{"text":"Sidecar text",
-                    "prov":[{"page_no":2,"bbox":{"l":10,"b":20,"r":60,"t":90}}]}]}}}
-                    """)
-            });
-        }
-    }
 }
 
 public sealed class ConverterFactAttribute : FactAttribute

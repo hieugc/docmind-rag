@@ -26,11 +26,14 @@ public sealed class PostgresIngestionSecurityTests
             settings.Database = name;
             await using var connection = new NpgsqlConnection(settings.ConnectionString);
             await connection.OpenAsync();
-            using var factory = new EnforcedAuthWebFactory().WithWebHostBuilder(builder => builder
-                .UseEnvironment("Production")
-                .UseSetting("Persistence:UseInMemoryStore", "false")
-                .UseSetting("ConnectionStrings:DefaultConnection", settings.ConnectionString)
-                .UseSetting("Auth:SigningKey", "isolated-integration-test-signing-key"));
+            using var factory = new Microsoft.AspNetCore.Mvc.Testing.WebApplicationFactory<Program>().WithWebHostBuilder(builder =>
+            {
+                builder.ConfigureServices(TestPdfEngine.Configure);
+                TestPostgresDatabase.ConfigureEnforcedDefaults(builder);
+                builder.UseEnvironment("Production")
+                    .UseSetting("ConnectionStrings:DefaultConnection", settings.ConnectionString)
+                    .UseSetting("Auth:SigningKey", "isolated-integration-test-signing-key");
+            });
             using var client = factory.CreateClient();
             Assert.Equal(HttpStatusCode.OK, (await client.GetAsync("/health/live")).StatusCode);
             const string exists = """SELECT to_regclass('public."__EFMigrationsHistory"') IS NOT NULL""";
@@ -115,7 +118,7 @@ public sealed class PostgresIngestionSecurityTests
 
     private static WebApplicationFactory<Program> CreateFactory(string connection, bool migrate)
         => new WebApplicationFactory<Program>().WithWebHostBuilder(builder => builder
-            .UseSetting("Persistence:UseInMemoryStore", "false")
+            .ConfigureServices(TestPdfEngine.Configure)
             .UseSetting("Persistence:AutoMigrateOnStartup", migrate.ToString())
             .UseSetting("ConnectionStrings:DefaultConnection", connection)
             .UseSetting("Ai:Provider", "Mock")

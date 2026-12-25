@@ -1,3 +1,4 @@
+using System.Collections.Frozen;
 using System.Net;
 using System.Text;
 using DocMind.Application.Abstractions;
@@ -37,14 +38,13 @@ public sealed class OcrCacheAndReOcrTests
             End of transcription. }
             """);
         var clock = new TestClock(new DateTimeOffset(2026, 12, 22, 23, 59, 0, TimeSpan.Zero));
+        using var testDb = TestPostgresDatabase.Create();
         var services = new ServiceCollection();
         services.AddScoped<MutableTenantContext>();
         services.AddScoped<ITenantContext>(sp => sp.GetRequiredService<MutableTenantContext>());
+        services.AddScoped(_ => PromptBaselineTests.Session());
         services.AddSingleton<TimeProvider>(clock);
-        services.AddSingleton(new InMemoryStoreState());
-        services.AddScoped<InMemoryDocumentStore>();
-        services.AddScoped<IOcrCacheStore>(sp => sp.GetRequiredService<InMemoryDocumentStore>());
-        services.AddScoped<IOcrUsageStore>(sp => sp.GetRequiredService<InMemoryDocumentStore>());
+        TestPostgresDatabase.AddPostgresStores(services, testDb.ConnectionString);
         services.Configure<IngestionOptions>(o =>
         {
             o.MaxOcrPagesPerDay = 1;
@@ -92,14 +92,13 @@ public sealed class OcrCacheAndReOcrTests
     public async Task VisionOcrRecoversAndFallsBackOnAmbiguousString()
     {
         var fakeChat = new CountingChatClient("{\"broken\":1\n{\"markdown\":\"Recovered OCR\",\"confidence\":0.91}", "{\"broken\":\"unfinished\n{\"markdown\":\"wrong\"}");
+        using var testDb = TestPostgresDatabase.Create();
         var services = new ServiceCollection();
         services.AddScoped<MutableTenantContext>();
         services.AddScoped<ITenantContext>(sp => sp.GetRequiredService<MutableTenantContext>());
+        services.AddScoped(_ => PromptBaselineTests.Session());
         services.AddSingleton(TimeProvider.System);
-        services.AddSingleton(new InMemoryStoreState());
-        services.AddScoped<InMemoryDocumentStore>();
-        services.AddScoped<IOcrCacheStore>(sp => sp.GetRequiredService<InMemoryDocumentStore>());
-        services.AddScoped<IOcrUsageStore>(sp => sp.GetRequiredService<InMemoryDocumentStore>());
+        TestPostgresDatabase.AddPostgresStores(services, testDb.ConnectionString);
         services.Configure<AiOptions>(o => { o.Provider = "Gemini"; o.ChatModel = "gemini-3.8-flash"; });
         services.Configure<AuthOptions>(_ => { });
         services.AddSingleton<IChatClient>(fakeChat);
@@ -120,14 +119,13 @@ public sealed class OcrCacheAndReOcrTests
     public async Task VisionOcrRetriesInvalidResponseOnce()
     {
         var fakeChat = new CountingChatClient("not-json", """{"markdown":"retry ok","confidence":0.9}""");
+        using var testDb = TestPostgresDatabase.Create();
         var services = new ServiceCollection();
         services.AddScoped<MutableTenantContext>();
         services.AddScoped<ITenantContext>(sp => sp.GetRequiredService<MutableTenantContext>());
+        services.AddScoped(_ => PromptBaselineTests.Session());
         services.AddSingleton(TimeProvider.System);
-        services.AddSingleton(new InMemoryStoreState());
-        services.AddScoped<InMemoryDocumentStore>();
-        services.AddScoped<IOcrCacheStore>(sp => sp.GetRequiredService<InMemoryDocumentStore>());
-        services.AddScoped<IOcrUsageStore>(sp => sp.GetRequiredService<InMemoryDocumentStore>());
+        TestPostgresDatabase.AddPostgresStores(services, testDb.ConnectionString);
         services.Configure<AiOptions>(o => { o.Provider = "Gemini"; o.ChatModel = "gemini-3.8-flash"; });
         services.Configure<AuthOptions>(_ => { });
         services.AddSingleton<IChatClient>(fakeChat);
@@ -146,14 +144,13 @@ public sealed class OcrCacheAndReOcrTests
     public async Task VisionOcrRetriesJsonMissingMarkdown()
     {
         var fakeChat = new CountingChatClient("""{"confidence":0.9}""", """{"markdown":"retry ok","confidence":0.9}""");
+        using var testDb = TestPostgresDatabase.Create();
         var services = new ServiceCollection();
         services.AddScoped<MutableTenantContext>();
         services.AddScoped<ITenantContext>(sp => sp.GetRequiredService<MutableTenantContext>());
+        services.AddScoped(_ => PromptBaselineTests.Session());
         services.AddSingleton(TimeProvider.System);
-        services.AddSingleton(new InMemoryStoreState());
-        services.AddScoped<InMemoryDocumentStore>();
-        services.AddScoped<IOcrCacheStore>(sp => sp.GetRequiredService<InMemoryDocumentStore>());
-        services.AddScoped<IOcrUsageStore>(sp => sp.GetRequiredService<InMemoryDocumentStore>());
+        TestPostgresDatabase.AddPostgresStores(services, testDb.ConnectionString);
         services.Configure<AiOptions>(o => { o.Provider = "Gemini"; o.ChatModel = "gemini-3.8-flash"; });
         services.Configure<AuthOptions>(_ => { });
         services.AddSingleton<IChatClient>(fakeChat);
@@ -172,14 +169,13 @@ public sealed class OcrCacheAndReOcrTests
     public async Task VisionOcrRetryHonorsDailyQuota()
     {
         var fakeChat = new CountingChatClient("not-json", """{"markdown":"retry ok","confidence":0.9}""");
+        using var testDb = TestPostgresDatabase.Create();
         var services = new ServiceCollection();
         services.AddScoped<MutableTenantContext>();
         services.AddScoped<ITenantContext>(sp => sp.GetRequiredService<MutableTenantContext>());
+        services.AddScoped(_ => PromptBaselineTests.Session());
         services.AddSingleton(TimeProvider.System);
-        services.AddSingleton(new InMemoryStoreState());
-        services.AddScoped<InMemoryDocumentStore>();
-        services.AddScoped<IOcrCacheStore>(sp => sp.GetRequiredService<InMemoryDocumentStore>());
-        services.AddScoped<IOcrUsageStore>(sp => sp.GetRequiredService<InMemoryDocumentStore>());
+        TestPostgresDatabase.AddPostgresStores(services, testDb.ConnectionString);
         services.Configure<AiOptions>(o => { o.Provider = "Gemini"; o.ChatModel = "gemini-3.8-flash"; });
         services.Configure<AuthOptions>(_ => { });
         services.Configure<IngestionOptions>(o => o.MaxOcrPagesPerDay = 1);
@@ -201,14 +197,13 @@ public sealed class OcrCacheAndReOcrTests
             """{"markdown":"Initial OCR text","confidence":0.91}""",
             """{"markdown":"Refreshed OCR text","confidence":0.98}""");
 
+        using var testDb = TestPostgresDatabase.Create();
         var services = new ServiceCollection();
         services.AddScoped<MutableTenantContext>();
         services.AddScoped<ITenantContext>(sp => sp.GetRequiredService<MutableTenantContext>());
+        services.AddScoped(_ => PromptBaselineTests.Session());
         services.AddSingleton(TimeProvider.System);
-        services.AddSingleton(new InMemoryStoreState());
-        services.AddScoped<InMemoryDocumentStore>();
-        services.AddScoped<IOcrCacheStore>(sp => sp.GetRequiredService<InMemoryDocumentStore>());
-        services.AddScoped<IOcrUsageStore>(sp => sp.GetRequiredService<InMemoryDocumentStore>());
+        TestPostgresDatabase.AddPostgresStores(services, testDb.ConnectionString);
         services.Configure<AiOptions>(o =>
         {
             o.Provider = "Gemini";
@@ -221,6 +216,16 @@ public sealed class OcrCacheAndReOcrTests
         await using var sp = services.BuildServiceProvider();
         var ocr = sp.GetRequiredService<VisionLlmOcrService>();
         var imgBytes = Encoding.UTF8.GetBytes("fake-png-bytes-page-1");
+
+        var versions = await FixedPromptSource.FromSeed().ReadAsync(default);
+        var template = new PromptTemplate("Alternate transcription policy");
+        var alternate = versions["ocr.vision"] with { Version = 2, Template = template,
+            Hash = template.ValidateAndHash("ocr.vision") };
+        PromptSession Pin(params PromptVersion[] entries) => new(new FixedPromptSource(entries.ToFrozenDictionary(e => e.Task)),
+            Microsoft.Extensions.Logging.Abstractions.NullLogger<PromptSession>.Instance, "scripted", "local");
+        using (OcrIngestionScope.Begin(Guid.NewGuid(), Guid.Empty, prompts: Pin()))
+            await Assert.ThrowsAsync<PromptUnavailableException>(() => ocr.ExtractMarkdownAsync(imgBytes, "image/png", "data"));
+        Assert.Equal(0, fakeChat.Calls);
 
         // 1. First call for Tenant A: cache miss -> calls LLM
         var tenantA = Guid.Parse("11111111-1111-1111-1111-111111111111");
@@ -253,6 +258,15 @@ public sealed class OcrCacheAndReOcrTests
             Assert.Equal(0.98, third.Confidence);
             Assert.Equal(3, fakeChat.Calls);
         }
+        var calls = fakeChat.Calls;
+        using (OcrIngestionScope.Begin(Guid.NewGuid(), tenantA, prompts: Pin(alternate)))
+        {
+            await ocr.ExtractMarkdownAsync(imgBytes, "image/png", "CANARY_712");
+            Assert.Equal(calls + 1, fakeChat.Calls);
+            Assert.Equal(template.Body, fakeChat.Policy);
+            await ocr.ExtractMarkdownAsync(imgBytes, "image/png", "second");
+            Assert.Equal(calls + 1, fakeChat.Calls);
+        }
     }
 
     [Fact]
@@ -265,16 +279,13 @@ public sealed class OcrCacheAndReOcrTests
                 """{"markdown":"Initial scanned page content","confidence":0.60}""",
                 """{"markdown":"Improved scanned page content with high clarity","confidence":0.95}""");
 
+            using var testDb = TestPostgresDatabase.Create();
             var services = new ServiceCollection();
             services.AddScoped<MutableTenantContext>();
             services.AddScoped<ITenantContext>(sp => sp.GetRequiredService<MutableTenantContext>());
+            services.AddScoped(_ => PromptBaselineTests.Session());
             services.AddSingleton(TimeProvider.System);
-            services.AddSingleton(new InMemoryStoreState());
-            services.AddScoped<InMemoryDocumentStore>();
-            services.AddScoped<IDocumentStore>(sp => sp.GetRequiredService<InMemoryDocumentStore>());
-            services.AddScoped<IOcrCacheStore>(sp => sp.GetRequiredService<InMemoryDocumentStore>());
-            services.AddScoped<IOcrUsageStore>(sp => sp.GetRequiredService<InMemoryDocumentStore>());
-            services.AddScoped<IPageChunkStore>(sp => sp.GetRequiredService<InMemoryDocumentStore>());
+            TestPostgresDatabase.AddPostgresStores(services, testDb.ConnectionString);
             services.Configure<AiOptions>(o =>
             {
                 o.Provider = "Gemini";
@@ -341,6 +352,7 @@ public sealed class OcrCacheAndReOcrTests
 
     private sealed class CountingChatClient(params string[] responses) : IChatClient
     {
+        public string? Policy { get; private set; }
         private int _index;
         public int Calls => _index;
 
@@ -349,6 +361,11 @@ public sealed class OcrCacheAndReOcrTests
             ChatOptions? options = null,
             CancellationToken cancellationToken = default)
         {
+            var frames = messages.ToArray();
+            Assert.Equal(new[] { ChatRole.System, ChatRole.User }, frames.Select(m => m.Role));
+            Assert.All(frames[0].Contents, c => Assert.IsType<TextContent>(c));
+            Assert.NotEmpty(frames[1].Contents.OfType<DataContent>());
+            Policy = frames[0].Text;
             var text = responses[Math.Min(_index, responses.Length - 1)];
             _index++;
             return Task.FromResult(new ChatResponse(new ChatMessage(ChatRole.Assistant, text)));

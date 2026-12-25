@@ -8,7 +8,17 @@ or restart. A new task, placeholder or contract is a code change.
 ## Initial rollout and configuration
 
 Apply EF migration `20261222082432_AddPromptRegistry` once through the migration
-owner. Back up the database first. The migration seeds ten v1 policies. Use
+owner. Back up the database first. The migration seeds ten v1 policies.
+Apply `20261224121357_AddVisionPrompt` and subsequent migrations before upgrading workers.
+This adds `ocr.vision` v1 and leaves existing heads alone. Its body has no slots.
+Use the same export, draft, compare, review, publish and rollback sequence with
+`ocr.vision` in place of `chat.answer`. Fixture revision 3 changes the digest
+across tasks. Compare again before publishing a draft reviewed on a previous
+digest. The OCR fixture uses a blank synthetic image. Scripted checks exercise
+roles, numbering and parsing. A live comparison cannot establish transcription
+accuracy on actual PDFs. Version and hash changes also change OCR cache keys.
+The downgrade refuses to discard OCR draft or activation history. Use an
+operator rollback for a policy change. Use
 PostgreSQL for the API and workers. Provision the grants below before sending
 traffic. Keep migration privileges off the serving processes. For separate
 migrations explicitly set `Persistence__AutoMigrateOnStartup=false` as described

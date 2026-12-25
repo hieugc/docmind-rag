@@ -28,7 +28,6 @@ services:
       ASPNETCORE_ENVIRONMENT: ${DOCMIND_ENVIRONMENT:-Development}
       RetryLog__Path: /var/lib/docmind/logs/retry.jsonl
       ConnectionStrings__DefaultConnection: "Host=db;Port=5432;Database=docmind;Username=docmind;Password=${DOCMIND_DB_PASSWORD:-docmind_dev_password}"
-      Persistence__UseInMemoryStore: "false"
       # An empty override lets the API choose the environment default.
       Persistence__AutoMigrateOnStartup: "${DOCMIND_AUTO_MIGRATE:-}"
       Auth__Mode: ${DOCMIND_AUTH_MODE:-DemoBypass}
@@ -41,6 +40,19 @@ services:
       Ai__ChatModel: ${DOCMIND_AI_CHAT_MODEL:-gpt-4o-mini}
       Ai__EmbeddingModel: ${DOCMIND_AI_EMBEDDING_MODEL:-text-embedding-3-small}
       Ai__RequestEmbeddingDimensions: ${DOCMIND_AI_REQUEST_EMBEDDING_DIMENSIONS:-false}
+      Embedding__Provider: ${DOCMIND_EMBEDDING_PROVIDER:-}
+      Embedding__ApiKey: ${DOCMIND_EMBEDDING_API_KEY:-}
+      Embedding__BaseUrl: ${DOCMIND_EMBEDDING_BASE_URL:-}
+      Embedding__Model: ${DOCMIND_EMBEDDING_MODEL:-text-embedding-3-small}
+      Embedding__Dimensions: ${DOCMIND_EMBEDDING_DIMENSIONS:-1536}
+      Embedding__RequestDimensions: ${DOCMIND_EMBEDDING_REQUEST_DIMENSIONS:-false}
+      Embedding__ContextualPrefix: ${DOCMIND_CONTEXTUAL_PREFIX:-false}
+      Rag__FullContextMaxTokens: ${DOCMIND_FULL_CONTEXT_MAX_TOKENS:-40000}
+      Rerank__Provider: ${DOCMIND_RERANK_PROVIDER:-}
+      Rerank__Api: ${DOCMIND_RERANK_API:-tei}
+      Rerank__Endpoint: ${DOCMIND_RERANK_ENDPOINT:-}
+      Rerank__Model: ${DOCMIND_RERANK_MODEL:-}
+      Rerank__ApiKey: ${DOCMIND_RERANK_API_KEY:-}
       Rerank__Enabled: ${DOCMIND_RERANK_ENABLED:-false}
       Rerank__TimeoutMs: ${DOCMIND_RERANK_TIMEOUT_MS:-2000}
       Cors__AllowedOrigins__0: http://localhost:${DOCMIND_WEB_PORT:-3000}
@@ -48,7 +60,11 @@ services:
       Storage__Provider: ${DOCMIND_STORAGE_PROVIDER:-Local}
       Storage__Bucket: ${DOCMIND_STORAGE_BUCKET:-}
       Storage__Region: ${DOCMIND_STORAGE_REGION:-us-east-1}
-      Ingestion__PdfLayoutMode: ${DOCMIND_PDF_LAYOUT_MODE:-HybridPdfPig}
+      # Mount doclayout_yolo.onnx (e.g. /models/doclayout_yolo.onnx) and set DOCMIND_INSTALL_POPPLER=true for PDF ingestion.
+      Ingestion__LayoutModelPath: ${DOCMIND_LAYOUT_MODEL_PATH:-doclayout_yolo.onnx}
+      Ingestion__RegionCropPaddingPx: ${DOCMIND_REGION_CROP_PADDING_PX:-10}
+      Ingestion__MaxRegionsPerBatch: ${DOCMIND_MAX_REGIONS_PER_BATCH:-6}
+      Ingestion__MaxOcrParallelism: ${DOCMIND_MAX_OCR_PARALLELISM:-3}
     ports:
       - "127.0.0.1:${DOCMIND_API_PORT:-5080}:8080"
     volumes:

@@ -1,3 +1,27 @@
+## v3.1 Phase 1 — backend gate Green; live acceptance pending
+
+- Working HEAD: `13168210e37ff5b8496a138a758183691aaa50e9`. Existing uncommitted work was retained; no commit or push was performed.
+- Added layout detector abstraction, YOLOv10 ONNX adapter, XY-Cut ordering with caption attachment, region-crop Vision PDF parser, region metadata/cache discrimination and readiness/upload checks. Dependency injection now selects the layout-decoupled parser. Legacy parser code still exists and needs review/removal within the approved single-pipeline scope.
+- Historical Red: `PdfEngineReadinessTests.MissingEngineRejectsReadinessAndPdfBeforeQueueing` expected HTTP 503 but received 200. Green has not been verified because the Infrastructure build is blocked.
+- `dotnet test tests/DocMind.UnitTests --configuration Release --filter FullyQualifiedName~LayoutReadingOrderTests`: 3 passed, 0 failed. Covers two-column ordering, noise removal, caption attachment and atomic HTML table rows with repeated headers.
+- `dotnet test tests/DocMind.UnitTests --configuration Release`: 80 passed, 1 failed, 0 skipped. `AdaptivePdfAndChunkerTests.MarkdownChunker_DoesNotSplitSupplementaryCharacters` fails for code fences: 25 characters exceeds the configured limit of 8. This conflict remains unresolved.
+- `bash scripts/verify.sh`: exit 1 at backend build because SixLabors.ImageSharp 3.2.1 requires a valid license. Version 4.1.4 had the same requirement. No license check was bypassed; older vulnerable packages were not selected. Backend integration tests, ArchitectureTests and frontend gates were not reached.
+- `git diff --check`: passed. ONNX inference, renderer, real provider calls, PDF coordinate mapping, bounded batches and fail-fast Green remain unverified. Readiness currently contains a Testing-environment exemption that must be reviewed before acceptance; provider validation and process availability checks also require hardening.
+### Current verification superseding the historical results above
+
+- Replaced ImageSharp with SkiaSharp 4.159.0 and matching Linux native assets; Release build succeeds with zero warnings/errors. No license check was bypassed. Verified `find src tests -iname "*imagesharp*"` returns zero leftover ImageSharp files after `dotnet clean --configuration Release`.
+- Resolved the supplementary-character test contract: prose stays within the budget and preserves Unicode; oversized fenced code remains intact, consistent with the existing atomic-block tests. This is an assertion correction, not a chunker algorithm fix.
+- Removed the Testing-environment readiness exemption. Readiness validates a real provider, credentials/model, endpoint shape, ONNX availability and an executable `pdftoppm -v` probe with a timeout. The missing-engine HTTP test verifies 503 `OCR_ENGINE_UNAVAILABLE` for both readiness and PDF upload before queueing.
+- Separated Poppler rendering into `src/DocMind.Infrastructure/Parsing/PopplerPdfRenderer.cs` (`IPdfPageRenderer` + `PopplerPdfRenderer` running `pdftoppm -scale-to 2000` with a unique per-page prefix). Updated `src/DocMind.Infrastructure/DependencyInjection.cs` and `src/DocMind.Infrastructure/Parsing/LayoutDecoupledPdfParser.cs` to inject `IPdfPageRenderer`; `new FullPageVisionPdfExtractor()` is no longer called on the production path, and `src/DocMind.Infrastructure/Parsing/FullPageVisionPdfExtractor.cs` delegates to `PopplerPdfRenderer` solely for legacy `PdfDocumentParser` historical fixture tests.
+- Added deterministic integration tests in `tests/DocMind.IntegrationTests/LayoutDecoupledPdfParserTests.cs` using stub `IPdfPageRenderer`/`ILayoutDetector`/`IOcrService` and `VisionLlmOcrService` + `InMemoryDocumentStore`:
+  - `ParsesRegionsWithBoundedBatchesNoiseFilteringDeduplicationBboxMappingAndPageOrder`: verifies `MaxRegionsPerBatch=6` (`[6, 6, 1]` batches on 13 regions), `abandon`/`header`/`footer` noise removal, duplicate region deduplication, exact PDF point `Bbox` mapping on `/MediaBox` and `/CropBox`, and preserved page order when page 1 finishes rendering after pages 2–3.
+  - `VisionOcrCacheKeyDiscriminatesBytesRegionTypeAndPromptVersion`: verifies `VisionLlmOcrService` cache hits and misses across `bytes`, `regionType`, and `ocr.vision` `promptVersion` through `LayoutDecoupledPdfParser`.
+- `dotnet test tests/DocMind.IntegrationTests --configuration Release --filter FullyQualifiedName~LayoutDecoupledPdfParserTests`: 2 passed, 0 failed, 0 skipped.
+- `dotnet clean --configuration Release && bash scripts/verify.sh backend`: Green; Release build succeeded with 0 warnings and 0 errors; `DocMind.UnitTests` 81 passed, 0 failed, 0 skipped; `DocMind.IntegrationTests` 156 passed, 0 failed, 14 skipped (skipped external Postgres/MinIO/LibreOffice/Poppler/TimeClocks fixture tests are not claimed as verified). Frontend gates were not requested or run.
+- `git diff --check`: passed with 0 issues.
+- **Unverified / Environment Blockers:** `pdftoppm` (`not found` in PATH) and `doclayout_yolo.onnx` (not present in workspace) are unavailable on this machine; real `OnnxDocLayoutDetector` inference, real `PopplerPdfRenderer` execution through `LayoutDecoupledPdfParser`, and billable Vision AI provider calls remain unverified and are not extrapolated from stub results.
+- Existing uncommitted changes on HEAD `1316821` retained. No commit/push; Phase 2 not started. Await explicit `Proceed to Phase 2`.
+
 # Phase v3.0a walkthrough
 
 Phase v3.0a adds hybrid PDF OCR, XML and legacy Word ingestion, bounded OpenXML processing, OCR quotas, and operational health probes.
@@ -78,7 +102,7 @@ The tree pipeline retrieved relevant passages for both formerly missed broad que
 
 # Review of exact queries and model inputs
 
-The [review inventory](../implementation_plan.md) records baseline evidence at `9bd1fc2`.
+The initial review used baseline `9bd1fc2`.
 [Part 3 of the specification](SPEC.md#part-3--v3x-acceptance-checks) collects the acceptance checks.
 
 ## Changes and verification
@@ -98,8 +122,7 @@ The [review inventory](../implementation_plan.md) records baseline evidence at `
 
 ## Versioned system prompts and operator configuration
 
-The [inventory](../implementation_plan.md#inventory-and-baseline-fingerprints)
-covers seven system-message construction sites, ten tasks and eleven rendered
+The original inventory covered seven system-message construction sites, ten tasks and eleven rendered
 forms. [SPEC Part 4](SPEC.md#part-4--versioned-system-prompts) defines acceptance.
 Use the [operator runbook](prompt-operations.md) for grants, secret injection,
 the CLI loop, report interpretation and recovery.
@@ -327,3 +350,383 @@ expected alert and kept the answer visible without reloading notebook data.
 A complete `done` preserved the answer, displayed no error and reloaded data
 once. Every case sent exactly one chat POST. This run covered the browser
 behavior with fixtures.
+
+## Adaptive PDF pages and Markdown chunking
+
+- `Adaptive` is opt-in. A generated mixed PDF exercised native text, native
+  text with figure OCR, and full-page OCR in one document. The API upload
+  reached `Ready`, indexed pages in order, dropped the stale scan text layer,
+  and returned a chat citation to the scanned page. Poppler rendered the
+  page and OCR returned scripted text.
+- In an isolated copy of `1316821`, the old Hybrid parser kept an extra
+  native segment from the scanned page. The registered old chunker dropped
+  headers from two split table chunks. Both assertions passed on the new
+  implementation. The initial imported draft also failed checks for the
+  opt-in default, invalid rectangles, unsafe scan fallback and Markdown
+  layout. The associated assertions passed after correction. A separate
+  Red–Green proved a complete table stays together when its heading does not
+  fit in the same chunk.
+- `bash scripts/verify.sh` passed with 68 unit, 131 integration and 9 web
+  contract tests, zero skips and zero legacy-scan findings. The run used
+  disposable PostgreSQL, MinIO and the existing converter image. Compose
+  configuration rendering accepted `Adaptive` and the Poppler build option.
+- `time-clocks.pdf` was unavailable. The mixed-PDF result covers synthetic
+  inputs and scripted OCR. Per-page Docling routing and Vision boxes for
+  paragraphs or cells remain outside this delivery.
+
+### Adaptive PDF and chunker bug check
+
+- Five focused cases failed before the fixes. Markdown lost the original
+  header for a placeholder row and split a supplementary Unicode character
+  in prose and in a large code block. Poppler rendered the MediaBox instead
+  of the visible CropBox. The fallback accepted an embedded image with
+  pixels outside the visible page.
+- The same five cases passed after the fixes. The rotated and cropped scan
+  classification controls passed before and after. The CropBox case used
+  real Poppler and measured the PNG supplied to scripted OCR. The fallback
+  case confirmed that an out-of-bounds image triggers no OCR call when
+  Poppler is unavailable.
+- The full gate passed with 71 unit, 135 integration and 9 web contract
+  tests, zero skips and zero legacy-scan findings. The Release build had
+  zero warnings and errors.
+
+## AdaptiveLayout Phase 1
+
+Local work on `main` at `1316821` plus the existing Adaptive and Markdown
+changes. See [the PDF contract](SPEC.md).
+No migration, new package, deployment, demo restart or provider request.
+
+### Changes and controls
+
+- `AuthAndIngestionOptions.cs:42` and `PdfDocumentParser.cs:32,120` add
+  opt-in `AdaptiveLayout`. `PdfPageAnalysis.cs:42,55,163,201` converts source
+  coordinates and groups visible text by column, heading and label. The
+  existing serial reader, bounded render/OCR windows and page ordering remain.
+- `DocumentTextPostProcessor.cs:27,99` handles recurring margin lines and
+  prose before tree/chunk creation. A margin candidate is a short block
+  within the outer 8% of an unrotated page. At least three pages and votes
+  on 60% of distinct pages are required. A page needs body evidence.
+  A joined word must occur elsewhere or have a recognized English suffix.
+- `DocumentSourceMeta.cs:15` stores an optional extraction method in existing
+  JSON. `OcrPageProcessor.cs:14` reuses it during re-OCR.
+  `DocumentIngestionService.cs:333,421` scopes tree reconstruction and
+  checks new OCR against native evidence. An all-duplicate re-OCR leaves
+  the current page intact. Rebuilding a tree does not re-embed old text.
+- The synthetic controls in `AdaptivePdfTests.cs:32–265` include an
+  in-process ingestion and Mock SSE request scoped to column 1. Citations
+  stayed on page 1 with left-column boxes. The separate Adaptive mixed
+  upload test exercises HTTP upload, background work, real Poppler and
+  scripted OCR. `DocumentTextPostProcessorTests.cs` covers normalization,
+  duplicate boundaries, Markdown protection and legacy OCR behavior.
+
+### Red and Green
+
+Run from the repository root with dependencies already restored.
+
+```bash
+dotnet test tests/DocMind.IntegrationTests -c Release --no-restore --filter 'FullyQualifiedName~AdaptivePdfTests.Layout'
+dotnet test tests/DocMind.UnitTests -c Release --no-restore --filter FullyQualifiedName~DocumentTextPostProcessorTests
+DOCMIND_TEST_TIME_CLOCKS_PDF="$HOME/Downloads/time-clocks.pdf" \
+  dotnet test tests/DocMind.IntegrationTests -c Release --no-restore --filter FullyQualifiedName~TimeClocksLayoutTests
+```
+
+- The first four assertions used the existing Adaptive mode before the new
+  enum existed. References came after the other column, a clean overlay
+  generated one OCR call instead of zero, a repeated header survived,
+  and the first clean scan was marked as OCR. All four failed.
+- Follow-up failures exposed loss of margin-only pages, a retained page
+  number in a mixed footer, separated diagram labels, a lost overlay
+  figure, and heading splits. CropBox at (100, 50) gave a figure at
+  [60, 30, 140, 110] instead of [160, 80, 240, 160]. All four rotations
+  now pass. Rebuilding after editing repeated text on page 1 assigned
+  page 1 to page 2 evidence. The same case now keeps page 2.
+- The final focused set passed 17 layout cases, one local PDF case and
+  four normalization tests. The later sample and API checks characterize
+  the working path. No historical Red is claimed for those checks.
+- `bash scripts/verify.sh backend` passed 75 unit and 150 integration
+  tests before the last three integration cases. `bash scripts/verify.sh`
+  with the local PDF variable and disposable PostgreSQL/pgvector, MinIO,
+  LibreOffice and Poppler fixtures passed 75 unit, 153 integration and
+  9 web contracts, zero failed or skipped. Release had zero warnings and
+  errors. Lint, typecheck and Next build passed. Legacy scan returned
+  zero findings. Node emitted Transform Types and module type warnings
+  during web contracts. No web source changed. Hosted CI was not run.
+
+### Local eight-page sample
+
+`TimeClocksLayoutTests.cs` reads an operator-provided local copy, only
+when the variable above is set. No PDF is checked in. A read-only .NET
+probe using the Release parser and Markdown chunker with defaults counted
+117 segments, 148 chunks and no OCR dispatches. All eight pages retained
+page and region attribution. The earlier Hybrid run produced 68 native
+chunks and eight Mock OCR chunks. The different chunk counts reflect
+separate regions and do not establish better retrieval quality.
+
+- Page 1 preserved title, author, body and introduction order. Page 2
+  retained two reviewable label regions. Page 8 kept the first article's
+  references before the second article and every chunk box on one side of
+  the gutter. No chunk returned to the first column after the second started.
+- PdfPig and the PDF structure were real. OCR and chat tests used scripted
+  or Mock providers. The stored text layer may contain erroneous OCR,
+  especially formulas and diagram labels. A label box does not locate
+  every diagram pixel. No real model, transcription accuracy, latency
+  benchmark, paid cost or retrieval improvement was evaluated.
+- This heuristic targets conventional horizontal prose and two columns.
+  It cannot reliably separate arbitrary articles, reconstruct merged cells
+  or verify a hidden OCR layer against pixels. Rotated pages skip margin
+  removal. OCR without block geometry keeps its margins. A weak scan
+  without a safe raster fails. For image-only inputs, Mock is a test
+  fixture. The following sections cover the subsequent phases.
+
+## PDF normalization, retrieval and recovery, phases 2–4
+
+Local verification on 2026-12-24, base `1316821` plus worktree changes.
+See [acceptance checks](SPEC.md#part-3--v3x-acceptance-checks),
+[configuration and recovery](../README.md#pdf-processing-and-recovery)
+and [operator workflow](prompt-operations.md). The original migration and
+the ten original policy bodies remain unchanged.
+
+### Regions and prompt versions
+
+- `SystemPrompts.cs:75`, `VisionLlmOcrService.cs:90,180` and
+  `PromptComparison.cs:127` pin the policy, keep image inputs outside the
+  system role and check the OCR contract. The new policy version and hash
+  partition cache entries. A missing policy blocks Vision even on a cache hit.
+- `20261224121357_AddVisionPrompt` and `PromptSources.cs:16` seed the same
+  eleventh task. Red expected 11 and found 10. Green passed 24 focused tests
+  across the registry and OCR suites. Separate smoke test using a single
+  Release API DLL, three login roles with the documented grants and
+  disposable PostgreSQL ran export v1, draft v2, scripted compare, report,
+  publish v2 at revision 2 and rollback to v1 at revision 3. All four fixtures
+  passed the contract. They use synthetic messages, a blank image and fake
+  replies. Recognition quality, safety, inference latency and cost are unmeasured.
+- `PdfDocumentParser.cs:105`, `PdfRegionExtraction.cs:18,108` and
+  `ObjectOcrPageStorage.cs:17` process single-page layouts, table rows,
+  private previews and bounded crops. The initial region fixture could
+  not find a structured table. Green passed the region and legacy tests.
+  `PdfRegionTests.cs:16,52` checks both coordinate origins, two crops,
+  table preview, re-OCR and invalid bounds in strict and adaptive modes.
+  Poppler ran locally. The Docling response and OCR were simulated.
+
+### Retrieval
+
+- `DependencyInjection.cs:155`, `HttpCrossEncoderReranker.cs:15`,
+  `EmbeddingContext.cs:3` and `DocumentIngestionService.cs:260,385`
+  cover selection, timeouts, validated rankings and opt-in contextual inputs.
+  `PostgresDocumentStore.cs:586` and `InMemoryDocumentStore.cs:538` handle
+  CJK terms. `20261224121903_OptionalCjkTrigrams` creates the GIN index
+  only with an existing extension. `RetrievalQualityTests.cs:428` uses
+  EXPLAIN with sequential scan disabled to check index eligibility, then
+  tests migration and retrieval without the extension. Normal planner choice
+  and production throughput remain unmeasured.
+- Red failed 9 cases with a disabled adapter, missing context and missing
+  Japanese lexical match. Green passed all 9. Additional evaluation in
+  `ContextualRetrievalTests.cs:49` uses two synthetic documents and one query.
+  HybridRrf scored Recall@2 1 and MRR 1. Deliberately reversed scripted
+  scores kept recall at 1 and moved MRR to 0.5. Duplicate indices restored
+  MRR 1 with one fallback. Citation accuracy stayed null. This tests ranking
+  and metric propagation. It provides no live quality comparison.
+
+### Durable extraction and browser checks
+
+- `20261224122942_AddIngestionCheckpoints` adds nullable processed and total
+  counts, a route summary and an internal manifest to ingestion jobs.
+  `PdfCheckpoints.cs:29,60,79` stores per-page output in the document's
+  private object prefix. It validates the input and pipeline fingerprint,
+  page and asset hashes, and copies recovered assets into the new attempt.
+  `PostgresDurableIngestionStore.cs:120` and
+  `InMemoryDurableIngestionStore.cs:125` fence progress writes.
+  `DurableDocumentIngestion.cs:13,64` verifies stored originals.
+  `NotebookAndDocumentEndpoints.cs:154` exposes explicit reprocessing and
+  the job response excludes the manifest. A configuration change alone
+  leaves existing indexed versions untouched.
+- Red found no processed page field and four OCR calls instead of three
+  after interruption. A test namespace error and a test read under the wrong
+  tenant scope were corrected before accepting recovery evidence.
+  Green passed 36 focused storage and adaptive cases. Additional runs
+  covered corrupt assets, changed thresholds, cleanup, source tampering and
+  malformed sidecar data. `DurableStorageTests.cs:147,342,431` checks
+  recomputation, stale lease rejection, tenant isolation and versioning.
+- `web/components/workspace/api.ts:59` is shared by
+  `useWorkspace.ts:139` and `NotebooksPanel.tsx:223`. The existing
+  upload controls display progress. No screen layout changed. Two new
+  polling contracts initially failed with a missing helper and then passed.
+  Tests check cancellation, timeout, failure, cookies and partial progress.
+- Chromium ran against the built Next app and a separate local API with
+  disposable PostgreSQL 17, local object storage, AdaptiveLayout and Mock AI.
+  The initial Playwright request replay returned 400 for multipart upload.
+  Passing the browser request through with only the API destination changed
+  returned 202. The supplied PDF went from 0/8 through 3/8 to 8/8 while
+  Processing, then Ready. All 148 chunks had matching page and box metadata.
+  All eight pages used native text. Review pages were 2, 3, 7 and 8.
+  Reprocessing via the API produced v2 Ready with eight pages.
+  Separate scripted job responses displayed the 3/8 route breakdown and
+  the final quota error on both `/` and `/manage`. No browser page errors.
+- A second isolated run forcibly stopped only the disposable API after 1/8.
+  A new process used the same PostgreSQL database and object directory.
+  The original 60-second lease expired naturally. The job reached Ready on
+  attempt 2 after 60.8 seconds of observation, with 148 chunks across eight
+  pages. This covers a process failure with intact storage. It does not
+  simulate database or disk loss. Per-page reuse is separately verified
+  by the scripted OCR call counts. Checkpoint cleanup after publication is
+  best effort. A further crash can leave private files until source deletion.
+  A legacy whole-file sidecar reports a final count when its page map is
+  complete and cannot resume individual pages.
+
+### Final gate
+
+- `bash scripts/verify.sh` with the local PDF variable, disposable pgvector
+  and MinIO, cached converters and scanner passed. Release build reported
+  zero warnings and errors. 75 unit, 168 integration and 11 web contracts
+  passed with no skips. ESLint, type generation, TypeScript and Next build
+  passed. Legacy scan returned zero findings. Node emitted experimental
+  transform and module-type notices. The isolated API logged EF warning
+  10622 about its existing required chunk/document relationship and the
+  initial migration history probe on an empty DB. Startup and readiness
+  succeeded.
+- `dotnet ef migrations has-pending-model-changes` found none. Applying the
+  idempotent script twice to a fresh disposable database retained 11 active
+  tasks. Migration round trips also ran in integration tests.
+  `docker compose config --quiet` and `git diff --check` passed.
+- No remote Docling, actual Vision, embedding, judge or reranking provider,
+  hosted CI or deployment was used. Default PDF mode remains HybridPdfPig.
+  Layout, region processing, contextual embeddings and cross-encoder
+  reranking require explicit configuration. A hidden text layer may be
+  wrong, region boxes may be imprecise, and merged cells require review.
+  The historical embedding-cache proposal in SPEC §2.5 has no agreed
+  retention policy and was outside the four approved PDF phases.
+
+## Consolidate PDF ingestion into AdaptiveLayout
+
+Local main base: `1316821`. The existing AdaptiveLayout implementation is
+now the only PDF parser route. Removed the five-mode configuration and
+whole-file HybridPdfPig, Vision and Docling entry paths. Native text,
+bounded OCR and the optional region service remain steps inside one pipeline.
+Checkpoint identity now records the new pipeline version; published document
+versions were not changed. Invalid region responses fail instead of falling
+back silently. A non-Mock provider whose OCR resolves to Mock cannot process
+a page that requires OCR. Explicit Mock remains available for fixtures/demo.
+
+- Before: focused Adaptive PDF, region and local time-clocks suite passed 27,
+  skipped 4 converter-dependent cases.
+- After: `bash scripts/verify.sh backend` with `DOCMIND_TEST_TIME_CLOCKS_PDF`
+  passed: 75 unit + 154 integration, 0 failed, 13 skipped, build 0 warnings.
+  Skips require converter, PostgreSQL or MinIO fixtures. No live model was used.
+- `docker compose --env-file /dev/null -f docker-compose.yml config -q`
+  passed for Development and Production. Config only; no startup or deploy.
+- No runtime restart, staging, commit or push. Other worktree edits are retained.
+
+## 7-Step Workflow & Phase 2/3 Setup Upgrade
+
+- Upgraded `AGENTS.md`, `.agents/skills/docmind-change/SKILL.md`, and `docs/AGENT-SETUP.md`, and added `docs/PHASE-RUNBOOK.md` without modifying `src/`, `web/app/`, `web/components/`, `docs/BUSINESS-SPEC.md`, `docs/SPEC.md`, `scripts/verify.sh`, `.githooks/`, or `tests/DocMind.UnitTests/ArchitectureTests.cs`.
+- Added the 7-step execution checklist, verified Feature Map, Interactive vs. `[LOOP_MODE]` split (no automatic `git push`), Phase-Scoped Skill & MCP Matrix, and accurate Phase 1 status ("Backend gate passed; live acceptance pending"). Confirmed `.gitignore` already excludes `.loop/` and `docs/loop-templates/{reviewer-prompt.md,tasks.example.json}` are present.
+- Path check across `AGENTS.md`, `docs/AGENT-SETUP.md`, `docs/PHASE-RUNBOOK.md`, and `.agents/skills/docmind-change/SKILL.md`: 179 Markdown links and backticked paths verified on disk (`ALL_LINKS_AND_PATHS_VERIFIED`).
+- `bash scripts/verify.sh`: exited `0` (`Verification passed (all)!`); tracked `.env.local` check passed; Release build 0 warnings / 0 errors; `DocMind.UnitTests` 81 passed / 0 failed / 0 skipped; `DocMind.IntegrationTests` 156 passed / 0 failed / 14 skipped (Postgres/MinIO/LibreOffice/Poppler/TimeClocks fixture skips); `web/` `pnpm lint` 0 warnings, `pnpm typecheck` passed, `pnpm test:contracts` 11 passed / 0 failed, `pnpm build` passed, `modern-web-guidance@1.0.2 legacy-scan` `totalFindings: 0`.
+- `git diff --check`: passed (0 whitespace issues). No commit or push performed.
+
+## v3.1 Phase 2 & Phase 3 completion — full gate + browser UI verified; live services pending
+
+- **Phase 2 (`RagContextPolicy` & Reranker alignment):**
+  - Added `RagContextPolicy` (`Rag:FullContextMaxTokens = 40000` in DI and `src/DocMind.Api/appsettings.json`; `0` default on direct unit constructors to preserve `DocumentTreeTests.BroadQueryUsesRankedLeafEvidenceAndScopedSummaries`), `IDocumentStore.TryGetScopedFullContextAsync` in `PostgresDocumentTreeStore.cs` and `InMemoryDocumentTreeStore.cs` (preserving `TenantId`, `IsActive`, `IsSelected`/`DocumentIds`, `SelectedNodeIds`, reading order, node breadcrumbs, and `bbox`), `RetrievalMetrics.FullContextUsed`, and `RagChatService.StreamPreparedAsync` Fast Path after `StructuredTableQueryService`.
+  - Updated `DependencyInjection.cs` so unset `Rerank:Provider` automatically selects `HttpCrossEncoderReranker` when `Rerank:Endpoint` is configured (falling back to legacy `Rerank:Enabled` or `NoOpReranker`).
+- **Phase 3 (Per-region prompts, `LayoutStatsJson`, Stitch UI & Compose/Docs):**
+  - Added `"ocr.vision.text"`, `"ocr.vision.table"`, `"ocr.vision.formula"`, `"ocr.vision.figure"` to `SystemPrompts.cs`, `FixedPromptSource.RegionVisionSeeds`, `VisionLlmOcrService.cs` (per-region task pinning and cache key isolation), `PromptComparison.cs`, and EF migration `20261224165535_AddRegionVisionPromptsAndLayoutStats` (seeding the 4 prompt tasks and adding `IngestionJob.LayoutStatsJson`).
+  - Added `OcrResult.CacheHit`, `PdfLayoutStats`, `PageProgress.LayoutStatsJson`, `LayoutDecoupledPdfParser` region/noise/duplicate/cache-hit counting, `PdfCheckpoints` aggregation, `PostgresDurableIngestionStore` / `InMemoryDurableIngestionStore` persistence, and `layoutStats` in `GET /api/jobs/{id}`.
+  - Updated Stitch project `14723590408151099537` (`WorkspaceTreeSourceViewer.html` and `NotebooksPipelineManager.html`), then ported to `web/components/workspace/{types.ts,api.ts,useWorkspace.ts,ChatWorkspacePanel.tsx,TreeSourcesPanel.tsx}`, `web/app/page.tsx`, `web/components/manage/NotebooksPanel.tsx`, and `web/tests/workspace.test.mjs`.
+  - Updated `.env.example`, `docker-compose.yml`, and `README.md`.
+- **True Red -> Green evidence:**
+  - Before implementation: `FullContextFastPathRoutesByScopedTokenBudgetAndPreservesBboxCitations("40000")` failed on `Assert.Equal(0, reranker.Calls)` (actual `1`), `RegionPromptTasks_PinPerRegionPromptAndSeparateCache` failed on `Assert.True(seed.ContainsKey("ocr.vision.text"))`, `LayoutDecoupledJob_ReportsLayoutStatsThroughJobsEndpoint` failed on missing `layoutStats`, and `web/tests/workspace.test.mjs` failed on `/9 regions/`.
+  - After implementation: all 4 contracts pass. Updated `PromptRegistryTests` task count assertions (`11` -> `15`) to match the 4 newly seeded `ocr.vision.*` tasks.
+- **Checks & Exact Results:**
+  - `dotnet ef migrations has-pending-model-changes --project src/DocMind.Infrastructure --startup-project src/DocMind.Infrastructure --context DocMindDbContext --configuration Release --no-build`: `No changes have been made to the model since the last migration.`
+  - `dotnet ef migrations script --idempotent --project src/DocMind.Infrastructure --startup-project src/DocMind.Infrastructure --context DocMindDbContext --configuration Release --no-build`: generated cleanly with `IF NOT EXISTS` guards for `LayoutStatsJson` and the 4 `ocr.vision.*` prompt rows.
+  - `docker compose config --quiet`: passed.
+  - `bash scripts/verify.sh`: exited `0` (`Verification passed (all)!`); tracked `.env.local` check passed; Release build `0` warnings / `0` errors; `DocMind.UnitTests` **81 passed, 0 failed, 0 skipped**; `DocMind.IntegrationTests` **161 passed, 0 failed, 14 skipped** (Postgres/MinIO/LibreOffice/Poppler/TimeClocks fixture skips); `web/` `eslint --max-warnings 0` passed (`0` warnings), `next typegen && tsc --noEmit` passed, `pnpm test:contracts` **12 passed, 0 failed**, `next build` passed, `modern-web-guidance@1.0.2 legacy-scan` `totalFindings: 0`.
+  - **Browser UI verification (`http://localhost:3009` vs `DocMind.Api` Mock/InMemory on `:5089`):** Verified `OCR_ENGINE_UNAVAILABLE` alert banner on `/` and `/manage` when `/health/ready` returned `503`, `0px` page-level horizontal overflow across `1440x900`, `768x900`, and `390x844`, demo source seeding, SSE chat response showing `Mock · 6 ms · Full context`, and clicking citation `[3]` opening the Source viewer panel.
+- **Residual Unverified / Live Gaps:** Live PostgreSQL execution of `20261224165535_AddRegionVisionPromptsAndLayoutStats`, live `pg_trgm` index execution, live TEI/Jina/Cohere `HttpCrossEncoderReranker` latency, real `doclayout_yolo.onnx` + `pdftoppm`, and billable Vision AI provider calls were outside this local InMemory/Mock verification run. Retained all local worktree changes; no commit or push performed.
+
+## v3.1 Live Infra Acceptance & Paid-Provider Config Setup
+
+- **Goal:** Provision real native Poppler + `doclayout_yolo.onnx`, execute all previously skipped PostgreSQL/MinIO/`time-clocks.pdf` integration tests, run an end-to-end `$0` live pipeline pass (Poppler -> ONNX -> XyCut -> Vision OCR -> pgvector -> SSE chat) using local Ollama, and add paid benchmark provider templates in `.env.example` without modifying `.env.local` or secrets.
+- **Environment Provisioned (Host / Ephemeral):**
+  - Native Poppler via Homebrew: `pdftoppm version 26.12.0` (`/opt/homebrew/bin/pdftoppm`).
+  - Official DocStructBench ONNX model (`wybxc/DocLayout-YOLO-DocStructBench-onnx`, `doclayout_yolo_docstructbench_imgsz1024.onnx`, `75,324,598` bytes) stored outside the repo at `~/.cache/docmind/models/doclayout_yolo.onnx`.
+- **Bugs Found & Fixed (True Red -> Green):**
+  - `src/DocMind.Infrastructure/Parsing/OnnxDocLayoutDetector.cs`: Official `doclayout_yolo_docstructbench_imgsz1024.onnx` exports dynamic rank-3 output metadata `[-1, -1, -1]` (emitting `[1, 300, 6]` at runtime), which previously failed constructor validation (`output[^1] != 6`). Updated constructor validation to accept dynamic `-1` (`output[^1] != 6 && output[^1] != -1`) and added runtime tensor validation in `DetectAsync` (`predictions.Dimensions.Length != 3 || predictions.Dimensions[0] < 1 || predictions.Dimensions[2] != 6`).
+    - *True Red -> Green:* Added deterministic `LayoutDecoupledPdfParserTests.OnnxDetectorAcceptsDynamicOutputDimensionsAndDetectsRegions` (372-byte synthetic `[-1,3,-1,-1] -> [-1,-1,-1]` ONNX graph emitting `[1,1,6]`); failed on `Assert.Null(detector.UnavailableReason)` before fix, passed after. Verified directly against real `~/.cache/docmind/models/doclayout_yolo.onnx` + `time-clocks.pdf`: Page 1 kept `15` non-noise regions (`plain_text=12, title=3`), Page 2 kept `15` (`plain_text=12, figure=2, title=1`), Page 8 kept `33` (`plain_text=18, isolate_formula=9, title=2, formula_caption=4`).
+  - `tests/DocMind.IntegrationTests/PostgresIngestionSecurityTests.cs`: Added `TestPdfEngine.Configure` to `CreateFactory` (matching `EnforcedAuthWebFactory`) so `ProbesTrackVectorAndStartupSwitchAndQuotaReservationIsAtomic` does not fail on `OCR_ENGINE_UNAVAILABLE` when `Ai:Provider=Mock` is used under `DOCMIND_TEST_POSTGRES`.
+- **External-Infra Test Matrix (`pgvector/pg17` + `docmind-minio-test:2025-09-07` + `time-clocks.pdf`):**
+  - Command: `DOCMIND_TEST_POSTGRES=... DOCMIND_TEST_MINIO=... DOCMIND_TEST_TIME_CLOCKS_PDF=/Users/phamminhhieu/Downloads/time-clocks.pdf dotnet test tests/DocMind.IntegrationTests/DocMind.IntegrationTests.csproj -c Release`
+  - Result: **171 passed, 0 failed, 5 skipped** (`TimeClocksLayoutTests`, MinIO S3 streaming, Postgres `pg_trgm` accent-fold, EF migrations incl. `20261224165535_AddRegionVisionPromptsAndLayoutStats`, lease/RLS, and quota atomicity all passed; only the 5 `[ConverterFact]` tests gated on `DOCMIND_TEST_LEGACY_DOC` / `soffice` skipped).
+- **Live `$0` Ollama + Postgres + ONNX + Poppler End-to-End Acceptance:**
+  - Stack: `DocMind.Api` against ephemeral `pgvector/pg17` (`docmind_live_ollama`), local `PopplerPdfRenderer`, real `OnnxDocLayoutDetector`, local Ollama `docmind-benchmark-vision:latest` (`Qwen2.5-VL 3B`, `Q4_K_M`, `num_ctx 3072`), and `qwen3-embedding:4b` (`dimensions: 1536`, verified `1536`-dim output).
+  - `/health/ready`: `HTTP 200 OK` (with real Poppler, ONNX, Ollama, and Postgres active).
+  - `docs/sample-docs/benchmark-v3/offline-routing-drill.pdf`:
+    - Upload #1 (`57.0s` cold/model-swap): `status: Ready`, `routes: {"LayoutDecoupledVision": 1}`, `layoutStats: {totalRegionsDetected: 6, discardedNoiseRegions: 0, ocrRegionsProcessed: 6, ocrCacheHits: 0, duplicateSegments: 0}`, `6` chunks with PDF-point `bbox`, `extractionMethod: "LayoutDecoupledVision"`, and published figure assets (`/api/documents/.../assets/page-1-img-*.png`).
+    - Reprocess (`v2`): `status: Ready`, `ocrCacheHits: 6` (100% OCR cache hit).
+    - `POST /api/chat/stream` on active `v2`: `5.0s`, `fullContextUsed: true`, `candidateCount: 6`, `embeddingMs: 0`, `retrievalMs: 328`, `6` citations preserving PDF `bbox` and grounded answer.
+  - Real 2-page `time-clocks` slice (Pages 2 + 8) empirical findings on local 3B quantized Ollama:
+    - Batch 1 on Page 2 cached `6` regions (`figure` labels + clean prose at confidence `0.95–1.0`, though figure OCR omitted arrow causality), whereas Batch 2 failed `InvalidDataException` on strict 6-item JSON array formatting under `num_ctx 3072`.
+    - Retrying with `Ingestion__MaxRegionsPerBatch=1` still failed on a subsequent academic/math region because `docmind-benchmark-vision:latest` returned plain Markdown containing LaTeX `{i}` without JSON wrapping, causing `LlmJsonExtractor.TryExtractObject` to extract `{i}` and throw `JsonException` -> `InvalidDataException` (and returned empty output on a short 2-line strip).
+    - Also observed `XyCutReadingOrder.Cut` horizontal-first split (`[false, true]`) splitting across a `2px` cross-column paragraph gap on `time-clocks` Page 2 before the `35px` vertical column gutter.
+- **Provider Config Templates:**
+  - Updated `.env.example` with commented templates for `Gemini` (`gemini-3.8-flash` + `gemini-embedding-001`, `Ai__EmbeddingDimensions=1536`, `Ai__RequestEmbeddingDimensions=true`), `OpenAI` (`gpt-6-luna` + `text-embedding-3-small`), `Ollama` (`qwen2.5vl:3b` + `qwen3-embedding:4b`), and `Ingestion__LayoutModelPath` guidance. `.env.local` untouched.
+- **Residual Unverified / Live Gaps:**
+  - Paid API benchmark runs (`Gemini` `gemini-3.8-flash`, `OpenAI` `gpt-6-luna`) — deferred until keys are tested;
+  - Full 8-page `time-clocks.pdf` end-to-end Vision OCR extraction and follow-up hardening for non-JSON LaTeX `{...}` Markdown responses in `VisionLlmOcrService` + vertical-gutter precedence in `XyCutReadingOrder`;
+  - `LegacyDocUsesRealConverter` (`soffice`) and live TEI/Jina/Cohere `HttpCrossEncoderReranker` latency.
+
+## Config Hygiene, `.env.local` Alignment & Legacy Plan Cleanup
+
+- **Legacy Plan Removal:** Deleted `docmind-v3-1-phase-1-plan.md` and synced [docs/PHASE-RUNBOOK.md](PHASE-RUNBOOK.md) with the completed verification and `$0` Ollama acceptance records above.
+- **Settings & Secret Hygiene:** Scrubbed the local API key out of tracked [src/DocMind.Api/appsettings.json](../src/DocMind.Api/appsettings.json) (`"ApiKey": ""`) while keeping non-secret defaults (`Ai`, `Embedding`, `Ingestion`) and keeping `Rerank:Provider` unset for automatic endpoint detection.
+- **Local `.env.local` Alignment (Untracked, Keys Preserved):** Preserved all existing `Ai__ApiKey` values (commented Gemini block and active OpenAI block) and `StitchKey` verbatim while configuring OpenAI (`gpt-6-luna` + `text-embedding-3-small`, `1536` dims, `RequestEmbeddingDimensions=true`), `PostgreSQL` on port `5434` (`DOCMIND_DB_PORT=5434` avoiding host `5433` collision), `Ingestion__LayoutModelPath`, and updated `1536` dims on the commented Gemini option.
+- **Probe & Gate Verification (`$0` OpenAI API calls):** Started `DOCMIND_DB_PORT=5434 docker compose up -d db`, verified `DocMind.Api` boots cleanly from `.env.local` (`GET /api/health` → `provider: "OpenAI"`, `chatModel: "gpt-6-luna"`, `store: "PostgreSQL+pgvector"`, `GET /health/ready` → `200 OK`), and re-verified `bash scripts/verify.sh` + `git diff --check`.
+
+## Process Hygiene Rules & PostgreSQL-Only Persistence Migration (HEAD `1316821`)
+
+- **Process Hygiene Rules:** Added stale-server port checks (`5080`, `3000`, `docker compose db`) to [AGENTS.md](../AGENTS.md) and `~/.gemini/config/rules/default-workflow.md` (stop older workspace/session servers before launching updated builds; never kill unrelated projects' processes). Terminated orphaned Dec 23 demo processes (`PID 75566` `next-server` on `:3000`, `PID 75567` `DocMind.Api.dll --Persistence:UseInMemoryStore=true` on `:5080`) and started updated `DocMind.Api` (`PID 19411` on `127.0.0.1:5080`, `store: "PostgreSQL+pgvector"`, `GET /health/ready` `200`) and `web` (`PID 19336` on `127.0.0.1:3000`, `HTTP 200`) with `$0` LLM API calls.
+- **Removed `InMemory*Store` & `Persistence:UseInMemoryStore`:** Deleted `src/DocMind.Infrastructure/Persistence/InMemoryDocumentStore.cs`, `InMemoryDocumentTreeStore.cs`, and `InMemoryDurableIngestionStore.cs`; removed `InMemoryDocumentStore` partial from [StructuredTableStores.cs](../src/DocMind.Infrastructure/Persistence/StructuredTableStores.cs); removed `UseInMemoryStore` branches from [DependencyInjection.cs](../src/DocMind.Infrastructure/DependencyInjection.cs), [Program.cs](../src/DocMind.Api/Program.cs), [AuthAndAdminEndpoints.cs](../src/DocMind.Api/Endpoints/AuthAndAdminEndpoints.cs), [appsettings.json](../src/DocMind.Api/appsettings.json), [docker-compose.yml](../docker-compose.yml), [.env.example](../.env.example), untracked `.env.local` (preserving keys), [AGENTS.md](../AGENTS.md), [PHASE-RUNBOOK.md](PHASE-RUNBOOK.md), and [README.md](../README.md); renamed `FixedPromptSource.InMemory()` → `FromSeed()` in [PromptSources.cs](../src/DocMind.Infrastructure/Persistence/PromptSources.cs); replaced `InMemoryDocumentStore` in [PromptComparison.cs](../src/DocMind.Infrastructure/AI/PromptComparison.cs) with private `FixtureDocumentStore`.
+- **PostgreSQL Parity Fixes ([PostgresDocumentStore.cs](../src/DocMind.Infrastructure/Persistence/PostgresDocumentStore.cs)):** Updated `GetAsync` to hydrate `document.Nodes` and `document.Chunks` (via `LoadTreeChunksAsync`), and updated `SaveJobAsync` to detach/update tracked `IngestionJob` entries and call `db.ChangeTracker.Clear()`.
+- **PostgreSQL-Backed Integration Suite & CI:** Added [TestPostgresDatabase.cs](../tests/DocMind.IntegrationTests/TestPostgresDatabase.cs) (`Pooling = false` per ephemeral DB to avoid `53300: sorry, too many clients already`, `NpgsqlConnection.ClearAllPools()`, `DatabaseLifetimeGuard`, and `ProcessExit` active DB cleanup) and migrated all `DocMind.IntegrationTests` suites off in-memory stores. Updated [scripts/verify.sh](../scripts/verify.sh) to require running compose `db` when `DOCMIND_TEST_POSTGRES` is unset, and added `pgvector/pgvector:pg17` service to [.github/workflows/ci.yml](../.github/workflows/ci.yml).
+- **Final Verification Gates (on `127.0.0.1:5434`):**
+  - `bash scripts/verify.sh` → exit `0` (`0` Release build warnings/errors; `DocMind.UnitTests`: `81 passed, 0 failed, 0 skipped`; `DocMind.IntegrationTests`: `168 passed, 0 failed, 7 skipped` [skipped external fixture tests: `MinioStreamsOriginalAndPublishedFiguresWithTenantIsolation`, `SearchableScansKeepBothArticlesAndTheirOwnPageRegions`, `LegacyDocUsesRealConverter`, `MalformedRegionsFailInsteadOfIndexingAnAlternateResult`, `RegionsPersistTableCellsAndReviewableCropsWithPageProvenance`, `FullPageVisionRendersTheVisibleCropBox`, `UploadedMixedPdfUsesPopplerAndPreservesTheScanCitationPage`]; `web/` ESLint `0` warnings, `tsc --noEmit` + `next typegen` pass, `12/12` `*.test.mjs` pass, `next build` pass, `modern-web-guidance legacy-scan` `0` findings).
+  - Database cleanup check (`pg_database WHERE datname LIKE 'docmind%'`) → only `docmind` (`1` row; `0` leaked `docmind_t_*` / `docmind_tpl_*` DBs; `17` tables verified).
+  - `dotnet ef migrations has-pending-model-changes --project src/DocMind.Infrastructure --startup-project src/DocMind.Infrastructure --configuration Release --no-build` → `No changes have been made to the model since the last migration.`
+  - `git diff --check` → exit `0`; `grep -rn --include="*.cs" -E "UseInMemoryStore|InMemoryDocumentStore|InMemoryStoreState|FixedPromptSource\.InMemory" src/ tests/` → `CLEAN_NO_INMEMORY_REFS`.
+
+## Admin OCR Pipeline & Layout Inspector UI (Stitch Option B + Diagnostic Capture)
+
+- **Stitch Exploration & Layout Selection:** Generated 2 layout options in Stitch project `14723590408151099537` (`node_3665005963944354236` Option A and `node_14861556530912913782` Option B) extending `/manage` (`UnifiedManagementConsole.html`) and `DESIGN.md`; implemented **Option B (`Split Inspector Table + Full-Trace Pipeline`)**.
+- **Per-Page Diagnostic Storage (Zero DB Migration):**
+  - Added [OcrDiagnosticsAbstractions.cs](../src/DocMind.Application/Abstractions/OcrDiagnosticsAbstractions.cs), `IRawLayoutDetector` ([ILayoutDetector.cs](../src/DocMind.Application/Abstractions/ILayoutDetector.cs)), `Diagnostics`/`DiagnosticPage` helpers ([DocumentObjectKeys.cs](../src/DocMind.Application/Services/DocumentObjectKeys.cs)), and scoped batch telemetry ([OcrIngestionScope.cs](../src/DocMind.Application/Services/OcrIngestionScope.cs)).
+  - Updated [OnnxDocLayoutDetector.cs](../src/DocMind.Infrastructure/Parsing/OnnxDocLayoutDetector.cs) (`DetectAllAsync` preserves `abandon`/noise boxes for telemetry while `DetectAsync` filters noise), [VisionLlmOcrService.cs](../src/DocMind.Infrastructure/AI/VisionLlmOcrService.cs) (records prompt task/version/hash, cache `HIT`/`MISS`, retries, and safe schema/timeout error strings), [LayoutDecoupledPdfParser.cs](../src/DocMind.Infrastructure/Parsing/LayoutDecoupledPdfParser.cs) (captures 5-stage timings, `RawDetections`, `XyCut` order mapping, `Crop` bounds, PDF `Bbox`, and persists `preview.png` + `layout-debug.json` in `finally` even when a batch fails), and [ObjectOcrPageStorage.cs](../src/DocMind.Infrastructure/Ocr/ObjectOcrPageStorage.cs) (`IOcrPageDiagnosticsStore`).
+- **Cross-Tenant Admin Endpoints & Parity:**
+  - Implemented `IAdminOcrInspectorStore` in [PostgresDocumentStore.cs](../src/DocMind.Infrastructure/Persistence/PostgresDocumentStore.cs) (using `IgnoreQueryFilters().AsNoTracking()` strictly for Admin reads), `AdminReprocessAsync` in [DurableDocumentIngestion.cs](../src/DocMind.Application/Services/DurableDocumentIngestion.cs), registered services in [DependencyInjection.cs](../src/DocMind.Infrastructure/DependencyInjection.cs), and added [AdminOcrInspectorEndpoints.cs](../src/DocMind.Api/Endpoints/AdminOcrInspectorEndpoints.cs) mapped in [Program.cs](../src/DocMind.Api/Program.cs) (`/api/admin/ocr-inspector/documents`, `/pages/{page}`, `/pages/{page}/preview`, `/pages/{page}/re-ocr`, `/reprocess`, `/chunks/{chunkId}` — enforcing `Admin` role under `/api/admin/` in `Enforced` mode).
+- **Next.js UI Implementation (`web/`):**
+  - Added `"ocr"` (`OCR Inspector`) tab and query parameter deep-linking (`?tab=ocr&documentId=...&page=...`) in [web/app/manage/page.tsx](../web/app/manage/page.tsx) and quick inspect link column in [NotebooksPanel.tsx](../web/components/manage/NotebooksPanel.tsx).
+  - Created `web/components/manage/ocr-inspector/` ([types.ts](../web/components/manage/ocr-inspector/types.ts), [adminApi.ts](../web/components/manage/ocr-inspector/adminApi.ts), [OcrInspectorPanel.tsx](../web/components/manage/ocr-inspector/OcrInspectorPanel.tsx), [PageDetectionCanvas.tsx](../web/components/manage/ocr-inspector/PageDetectionCanvas.tsx), [RegionDiagnosticsDrawer.tsx](../web/components/manage/ocr-inspector/RegionDiagnosticsDrawer.tsx)) with 6-stage visual pipeline telemetry, authenticated `2000px` `<canvas>` preview + interactive color-coded bounding boxes, `Order #` / `Abandon` / `Batch` / `XyCut vs ONNX` layer toggles, zoom controls, synchronized reading-order table, batch error alert banner, and Markdown/chunk editor.
+- **True Red → Green Tests & Browser Verification:**
+  - Added [AdminOcrInspectorTests.cs](../tests/DocMind.IntegrationTests/AdminOcrInspectorTests.cs) (True Red failed `404 NotFound` on all 3 tests before endpoints; after fix: `3/3` passed covering `401`/`403`/cross-tenant Admin listing, `abandon` + `XyCut` order + `/preview` headers + `re-ocr`, and `Failed` job diagnostic preservation + `AdminReprocessAsync` v2 recovery + `DELETE` cleanup) and [web/tests/ocrInspector.test.mjs](../web/tests/ocrInspector.test.mjs) (`2/2` contract tests passed).
+  - Browser check (`http://localhost:3000/manage?tab=ocr` against live Ollama + `doclayout_yolo.onnx` + `pdftoppm` on ephemeral `docmind_ui_verify` with `offline-routing-drill.pdf` `Ready` and `time-clocks-p2.pdf` `Failed`): initial run caught `+33px` mobile overflow, vertical-centered bbox badges, and cross-type chunk fallback on `Empty` regions; fixed all 3 issues and re-verified `0px` horizontal overflow (`390x844` & `1280x900`), top-left bbox badges, clickable nested/abandon boxes, and `0` console/HTTP `4xx`/`5xx` errors.
+  - Final `bash scripts/verify.sh` → **exit 0** (`0` Release build warnings/errors; `DocMind.UnitTests`: `81 passed, 0 failed`; `DocMind.IntegrationTests`: `171 passed, 0 failed, 7 skipped` [skipped external fixtures]; `web/`: ESLint `0` warnings, `tsc` pass, `14/14` `*.test.mjs` pass, `next build` pass, `modern-web-guidance legacy-scan` `0` findings); `git diff --check` → exit `0`.
+
+## Dynamic Settings (`system_settings`), Decoupled OpenAI Embedding, `FEATURES.md` & `driver.js` Tour
+
+- **Decoupled Cheapest OpenAI Embedding (`text-embedding-3-small`):**
+  - Verified OpenAI active embedding pricing/config: **`text-embedding-3-small`** (\$0.02 / 1M input tokens standard, \$0.01 Batch API, 1,536 native dimensions matching PostgreSQL `vector(1536)`).
+  - Added `EmbeddingOptions` + `ResolvedEmbeddingSettings` in [AiOptions.cs](../src/DocMind.Infrastructure/Options/AiOptions.cs) and decoupled embedding client registration in [DependencyInjection.cs](../src/DocMind.Infrastructure/DependencyInjection.cs), [PdfEngineReadiness.cs](../src/DocMind.Infrastructure/Parsing/PdfEngineReadiness.cs), [Program.cs](../src/DocMind.Api/Program.cs), [AuthAndAdminEndpoints.cs](../src/DocMind.Api/Endpoints/AuthAndAdminEndpoints.cs), and [ChatAndEvalEndpoints.cs](../src/DocMind.Api/Endpoints/ChatAndEvalEndpoints.cs). Live runs default to `OpenAI` `text-embedding-3-small` for both OCR/ingestion and query retrieval even when Chat/Vision OCR uses Gemini or Ollama, while `Ai:Provider=Mock` remains deterministic for automated tests. Updated [appsettings.json](../src/DocMind.Api/appsettings.json), [.env.example](../.env.example), [docker-compose.yml](../docker-compose.yml), and untracked `.env.local` (preserving secrets).
+- **PostgreSQL `system_settings` + `.env` / Hardcode Cleanup:**
+  - Added [SystemSettings.cs](../src/DocMind.Domain/Entities/SystemSettings.cs), [SystemSettingsAbstractions.cs](../src/DocMind.Application/Abstractions/SystemSettingsAbstractions.cs), [PostgresSystemSettingsProvider.cs](../src/DocMind.Infrastructure/Persistence/PostgresSystemSettingsProvider.cs), EF Core migration `20261225000554_AddSystemSettings`, and [AdminSettingsEndpoints.cs](../src/DocMind.Api/Endpoints/AdminSettingsEndpoints.cs) (`GET/PUT /api/admin/settings`, `POST /api/admin/settings/reset`).
+  - Wired live overrides into [PopplerPdfRenderer.cs](../src/DocMind.Infrastructure/Parsing/PopplerPdfRenderer.cs), [OnnxDocLayoutDetector.cs](../src/DocMind.Infrastructure/Parsing/OnnxDocLayoutDetector.cs), [LayoutDecoupledPdfParser.cs](../src/DocMind.Infrastructure/Parsing/LayoutDecoupledPdfParser.cs), [OcrPageProcessor.cs](../src/DocMind.Application/Services/OcrPageProcessor.cs), [VisionLlmOcrService.cs](../src/DocMind.Infrastructure/AI/VisionLlmOcrService.cs), [ObjectOcrPageStorage.cs](../src/DocMind.Infrastructure/Ocr/ObjectOcrPageStorage.cs), [PostgresDocumentStore.cs](../src/DocMind.Infrastructure/Persistence/PostgresDocumentStore.cs), and [AdminOcrInspectorEndpoints.cs](../src/DocMind.Api/Endpoints/AdminOcrInspectorEndpoints.cs).
+  - Moved chunk sizes (`ChunkingPolicy` `800`/`150` in [DocumentIngestionService.cs](../src/DocMind.Application/Services/DocumentIngestionService.cs)) and server limits (`ApiOptions` upload/rate limits in `Program.cs` & `AuthAndAdminEndpoints.cs`) to `.env`/`appsettings.json`. Updated `DesignTimeDocMindDbContextFactory` in [DocMindDbContext.cs](../src/DocMind.Infrastructure/Persistence/DocMindDbContext.cs) to check `.env.local` cleanly.
+- **Stitch UI, Key Hygiene & `driver.js` Tour (`web/`):**
+  - Designed `Management Console — Settings Tab` (`node_3955759944066587774`) and `Workspace — Onboarding Guide Tour` (`node_11390344895829445434`) in Stitch project `14723590408151099537` first.
+  - Centralized `API_URL` and optional `DEV_ADMIN_KEY` in [apiOrigin.mjs](../web/lib/apiOrigin.mjs) and [useAdminAuth.ts](../web/lib/useAdminAuth.ts) (using `/api/health` `authMode` + per-tab `sessionStorage`), removing hardcoded `"docmind-admin-dev-key"` and `"2000px"` strings across `AccountsPanel.tsx`, `OcrInspectorPanel.tsx`, `PageDetectionCanvas.tsx`, `NotesPanel.tsx`, `invite/page.tsx`, `workspace/api.ts`, and `adminApi.ts`.
+  - Added [SettingsPanel.tsx](../web/components/manage/SettingsPanel.tsx), `?tab=settings` in [manage/page.tsx](../web/app/manage/page.tsx), and `driver.js` guided onboarding ([onboardingTours.ts](../web/lib/onboardingTours.ts), [AppTourButton.tsx](../web/components/tour/AppTourButton.tsx), [globals.css](../web/app/globals.css)) on `/` and `/manage`.
+- **Feature Inventory Documentation:** Created [docs/FEATURES.md](FEATURES.md) and linked it from [README.md](../README.md) while keeping [docs/BUSINESS-SPEC.md](BUSINESS-SPEC.md) and [docs/SPEC.md](SPEC.md) immutable.
+- **True Red → Green & Gates:**
+  - [SystemSettingsTests.cs](../tests/DocMind.IntegrationTests/SystemSettingsTests.cs) (`4/4` tests: initial Red failed `404`/`KeyNotFoundException`/`maxChars=800`/`MissingEmbKey`; after fix: `4/4` passed) and `web/tests/ocrInspector.test.mjs` (`4/4` tests incl. settings helpers + zero dev key/localhost duplication).
+  - Full `bash scripts/verify.sh` → **exit 0** (`0` Release build warnings/errors; `DocMind.UnitTests`: `81/81`; `DocMind.IntegrationTests`: `175 passed, 0 failed, 7 skipped` [skipped MinIO, TimeClocks PDF, soffice, host-Poppler fixture tests]; `web/` ESLint `0` warnings, `tsc` pass, `16/16` `*.test.mjs` pass, `next build` pass, `legacy-scan` `0` findings); followed by `globals.css` Driver.js popover contrast fix + re-run `bash scripts/verify.sh frontend` → **exit 0** (`0` warnings, `16/16` contracts, `legacy-scan` `0` findings).
+  - `dotnet ef migrations has-pending-model-changes` → clean; `dotnet ef migrations script --idempotent` → verified `20261225000554_AddSystemSettings` with `CK_system_settings_singleton`.
+  - Process Hygiene & Chromium UI checks (`http://127.0.0.1:5080` + `http://127.0.0.1:3000`): verified `/api/health` (`provider: "OpenAI"`, `chatModel: "gpt-6-luna"`, `embeddingProvider: "OpenAI"`, `embeddingModel: "text-embedding-3-small"`), `/health/ready` `200`, Settings save (`1600` persisted across reload) & reset (`2000`), `DemoBypass active` across tabs, first-visit Driver.js auto-tour & `Guide` replay + dark `#222226`/`#494bd6` popover contrast fix after `globals.css` update, `0px` horizontal overflow (`1280x900` & `390x844`), `0` console/page errors, and clean `docmind` DB (`1` database, no leftover test DBs). No commit or push performed.

@@ -1,6 +1,7 @@
-import type { Message, WorkspaceFailure } from "./types";
+import { API_URL } from "../../lib/apiOrigin.mjs";
+import type { EngineStatus, LayoutStats, Message, WorkspaceFailure } from "./types";
 
-export const API_URL = process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:5080";
+export { API_URL };
 
 class ApiError extends Error {
   constructor(readonly status: number, message: string, readonly resetAtUtc?: string, readonly code?: string) {
@@ -21,6 +22,23 @@ export async function apiRequest(path: string, init: RequestInit = {}) {
 export async function apiJson<T>(path: string, init?: RequestInit): Promise<T> {
   const response = await apiRequest(path, init);
   return response.json();
+}
+
+export async function checkEngineReadiness(signal?: AbortSignal): Promise<EngineStatus> {
+  try {
+    const response = await fetch(`${API_URL}/health/ready`, { credentials: "include", signal });
+    if (response.ok) return { ready: true };
+    const detail = await response.json().catch(() => null);
+    return {
+      ready: false,
+      code: detail?.code,
+      error: detail?.error ?? `Readiness check returned HTTP ${response.status}.`,
+      reason: detail?.reason,
+    };
+  } catch (error) {
+    if (error instanceof DOMException && error.name === "AbortError") throw error;
+    return { ready: true };
+  }
 }
 
 export function jsonBody(body: unknown, method = "POST"): RequestInit {
@@ -45,4 +63,47 @@ export function formatCitation(citation: import("./types").Citation): string {
   if (meta?.xpath) return meta.xpath;
   const page = meta?.page ?? citation.pageNumber;
   return page ? `PDF p.${page}${meta?.figureIndex ? ` · Figure ${meta.figureIndex}` : ""}` : citation.fileName;
+}
+
+type IngestionJob = {
+  status: string;
+  errorMessage?: string;
+  processedPages?: number;
+  totalPages?: number;
+  routes?: Record<string, number>;
+  reviewPages?: number[];
+  layoutStats?: LayoutStats | null;
+};
+
+export function formatJobProgress(job: IngestionJob): string {
+  if (!job.totalPages && !job.layoutStats) return job.status;
+  const parts: string[] = [];
+  if (job.totalPages) {
+    parts.push(`${job.processedPages ?? 0}/${job.totalPages} pages`);
+    for (const [route, count] of Object.entries(job.routes ?? {})) parts.push(`${route} ${count}`);
+    if (job.reviewPages?.length) parts.push(`review ${job.reviewPages.length}`);
+  }
+  if (job.layoutStats) {
+    parts.push(`${job.layoutStats.ocrRegionsProcessed} regions`);
+    if (job.layoutStats.discardedNoiseRegions > 0) parts.push(`${job.layoutStats.discardedNoiseRegions} noise`);
+    if (job.layoutStats.ocrCacheHits > 0) parts.push(`${job.layoutStats.ocrCacheHits} cached`);
+    if (job.layoutStats.duplicateSegments > 0) parts.push(`${job.layoutStats.duplicateSegments} dupes`);
+  }
+  return parts.join(" · ");
+}
+
+export async function waitForJob(jobId: string, update: (label: string) => void,
+  signal?: AbortSignal, attempts = 150, intervalMs = 500) {
+  for (let attempt = 0; attempt < attempts; attempt++) {
+    signal?.throwIfAborted();
+    await new Promise((resolve) => setTimeout(resolve, intervalMs));
+    signal?.throwIfAborted();
+    const job = await apiJson<IngestionJob>(`/api/jobs/${jobId}`, { signal });
+    signal?.throwIfAborted();
+    if (job.status === "Failed") throw new Error(job.errorMessage ?? "Ingestion failed.");
+    const label = formatJobProgress(job);
+    if (job.status === "Ready") return label;
+    update(label);
+  }
+  throw new Error("The source is still processing. Refresh later to check its status.");
 }

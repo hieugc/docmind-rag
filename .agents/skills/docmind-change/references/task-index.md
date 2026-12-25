@@ -1,6 +1,7 @@
 # Task index
 
 Read the shortest matching section; don't load linked material by default.
+For capability-to-path lookups use the Feature Map in [root AGENTS](../../../../AGENTS.md).
 
 | Task | Local evidence to start with |
 | --- | --- |

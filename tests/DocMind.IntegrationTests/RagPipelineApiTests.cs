@@ -40,14 +40,14 @@ public sealed class RagPipelineApiTests : IClassFixture<DocMindWebFactory>
     }
 
     [Fact]
-    public async Task Health_ReturnsHealthyMockInMemory()
+    public async Task Health_ReturnsHealthyMockPostgres()
     {
         var resp = await _client.GetAsync("/api/health");
         Assert.Equal(HttpStatusCode.OK, resp.StatusCode);
 
         var body = await resp.Content.ReadAsStringAsync();
         Assert.Contains("healthy", body);
-        Assert.Contains("InMemory", body);
+        Assert.Contains("PostgreSQL+pgvector", body);
     }
 
     [Fact]
@@ -395,21 +395,11 @@ public sealed class RagPipelineApiTests : IClassFixture<DocMindWebFactory>
 public sealed class DocMindWebFactory : WebApplicationFactory<Program>
 {
     protected override void ConfigureWebHost(IWebHostBuilder builder)
-    {
-        builder.UseSetting("Persistence:UseInMemoryStore", "true");
-        builder.UseSetting("Ai:Provider", "Mock");
-        builder.UseSetting("Ai:ApiKey", "");
-    }
+        => TestPostgresDatabase.ConfigureWebHost(builder, enforcedAuth: false);
 }
 
 public sealed class EnforcedAuthWebFactory : WebApplicationFactory<Program>
 {
     protected override void ConfigureWebHost(IWebHostBuilder builder)
-    {
-        builder.UseSetting("Persistence:UseInMemoryStore", "true");
-        builder.UseSetting("Ai:Provider", "Mock");
-        builder.UseSetting("Ai:ApiKey", "");
-        builder.UseSetting("Auth:Mode", "Enforced");
-        builder.UseSetting("Auth:AdminApiKey", "test-admin-key");
-    }
+        => TestPostgresDatabase.ConfigureWebHost(builder, enforcedAuth: true);
 }

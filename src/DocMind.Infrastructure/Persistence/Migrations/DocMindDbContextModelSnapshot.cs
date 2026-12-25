@@ -116,6 +116,9 @@ namespace DocMind.Infrastructure.Persistence.Migrations
                     b.Property<int>("Attempts")
                         .HasColumnType("integer");
 
+                    b.Property<string>("CheckpointJson")
+                        .HasColumnType("text");
+
                     b.Property<DateTimeOffset?>("CompletedAtUtc")
                         .HasColumnType("timestamp with time zone");
 
@@ -146,6 +149,9 @@ namespace DocMind.Infrastructure.Persistence.Migrations
                     b.Property<long>("FileSizeBytes")
                         .HasColumnType("bigint");
 
+                    b.Property<string>("LayoutStatsJson")
+                        .HasColumnType("text");
+
                     b.Property<Guid?>("LeaseId")
                         .HasColumnType("uuid");
 
@@ -154,6 +160,12 @@ namespace DocMind.Infrastructure.Persistence.Migrations
 
                     b.Property<Guid>("NotebookId")
                         .HasColumnType("uuid");
+
+                    b.Property<int?>("ProcessedPages")
+                        .HasColumnType("integer");
+
+                    b.Property<string>("RouteSummaryJson")
+                        .HasColumnType("text");
 
                     b.Property<string>("StagingPath")
                         .IsRequired()
@@ -165,6 +177,9 @@ namespace DocMind.Infrastructure.Persistence.Migrations
 
                     b.Property<Guid>("TenantId")
                         .HasColumnType("uuid");
+
+                    b.Property<int?>("TotalPages")
+                        .HasColumnType("integer");
 
                     b.HasKey("Id");
 
@@ -591,6 +606,61 @@ namespace DocMind.Infrastructure.Persistence.Migrations
                     b.HasIndex("TenantId", "NotebookId");
 
                     b.ToTable("studio_artifacts", (string)null);
+                });
+
+            modelBuilder.Entity("DocMind.Domain.Entities.SystemSettings", b =>
+                {
+                    b.Property<int>("Id")
+                        .HasColumnType("integer");
+
+                    b.Property<int?>("InspectorListLimit")
+                        .HasColumnType("integer");
+
+                    b.Property<double?>("LayoutConfidenceThreshold")
+                        .HasColumnType("double precision");
+
+                    b.Property<long?>("MaxDiagnosticsBytes")
+                        .HasColumnType("bigint");
+
+                    b.Property<int?>("MaxOcrPagesPerDay")
+                        .HasColumnType("integer");
+
+                    b.Property<int?>("MaxOcrPagesPerFile")
+                        .HasColumnType("integer");
+
+                    b.Property<int?>("MaxOcrParallelism")
+                        .HasColumnType("integer");
+
+                    b.Property<int?>("MaxRegionsPerBatch")
+                        .HasColumnType("integer");
+
+                    b.Property<int?>("MaxRegionsPerPage")
+                        .HasColumnType("integer");
+
+                    b.Property<double?>("NeedsReviewThreshold")
+                        .HasColumnType("double precision");
+
+                    b.Property<int?>("PopplerTimeoutSeconds")
+                        .HasColumnType("integer");
+
+                    b.Property<int?>("RegionCropPaddingPx")
+                        .HasColumnType("integer");
+
+                    b.Property<int?>("RenderScalePx")
+                        .HasColumnType("integer");
+
+                    b.Property<DateTimeOffset?>("UpdatedAtUtc")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<int?>("VisionOcrTimeoutSeconds")
+                        .HasColumnType("integer");
+
+                    b.HasKey("Id");
+
+                    b.ToTable("system_settings", null, t =>
+                        {
+                            t.HasCheckConstraint("CK_system_settings_singleton", "\"Id\" = 1");
+                        });
                 });
 
             modelBuilder.Entity("DocMind.Infrastructure.Persistence.DocumentChunkEntity", b =>

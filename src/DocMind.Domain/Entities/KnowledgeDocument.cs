@@ -72,6 +72,11 @@ public sealed class IngestionJob
     public required string StagingPath { get; set; }
     public IngestionJobStatus Status { get; set; } = IngestionJobStatus.Queued;
     public int Attempts { get; set; }
+    public int? ProcessedPages { get; set; }
+    public int? TotalPages { get; set; }
+    public string? RouteSummaryJson { get; set; }
+    public string? LayoutStatsJson { get; set; }
+    public string? CheckpointJson { get; set; }
     public DateTimeOffset? LockedUntilUtc { get; set; }
     public Guid? LeaseId { get; set; }
     public string? ErrorMessage { get; set; }
