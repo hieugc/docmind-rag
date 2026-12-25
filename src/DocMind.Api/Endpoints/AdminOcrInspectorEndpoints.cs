@@ -56,7 +56,9 @@ public static class AdminOcrInspectorEndpoints
                     d.JobCompletedAtUtc,
                     d.StartStage,
                     d.CurrentStage,
-                    stages = PdfStageProgressTracker.Parse(d.StageProgressJson)
+                    stages = PdfStageProgressTracker.Parse(d.StageProgressJson),
+                    d.IsWorkspaceDeleted,
+                    d.DeletedFromWorkspaceAtUtc
                 })
             });
         });
@@ -137,7 +139,9 @@ public static class AdminOcrInspectorEndpoints
                     jobCompletedAtUtc = latestJob?.CompletedAtUtc,
                     startStage = latestJob?.StartStage,
                     currentStage = latestJob?.CurrentStage,
-                    stages = PdfStageProgressTracker.Parse(latestJob?.StageProgressJson)
+                    stages = PdfStageProgressTracker.Parse(latestJob?.StageProgressJson),
+                    isWorkspaceDeleted = doc.DeletedFromWorkspaceAtUtc.HasValue,
+                    deletedFromWorkspaceAtUtc = doc.DeletedFromWorkspaceAtUtc
                 },
                 pageNumber,
                 availablePages,
@@ -341,6 +345,32 @@ public static class AdminOcrInspectorEndpoints
             {
                 return Results.BadRequest(new { error = ex.Message });
             }
+        });
+
+        app.MapDelete("/api/admin/ocr-inspector/documents/{documentId:guid}", async (
+            Guid documentId,
+            HttpContext httpContext,
+            IAdminOcrInspectorStore inspector,
+            MutableTenantContext mutableTenant,
+            IDocumentStore store,
+            IDurableIngestionStore durableStore,
+            IOcrPageStorage pageStorage,
+            IPdfStageStore stageStore,
+            CancellationToken ct) =>
+        {
+            var found = await inspector.GetInspectorDocumentAsync(documentId, ct);
+            if (found is null)
+                return Results.NotFound();
+
+            var doc = found.Value.Document;
+            using var _ = BeginAdminTenantScope(httpContext, mutableTenant, doc.TenantId);
+            var removed = await store.DeleteAsync(documentId, ct);
+            if (!removed) return Results.NotFound();
+
+            await pageStorage.DeleteDocumentPagesAsync(documentId, ct);
+            if (!await durableStore.HasContentHashReferenceAsync(doc.TenantId, doc.ContentHash, ct))
+                await stageStore.DeleteContentStagesAsync(doc.TenantId, doc.ContentHash, ct);
+            return Results.NoContent();
         });
     }
 

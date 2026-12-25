@@ -106,6 +106,7 @@ public interface IDocumentStore
     Task SaveAsync(KnowledgeDocument document, CancellationToken ct = default);
     Task UpdateDocumentStatusAsync(Guid documentId, DocumentStatus status, int chunkCount, string? errorMessage = null, CancellationToken ct = default);
     Task<bool> SetSelectedAsync(Guid id, bool isSelected, CancellationToken ct = default);
+    Task<bool> DismissFromWorkspaceAsync(Guid id, CancellationToken ct = default);
     Task<bool> DeleteAsync(Guid id, CancellationToken ct = default);
     Task<IReadOnlyList<DocumentChunk>> GetChunksByNotebookAsync(
         Guid notebookId,

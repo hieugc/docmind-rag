@@ -436,6 +436,35 @@ public sealed class OcrCacheAndReOcrTests
         }
     }
 
+    [PostgresFact]
+    public async Task VisionLlmOcrService_RecoversWhenSingleRegionReturnsJsonObjectWithoutMarkdown()
+    {
+        var scripted = new BatchAwareChatClient(_ =>
+            "Here is the code block:\n{ \"status\": \"ok\", \"goto\": \"L1\" }\nActual line of OCR text.");
+
+        using var testDb = TestPostgresDatabase.Create();
+        var services = new ServiceCollection();
+        services.AddScoped<MutableTenantContext>();
+        services.AddScoped<ITenantContext>(sp => sp.GetRequiredService<MutableTenantContext>());
+        services.AddScoped(_ => PromptBaselineTests.Session());
+        services.AddSingleton(TimeProvider.System);
+        TestPostgresDatabase.AddPostgresStores(services, testDb.ConnectionString);
+        services.Configure<AiOptions>(o => { o.Provider = "Ollama"; o.ChatModel = "docmind-benchmark-vision:latest"; });
+        services.Configure<AuthOptions>(_ => { });
+        services.Configure<IngestionOptions>(o => { o.MaxOcrPagesPerDay = 20; o.MaxOcrPagesPerFile = 10; });
+        services.AddSingleton<IChatClient>(scripted);
+        services.AddSingleton<VisionLlmOcrService>();
+
+        await using var sp = services.BuildServiceProvider();
+        var ocr = sp.GetRequiredService<VisionLlmOcrService>();
+
+        using (OcrIngestionScope.Begin(Guid.NewGuid(), Guid.NewGuid()))
+        {
+            var result = await ocr.ExtractMarkdownAsync([31], "image/png", "ewd-p3", bypassCache: true);
+            Assert.Contains("Actual line of OCR text.", result.MarkdownText);
+        }
+    }
+
     private sealed class BatchAwareChatClient(Func<ChatMessage[], string> respond) : IChatClient
     {
         public Task<ChatResponse> GetResponseAsync(

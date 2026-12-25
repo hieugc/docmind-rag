@@ -14,7 +14,8 @@ public sealed partial class PostgresDocumentStore
     public async Task<DocumentTreeSnapshot?> GetTreeAsync(Guid documentId, CancellationToken ct = default)
     {
         await using var tx = await db.Database.BeginTransactionAsync(IsolationLevel.RepeatableRead, ct);
-        var document = await db.Documents.AsNoTracking().FirstOrDefaultAsync(d => d.Id == documentId, ct);
+        var document = await db.Documents.AsNoTracking()
+            .FirstOrDefaultAsync(d => d.Id == documentId && d.DeletedFromWorkspaceAtUtc == null, ct);
         if (document is null) return null;
         var nodes = await db.Nodes.AsNoTracking().Where(node => node.DocumentId == documentId)
             .OrderBy(node => node.OrderIndex).ToListAsync(ct);
@@ -83,7 +84,7 @@ public sealed partial class PostgresDocumentStore
 
     public async Task<IReadOnlyList<PendingDocumentTree>> ListPendingSummariesAsync(CancellationToken ct = default)
         => await db.Documents.IgnoreQueryFilters().AsNoTracking()
-            .Where(d => d.SummaryPending && d.Status == DocumentStatus.Indexed)
+            .Where(d => d.SummaryPending && d.Status == DocumentStatus.Indexed && d.DeletedFromWorkspaceAtUtc == null)
             .OrderBy(d => d.CreatedAtUtc).Take(32)
             .Select(d => new PendingDocumentTree(d.TenantId, d.Id)).ToListAsync(ct);
 
@@ -194,7 +195,7 @@ public sealed partial class PostgresDocumentStore
 
     private IQueryable<KnowledgeDocument> ScopedDocuments(RetrievalScope scope)
     {
-        var query = db.Documents.AsNoTracking().Where(doc => doc.Status == DocumentStatus.Indexed && doc.IsActive);
+        var query = db.Documents.AsNoTracking().Where(doc => doc.Status == DocumentStatus.Indexed && doc.IsActive && doc.DeletedFromWorkspaceAtUtc == null);
         if (scope.NotebookId is Guid notebookId) query = query.Where(doc => doc.NotebookId == notebookId);
         if (scope.DocumentIds is { Count: > 0 } documents) return query.Where(doc => documents.Contains(doc.Id));
         if (scope.DocumentId is Guid documentId) return query.Where(doc => doc.Id == documentId);

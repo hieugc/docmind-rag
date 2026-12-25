@@ -226,6 +226,9 @@ namespace DocMind.Infrastructure.Persistence.Migrations
                     b.Property<DateTimeOffset>("CreatedAtUtc")
                         .HasColumnType("timestamp with time zone");
 
+                    b.Property<DateTimeOffset?>("DeletedFromWorkspaceAtUtc")
+                        .HasColumnType("timestamp with time zone");
+
                     b.Property<string>("ErrorMessage")
                         .HasColumnType("text");
 
@@ -278,6 +281,8 @@ namespace DocMind.Infrastructure.Persistence.Migrations
                         .HasDefaultValue(1);
 
                     b.HasKey("Id");
+
+                    b.HasIndex("TenantId", "NotebookId", "DeletedFromWorkspaceAtUtc");
 
                     b.HasIndex("TenantId", "NotebookId", "LogicalDocKey")
                         .IsUnique()
@@ -636,7 +641,32 @@ namespace DocMind.Infrastructure.Persistence.Migrations
                     b.Property<int>("Id")
                         .HasColumnType("integer");
 
+                    b.Property<int?>("ChatContextWindowTokens")
+                        .HasColumnType("integer");
+
+                    b.Property<int?>("ChatMaxOutputTokens")
+                        .HasColumnType("integer");
+
+                    b.Property<string>("ChatModel")
+                        .HasMaxLength(128)
+                        .HasColumnType("character varying(128)");
+
+                    b.Property<string>("ChatProvider")
+                        .HasMaxLength(32)
+                        .HasColumnType("character varying(32)");
+
                     b.Property<int?>("DefaultMaxDocumentsPerAccount")
+                        .HasColumnType("integer");
+
+                    b.Property<string>("EmbeddingModel")
+                        .HasMaxLength(128)
+                        .HasColumnType("character varying(128)");
+
+                    b.Property<string>("EmbeddingProvider")
+                        .HasMaxLength(32)
+                        .HasColumnType("character varying(32)");
+
+                    b.Property<int?>("FullContextMaxTokens")
                         .HasColumnType("integer");
 
                     b.Property<int?>("InspectorListLimit")
@@ -665,6 +695,14 @@ namespace DocMind.Infrastructure.Persistence.Migrations
 
                     b.Property<double?>("NeedsReviewThreshold")
                         .HasColumnType("double precision");
+
+                    b.Property<string>("OcrModel")
+                        .HasMaxLength(128)
+                        .HasColumnType("character varying(128)");
+
+                    b.Property<string>("OcrProvider")
+                        .HasMaxLength(32)
+                        .HasColumnType("character varying(32)");
 
                     b.Property<int?>("PopplerTimeoutSeconds")
                         .HasColumnType("integer");

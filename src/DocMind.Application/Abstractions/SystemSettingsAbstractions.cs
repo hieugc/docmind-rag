@@ -14,9 +14,22 @@ public sealed record EffectiveOcrSettings(
     int MaxOcrPagesPerDay,
     int InspectorListLimit,
     long MaxDiagnosticsBytes,
-    int DefaultMaxDocumentsPerAccount = 10)
+    int DefaultMaxDocumentsPerAccount = 10,
+    string OcrProvider = "Mock",
+    string OcrModel = "Mock",
+    string ChatProvider = "Mock",
+    string ChatModel = "Mock",
+    int ChatContextWindowTokens = 0,
+    int? ChatMaxOutputTokens = null,
+    int FullContextMaxTokens = 40000,
+    string EmbeddingProvider = "Mock",
+    string EmbeddingModel = "Mock")
 {
     public int OcrParallelism => Math.Clamp(MaxOcrParallelism, 1, 4);
+
+    public int EffectiveFullContextMaxTokens => ChatContextWindowTokens > 0
+        ? Math.Min(FullContextMaxTokens, Math.Max(0, (int)(ChatContextWindowTokens * 0.60)))
+        : FullContextMaxTokens;
 }
 
 public sealed record SystemSettingsOverrides(
@@ -33,7 +46,29 @@ public sealed record SystemSettingsOverrides(
     int? MaxOcrPagesPerDay = null,
     int? InspectorListLimit = null,
     long? MaxDiagnosticsBytes = null,
-    int? DefaultMaxDocumentsPerAccount = null);
+    int? DefaultMaxDocumentsPerAccount = null,
+    string? OcrProvider = null,
+    string? OcrModel = null,
+    string? ChatProvider = null,
+    string? ChatModel = null,
+    int? ChatContextWindowTokens = null,
+    int? ChatMaxOutputTokens = null,
+    int? FullContextMaxTokens = null,
+    string? EmbeddingProvider = null,
+    string? EmbeddingModel = null);
+
+public sealed record ProviderCapabilityStatus(
+    string Provider,
+    bool Configured,
+    bool Reachable,
+    string? BaseUrlHint,
+    IReadOnlyList<string> Models,
+    IReadOnlyList<string>? EmbeddingModels = null,
+    bool? EmbeddingConfigured = null);
+
+public sealed record SystemSettingsCapabilities(
+    IReadOnlyList<ProviderCapabilityStatus> Providers,
+    int RequiredEmbeddingDimensions = 1536);
 
 public sealed record SystemSettingsBaseline(
     string AiProvider,
@@ -48,14 +83,20 @@ public sealed record SystemSettingsBaseline(
     string LayoutModelPath,
     string AuthMode,
     long MaxUploadBytes,
-    int PopplerConcurrency);
+    int PopplerConcurrency,
+    string OcrProvider = "Mock",
+    string OcrModel = "Mock",
+    string ChatProvider = "Mock",
+    int ChatContextWindowTokens = 0,
+    int? ChatMaxOutputTokens = null);
 
 public sealed record SystemSettingsSnapshot(
     EffectiveOcrSettings Settings,
     EffectiveOcrSettings Defaults,
     SystemSettingsOverrides Overrides,
     SystemSettingsBaseline Baseline,
-    DateTimeOffset? UpdatedAtUtc);
+    DateTimeOffset? UpdatedAtUtc,
+    SystemSettingsCapabilities? Capabilities = null);
 
 public readonly record struct OptionalPatch<T>(bool IsSet, T? Value)
 {
@@ -76,7 +117,21 @@ public sealed record SystemSettingsPatch(
     OptionalPatch<int?> MaxOcrPagesPerDay = default,
     OptionalPatch<int?> InspectorListLimit = default,
     OptionalPatch<long?> MaxDiagnosticsBytes = default,
-    OptionalPatch<int?> DefaultMaxDocumentsPerAccount = default);
+    OptionalPatch<int?> DefaultMaxDocumentsPerAccount = default,
+    OptionalPatch<string?> OcrProvider = default,
+    OptionalPatch<string?> OcrModel = default,
+    OptionalPatch<string?> ChatProvider = default,
+    OptionalPatch<string?> ChatModel = default,
+    OptionalPatch<int?> ChatContextWindowTokens = default,
+    OptionalPatch<int?> ChatMaxOutputTokens = default,
+    OptionalPatch<int?> FullContextMaxTokens = default,
+    OptionalPatch<string?> EmbeddingProvider = default,
+    OptionalPatch<string?> EmbeddingModel = default);
+
+public interface IAiProviderCatalog
+{
+    Task<SystemSettingsCapabilities> GetCapabilitiesAsync(CancellationToken ct = default);
+}
 
 public interface ISystemSettingsProvider
 {

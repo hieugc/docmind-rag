@@ -1,9 +1,10 @@
 "use client";
 
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { AlertCircle, ChevronLeft, ChevronRight, KeyRound, Loader2, RefreshCw, RotateCcw, ScanSearch } from "lucide-react";
+import { AlertCircle, ChevronLeft, ChevronRight, History, KeyRound, Loader2, RefreshCw, RotateCcw, ScanSearch, Trash2 } from "lucide-react";
 import { useAdminAuth } from "@/lib/useAdminAuth";
 import {
+  adminPurgeDocument,
   adminReOcrPage,
   adminReprocessDocument,
   adminSaveChunk,
@@ -222,6 +223,24 @@ export function OcrInspectorPanel({ initialDocumentId, initialPage }: OcrInspect
     }
   }
 
+  async function handlePurgeDocument() {
+    if (!selectedDocId || workingAction !== null) return;
+    setWorkingAction("purge");
+    setError(null);
+    setActionFeedback(null);
+    try {
+      await adminPurgeDocument(adminKey, selectedDocId);
+      setPageData(null);
+      setSelectedDocId("");
+      setActionFeedback("Permanently purged document and retained OCR logs.");
+      setReloadTick((t) => t + 1);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Purge request failed.");
+    } finally {
+      setWorkingAction(null);
+    }
+  }
+
   const availablePages = pageData?.availablePages ?? [1];
   const currentIdx = availablePages.indexOf(pageNumber);
   const failedBanner =
@@ -303,7 +322,7 @@ export function OcrInspectorPanel({ initialDocumentId, initialPage }: OcrInspect
               {documents.length === 0 && <option value="">No documents</option>}
               {documents.map((d) => (
                 <option key={d.documentId} value={d.documentId}>
-                  {d.fileName} (v{d.version} · {d.jobStatus ?? d.documentStatus})
+                  {d.fileName} (v{d.version} · {d.jobStatus ?? d.documentStatus}{d.isWorkspaceDeleted ? " · Workspace Deleted" : ""})
                 </option>
               ))}
             </select>
@@ -316,6 +335,11 @@ export function OcrInspectorPanel({ initialDocumentId, initialPage }: OcrInspect
                 }`}
               >
                 {selectedDoc.jobStatus ?? selectedDoc.documentStatus}
+              </span>
+            )}
+            {(selectedDoc?.isWorkspaceDeleted ?? pageData?.document.isWorkspaceDeleted) && (
+              <span className="inline-flex shrink-0 items-center gap-1 rounded border border-amber-500/40 bg-amber-500/15 px-2 py-0.5 text-[11px] font-medium text-amber-300">
+                <History className="size-3" /> Workspace Deleted · Logs retained
               </span>
             )}
           </div>
@@ -371,7 +395,8 @@ export function OcrInspectorPanel({ initialDocumentId, initialPage }: OcrInspect
               aria-label="Reprocess from stage"
               value={reprocessStage}
               onChange={(e) => setReprocessStage(e.target.value as IngestionStageName)}
-              className="dm-field h-8 !py-0 text-xs"
+              disabled={Boolean(selectedDoc?.isWorkspaceDeleted)}
+              className="dm-field h-8 !py-0 text-xs disabled:opacity-45"
             >
               {REPROCESS_STAGE_OPTIONS.map((opt) => (
                 <option key={opt.value} value={opt.value}>
@@ -381,10 +406,10 @@ export function OcrInspectorPanel({ initialDocumentId, initialPage }: OcrInspect
             </select>
             <button
               type="button"
-              disabled={!selectedDocId || workingAction !== null}
+              disabled={!selectedDocId || workingAction !== null || Boolean(selectedDoc?.isWorkspaceDeleted)}
               onClick={() => void handleReprocess()}
-              className="dm-button"
-              title="Queue a fresh ingestion job from the selected stage"
+              className="dm-button disabled:opacity-45"
+              title={selectedDoc?.isWorkspaceDeleted ? "Document was removed from workspace (logs retained read-only)" : "Queue a fresh ingestion job from the selected stage"}
             >
               <RotateCcw className={`size-3.5 ${workingAction === "reprocess" ? "animate-spin" : ""}`} />
               {selectedDoc?.jobStatus === "Failed" ? "Resume" : "Reprocess"}
@@ -399,6 +424,18 @@ export function OcrInspectorPanel({ initialDocumentId, initialPage }: OcrInspect
           >
             <RefreshCw className={`size-3.5 ${workingAction === "reocr" ? "animate-spin" : ""}`} />
             Re-OCR Page
+          </button>
+
+          <button
+            type="button"
+            disabled={!selectedDocId || workingAction !== null}
+            onClick={() => void handlePurgeDocument()}
+            title="Permanently purge document, chunks, and OCR diagnostics"
+            aria-label="Purge document logs permanently"
+            className="dm-button hover:border-rose-500/40 hover:bg-rose-500/10 hover:text-rose-300"
+          >
+            <Trash2 className="size-3.5" />
+            Purge
           </button>
         </div>
       </section>

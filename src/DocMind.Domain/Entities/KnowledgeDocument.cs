@@ -50,6 +50,7 @@ public sealed class KnowledgeDocument
     public bool IsSelected { get; set; } = true;
     public int ChunkCount { get; set; }
     public string? ErrorMessage { get; set; }
+    public DateTimeOffset? DeletedFromWorkspaceAtUtc { get; set; }
     public DateTimeOffset CreatedAtUtc { get; init; } = DateTimeOffset.UtcNow;
     public List<DocumentChunk> Chunks { get; init; } = [];
     public List<DocumentNode> Nodes { get; init; } = [];

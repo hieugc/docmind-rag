@@ -68,11 +68,13 @@ public sealed partial class PostgresDocumentStore(
     }
 
     public Task<KnowledgeDocument?> FindByHashAsync(string contentHash, Guid notebookId, CancellationToken ct = default)
-        => db.Documents.AsNoTracking().FirstOrDefaultAsync(d => d.NotebookId == notebookId && d.ContentHash == contentHash, ct);
+        => db.Documents.AsNoTracking().FirstOrDefaultAsync(
+            d => d.NotebookId == notebookId && d.ContentHash == contentHash && d.DeletedFromWorkspaceAtUtc == null, ct);
 
     public async Task<KnowledgeDocument?> GetAsync(Guid id, CancellationToken ct = default)
     {
-        var document = await db.Documents.AsNoTracking().FirstOrDefaultAsync(d => d.Id == id, ct);
+        var document = await db.Documents.AsNoTracking()
+            .FirstOrDefaultAsync(d => d.Id == id && d.DeletedFromWorkspaceAtUtc == null, ct);
         if (document is null) return null;
 
         var nodes = await db.Nodes.AsNoTracking()
@@ -87,13 +89,14 @@ public sealed partial class PostgresDocumentStore(
 
     public async Task<IReadOnlyList<KnowledgeDocument>> ListAsync(Guid? notebookId = null, CancellationToken ct = default)
     {
-        var query = db.Documents.AsNoTracking();
+        var query = db.Documents.AsNoTracking().Where(d => d.DeletedFromWorkspaceAtUtc == null);
         if (notebookId.HasValue) query = query.Where(d => d.NotebookId == notebookId.Value);
         return await query.OrderByDescending(d => d.CreatedAtUtc).ToListAsync(ct);
     }
 
     public Task<int> CountLogicalDocumentsAsync(CancellationToken ct = default)
         => db.Documents.AsNoTracking()
+            .Where(d => d.DeletedFromWorkspaceAtUtc == null)
             .Select(d => new { d.NotebookId, d.LogicalDocKey })
             .Distinct()
             .CountAsync(ct);
@@ -174,6 +177,43 @@ public sealed partial class PostgresDocumentStore(
         => await db.Documents.Where(d => d.Id == id)
             .ExecuteUpdateAsync(s => s.SetProperty(d => d.IsSelected, isSelected), ct) > 0;
 
+    public async Task<bool> DismissFromWorkspaceAsync(Guid id, CancellationToken ct = default)
+    {
+        await using var transaction = await db.Database.BeginTransactionAsync(ct);
+        var doc = await db.Documents.AsNoTracking()
+            .FirstOrDefaultAsync(item => item.Id == id && item.DeletedFromWorkspaceAtUtc == null, ct);
+        if (doc is null) return false;
+
+        await LockNotebookAsync(doc.NotebookId, ct);
+        var now = DateTimeOffset.UtcNow;
+        var dismissed = await db.Documents
+            .Where(item => item.Id == id && item.DeletedFromWorkspaceAtUtc == null)
+            .ExecuteUpdateAsync(s => s
+                .SetProperty(d => d.DeletedFromWorkspaceAtUtc, now)
+                .SetProperty(d => d.IsActive, false)
+                .SetProperty(d => d.IsSelected, false)
+                .SetProperty(d => d.SummaryPending, false), ct);
+        if (dismissed == 0)
+        {
+            await transaction.RollbackAsync(ct);
+            return false;
+        }
+
+        // Preserve job rows and diagnostics for Admin OCR Inspector while cancelling active background work.
+        await db.IngestionJobs
+            .Where(job => job.DocumentId == id && (job.Status == IngestionJobStatus.Queued
+                || job.Status == IngestionJobStatus.Uploading || job.Status == IngestionJobStatus.Processing))
+            .ExecuteUpdateAsync(s => s
+                .SetProperty(j => j.Status, IngestionJobStatus.Failed)
+                .SetProperty(j => j.ErrorMessage, "Removed from workspace by user.")
+                .SetProperty(j => j.CompletedAtUtc, now)
+                .SetProperty(j => j.LeaseId, (Guid?)null)
+                .SetProperty(j => j.LockedUntilUtc, (DateTimeOffset?)null), ct);
+
+        await transaction.CommitAsync(ct);
+        return true;
+    }
+
     public async Task<bool> DeleteAsync(Guid id, CancellationToken ct = default)
     {
         await using var transaction = await db.Database.BeginTransactionAsync(ct);
@@ -222,7 +262,7 @@ public sealed partial class PostgresDocumentStore(
         => await db.Chunks
             .AsNoTracking()
             .Include(c => c.Document)
-            .Where(c => c.Document != null && c.DocumentId == documentId)
+            .Where(c => c.Document != null && c.Document.DeletedFromWorkspaceAtUtc == null && c.DocumentId == documentId)
             .OrderBy(c => c.ChunkIndex)
             .Select(c => new DocumentChunk
             {
@@ -242,7 +282,8 @@ public sealed partial class PostgresDocumentStore(
             .ToListAsync(ct);
 
     public Task<EmbeddingContext?> GetEmbeddingContextAsync(Guid chunkId, CancellationToken ct = default)
-        => db.Chunks.AsNoTracking().Where(c => c.Id == chunkId && c.Document != null)
+        => db.Chunks.AsNoTracking()
+            .Where(c => c.Id == chunkId && c.Document != null && c.Document.DeletedFromWorkspaceAtUtc == null)
             .Select(c => new EmbeddingContext(c.Document!.FileName, c.PageNumber, c.SectionTitle)).FirstOrDefaultAsync(ct);
 
     public async Task<DocumentChunk?> UpdateChunkAsync(
@@ -255,7 +296,7 @@ public sealed partial class PostgresDocumentStore(
     {
         var entity = await db.Chunks
             .Include(c => c.Document)
-            .FirstOrDefaultAsync(c => c.Document != null && c.Id == chunkId, ct);
+            .FirstOrDefaultAsync(c => c.Document != null && c.Document.DeletedFromWorkspaceAtUtc == null && c.Id == chunkId, ct);
         if (entity is null) return null;
 
         entity.Content = content;
@@ -764,7 +805,9 @@ public sealed partial class PostgresDocumentStore(
                 job?.CompletedAtUtc,
                 job?.StartStage,
                 job?.CurrentStage,
-                job?.StageProgressJson));
+                job?.StageProgressJson,
+                d.DeletedFromWorkspaceAtUtc.HasValue,
+                d.DeletedFromWorkspaceAtUtc));
         }
 
         return new AdminInspectorFilterData(tenantIds, notebookOptions, summaries);

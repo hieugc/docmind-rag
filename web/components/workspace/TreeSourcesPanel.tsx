@@ -1,10 +1,27 @@
 "use client";
 
 import { useRef, useState } from "react";
-import { ChevronDown, ChevronRight, FileText, Loader2, Plus, Upload, X } from "lucide-react";
+import { ChevronDown, ChevronRight, FileText, Loader2, Plus, Trash2, Upload, X } from "lucide-react";
 import { apiJson } from "./api";
-import type { SourceDocument, SourceScope, SourceTree, TreeNode, UploadQueueItem } from "./types";
+import type { PdfStageSummary, SourceDocument, SourceScope, SourceTree, TreeNode, UploadQueueItem } from "./types";
 import { formatUploadQueueHeader } from "./uploadQueue";
+
+const DOC_STAGE_LABEL: Record<string, string> = {
+  Render: "S1 · Render",
+  Layout: "S2 · Layout",
+  Ocr: "S3 · OCR",
+  Embed: "S4 · Embed",
+};
+
+function formatDocumentStagePill(doc: SourceDocument): string | null {
+  if (doc.status !== "Processing" && doc.jobStatus !== "Processing" && doc.jobStatus !== "Queued") return null;
+  if (!doc.currentStage) return doc.jobStatus ?? "Processing";
+  const prefix = DOC_STAGE_LABEL[doc.currentStage] ?? doc.currentStage;
+  const key = doc.currentStage.toLowerCase() as keyof PdfStageSummary;
+  const metric = doc.stages?.[key];
+  if (metric && metric.total > 0) return `${prefix} ${metric.completed}/${metric.total}`;
+  return prefix;
+}
 
 export type TreeSelections = Record<string, string[] | undefined>;
 
@@ -33,13 +50,14 @@ function Checkbox({ label, selected, total, disabled, onChange }: {
     className="mt-1 size-3.5 shrink-0 accent-indigo-500" checked={total > 0 && selected === total} disabled={disabled} onChange={onChange} />;
 }
 
-export function TreeSourcesPanel({ documents, choices, onChoice, onUpload, onSeed, onFailure, uploading, uploadQueue = [], onDismissQueueItem, onClearSettledQueue, maxDocuments, uploadProgress, onPreview }: {
+export function TreeSourcesPanel({ documents, choices, onChoice, onUpload, onSeed, onFailure, onDismissDocument, uploading, uploadQueue = [], onDismissQueueItem, onClearSettledQueue, maxDocuments, uploadProgress, onPreview }: {
   documents: SourceDocument[];
   choices: TreeSelections;
   onChoice: (document: string, leaves: string[]) => void;
   onUpload: (files: File[]) => void;
   onSeed: () => void;
   onFailure: (error: unknown) => void;
+  onDismissDocument?: (document: SourceDocument) => Promise<void> | void;
   uploading: boolean;
   uploadQueue?: UploadQueueItem[];
   onDismissQueueItem?: (id: string) => void;
@@ -51,8 +69,25 @@ export function TreeSourcesPanel({ documents, choices, onChoice, onUpload, onSee
   const [trees, setTrees] = useState<Record<string, SourceTree>>({});
   const [expanded, setExpanded] = useState<Set<string>>(new Set());
   const [loading, setLoading] = useState<Set<string>>(new Set());
+  const [removing, setRemoving] = useState<Set<string>>(new Set());
   const [dragging, setDragging] = useState(false);
   const fileInput = useRef<HTMLInputElement>(null);
+
+  async function removeDocument(doc: SourceDocument) {
+    if (!onDismissDocument || removing.has(doc.id)) return;
+    setRemoving((current) => new Set(current).add(doc.id));
+    try {
+      await onDismissDocument(doc);
+    } catch (error) {
+      onFailure(error);
+    } finally {
+      setRemoving((current) => {
+        const next = new Set(current);
+        next.delete(doc.id);
+        return next;
+      });
+    }
+  }
 
   async function toggleDocument(id: string) {
     const open = expanded.has(id);
@@ -147,6 +182,7 @@ export function TreeSourcesPanel({ documents, choices, onChoice, onUpload, onSee
           const selection = choices[doc.id] ?? (doc.isSelected ? [doc.id] : []);
           const total = tree && root ? leafIds(tree, root).length : 1;
           const selected = active ? selection.includes(doc.id) ? total : selection.length : 0;
+          const stageLabel = formatDocumentStagePill(doc);
           return (
             <section key={doc.id} className={`rounded-xl border border-ws-line p-2.5 ${active ? "bg-ws-card" : "text-ws-muted"}`}>
               <div className="flex min-w-0 items-start gap-1.5">
@@ -158,14 +194,33 @@ export function TreeSourcesPanel({ documents, choices, onChoice, onUpload, onSee
                 <Checkbox label={`Select ${doc.fileName}`} selected={selected} total={total} disabled={!active}
                   onChange={() => onChoice(doc.id, selected === total ? [] : [doc.id])} />
                 <div className="min-w-0 flex-1">
-                  <button type="button" onClick={() => onPreview(doc)} disabled={doc.status !== "Indexed"}
-                    title={doc.fileName} className="flex max-w-full items-center gap-1 truncate text-left text-xs hover:text-indigo-400">
-                    <FileText size={12} className="shrink-0" /><span className="truncate">{doc.fileName}</span>
-                  </button>
+                  <div className="flex min-w-0 items-center justify-between gap-1">
+                    <button type="button" onClick={() => onPreview(doc)} disabled={doc.status !== "Indexed"}
+                      title={doc.fileName} className="flex min-w-0 flex-1 items-center gap-1 truncate text-left text-xs hover:text-indigo-400">
+                      <FileText size={12} className="shrink-0" /><span className="truncate">{doc.fileName}</span>
+                    </button>
+                    {onDismissDocument && (
+                      <button
+                        type="button"
+                        disabled={removing.has(doc.id)}
+                        title="Remove from workspace — keeps Admin logs"
+                        aria-label={`Remove ${doc.fileName} from workspace`}
+                        onClick={() => void removeDocument(doc)}
+                        className="shrink-0 rounded p-0.5 text-ws-muted transition-colors hover:bg-rose-500/15 hover:text-rose-300 disabled:opacity-40"
+                      >
+                        <Trash2 size={12} />
+                      </button>
+                    )}
+                  </div>
                   <div className="mt-1 flex flex-wrap gap-1 text-[11px]">
-                    <span className={`rounded border px-1.5 ${active ? "border-indigo-500/50 bg-indigo-500/15 text-indigo-300" : "border-ws-line"}`}>
+                    <span className={`rounded border px-1.5 ${active ? "border-indigo-500/50 bg-indigo-500/15 text-indigo-300" : doc.status === "Failed" ? "border-rose-500/40 bg-rose-500/15 text-rose-300" : "border-ws-line"}`}>
                       {doc.status === "Indexed" ? `v${doc.version ?? 1} ${active ? "Active" : "Archived"}` : doc.status}
                     </span>
+                    {stageLabel && (
+                      <span className="inline-flex items-center gap-1 rounded border border-indigo-500/40 bg-indigo-500/10 px-1.5 font-mono text-[10px] text-indigo-300 tabular-nums">
+                        <Loader2 size={10} className="animate-spin" /> {stageLabel}
+                      </span>
+                    )}
                     <span className="rounded bg-ws-hover px-1.5 text-ws-muted">{doc.fileName.split(".").at(-1)?.toUpperCase()} · {doc.chunkCount} chunks</span>
                   </div>
                   {doc.errorMessage && <p className="mt-1 text-xs text-rose-400">{doc.errorMessage}</p>}

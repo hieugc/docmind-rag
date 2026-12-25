@@ -41,6 +41,8 @@ export interface AdminInspectedDocumentSummary {
   startStage?: string | null;
   currentStage?: string | null;
   stages?: PdfStageSummary | null;
+  isWorkspaceDeleted?: boolean;
+  deletedFromWorkspaceAtUtc?: string | null;
 }
 
 export interface AdminInspectorListResponse {
@@ -142,6 +144,16 @@ export interface EffectiveOcrSettings {
   inspectorListLimit: number;
   maxDiagnosticsBytes: number;
   defaultMaxDocumentsPerAccount: number;
+  ocrProvider: string;
+  ocrModel: string;
+  chatProvider: string;
+  chatModel: string;
+  chatContextWindowTokens: number;
+  chatMaxOutputTokens?: number | null;
+  fullContextMaxTokens: number;
+  effectiveFullContextMaxTokens: number;
+  embeddingProvider: string;
+  embeddingModel: string;
 }
 
 export interface SystemSettingsOverrides {
@@ -159,6 +171,30 @@ export interface SystemSettingsOverrides {
   inspectorListLimit?: number | null;
   maxDiagnosticsBytes?: number | null;
   defaultMaxDocumentsPerAccount?: number | null;
+  ocrProvider?: string | null;
+  ocrModel?: string | null;
+  chatProvider?: string | null;
+  chatModel?: string | null;
+  chatContextWindowTokens?: number | null;
+  chatMaxOutputTokens?: number | null;
+  fullContextMaxTokens?: number | null;
+  embeddingProvider?: string | null;
+  embeddingModel?: string | null;
+}
+
+export interface ProviderCapabilityStatus {
+  provider: string;
+  configured: boolean;
+  reachable: boolean;
+  baseUrlHint?: string | null;
+  models: string[];
+  embeddingModels?: string[] | null;
+  embeddingConfigured?: boolean | null;
+}
+
+export interface SystemSettingsCapabilities {
+  providers: ProviderCapabilityStatus[];
+  requiredEmbeddingDimensions: number;
 }
 
 export interface AiServiceProbeResult {
@@ -178,6 +214,7 @@ export interface AdminAiDiagnosticsResult {
     ready: boolean;
     reason?: string | null;
   };
+  ocr?: AiServiceProbeResult;
   chat: AiServiceProbeResult;
   embedding: AiServiceProbeResult;
 }
@@ -196,6 +233,11 @@ export interface SystemSettingsBaseline {
   authMode: string;
   maxUploadBytes: number;
   popplerConcurrency: number;
+  ocrProvider?: string;
+  ocrModel?: string;
+  chatProvider?: string;
+  chatContextWindowTokens?: number;
+  chatMaxOutputTokens?: number | null;
 }
 
 export interface SystemSettingsSnapshot {
@@ -204,6 +246,7 @@ export interface SystemSettingsSnapshot {
   overrides: SystemSettingsOverrides;
   baseline: SystemSettingsBaseline;
   updatedAtUtc?: string | null;
+  capabilities?: SystemSettingsCapabilities | null;
 }
 
 export interface AdminSourceMeta {

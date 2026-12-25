@@ -17,7 +17,11 @@ public sealed class PostgresSystemSettingsProvider(
     IOptions<AuthOptions> authOptions,
     IOptions<ApiOptions> apiOptions,
     IConfiguration configuration,
-    TimeProvider timeProvider) : ISystemSettingsProvider
+    TimeProvider timeProvider,
+    IOptions<ChatModelOptions>? chatOptions = null,
+    IOptions<ProvidersOptions>? providersOptions = null,
+    IOptions<RagOptions>? ragOptions = null,
+    IAiProviderCatalog? providerCatalog = null) : ISystemSettingsProvider
 {
     private static readonly TimeSpan CacheTtl = TimeSpan.FromSeconds(5);
 
@@ -36,17 +40,22 @@ public sealed class PostgresSystemSettingsProvider(
     {
         var loaded = await LoadCachedAsync(ct);
         var defaults = GetDefaults();
+        var capabilities = providerCatalog is not null
+            ? await providerCatalog.GetCapabilitiesAsync(ct)
+            : null;
         return new SystemSettingsSnapshot(
             Merge(defaults, loaded.Overrides),
             defaults,
             loaded.Overrides,
             BuildBaseline(),
-            loaded.UpdatedAtUtc);
+            loaded.UpdatedAtUtc,
+            capabilities);
     }
 
     public async Task<SystemSettingsSnapshot> UpdateAsync(SystemSettingsPatch patch, CancellationToken ct = default)
     {
-        ValidatePatch(patch);
+        var normalized = NormalizePatch(patch);
+        ValidatePatch(normalized);
 
         await using var scope = scopeFactory.CreateAsyncScope();
         var db = scope.ServiceProvider.GetRequiredService<DocMindDbContext>();
@@ -57,20 +66,29 @@ public sealed class PostgresSystemSettingsProvider(
             db.SystemSettings.Add(entity);
         }
 
-        if (patch.RenderScalePx.IsSet) entity.RenderScalePx = patch.RenderScalePx.Value;
-        if (patch.PopplerTimeoutSeconds.IsSet) entity.PopplerTimeoutSeconds = patch.PopplerTimeoutSeconds.Value;
-        if (patch.LayoutConfidenceThreshold.IsSet) entity.LayoutConfidenceThreshold = patch.LayoutConfidenceThreshold.Value;
-        if (patch.RegionCropPaddingPx.IsSet) entity.RegionCropPaddingPx = patch.RegionCropPaddingPx.Value;
-        if (patch.MaxRegionsPerBatch.IsSet) entity.MaxRegionsPerBatch = patch.MaxRegionsPerBatch.Value;
-        if (patch.MaxRegionsPerPage.IsSet) entity.MaxRegionsPerPage = patch.MaxRegionsPerPage.Value;
-        if (patch.NeedsReviewThreshold.IsSet) entity.NeedsReviewThreshold = patch.NeedsReviewThreshold.Value;
-        if (patch.VisionOcrTimeoutSeconds.IsSet) entity.VisionOcrTimeoutSeconds = patch.VisionOcrTimeoutSeconds.Value;
-        if (patch.MaxOcrParallelism.IsSet) entity.MaxOcrParallelism = patch.MaxOcrParallelism.Value;
-        if (patch.MaxOcrPagesPerFile.IsSet) entity.MaxOcrPagesPerFile = patch.MaxOcrPagesPerFile.Value;
-        if (patch.MaxOcrPagesPerDay.IsSet) entity.MaxOcrPagesPerDay = patch.MaxOcrPagesPerDay.Value;
-        if (patch.InspectorListLimit.IsSet) entity.InspectorListLimit = patch.InspectorListLimit.Value;
-        if (patch.MaxDiagnosticsBytes.IsSet) entity.MaxDiagnosticsBytes = patch.MaxDiagnosticsBytes.Value;
-        if (patch.DefaultMaxDocumentsPerAccount.IsSet) entity.DefaultMaxDocumentsPerAccount = patch.DefaultMaxDocumentsPerAccount.Value;
+        if (normalized.RenderScalePx.IsSet) entity.RenderScalePx = normalized.RenderScalePx.Value;
+        if (normalized.PopplerTimeoutSeconds.IsSet) entity.PopplerTimeoutSeconds = normalized.PopplerTimeoutSeconds.Value;
+        if (normalized.LayoutConfidenceThreshold.IsSet) entity.LayoutConfidenceThreshold = normalized.LayoutConfidenceThreshold.Value;
+        if (normalized.RegionCropPaddingPx.IsSet) entity.RegionCropPaddingPx = normalized.RegionCropPaddingPx.Value;
+        if (normalized.MaxRegionsPerBatch.IsSet) entity.MaxRegionsPerBatch = normalized.MaxRegionsPerBatch.Value;
+        if (normalized.MaxRegionsPerPage.IsSet) entity.MaxRegionsPerPage = normalized.MaxRegionsPerPage.Value;
+        if (normalized.NeedsReviewThreshold.IsSet) entity.NeedsReviewThreshold = normalized.NeedsReviewThreshold.Value;
+        if (normalized.VisionOcrTimeoutSeconds.IsSet) entity.VisionOcrTimeoutSeconds = normalized.VisionOcrTimeoutSeconds.Value;
+        if (normalized.MaxOcrParallelism.IsSet) entity.MaxOcrParallelism = normalized.MaxOcrParallelism.Value;
+        if (normalized.MaxOcrPagesPerFile.IsSet) entity.MaxOcrPagesPerFile = normalized.MaxOcrPagesPerFile.Value;
+        if (normalized.MaxOcrPagesPerDay.IsSet) entity.MaxOcrPagesPerDay = normalized.MaxOcrPagesPerDay.Value;
+        if (normalized.InspectorListLimit.IsSet) entity.InspectorListLimit = normalized.InspectorListLimit.Value;
+        if (normalized.MaxDiagnosticsBytes.IsSet) entity.MaxDiagnosticsBytes = normalized.MaxDiagnosticsBytes.Value;
+        if (normalized.DefaultMaxDocumentsPerAccount.IsSet) entity.DefaultMaxDocumentsPerAccount = normalized.DefaultMaxDocumentsPerAccount.Value;
+        if (normalized.OcrProvider.IsSet) entity.OcrProvider = normalized.OcrProvider.Value;
+        if (normalized.OcrModel.IsSet) entity.OcrModel = normalized.OcrModel.Value;
+        if (normalized.ChatProvider.IsSet) entity.ChatProvider = normalized.ChatProvider.Value;
+        if (normalized.ChatModel.IsSet) entity.ChatModel = normalized.ChatModel.Value;
+        if (normalized.ChatContextWindowTokens.IsSet) entity.ChatContextWindowTokens = normalized.ChatContextWindowTokens.Value;
+        if (normalized.ChatMaxOutputTokens.IsSet) entity.ChatMaxOutputTokens = normalized.ChatMaxOutputTokens.Value;
+        if (normalized.FullContextMaxTokens.IsSet) entity.FullContextMaxTokens = normalized.FullContextMaxTokens.Value;
+        if (normalized.EmbeddingProvider.IsSet) entity.EmbeddingProvider = normalized.EmbeddingProvider.Value;
+        if (normalized.EmbeddingModel.IsSet) entity.EmbeddingModel = normalized.EmbeddingModel.Value;
 
         entity.UpdatedAtUtc = timeProvider.GetUtcNow();
         await db.SaveChangesAsync(ct);
@@ -100,6 +118,15 @@ public sealed class PostgresSystemSettingsProvider(
             entity.InspectorListLimit = null;
             entity.MaxDiagnosticsBytes = null;
             entity.DefaultMaxDocumentsPerAccount = null;
+            entity.OcrProvider = null;
+            entity.OcrModel = null;
+            entity.ChatProvider = null;
+            entity.ChatModel = null;
+            entity.ChatContextWindowTokens = null;
+            entity.ChatMaxOutputTokens = null;
+            entity.FullContextMaxTokens = null;
+            entity.EmbeddingProvider = null;
+            entity.EmbeddingModel = null;
             entity.UpdatedAtUtc = timeProvider.GetUtcNow();
             await db.SaveChangesAsync(ct);
         }
@@ -152,7 +179,16 @@ public sealed class PostgresSystemSettingsProvider(
                     row.MaxOcrPagesPerDay,
                     row.InspectorListLimit,
                     row.MaxDiagnosticsBytes,
-                    row.DefaultMaxDocumentsPerAccount);
+                    row.DefaultMaxDocumentsPerAccount,
+                    row.OcrProvider,
+                    row.OcrModel,
+                    row.ChatProvider,
+                    row.ChatModel,
+                    row.ChatContextWindowTokens,
+                    row.ChatMaxOutputTokens,
+                    row.FullContextMaxTokens,
+                    row.EmbeddingProvider,
+                    row.EmbeddingModel);
 
             var refreshed = new CachedOverrides(overrides, row?.UpdatedAtUtc, now + CacheTtl);
             Volatile.Write(ref _cache, refreshed);
@@ -167,6 +203,15 @@ public sealed class PostgresSystemSettingsProvider(
     private EffectiveOcrSettings GetDefaults()
     {
         var opts = ingestionOptions.Value;
+        var providers = providersOptions?.Value;
+        var chatCfg = chatOptions?.Value ?? new ChatModelOptions();
+        var rag = ragOptions?.Value;
+        var ocrResolved = ResolvedChatSettings.ResolveOcr(aiOptions.Value, providers);
+        var chatResolved = ResolvedChatSettings.ResolveChat(aiOptions.Value, chatCfg, providers);
+        var embResolved = ResolvedEmbeddingSettings.Resolve(aiOptions.Value, embeddingOptions.Value, providers);
+        var defaultFullCtx = Math.Max(0, rag?.FullContextMaxTokens ?? configuration.GetValue("Rag:FullContextMaxTokens", 40000));
+        var defaultMaxOut = rag?.ChatMaxOutputTokens ?? chatResolved.MaxOutputTokens;
+
         return new EffectiveOcrSettings(
             Math.Clamp(opts.RenderScalePx, 800, 4000),
             Math.Clamp(opts.PopplerTimeoutSeconds, 5, 120),
@@ -177,15 +222,36 @@ public sealed class PostgresSystemSettingsProvider(
             Math.Clamp(opts.NeedsReviewThreshold, 0.05, 0.99),
             Math.Clamp(opts.VisionOcrTimeoutSeconds, 5, 300),
             Math.Clamp(opts.MaxOcrParallelism, 1, 4),
-            Math.Clamp(opts.MaxOcrPagesPerFile, 1, 500),
+            Math.Clamp(opts.MaxOcrPagesPerFile, 0, 500),
             Math.Clamp(opts.MaxOcrPagesPerDay, 1, 10000),
             Math.Clamp(opts.InspectorListLimit, 1, 1000),
             Math.Clamp(opts.MaxDiagnosticsBytes, 262_144L, 33_554_432L),
-            Math.Clamp(opts.DefaultMaxDocumentsPerAccount, 1, 1000));
+            Math.Clamp(opts.DefaultMaxDocumentsPerAccount, 1, 1000),
+            ocrResolved.Provider,
+            ocrResolved.Model,
+            chatResolved.Provider,
+            chatResolved.Model,
+            chatResolved.ContextWindowTokens,
+            defaultMaxOut,
+            defaultFullCtx,
+            embResolved.Provider,
+            embResolved.Model);
     }
 
-    private static EffectiveOcrSettings Merge(EffectiveOcrSettings defaults, SystemSettingsOverrides o)
-        => new(
+    private EffectiveOcrSettings Merge(EffectiveOcrSettings defaults, SystemSettingsOverrides o)
+    {
+        var providers = providersOptions?.Value;
+        var ocr = !string.IsNullOrWhiteSpace(o.OcrProvider) || !string.IsNullOrWhiteSpace(o.OcrModel)
+            ? ResolvedChatSettings.ResolveOcr(aiOptions.Value, providers, o.OcrProvider, o.OcrModel)
+            : null;
+        var chat = !string.IsNullOrWhiteSpace(o.ChatProvider) || !string.IsNullOrWhiteSpace(o.ChatModel)
+            ? ResolvedChatSettings.ResolveChat(aiOptions.Value, chatOptions?.Value ?? new ChatModelOptions(), providers, o.ChatProvider, o.ChatModel)
+            : null;
+        var emb = !string.IsNullOrWhiteSpace(o.EmbeddingProvider) || !string.IsNullOrWhiteSpace(o.EmbeddingModel)
+            ? ResolvedEmbeddingSettings.Resolve(aiOptions.Value, embeddingOptions.Value, providers, o.EmbeddingProvider, o.EmbeddingModel)
+            : null;
+
+        return new EffectiveOcrSettings(
             o.RenderScalePx ?? defaults.RenderScalePx,
             o.PopplerTimeoutSeconds ?? defaults.PopplerTimeoutSeconds,
             o.LayoutConfidenceThreshold ?? defaults.LayoutConfidenceThreshold,
@@ -199,31 +265,73 @@ public sealed class PostgresSystemSettingsProvider(
             o.MaxOcrPagesPerDay ?? defaults.MaxOcrPagesPerDay,
             o.InspectorListLimit ?? defaults.InspectorListLimit,
             o.MaxDiagnosticsBytes ?? defaults.MaxDiagnosticsBytes,
-            o.DefaultMaxDocumentsPerAccount ?? defaults.DefaultMaxDocumentsPerAccount);
+            o.DefaultMaxDocumentsPerAccount ?? defaults.DefaultMaxDocumentsPerAccount,
+            ocr?.Provider ?? defaults.OcrProvider,
+            ocr?.Model ?? defaults.OcrModel,
+            chat?.Provider ?? defaults.ChatProvider,
+            chat?.Model ?? defaults.ChatModel,
+            o.ChatContextWindowTokens ?? defaults.ChatContextWindowTokens,
+            o.ChatMaxOutputTokens ?? defaults.ChatMaxOutputTokens,
+            o.FullContextMaxTokens ?? defaults.FullContextMaxTokens,
+            emb?.Provider ?? defaults.EmbeddingProvider,
+            emb?.Model ?? defaults.EmbeddingModel);
+    }
 
     private SystemSettingsBaseline BuildBaseline()
     {
         var ai = aiOptions.Value;
-        var emb = ResolvedEmbeddingSettings.Resolve(ai, embeddingOptions.Value);
+        var providers = providersOptions?.Value;
+        var ocr = ResolvedChatSettings.ResolveOcr(ai, providers);
+        var chat = ResolvedChatSettings.ResolveChat(ai, chatOptions?.Value ?? new ChatModelOptions(), providers);
+        var emb = ResolvedEmbeddingSettings.Resolve(ai, embeddingOptions.Value, providers);
         var opts = ingestionOptions.Value;
-        var isMockAi = ai.Provider.Equals("Mock", StringComparison.OrdinalIgnoreCase) || string.IsNullOrWhiteSpace(ai.ApiKey);
+        var ragFull = Math.Max(0, ragOptions?.Value.FullContextMaxTokens ?? configuration.GetValue("Rag:FullContextMaxTokens", 40000));
         return new SystemSettingsBaseline(
-            isMockAi ? "Mock" : ai.Provider,
-            isMockAi ? "Mock" : ai.ChatModel,
+            ocr.Provider,
+            chat.Model,
             emb.Provider,
             emb.Model,
             emb.Dimensions,
             embeddingOptions.Value.ContextualPrefix,
             opts.ChunkMaxChars,
             opts.ChunkOverlapChars,
-            Math.Max(0, configuration.GetValue("Rag:FullContextMaxTokens", 40000)),
+            ragFull,
             opts.LayoutModelPath,
             authOptions.Value.Mode,
             apiOptions.Value.MaxUploadBytes,
-            Math.Clamp(opts.PopplerConcurrency, 1, 4));
+            Math.Clamp(opts.PopplerConcurrency, 1, 4),
+            ocr.Provider,
+            ocr.Model,
+            chat.Provider,
+            chat.ContextWindowTokens,
+            ragOptions?.Value.ChatMaxOutputTokens ?? chat.MaxOutputTokens);
     }
 
-    private static void ValidatePatch(SystemSettingsPatch p)
+    private static SystemSettingsPatch NormalizePatch(SystemSettingsPatch p) => p with
+    {
+        OcrProvider = NormalizeProviderPatch(p.OcrProvider),
+        OcrModel = NormalizeStringPatch(p.OcrModel),
+        ChatProvider = NormalizeProviderPatch(p.ChatProvider),
+        ChatModel = NormalizeStringPatch(p.ChatModel),
+        EmbeddingProvider = NormalizeProviderPatch(p.EmbeddingProvider),
+        EmbeddingModel = NormalizeStringPatch(p.EmbeddingModel)
+    };
+
+    private static OptionalPatch<string?> NormalizeStringPatch(OptionalPatch<string?> patch)
+    {
+        if (!patch.IsSet) return patch;
+        var trimmed = patch.Value?.Trim();
+        return OptionalPatch<string?>.Set(string.IsNullOrEmpty(trimmed) ? null : trimmed);
+    }
+
+    private static OptionalPatch<string?> NormalizeProviderPatch(OptionalPatch<string?> patch)
+    {
+        if (!patch.IsSet) return patch;
+        var trimmed = patch.Value?.Trim();
+        return OptionalPatch<string?>.Set(string.IsNullOrEmpty(trimmed) ? null : ResolvedChatSettings.CanonicalProviderName(trimmed));
+    }
+
+    private void ValidatePatch(SystemSettingsPatch p)
     {
         if (p.RenderScalePx is { IsSet: true, Value: int rs } && rs is < 800 or > 4000)
             throw new InvalidOperationException("RenderScalePx must be between 800 and 4000.");
@@ -253,5 +361,41 @@ public sealed class PostgresSystemSettingsProvider(
             throw new InvalidOperationException("MaxDiagnosticsBytes must be between 262144 and 33554432.");
         if (p.DefaultMaxDocumentsPerAccount is { IsSet: true, Value: int maxDocs } && maxDocs is < 1 or > 1000)
             throw new InvalidOperationException("DefaultMaxDocumentsPerAccount must be between 1 and 1000.");
+        if (p.ChatContextWindowTokens is { IsSet: true, Value: int ctxWin } && ctxWin != 0 && ctxWin is < 512 or > 2_000_000)
+            throw new InvalidOperationException("ChatContextWindowTokens must be 0 (auto) or between 512 and 2000000.");
+        if (p.ChatMaxOutputTokens is { IsSet: true, Value: int maxOut } && maxOut is < 16 or > 65_536)
+            throw new InvalidOperationException("ChatMaxOutputTokens must be between 16 and 65536.");
+        if (p.FullContextMaxTokens is { IsSet: true, Value: int fullCtx } && fullCtx is < 0 or > 1_000_000)
+            throw new InvalidOperationException("FullContextMaxTokens must be between 0 and 1000000.");
+
+        ValidateProviderAndModel("OCR", p.OcrProvider, p.OcrModel);
+        ValidateProviderAndModel("Chat", p.ChatProvider, p.ChatModel);
+        ValidateProviderAndModel("Embedding", p.EmbeddingProvider, p.EmbeddingModel);
+    }
+
+    private void ValidateProviderAndModel(string role, OptionalPatch<string?> providerPatch, OptionalPatch<string?> modelPatch)
+    {
+        if (modelPatch is { IsSet: true, Value.Length: > 128 })
+            throw new InvalidOperationException($"{role}Model must be 128 characters or fewer.");
+
+        if (providerPatch is not { IsSet: true, Value: string provider })
+            return;
+
+        if (provider is not ("Mock" or "OpenAI" or "Gemini" or "Ollama"))
+            throw new InvalidOperationException($"{role}Provider must be Mock, OpenAI, Gemini, or Ollama.");
+
+        if (provider == "Mock")
+            return;
+
+        var providers = providersOptions?.Value;
+        var hasCredentials = role switch
+        {
+            "OCR" => !ResolvedChatSettings.ResolveOcr(aiOptions.Value, providers, provider, modelPatch.Value).IsMock,
+            "Chat" => !ResolvedChatSettings.ResolveChat(aiOptions.Value, chatOptions?.Value ?? new ChatModelOptions(), providers, provider, modelPatch.Value).IsMock,
+            "Embedding" => !ResolvedEmbeddingSettings.Resolve(aiOptions.Value, embeddingOptions.Value, providers, provider, modelPatch.Value).IsMock,
+            _ => false
+        };
+        if (!hasCredentials)
+            throw new InvalidOperationException($"{role} provider '{provider}' requires an API key in Providers:{provider}:ApiKey or .env.local.");
     }
 }

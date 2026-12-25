@@ -99,7 +99,9 @@ public sealed record AdminInspectedDocumentSummary(
     DateTimeOffset? JobCompletedAtUtc,
     string? StartStage = null,
     string? CurrentStage = null,
-    string? StageProgressJson = null);
+    string? StageProgressJson = null,
+    bool IsWorkspaceDeleted = false,
+    DateTimeOffset? DeletedFromWorkspaceAtUtc = null);
 
 public sealed record AdminInspectorNotebookOption(Guid Id, Guid TenantId, string Title);
 

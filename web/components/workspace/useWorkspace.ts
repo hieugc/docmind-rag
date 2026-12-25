@@ -1,7 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
-import { apiJson, apiRequest, checkEngineReadiness, failureFrom, formatCitation, jsonBody, messagesAfterChatError } from "./api";
+import { apiJson, apiRequest, checkEngineReadiness, dismissWorkspaceDocument, failureFrom, formatCitation, jsonBody, messagesAfterChatError } from "./api";
 import { readChatStream, type ChatEvent } from "./chatStream";
 import type { ChatSession, Citation, EngineStatus, Message, Notebook, Quota, SourceDocument, SourceScope, UploadQueueItem, WorkspaceFailure } from "./types";
 import { createNotebookUploadController } from "./notebookUpload";
@@ -49,6 +49,27 @@ export function useWorkspace() {
     setDocs(documents);
     setSessions(chats);
   }, []);
+
+  const hasRunningJobs = docs.some(
+    (doc) => doc.status === "Processing" || doc.jobStatus === "Queued" || doc.jobStatus === "Processing",
+  );
+
+  useEffect(() => {
+    if (!hasRunningJobs || !notebookId) return;
+    const timer = window.setInterval(() => {
+      if (notebookRef.current !== notebookId) return;
+      void apiJson<SourceDocument[]>(`/api/documents?notebookId=${notebookId}`, {
+        signal: scopeRequests.current?.signal,
+      }).then((documents) => {
+        if (notebookRef.current !== notebookId) return;
+        setDocs(documents);
+        if (!documents.some((d) => d.status === "Processing" || d.jobStatus === "Queued" || d.jobStatus === "Processing")) {
+          void refreshQuota();
+        }
+      }).catch(() => {});
+    }, 3000);
+    return () => window.clearInterval(timer);
+  }, [hasRunningJobs, notebookId, refreshQuota]);
 
   const selectNotebook = useCallback(async (id: string) => {
     uploadController.current?.dispose();
@@ -133,6 +154,13 @@ export function useWorkspace() {
     await apiRequest(`/api/sessions/${id}`, { method: "DELETE" });
     if (id === sessionId) newChat();
     setSessions((current) => current.filter((session) => session.id !== id));
+  }
+
+  async function dismissDocument(documentId: string) {
+    await dismissWorkspaceDocument(documentId);
+    setDocs((current) => current.filter((doc) => doc.id !== documentId));
+    void reload(notebookId, scopeRequests.current?.signal).catch(() => {});
+    void refreshQuota();
   }
 
   async function upload(files: File[]) {
@@ -248,7 +276,7 @@ export function useWorkspace() {
 
   return {
     notebooks, notebookId, sessionId, sessions, docs, messages, quota, engineStatus, failure, busy, loading, uploadQueue, uploadProgress, report, setFailure,
-    refreshQuota, selectNotebook, createNotebook, selectSession, deleteSession, newChat, upload, dismissQueueItem, clearSettledQueue, seedDemo, send,
+    refreshQuota, selectNotebook, createNotebook, selectSession, deleteSession, dismissDocument, newChat, upload, dismissQueueItem, clearSettledQueue, seedDemo, send,
     noteFromAnswer, reload,
   };
 }

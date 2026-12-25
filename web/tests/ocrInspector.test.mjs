@@ -4,6 +4,7 @@ import { test } from "node:test";
 const origin = "https://api.example.invalid";
 process.env.NEXT_PUBLIC_API_URL = origin;
 const {
+  adminPurgeDocument,
   adminReprocessDocument,
   adminRequest,
   buildOverlayBoxes,
@@ -176,6 +177,11 @@ test("admin settings API helpers use centralized origin, X-Admin-Key, and preser
   assert.equal(probeUrl, origin + "/api/admin/settings/test-ai");
   assert.equal(probeInit.method, "POST");
   assert.equal(new Headers(probeInit.headers).get("X-Admin-Key"), "k1");
+
+  t.mock.method(globalThis, "fetch", async () => new Response(null, { status: 204 }));
+  await adminPurgeDocument("k1", "doc-99");
+  assert.equal(globalThis.fetch.mock.calls[0].arguments[0], origin + "/api/admin/ocr-inspector/documents/doc-99");
+  assert.equal(globalThis.fetch.mock.calls[0].arguments[1].method, "DELETE");
 });
 
 test("client app and component files contain no hardcoded dev admin key or duplicate API_URL", async () => {

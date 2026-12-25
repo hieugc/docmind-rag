@@ -28,6 +28,15 @@ public static class DependencyInjection
         var aiOptions = new AiOptions();
         configuration.GetSection(AiOptions.SectionName).Bind(aiOptions);
         services.Configure<AiOptions>(configuration.GetSection(AiOptions.SectionName));
+        var chatOptions = new ChatModelOptions();
+        configuration.GetSection(ChatModelOptions.SectionName).Bind(chatOptions);
+        services.Configure<ChatModelOptions>(configuration.GetSection(ChatModelOptions.SectionName));
+        var providersOptions = new ProvidersOptions();
+        configuration.GetSection(ProvidersOptions.SectionName).Bind(providersOptions);
+        services.Configure<ProvidersOptions>(configuration.GetSection(ProvidersOptions.SectionName));
+        var ragOptions = new RagOptions();
+        configuration.GetSection(RagOptions.SectionName).Bind(ragOptions);
+        services.Configure<RagOptions>(configuration.GetSection(RagOptions.SectionName));
         var embeddingOptions = new EmbeddingOptions();
         configuration.GetSection(EmbeddingOptions.SectionName).Bind(embeddingOptions);
         services.Configure<EmbeddingOptions>(configuration.GetSection(EmbeddingOptions.SectionName));
@@ -40,13 +49,17 @@ public static class DependencyInjection
         var ingestionOptions = new IngestionOptions();
         configuration.GetSection(IngestionOptions.SectionName).Bind(ingestionOptions);
 
+        services.AddHttpClient("ProviderCatalog").ConfigurePrimaryHttpMessageHandler(
+            () => new HttpClientHandler { AllowAutoRedirect = false });
         services.AddHttpContextAccessor();
         services.AddScoped<MutableTenantContext>();
         services.AddScoped<ITenantContext, HttpTenantContext>();
         services.AddSingleton<AuthTokenService>();
         services.AddScoped<IQuotaService, DbQuotaService>();
         services.AddSingleton(TimeProvider.System);
+        services.AddSingleton<IAiProviderCatalog, AiProviderCatalog>();
         services.AddSingleton<ISystemSettingsProvider, PostgresSystemSettingsProvider>();
+        services.AddSingleton<AiModelRouter>();
 
         var connStr = configuration.GetConnectionString("DefaultConnection")
             ?? throw new InvalidOperationException("ConnectionStrings:DefaultConnection is required.");
@@ -127,34 +140,63 @@ public static class DependencyInjection
         services.AddSingleton<StudioAudioCache>();
         services.AddScoped<StudioService>();
 
-        RegisterAiClients(services, aiOptions, embeddingOptions);
+        RegisterRoutedAiClients(services, aiOptions, chatOptions, embeddingOptions, providersOptions);
 
-        var isMockAi = aiOptions.Provider.Equals("Mock", StringComparison.OrdinalIgnoreCase)
-            || string.IsNullOrWhiteSpace(aiOptions.ApiKey);
+        var resolvedChat = ResolvedChatSettings.ResolveChat(aiOptions, chatOptions, providersOptions);
+        var resolvedOcr = ResolvedChatSettings.ResolveOcr(aiOptions, providersOptions);
+        var hasDynamicProviders = !string.IsNullOrWhiteSpace(providersOptions.OpenAI.ApiKey)
+            || !string.IsNullOrWhiteSpace(providersOptions.Gemini.ApiKey)
+            || !string.IsNullOrWhiteSpace(providersOptions.Ollama.BaseUrl);
+        var isMockChat = resolvedChat.IsMock;
         services.AddSingleton(new ChunkingPolicy(ingestionOptions.ChunkMaxChars, ingestionOptions.ChunkOverlapChars));
         services.AddScoped(sp => new PromptSession(sp.GetRequiredService<IPromptSource>(),
             sp.GetRequiredService<Microsoft.Extensions.Logging.ILogger<PromptSession>>(),
-            isMockAi ? "Mock" : aiOptions.Provider, isMockAi ? "Mock" : aiOptions.ChatModel));
-        services.AddScoped<IQueryRewriter>(sp => new QueryRewriter(sp.GetRequiredKeyedService<IChatClient>("bounded-retry"),
-            sp.GetRequiredService<Microsoft.Extensions.Logging.ILogger<QueryRewriter>>(), isMockAi, sp.GetRequiredService<PromptSession>()));
-        services.AddScoped<IGroundingJudge>(sp => new GroundingJudge(sp.GetRequiredKeyedService<IChatClient>("bounded-retry"),
-            sp.GetRequiredService<Microsoft.Extensions.Logging.ILogger<GroundingJudge>>(), isMockAi, sp.GetRequiredService<PromptSession>()));
-        services.AddScoped(sp => new DocumentTreeSummaryService(
-            sp.GetRequiredService<IChatClient>(),
-            sp.GetRequiredService<IEmbeddingGenerator<string, Embedding<float>>>(),
-            isMockAi,
-            sp.GetRequiredService<PromptSession>(),
-            sp.GetService<EmbeddingPolicy>()));
-        if (isMockAi)
+            isMockChat ? "Mock" : resolvedChat.Provider, isMockChat ? "Mock" : resolvedChat.Model));
+        services.AddScoped<IQueryRewriter>(sp =>
+        {
+            var router = sp.GetRequiredService<AiModelRouter>();
+            return new QueryRewriter(
+                sp.GetRequiredKeyedService<IChatClient>("bounded-retry"),
+                sp.GetRequiredService<Microsoft.Extensions.Logging.ILogger<QueryRewriter>>(),
+                isMockChat,
+                sp.GetRequiredService<PromptSession>(),
+                sp.GetService<RagContextPolicy>(),
+                async ct => (await router.ResolveRoleSettingsAsync(AiRoutingRole.Chat, ct)).IsMock);
+        });
+        services.AddScoped<IGroundingJudge>(sp =>
+        {
+            var router = sp.GetRequiredService<AiModelRouter>();
+            return new GroundingJudge(
+                sp.GetRequiredKeyedService<IChatClient>("bounded-retry"),
+                sp.GetRequiredService<Microsoft.Extensions.Logging.ILogger<GroundingJudge>>(),
+                isMockChat,
+                sp.GetRequiredService<PromptSession>(),
+                sp.GetService<RagContextPolicy>(),
+                async ct => (await router.ResolveRoleSettingsAsync(AiRoutingRole.Chat, ct)).IsMock);
+        });
+        services.AddScoped(sp =>
+        {
+            var router = sp.GetRequiredService<AiModelRouter>();
+            return new DocumentTreeSummaryService(
+                sp.GetRequiredService<IChatClient>(),
+                sp.GetRequiredService<IEmbeddingGenerator<string, Embedding<float>>>(),
+                isMockChat,
+                sp.GetRequiredService<PromptSession>(),
+                sp.GetService<EmbeddingPolicy>(),
+                sp.GetService<RagContextPolicy>(),
+                async ct => (await router.ResolveRoleSettingsAsync(AiRoutingRole.Chat, ct)).IsMock);
+        });
+        if (resolvedOcr.IsMock && !hasDynamicProviders)
         {
             services.AddSingleton<IOcrService, MockOcrService>();
         }
         else
         {
-            services.AddSingleton<IOcrService>(sp => ActivatorUtilities.CreateInstance<VisionLlmOcrService>(sp, sp.GetRequiredKeyedService<IChatClient>("bounded-retry")));
+            services.AddSingleton<IOcrService>(sp => ActivatorUtilities.CreateInstance<VisionLlmOcrService>(
+                sp, sp.GetRequiredKeyedService<IChatClient>("ocr-vision-bounded-retry")));
         }
 
-        var resolvedEmb = ResolvedEmbeddingSettings.Resolve(aiOptions, embeddingOptions);
+        var resolvedEmb = ResolvedEmbeddingSettings.Resolve(aiOptions, embeddingOptions, providersOptions);
         var modelSig = $"{resolvedEmb.Provider}:{resolvedEmb.Model}:{resolvedEmb.Dimensions}";
         var maxBatchInputs = Math.Clamp(embeddingOptions.MaxBatchInputs, 1, EmbeddingBatchExecutor.ApiMaxBatchInputs);
         var maxInputTokens = Math.Clamp(embeddingOptions.MaxInputTokens, 256, EmbeddingBatchExecutor.ApiMaxInputTokens);
@@ -167,7 +209,24 @@ public static class DependencyInjection
             maxBatchTokens,
             maxInputTokens,
             modelSig));
-        services.AddSingleton(new RagContextPolicy(Math.Max(0, configuration.GetValue("Rag:FullContextMaxTokens", 40000))));
+        services.AddSingleton(sp =>
+        {
+            var settingsProvider = sp.GetRequiredService<ISystemSettingsProvider>();
+            return new RagContextPolicy(
+                Math.Max(0, ragOptions.FullContextMaxTokens),
+                ragOptions.ChatMaxOutputTokens,
+                ragOptions.QueryRewriteMaxOutputTokens,
+                ragOptions.TreeSummaryMaxOutputTokens,
+                ragOptions.GroundingJudgeMaxOutputTokens,
+                ragOptions.EvaluationMaxOutputTokens,
+                ragOptions.QueryRewriteTimeoutMs,
+                ragOptions.EnableQueryRewrite,
+                async ct =>
+                {
+                    var eff = await settingsProvider.GetCurrentAsync(ct);
+                    return (eff.EffectiveFullContextMaxTokens, eff.ChatMaxOutputTokens);
+                });
+        });
         var provider = configuration["Rerank:Provider"]?.Trim().ToLowerInvariant();
         if (string.IsNullOrEmpty(provider))
             provider = !string.IsNullOrWhiteSpace(configuration["Rerank:Endpoint"])
@@ -190,7 +249,7 @@ public static class DependencyInjection
             services.AddSingleton<IReranker>(sp => new HttpCrossEncoderReranker(
                 sp.GetRequiredService<IHttpClientFactory>(), endpoint, api, model, key, timeoutMs));
         }
-        else if (provider == "llm" && !isMockAi)
+        else if (provider == "llm" && !isMockChat)
         {
             services.AddScoped<IReranker>(sp => new LlmReranker(sp.GetRequiredKeyedService<IChatClient>("bounded-retry"),
                 sp.GetRequiredService<PromptSession>(), timeoutMs, logger: sp.GetService<Microsoft.Extensions.Logging.ILogger<LlmReranker>>()));
@@ -199,6 +258,37 @@ public static class DependencyInjection
         else throw new InvalidOperationException("Unknown Rerank:Provider.");
 
         return services;
+    }
+
+    private static void RegisterRoutedAiClients(
+        IServiceCollection services,
+        AiOptions ai,
+        ChatModelOptions chat,
+        EmbeddingOptions emb,
+        ProvidersOptions providers)
+    {
+        var hasDynamicProviders = !string.IsNullOrWhiteSpace(providers.OpenAI.ApiKey)
+            || !string.IsNullOrWhiteSpace(providers.Gemini.ApiKey)
+            || !string.IsNullOrWhiteSpace(providers.Ollama.BaseUrl);
+        var resolvedChat = ResolvedChatSettings.ResolveChat(ai, chat, providers);
+        var resolvedEmb = ResolvedEmbeddingSettings.Resolve(ai, emb, providers);
+
+        if (!hasDynamicProviders && resolvedChat.IsMock && resolvedEmb.IsMock)
+        {
+            RegisterAiClients(services, ai, emb);
+            return;
+        }
+
+        services.AddSingleton<IEmbeddingGenerator<string, Embedding<float>>>(
+            sp => new DynamicAiEmbeddingGenerator(sp.GetRequiredService<AiModelRouter>()));
+        services.AddSingleton<IChatClient>(
+            sp => new DynamicAiRoleChatClient(sp.GetRequiredService<AiModelRouter>(), AiRoutingRole.Chat, boundedNoSdkRetry: false));
+        services.AddKeyedSingleton<IChatClient>("bounded-retry",
+            (sp, _) => new DynamicAiRoleChatClient(sp.GetRequiredService<AiModelRouter>(), AiRoutingRole.Chat, boundedNoSdkRetry: true));
+        services.AddKeyedSingleton<IChatClient>("ocr-vision-bounded-retry",
+            (sp, _) => new DynamicAiRoleChatClient(sp.GetRequiredService<AiModelRouter>(), AiRoutingRole.VisionOcr, boundedNoSdkRetry: true));
+        services.AddSingleton<IAudioSpeechSynthesizer>(
+            sp => new OpenAiAudioSynthesizer(sp.GetRequiredService<AiModelRouter>().GetAudioOpenAiClient()));
     }
 
     internal static void RegisterAiClients(IServiceCollection services, AiOptions ai, EmbeddingOptions? emb = null)
@@ -211,6 +301,7 @@ public static class DependencyInjection
         {
             services.AddSingleton<IChatClient>(new MockChatClient());
             services.AddKeyedSingleton<IChatClient>("bounded-retry", (sp, _) => sp.GetRequiredService<IChatClient>());
+            services.AddKeyedSingleton<IChatClient>("ocr-vision-bounded-retry", (sp, _) => sp.GetRequiredService<IChatClient>());
             services.AddSingleton<IAudioSpeechSynthesizer>(new OpenAiAudioSynthesizer(null));
             return;
         }
@@ -224,6 +315,7 @@ public static class DependencyInjection
         var retryOptions = new OpenAIClientOptions { Endpoint = clientOptions.Endpoint, RetryPolicy = new System.ClientModel.Primitives.ClientRetryPolicy(0) };
         var retryClient = new OpenAIClient(new ApiKeyCredential(ai.ApiKey), retryOptions);
         services.AddKeyedSingleton<IChatClient>("bounded-retry", (_, _) => retryClient.GetChatClient(ai.ChatModel).AsIChatClient());
+        services.AddKeyedSingleton<IChatClient>("ocr-vision-bounded-retry", (_, _) => retryClient.GetChatClient(ai.ChatModel).AsIChatClient());
 
         services.AddSingleton<IChatClient>(
             openAiClient.GetChatClient(ai.ChatModel).AsIChatClient());

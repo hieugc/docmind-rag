@@ -67,6 +67,7 @@ public sealed class DocMindDbContext(
             entity.HasIndex(x => new { x.TenantId, x.NotebookId, x.LogicalDocKey, x.Version }).IsUnique();
             entity.HasIndex(x => new { x.TenantId, x.NotebookId, x.LogicalDocKey }).IsUnique().HasFilter("\"IsActive\"");
             entity.HasIndex(x => new { x.TenantId, x.NotebookId, x.LogicalDocKey, x.ContentHash });
+            entity.HasIndex(x => new { x.TenantId, x.NotebookId, x.DeletedFromWorkspaceAtUtc });
             entity.Ignore(x => x.Chunks);
             entity.Ignore(x => x.Nodes);
             entity.Ignore(x => x.Sheets);
@@ -243,6 +244,12 @@ public sealed class DocMindDbContext(
                 t.HasCheckConstraint("CK_system_settings_singleton", "\"Id\" = 1"));
             entity.HasKey(x => x.Id);
             entity.Property(x => x.Id).ValueGeneratedNever();
+            entity.Property(x => x.OcrProvider).HasMaxLength(32);
+            entity.Property(x => x.OcrModel).HasMaxLength(128);
+            entity.Property(x => x.ChatProvider).HasMaxLength(32);
+            entity.Property(x => x.ChatModel).HasMaxLength(128);
+            entity.Property(x => x.EmbeddingProvider).HasMaxLength(32);
+            entity.Property(x => x.EmbeddingModel).HasMaxLength(128);
         });
     }
 }

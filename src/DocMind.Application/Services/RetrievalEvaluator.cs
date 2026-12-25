@@ -12,7 +12,8 @@ public sealed class RetrievalEvaluator(
     PromptSession prompts,
     IChatClient? chat = null,
     IGroundingJudge? groundingJudge = null,
-    RagChatService? rag = null)
+    RagChatService? rag = null,
+    RagContextPolicy? ragPolicy = null)
 {
     public async Task<EvalReport> EvaluateAsync(
         IReadOnlyList<EvalQuery> queries,
@@ -68,7 +69,7 @@ public sealed class RetrievalEvaluator(
                 {
                     var prompt = await prompts.GetAsync("chat.answer", deadline.Token);
                     var response = await chat.GetResponseAsync(RagChatService.BuildMessages(prompt.Body, item.Query, [], evidence),
-                        new ChatOptions { MaxOutputTokens = 1200 }, deadline.Token);
+                        new ChatOptions { MaxOutputTokens = Math.Clamp(ragPolicy?.EvaluationMaxOutputTokens ?? 1200, 128, 8192) }, deadline.Token);
                     scores = await groundingJudge.JudgeAsync(item.Query, response.Text ?? "", evidence, deadline.Token);
                 }
                 catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested)

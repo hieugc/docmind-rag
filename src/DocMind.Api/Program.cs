@@ -98,7 +98,8 @@ ValidateProductionSecurity(app.Configuration, app.Environment);
 const int postgresEmbeddingDimensions = 1536;
 var aiOptions = app.Services.GetRequiredService<IOptions<AiOptions>>().Value;
 var embeddingOptions = app.Services.GetRequiredService<IOptions<EmbeddingOptions>>().Value;
-var resolvedEmbedding = ResolvedEmbeddingSettings.Resolve(aiOptions, embeddingOptions);
+var providersOptions = app.Services.GetRequiredService<IOptions<ProvidersOptions>>().Value;
+var resolvedEmbedding = ResolvedEmbeddingSettings.Resolve(aiOptions, embeddingOptions, providersOptions);
 if (resolvedEmbedding.Dimensions != postgresEmbeddingDimensions)
 {
     app.Logger.LogWarning(

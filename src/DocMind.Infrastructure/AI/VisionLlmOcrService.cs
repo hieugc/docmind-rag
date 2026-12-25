@@ -89,8 +89,16 @@ public sealed class VisionLlmOcrService(
             throw new InvalidOperationException("The account that requested OCR is unavailable.");
 
         OcrIngestionScope.CheckFileAllowance(Math.Min(maxPagesPerFile, account?.MaxOcrPagesPerFile ?? int.MaxValue));
-        var provider = aiOptions.Value.Provider;
-        var model = aiOptions.Value.ChatModel;
+        var provider = effective?.OcrProvider ?? aiOptions.Value.Provider;
+        var model = effective?.OcrModel ?? aiOptions.Value.ChatModel;
+        if (provider.Equals("Mock", StringComparison.OrdinalIgnoreCase) && settingsProvider is not null)
+        {
+            var mock = new MockOcrService(ingestionOptions);
+            var mockResults = new OcrResult[images.Count];
+            for (var i = 0; i < images.Count; i++)
+                mockResults[i] = await mock.ExtractMarkdownAsync(images[i].Bytes, images[i].MimeType, contextHint, bypassCache, ct);
+            return mockResults;
+        }
         var prompts = OcrIngestionScope.Prompts ?? services.GetRequiredService<PromptSession>();
         var pinnedPolicies = new Dictionary<string, PromptVersion>(StringComparer.Ordinal);
         async Task<PromptVersion> PinTaskAsync(string taskName)
@@ -342,11 +350,13 @@ public sealed class VisionLlmOcrService(
         {
             if (count == 1)
             {
+                var trimmed = raw.Trim();
                 if (LlmJsonExtractor.TryExtractObject(raw) is { } json)
                 {
                     if (JsonSerializer.Deserialize<OcrJsonPayload>(json, JsonOptions) is { Markdown: not null } item)
                         return [ToResult(item)];
-                    throw new InvalidDataException("Vision OCR response is missing markdown.");
+                    if (trimmed.StartsWith('{') && trimmed.EndsWith('}') && string.Equals(json.Trim(), trimmed, StringComparison.Ordinal))
+                        throw new InvalidDataException("Vision OCR response is missing markdown.");
                 }
             }
             else if (LlmJsonExtractor.TryExtractArray(raw) is { } json
@@ -362,12 +372,38 @@ public sealed class VisionLlmOcrService(
         }
         catch (JsonException ex)
         {
-            throw new InvalidDataException("Vision OCR response has an invalid schema.", ex);
+            if (count != 1)
+                throw new InvalidDataException("Vision OCR response has an invalid schema.", ex);
         }
 
         if (count == 1)
-            return [new OcrResult(TextNormalizer.Normalize(raw), 0.70, "Unstructured Vision OCR response")];
+        {
+            var cleaned = UnwrapMarkdownPreamble(raw);
+            return [new OcrResult(TextNormalizer.Normalize(cleaned), 0.70, "Unstructured Vision OCR response")];
+        }
         throw new InvalidDataException("Vision OCR did not return one indexed result for every image.");
+    }
+
+    private static string UnwrapMarkdownPreamble(string raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw)) return string.Empty;
+        var trimmed = raw.Trim();
+        var fenceStart = trimmed.IndexOf("```", StringComparison.Ordinal);
+        if (fenceStart is >= 0 and < 140)
+        {
+            var headerEnd = trimmed.IndexOf('\n', fenceStart);
+            var fenceClose = headerEnd > fenceStart ? trimmed.LastIndexOf("```", StringComparison.Ordinal) : -1;
+            if (fenceClose > headerEnd)
+            {
+                var header = trimmed[fenceStart..headerEnd];
+                if (header is "```" or "```markdown" or "```md" or "```text" or "```latex" or "```html")
+                {
+                    var inner = trimmed[(headerEnd + 1)..fenceClose].Trim();
+                    if (!string.IsNullOrWhiteSpace(inner)) return inner;
+                }
+            }
+        }
+        return trimmed;
     }
 
     private static OcrResult ToResult(OcrJsonPayload payload)

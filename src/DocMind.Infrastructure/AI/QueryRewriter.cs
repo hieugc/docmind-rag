@@ -8,7 +8,13 @@ using Microsoft.Extensions.Logging;
 
 namespace DocMind.Infrastructure.AI;
 
-public sealed partial class QueryRewriter(IChatClient chat, ILogger<QueryRewriter> logger, bool useMock, PromptSession prompts) : IQueryRewriter
+public sealed partial class QueryRewriter(
+    IChatClient chat,
+    ILogger<QueryRewriter> logger,
+    bool useMock,
+    PromptSession prompts,
+    RagContextPolicy? ragPolicy = null,
+    Func<CancellationToken, ValueTask<bool>>? isMockResolver = null) : IQueryRewriter
 {
     private const int MaxQueryChars = 2000;
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web);
@@ -16,14 +22,15 @@ public sealed partial class QueryRewriter(IChatClient chat, ILogger<QueryRewrite
     public async Task<string> RewriteAsync(string query, IReadOnlyList<ChatTurn> history, CancellationToken ct = default)
     {
         ct.ThrowIfCancellationRequested();
-        if (history.Count == 0 || query.Length > MaxQueryChars) return query;
+        if (ragPolicy?.EnableQueryRewrite == false || history.Count == 0 || query.Length > MaxQueryChars) return query;
         var bounded = history.TakeLast(8).Select(turn => new
         {
             role = turn.Role == "assistant" ? "assistant" : "user",
             content = Bound(turn.Content ?? "", 1000)
         }).ToArray();
 
-        if (useMock)
+        var effectiveMock = isMockResolver is not null ? await isMockResolver(ct) : useMock;
+        if (effectiveMock)
         {
             var previous = bounded.LastOrDefault(turn => turn.role == "user" && !string.IsNullOrWhiteSpace(turn.content));
             return previous is not null && FollowUp().IsMatch(query)
@@ -32,7 +39,7 @@ public sealed partial class QueryRewriter(IChatClient chat, ILogger<QueryRewrite
         }
 
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        deadline.CancelAfter(TimeSpan.FromSeconds(4));
+        deadline.CancelAfter(TimeSpan.FromMilliseconds(Math.Clamp(ragPolicy?.QueryRewriteTimeoutMs ?? 4000, 500, 60000)));
         var operationId = Guid.NewGuid();
         try
         {
@@ -54,7 +61,7 @@ public sealed partial class QueryRewriter(IChatClient chat, ILogger<QueryRewrite
                     [
                         new ChatMessage(ChatRole.System, policy.Body),
                         new ChatMessage(ChatRole.User, prompt)
-                    ], new ChatOptions { MaxOutputTokens = 250, ResponseFormat = ChatResponseFormat.Json }, deadline.Token);
+                    ], new ChatOptions { MaxOutputTokens = Math.Clamp(ragPolicy?.QueryRewriteMaxOutputTokens ?? 250, 32, 4096), ResponseFormat = ChatResponseFormat.Json }, deadline.Token);
                     ct.ThrowIfCancellationRequested();
                     if (LlmJsonExtractor.TryExtractObject(response.Text) is { } json)
                     {

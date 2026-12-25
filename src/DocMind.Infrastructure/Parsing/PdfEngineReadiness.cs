@@ -10,7 +10,9 @@ public class PdfEngineReadiness(
     ILayoutDetector detector,
     IOcrService ocr,
     IOptions<AiOptions> ai,
-    IOptions<EmbeddingOptions>? embedding = null)
+    IOptions<EmbeddingOptions>? embedding = null,
+    IOptions<ProvidersOptions>? providers = null,
+    ISystemSettingsProvider? settingsProvider = null)
 {
     private readonly Lazy<bool> rendererAvailable = new(CheckRenderer);
 
@@ -19,15 +21,39 @@ public class PdfEngineReadiness(
         get
         {
             var settings = ai.Value;
-            if (ocr is MockOcrService || string.IsNullOrWhiteSpace(settings.ApiKey)
-                || string.IsNullOrWhiteSpace(settings.ChatModel)
-                || !new[] { "OpenAI", "Gemini", "Ollama" }.Contains(settings.Provider, StringComparer.OrdinalIgnoreCase))
+            EffectiveOcrSettings? eff = null;
+            if (settingsProvider is not null)
+            {
+                try
+                {
+                    eff = settingsProvider.GetCurrentAsync(CancellationToken.None).AsTask().GetAwaiter().GetResult();
+                }
+                catch (Exception ex) when (ex is System.Data.Common.DbException or InvalidOperationException or TimeoutException)
+                {
+                    // Fall back to static configuration when PostgreSQL is offline so /health/ready reports 503 cleanly.
+                    eff = null;
+                }
+            }
+            var resolvedOcr = ResolvedChatSettings.ResolveOcr(
+                settings,
+                providers?.Value,
+                eff?.OcrProvider,
+                eff?.OcrModel);
+
+            if (ocr is MockOcrService || resolvedOcr.IsMock
+                || !new[] { "OpenAI", "Gemini", "Ollama" }.Contains(resolvedOcr.Provider, StringComparer.OrdinalIgnoreCase))
                 return "A real Vision AI provider is not configured.";
-            if (!IsValidHttpEndpoint(settings.BaseUrl))
+            if (!IsValidHttpEndpoint(resolvedOcr.BaseUrl))
                 return "The Vision AI endpoint is invalid.";
-            var resolvedEmb = ResolvedEmbeddingSettings.Resolve(settings, embedding?.Value ?? new EmbeddingOptions());
+
+            var resolvedEmb = ResolvedEmbeddingSettings.Resolve(
+                settings,
+                embedding?.Value ?? new EmbeddingOptions(),
+                providers?.Value,
+                eff?.EmbeddingProvider,
+                eff?.EmbeddingModel);
             if (!resolvedEmb.IsMock && string.IsNullOrWhiteSpace(resolvedEmb.ApiKey))
-                return $"OpenAI Embedding:ApiKey is required when OCR runs with {settings.Provider} and Embedding uses {resolvedEmb.Provider}.";
+                return $"OpenAI Embedding:ApiKey is required when OCR runs with {resolvedOcr.Provider} and Embedding uses {resolvedEmb.Provider}.";
             if (!IsValidHttpEndpoint(resolvedEmb.BaseUrl))
                 return "The Embedding endpoint is invalid.";
             if (detector.UnavailableReason is { } reason) return reason;

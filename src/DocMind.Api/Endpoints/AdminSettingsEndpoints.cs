@@ -2,6 +2,7 @@ using System.ClientModel;
 using System.Diagnostics;
 using System.Text.Json;
 using DocMind.Application.Abstractions;
+using DocMind.Infrastructure.AI;
 using DocMind.Infrastructure.Options;
 using DocMind.Infrastructure.Parsing;
 using Microsoft.Extensions.AI;
@@ -51,17 +52,15 @@ public static class AdminSettingsEndpoints
 
         app.MapPost("/api/admin/settings/test-ai", async (
             IServiceProvider sp,
+            AiModelRouter router,
             PdfEngineReadiness readiness,
-            IOptions<AiOptions> aiOptions,
-            IOptions<EmbeddingOptions> embeddingOptions,
             CancellationToken ct) =>
         {
-            var ai = aiOptions.Value;
-            var emb = embeddingOptions.Value;
             var pdfEngine = new { ready = readiness.UnavailableReason is null, reason = readiness.UnavailableReason };
-            var chatResult = await ProbeChatAsync(sp, ai, ct);
-            var embResult = await ProbeEmbeddingAsync(sp, ai, emb, ct);
-            return Results.Ok(new { pdfEngine, chat = chatResult, embedding = embResult });
+            var ocrResult = await ProbeRoleChatAsync(router, AiRoutingRole.VisionOcr, "Vision OCR", ct);
+            var chatResult = await ProbeRoleChatAsync(router, AiRoutingRole.Chat, "Chat/RAG", ct);
+            var embResult = await ProbeEmbeddingAsync(sp, router, ct);
+            return Results.Ok(new { pdfEngine, ocr = ocrResult, chat = chatResult, embedding = embResult });
         }).RequireRateLimiting("rag-api");
     }
 
@@ -76,73 +75,76 @@ public static class AdminSettingsEndpoints
         string Detail,
         int? Dimensions = null);
 
-    private static async Task<AiServiceProbeResult> ProbeChatAsync(IServiceProvider sp, AiOptions ai, CancellationToken ct)
+    private static async Task<AiServiceProbeResult> ProbeRoleChatAsync(
+        AiModelRouter router,
+        AiRoutingRole role,
+        string subject,
+        CancellationToken ct)
     {
-        var isMock = ai.Provider.Equals("Mock", StringComparison.OrdinalIgnoreCase) || string.IsNullOrWhiteSpace(ai.ApiKey);
-        if (isMock)
+        var resolved = await router.ResolveRoleSettingsAsync(role, ct);
+        if (resolved.IsMock)
             return new AiServiceProbeResult(true, "Mock", "Mock", "Mock", "mock_mode", null, 0,
-                "Mock mode active (set Ai__Provider and Ai__ApiKey to verify live API connectivity).");
+                $"Mock mode active for {subject}.");
 
         var sw = Stopwatch.StartNew();
         using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
         timeoutCts.CancelAfter(TimeSpan.FromSeconds(15));
         try
         {
-            var chat = sp.GetRequiredKeyedService<IChatClient>("bounded-retry");
-            await chat.GetResponseAsync(
+            var client = await router.GetChatClientAsync(role, boundedNoSdkRetry: true, timeoutCts.Token);
+            await client.GetResponseAsync(
                 [new ChatMessage(ChatRole.User, "Reply with OK.")],
                 new ChatOptions { MaxOutputTokens = 8 },
                 timeoutCts.Token);
             sw.Stop();
-            return new AiServiceProbeResult(true, "Live", ai.Provider, ai.ChatModel, "ok", 200,
-                sw.ElapsedMilliseconds, "Chat/Vision endpoint reachable.");
+            return new AiServiceProbeResult(true, "Live", resolved.Provider, resolved.Model, "ok", 200,
+                sw.ElapsedMilliseconds, $"{subject} endpoint reachable.");
         }
         catch (ClientResultException ex)
         {
             sw.Stop();
-            return new AiServiceProbeResult(false, "Live", ai.Provider, ai.ChatModel,
+            return new AiServiceProbeResult(false, "Live", resolved.Provider, resolved.Model,
                 ex.Status > 0 ? $"http_{ex.Status}" : "client_error",
                 ex.Status > 0 ? ex.Status : null,
                 sw.ElapsedMilliseconds,
-                FormatHttpHint("Chat/Vision check", ex.Status));
+                FormatHttpHint($"{subject} check", ex.Status));
         }
         catch (HttpRequestException ex)
         {
             sw.Stop();
             var code = ex.StatusCode is { } sc ? (int)sc : 0;
-            return new AiServiceProbeResult(false, "Live", ai.Provider, ai.ChatModel,
+            return new AiServiceProbeResult(false, "Live", resolved.Provider, resolved.Model,
                 code > 0 ? $"http_{code}" : "network_error",
                 code > 0 ? code : null,
                 sw.ElapsedMilliseconds,
-                FormatHttpHint("Chat/Vision check", code));
+                FormatHttpHint($"{subject} check", code));
         }
         catch (OperationCanceledException) when (!ct.IsCancellationRequested)
         {
             sw.Stop();
-            return new AiServiceProbeResult(false, "Live", ai.Provider, ai.ChatModel, "timeout", null,
-                sw.ElapsedMilliseconds, "Chat/Vision check timed out after 15s.");
+            return new AiServiceProbeResult(false, "Live", resolved.Provider, resolved.Model, "timeout", null,
+                sw.ElapsedMilliseconds, $"{subject} check timed out after 15s.");
         }
         catch (Exception ex)
         {
             sw.Stop();
-            return new AiServiceProbeResult(false, "Live", ai.Provider, ai.ChatModel, ex.GetType().Name, null,
-                sw.ElapsedMilliseconds, $"{ex.GetType().Name}: Chat/Vision check failed.");
+            return new AiServiceProbeResult(false, "Live", resolved.Provider, resolved.Model, ex.GetType().Name, null,
+                sw.ElapsedMilliseconds, $"{ex.GetType().Name}: {subject} check failed.");
         }
     }
 
     private static async Task<AiServiceProbeResult> ProbeEmbeddingAsync(
         IServiceProvider sp,
-        AiOptions ai,
-        EmbeddingOptions emb,
+        AiModelRouter router,
         CancellationToken ct)
     {
-        var resolved = ResolvedEmbeddingSettings.Resolve(ai, emb);
+        var resolved = await router.ResolveEmbeddingSettingsAsync(ct);
         if (resolved.IsMock)
             return new AiServiceProbeResult(true, "Mock", "Mock", "Mock", "mock_mode", null, 0,
                 "Mock embeddings active.", resolved.Dimensions);
         if (string.IsNullOrWhiteSpace(resolved.ApiKey))
             return new AiServiceProbeResult(false, "Live", resolved.Provider, resolved.Model, "missing_api_key", null, 0,
-                "Embedding:ApiKey is required.", 0);
+                $"Embedding API key is required for {resolved.Provider}.", 0);
 
         var sw = Stopwatch.StartNew();
         using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
@@ -155,7 +157,7 @@ public static class AdminSettingsEndpoints
             var dims = result.Count > 0 ? result[0].Vector.Length : 0;
             if (dims != 1536)
                 return new AiServiceProbeResult(false, "Live", resolved.Provider, resolved.Model, "dimension_mismatch",
-                    200, sw.ElapsedMilliseconds, $"Expected 1536 dimensions, received {dims}.", dims);
+                    200, sw.ElapsedMilliseconds, $"Expected 1536 dimensions for pgvector HNSW, received {dims}.", dims);
             return new AiServiceProbeResult(true, "Live", resolved.Provider, resolved.Model, "ok", 200,
                 sw.ElapsedMilliseconds, $"Embedding endpoint reachable ({dims} dims).", dims);
         }
@@ -219,7 +221,27 @@ public static class AdminSettingsEndpoints
             ReadOptionalInt(root, "maxOcrPagesPerDay"),
             ReadOptionalInt(root, "inspectorListLimit"),
             ReadOptionalLong(root, "maxDiagnosticsBytes"),
-            ReadOptionalInt(root, "defaultMaxDocumentsPerAccount"));
+            ReadOptionalInt(root, "defaultMaxDocumentsPerAccount"),
+            ReadOptionalString(root, "ocrProvider"),
+            ReadOptionalString(root, "ocrModel"),
+            ReadOptionalString(root, "chatProvider"),
+            ReadOptionalString(root, "chatModel"),
+            ReadOptionalInt(root, "chatContextWindowTokens"),
+            ReadOptionalInt(root, "chatMaxOutputTokens"),
+            ReadOptionalInt(root, "fullContextMaxTokens"),
+            ReadOptionalString(root, "embeddingProvider"),
+            ReadOptionalString(root, "embeddingModel"));
+
+    private static OptionalPatch<string?> ReadOptionalString(JsonElement root, string name)
+    {
+        if (!TryGetPropertyIgnoreCase(root, name, out var prop))
+            return default;
+        if (prop.ValueKind == JsonValueKind.Null)
+            return OptionalPatch<string?>.Set(null);
+        if (prop.ValueKind != JsonValueKind.String)
+            throw new FormatException($"Field '{name}' must be a string or null.");
+        return OptionalPatch<string?>.Set(prop.GetString());
+    }
 
     private static OptionalPatch<int?> ReadOptionalInt(JsonElement root, string name)
     {

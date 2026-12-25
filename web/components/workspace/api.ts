@@ -1,5 +1,6 @@
 import { API_URL } from "../../lib/apiOrigin.mjs";
 import type {
+  Citation,
   EngineStatus,
   IngestionStageName,
   LayoutStats,
@@ -130,11 +131,58 @@ export async function reprocessDocument(
   });
 }
 
-export async function waitForJob(jobId: string, update: (label: string) => void,
-  signal?: AbortSignal, attempts = 150, intervalMs = 500) {
+export function partitionCitations(content: string, citations: Citation[], maxDefault = 8): {
+  visible: Citation[];
+  hiddenCount: number;
+} {
+  if (citations.length <= maxDefault) {
+    return { visible: citations, hiddenCount: 0 };
+  }
+  const citedIndices: number[] = [];
+  const seen = new Set<number>();
+  for (const match of content.matchAll(/\[(\d+)\]/g)) {
+    const idx = Number(match[1]);
+    if (!seen.has(idx)) {
+      seen.add(idx);
+      citedIndices.push(idx);
+    }
+  }
+  const byIndex = new Map(citations.map((c) => [c.index, c]));
+  const prioritized: Citation[] = [];
+  const added = new Set<number>();
+  for (const idx of citedIndices) {
+    const item = byIndex.get(idx);
+    if (item && !added.has(item.index)) {
+      prioritized.push(item);
+      added.add(item.index);
+    }
+  }
+  for (const item of citations) {
+    if (prioritized.length >= maxDefault) break;
+    if (!added.has(item.index)) {
+      prioritized.push(item);
+      added.add(item.index);
+    }
+  }
+  const visible = prioritized.slice(0, maxDefault);
+  return { visible, hiddenCount: Math.max(0, citations.length - visible.length) };
+}
+
+export async function dismissWorkspaceDocument(documentId: string): Promise<void> {
+  await apiRequest(`/api/documents/${documentId}?preserveLogs=true`, { method: "DELETE" });
+}
+
+export async function waitForJob(
+  jobId: string,
+  update: (label: string) => void,
+  signal?: AbortSignal,
+  attempts = Number.POSITIVE_INFINITY,
+  intervalMs?: number,
+) {
   for (let attempt = 0; attempt < attempts; attempt++) {
     signal?.throwIfAborted();
-    await new Promise((resolve) => setTimeout(resolve, intervalMs));
+    const delayMs = intervalMs ?? (attempt < 15 ? 500 : 1500);
+    await new Promise((resolve) => setTimeout(resolve, delayMs));
     signal?.throwIfAborted();
     const job = await apiJson<IngestionJob>(`/api/jobs/${jobId}`, { signal });
     signal?.throwIfAborted();

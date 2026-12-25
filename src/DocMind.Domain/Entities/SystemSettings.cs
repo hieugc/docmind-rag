@@ -19,5 +19,14 @@ public sealed class SystemSettings
     public int? InspectorListLimit { get; set; }
     public long? MaxDiagnosticsBytes { get; set; }
     public int? DefaultMaxDocumentsPerAccount { get; set; }
+    public string? OcrProvider { get; set; }
+    public string? OcrModel { get; set; }
+    public string? ChatProvider { get; set; }
+    public string? ChatModel { get; set; }
+    public int? ChatContextWindowTokens { get; set; }
+    public int? ChatMaxOutputTokens { get; set; }
+    public int? FullContextMaxTokens { get; set; }
+    public string? EmbeddingProvider { get; set; }
+    public string? EmbeddingModel { get; set; }
     public DateTimeOffset? UpdatedAtUtc { get; set; }
 }

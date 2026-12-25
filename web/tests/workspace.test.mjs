@@ -280,3 +280,48 @@ test("reprocessDocument forwards fromStage query and preserves API origin and co
   assert.match(label, /OCR/i);
   assert.match(label, /14\/29/);
 });
+
+test("waitForJob without explicit finite cap does not false-fail long local OCR jobs after 150 polls (75s)", async (t) => {
+  const { waitForJob } = await import("../components/workspace/api.ts");
+  let polls = 0;
+  const origSetTimeout = globalThis.setTimeout;
+  t.mock.method(globalThis, "fetch", async () => {
+    polls += 1;
+    if (polls < 165) {
+      return Response.json({ status: "Processing", currentStage: "Ocr", totalPages: 4, processedPages: 2 });
+    }
+    return Response.json({ status: "Ready", currentStage: "Embed", totalPages: 4, processedPages: 4 });
+  });
+  globalThis.setTimeout = (fn, _ms, ...args) => origSetTimeout(fn, 0, ...args);
+  try {
+    const label = await waitForJob("job-ewd", () => {});
+    assert.match(label, /4\/4/);
+    assert.equal(polls, 165);
+  } finally {
+    globalThis.setTimeout = origSetTimeout;
+  }
+});
+
+test("dismissWorkspaceDocument sends preserveLogs=true and partitionCitations prioritizes cited indices cleanly", async (t) => {
+  const { dismissWorkspaceDocument, partitionCitations } = await import("../components/workspace/api.ts");
+  const fetchMock = t.mock.method(globalThis, "fetch", async () => new Response(null, { status: 204 }));
+  await dismissWorkspaceDocument("doc-failed-1");
+  const [url, init] = fetchMock.mock.calls[0].arguments;
+  assert.equal(url, origin + "/api/documents/doc-failed-1?preserveLogs=true");
+  assert.equal(init.method, "DELETE");
+  assert.equal(init.credentials, "include");
+
+  const citations = Array.from({ length: 207 }, (_, i) => ({
+    index: i + 1,
+    chunkId: `c-${i + 1}`,
+    documentId: "doc-1",
+    fileName: "TuringComputing.pdf",
+    snippet: `Snippet ${i + 1}`,
+    score: 1 - i * 0.001,
+  }));
+  const partitioned = partitionCitations("See definition in [42] and proof in [199].", citations, 8);
+  assert.equal(partitioned.visible.length, 8);
+  assert.equal(partitioned.hiddenCount, 199);
+  assert.equal(partitioned.visible[0].index, 42);
+  assert.equal(partitioned.visible[1].index, 199);
+});

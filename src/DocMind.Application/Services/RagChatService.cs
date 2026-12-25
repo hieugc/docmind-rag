@@ -87,7 +87,11 @@ public sealed class RagChatService(
             history = persisted.Select(m => new ChatTurn(m.Role, m.Content)).ToList();
         }
 
-        var effectiveQuery = queryRewriter is not null && history.Count > 0
+        var (effectiveFullContextMaxTokens, chatMaxOutputTokens) = ragPolicy is null
+            ? (0, (int?)null)
+            : await ragPolicy.ResolveRuntimeBudgetAsync(ct);
+
+        var effectiveQuery = queryRewriter is not null && history.Count > 0 && ragPolicy?.EnableQueryRewrite != false
             ? await queryRewriter.RewriteAsync(request.Query, history, ct)
             : request.Query;
 
@@ -102,8 +106,8 @@ public sealed class RagChatService(
             metrics = new RetrievalMetrics(retrievalSw.ElapsedMilliseconds, 0, hits.Count, providerName,
                 RewrittenQuery: rewrittenQuery);
         }
-        else if (ragPolicy is { FullContextMaxTokens: > 0 }
-            && await (store.TryGetScopedFullContextAsync(scope, ragPolicy.FullContextMaxTokens, ct)
+        else if (effectiveFullContextMaxTokens > 0
+            && await (store.TryGetScopedFullContextAsync(scope, effectiveFullContextMaxTokens, ct)
                 ?? Task.FromResult<IReadOnlyList<RetrievalResult>?>(null)) is { } fullHits)
         {
             hits = fullHits;
@@ -134,7 +138,8 @@ public sealed class RagChatService(
         {
             var prompt = await prompts.GetAsync("chat.answer", ct);
             var messages = BuildMessages(prompt.Body, request.Query, history, hits);
-            await foreach (var update in chatClient.GetStreamingResponseAsync(messages, cancellationToken: ct))
+            var chatOpts = chatMaxOutputTokens is > 0 ? new ChatOptions { MaxOutputTokens = chatMaxOutputTokens } : null;
+            await foreach (var update in chatClient.GetStreamingResponseAsync(messages, chatOpts, cancellationToken: ct))
             {
                 if (!string.IsNullOrEmpty(update.Text))
                 {

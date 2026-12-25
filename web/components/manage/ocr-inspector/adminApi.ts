@@ -165,6 +165,10 @@ export async function testAdminAiConfig(adminKey: string): Promise<AdminAiDiagno
   return res.json();
 }
 
+export async function adminPurgeDocument(adminKey: string, documentId: string): Promise<void> {
+  await adminRequest(`/api/admin/ocr-inspector/documents/${documentId}`, adminKey, { method: "DELETE" });
+}
+
 export function buildOverlayBoxes(
   diagnostics: OcrPageDiagnostics,
   options: { showAbandon: boolean; orderMode: "xycut" | "onnx" },

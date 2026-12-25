@@ -15,7 +15,22 @@ public sealed record EmbeddingPolicy(
     int MaxInputTokens = EmbeddingBatchExecutor.DefaultMaxInputTokens,
     string ModelSignature = "default");
 
-public sealed record RagContextPolicy(int FullContextMaxTokens = 0);
+public sealed record RagContextPolicy(
+    int FullContextMaxTokens = 0,
+    int? ChatMaxOutputTokens = null,
+    int QueryRewriteMaxOutputTokens = 250,
+    int TreeSummaryMaxOutputTokens = 300,
+    int GroundingJudgeMaxOutputTokens = 1400,
+    int EvaluationMaxOutputTokens = 1200,
+    int QueryRewriteTimeoutMs = 4000,
+    bool EnableQueryRewrite = true,
+    Func<CancellationToken, ValueTask<(int FullContextMaxTokens, int? ChatMaxOutputTokens)>>? RuntimeBudgetResolver = null)
+{
+    public ValueTask<(int FullContextMaxTokens, int? ChatMaxOutputTokens)> ResolveRuntimeBudgetAsync(CancellationToken ct = default)
+        => RuntimeBudgetResolver is null
+            ? ValueTask.FromResult((FullContextMaxTokens, ChatMaxOutputTokens))
+            : RuntimeBudgetResolver(ct);
+}
 
 public sealed record ChunkingPolicy(int MaxChars = 800, int OverlapChars = 150);
 

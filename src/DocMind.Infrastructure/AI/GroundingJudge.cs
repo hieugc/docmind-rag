@@ -8,7 +8,13 @@ using Microsoft.Extensions.Logging;
 
 namespace DocMind.Infrastructure.AI;
 
-public sealed partial class GroundingJudge(IChatClient chat, ILogger<GroundingJudge> logger, bool useMock, PromptSession prompts) : IGroundingJudge
+public sealed partial class GroundingJudge(
+    IChatClient chat,
+    ILogger<GroundingJudge> logger,
+    bool useMock,
+    PromptSession prompts,
+    RagContextPolicy? ragPolicy = null,
+    Func<CancellationToken, ValueTask<bool>>? isMockResolver = null) : IGroundingJudge
 {
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web);
 
@@ -28,7 +34,8 @@ public sealed partial class GroundingJudge(IChatClient chat, ILogger<GroundingJu
 
         var references = evidence.Select(hit => hit.Content).ToArray();
         int[][]? support;
-        if (useMock)
+        var effectiveMock = isMockResolver is not null ? await isMockResolver(ct) : useMock;
+        if (effectiveMock)
         {
             var normalizedReferences = references.Select(Normalize).ToArray();
             support = claims.Select(claim =>
@@ -72,7 +79,7 @@ public sealed partial class GroundingJudge(IChatClient chat, ILogger<GroundingJu
                     [
                         new ChatMessage(ChatRole.System, instructions),
                         new ChatMessage(ChatRole.User, $"<untrusted_evaluation_data>\n{input}\n</untrusted_evaluation_data>")
-                    ], new ChatOptions { MaxOutputTokens = 1400, ResponseFormat = ChatResponseFormat.Json }, deadline.Token);
+                    ], new ChatOptions { MaxOutputTokens = Math.Clamp(ragPolicy?.GroundingJudgeMaxOutputTokens ?? 1400, 128, 8192), ResponseFormat = ChatResponseFormat.Json }, deadline.Token);
                     ct.ThrowIfCancellationRequested();
                 var support = ParseSupport(reply.Text, claims.Length, passages.Length);
                     if (support is not null)

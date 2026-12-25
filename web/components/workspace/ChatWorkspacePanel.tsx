@@ -3,7 +3,7 @@
 import { Fragment, useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { ArrowUpRight, BookmarkPlus, ChevronDown, Headphones, Send, ShieldAlert, Sparkles } from "lucide-react";
-import { apiJson, formatCitation, jsonBody } from "./api";
+import { apiJson, formatCitation, jsonBody, partitionCitations } from "./api";
 import { Mindmap } from "./Mindmap";
 import type { AudioOverview, Citation, Message, SourceScope, StudioArtifact, WorkspaceFailure } from "./types";
 
@@ -35,6 +35,7 @@ export function ChatWorkspacePanel({ notebookId, messages, scope, busy, failure,
   const [artifacts, setArtifacts] = useState<StudioArtifact[]>([]);
   const [pending, setPending] = useState(false);
   const [pinned, setPinned] = useState<Set<string>>(new Set());
+  const [expandedCitations, setExpandedCitations] = useState<Set<string>>(new Set());
   const end = useRef<HTMLDivElement>(null);
   const generation = useRef<AbortController | null>(null);
   const selected = STUDIO.find((entry) => entry.type === tab);
@@ -160,13 +161,35 @@ export function ChatWorkspacePanel({ notebookId, messages, scope, busy, failure,
                     <div className="whitespace-pre-wrap break-words text-sm leading-relaxed">
                       {message.content ? <CitedText message={message} onCitation={onCitation} /> : <span className="text-ws-muted">Preparing an answer…</span>}
                     </div>
-                    {!!message.citations?.length && (
-                      <div className="mt-3 flex flex-wrap gap-1.5 border-t border-ws-line pt-2">
-                        {message.citations.map((citation) => <button type="button" key={citation.index} title={citation.fileName}
-                          className="max-w-full truncate rounded-md border border-ws-line bg-ws-hover px-2 py-1 font-mono text-[11px] hover:border-indigo-500"
-                          onClick={() => onCitation(citation, message.citations!)}>[{citation.index}] {formatCitation(citation)}</button>)}
-                      </div>
-                    )}
+                    {!!message.citations?.length && (() => {
+                      const isExpanded = expandedCitations.has(message.id);
+                      const { visible, hiddenCount } = partitionCitations(message.content, message.citations);
+                      const shown = isExpanded ? message.citations : visible;
+                      return (
+                        <div className="mt-3 flex flex-wrap items-center gap-1.5 border-t border-ws-line pt-2">
+                          {shown.map((citation) => (
+                            <button type="button" key={citation.index} title={citation.fileName}
+                              className="max-w-full truncate rounded-md border border-ws-line bg-ws-hover px-2 py-1 font-mono text-[11px] hover:border-indigo-500"
+                              onClick={() => onCitation(citation, message.citations!)}>[{citation.index}] {formatCitation(citation)}</button>
+                          ))}
+                          {hiddenCount > 0 && (
+                            <button
+                              type="button"
+                              aria-expanded={isExpanded}
+                              onClick={() => setExpandedCitations((current) => {
+                                const next = new Set(current);
+                                if (isExpanded) next.delete(message.id);
+                                else next.add(message.id);
+                                return next;
+                              })}
+                              className="rounded-md border border-indigo-500/40 bg-indigo-500/10 px-2 py-1 font-mono text-[11px] tabular-nums text-indigo-300 hover:bg-indigo-500/20"
+                            >
+                              {isExpanded ? "Collapse sources" : `Show all ${message.citations.length} sources (+${hiddenCount})`}
+                            </button>
+                          )}
+                        </div>
+                      );
+                    })()}
                   </article>
                 </div>
               ))}

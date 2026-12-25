@@ -276,6 +276,7 @@ public static class PromptComparison
         public Task SaveAsync(KnowledgeDocument document, CancellationToken ct = default) => throw new NotSupportedException();
         public Task UpdateDocumentStatusAsync(Guid documentId, DocumentStatus status, int chunkCount, string? errorMessage = null, CancellationToken ct = default) => throw new NotSupportedException();
         public Task<bool> SetSelectedAsync(Guid id, bool isSelected, CancellationToken ct = default) => throw new NotSupportedException();
+        public Task<bool> DismissFromWorkspaceAsync(Guid id, CancellationToken ct = default) => throw new NotSupportedException();
         public Task<bool> DeleteAsync(Guid id, CancellationToken ct = default) => throw new NotSupportedException();
         public Task<IReadOnlyList<DocumentChunk>> ListChunksByDocumentAsync(Guid documentId, CancellationToken ct = default) => throw new NotSupportedException();
         public Task<EmbeddingContext?> GetEmbeddingContextAsync(Guid chunkId, CancellationToken ct = default) => throw new NotSupportedException();

@@ -11,7 +11,9 @@ public sealed class DocumentTreeSummaryService(
     IEmbeddingGenerator<string, Embedding<float>> embeddings,
     bool useMock,
     PromptSession prompts,
-    EmbeddingPolicy? embeddingPolicy = null)
+    EmbeddingPolicy? embeddingPolicy = null,
+    RagContextPolicy? ragPolicy = null,
+    Func<CancellationToken, ValueTask<bool>>? isMockResolver = null)
 {
     private const int MaxInputChars = 6000;
     private const int MaxOutputChars = 1000;
@@ -37,7 +39,8 @@ public sealed class DocumentTreeSummaryService(
             var preparedNode = node;
             if (IsSummaryNode(node) && evidence.Length > 0 && (node.SummaryText is null || node.SummaryEmbedding is null))
             {
-                var summary = useMock
+                var effectiveMock = isMockResolver is not null ? await isMockResolver(ct) : useMock;
+                var summary = effectiveMock
                     ? DocumentTreeBuilder.Truncate(evidence.ToString(), MaxOutputChars)
                     : await GenerateSummaryAsync(node.Title, evidence.ToString(), ct);
                 preparedNode = node with { SummaryText = summary };
@@ -81,7 +84,7 @@ public sealed class DocumentTreeSummaryService(
         [
             new ChatMessage(ChatRole.System, policy.Body),
             new ChatMessage(ChatRole.User, prompt)
-        ], new ChatOptions { MaxOutputTokens = 300 }, ct);
+        ], new ChatOptions { MaxOutputTokens = Math.Clamp(ragPolicy?.TreeSummaryMaxOutputTokens ?? 300, 64, 4096) }, ct);
         var summary = TextNormalizer.Normalize(response.Text ?? string.Empty);
         if (summary.Length == 0) throw new InvalidDataException("The document summary is empty.");
         return DocumentTreeBuilder.Truncate(summary, MaxOutputChars);

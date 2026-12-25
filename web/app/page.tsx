@@ -168,6 +168,14 @@ function NotebookWorkspace({ workspace }: { workspace: Workspace }) {
                 onChoice={(id, selection) => setChoices((current) => ({ ...current, [id]: selection }))}
                 onFailure={report} onUpload={(files) => void workspace.upload(files)}
                 onSeed={() => void workspace.seedDemo()}
+                onDismissDocument={async (doc) => {
+                  await workspace.dismissDocument(doc.id);
+                  if (citation?.documentId === doc.id) {
+                    setCitation(null);
+                    setSiblings([]);
+                    if (right === "source") setRight(null);
+                  }
+                }}
                 uploading={workspace.uploadQueue.some((item) => item.status === "queued" || item.status === "uploading" || item.status === "processing")}
                 uploadQueue={workspace.uploadQueue}
                 onDismissQueueItem={workspace.dismissQueueItem}

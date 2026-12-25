@@ -20,26 +20,30 @@ public sealed partial class PostgresDocumentStore : IDurableIngestionStore
         if (replacesDocumentId is Guid replace)
         {
             var target = await db.Documents.AsNoTracking()
-                .FirstOrDefaultAsync(doc => doc.Id == replace && doc.NotebookId == document.NotebookId, ct)
+                .FirstOrDefaultAsync(doc => doc.Id == replace && doc.NotebookId == document.NotebookId && doc.DeletedFromWorkspaceAtUtc == null, ct)
                 ?? throw new DocumentVersionConflictException("The replacement document is unavailable.");
             document.LogicalDocKey = target.LogicalDocKey;
         }
 
-        var family = db.Documents.AsNoTracking().Where(doc => doc.NotebookId == document.NotebookId
-            && doc.LogicalDocKey == document.LogicalDocKey);
-        var latest = await family.OrderByDescending(doc => doc.Version).FirstOrDefaultAsync(ct);
+        var familyAll = db.Documents.IgnoreQueryFilters().AsNoTracking()
+            .Where(doc => doc.TenantId == tenantContext.TenantId
+                && doc.NotebookId == document.NotebookId
+                && doc.LogicalDocKey == document.LogicalDocKey);
+        var familyVisible = familyAll.Where(doc => doc.DeletedFromWorkspaceAtUtc == null);
+        var latestAll = await familyAll.OrderByDescending(doc => doc.Version).FirstOrDefaultAsync(ct);
+        var latestVisible = await familyVisible.OrderByDescending(doc => doc.Version).FirstOrDefaultAsync(ct);
         if (reprocess)
         {
-            var latestId = latest?.Id;
-            var hasProcessing = await family.AnyAsync(doc => doc.Status == DocumentStatus.Processing, ct);
-            var validTarget = await family.AnyAsync(doc => doc.Id == replacesDocumentId
+            var latestId = latestVisible?.Id;
+            var hasProcessing = await familyVisible.AnyAsync(doc => doc.Status == DocumentStatus.Processing, ct);
+            var validTarget = await familyVisible.AnyAsync(doc => doc.Id == replacesDocumentId
                 && doc.ContentHash == document.ContentHash
                 && ((doc.IsActive && doc.Status == DocumentStatus.Indexed)
                     || (latestId != null && doc.Id == latestId && doc.Status == DocumentStatus.Failed)), ct);
             if (hasProcessing || !validTarget)
                 throw new DocumentVersionConflictException("Reprocessing requires the active version or latest failed attempt with no pending replacement.");
         }
-        var duplicate = await family.Where(doc => doc.ContentHash == document.ContentHash
+        var duplicate = await familyVisible.Where(doc => doc.ContentHash == document.ContentHash
                 && ((!reprocess && doc.IsActive) || doc.Status == DocumentStatus.Processing))
             .OrderByDescending(doc => doc.Version).FirstOrDefaultAsync(ct);
         if (duplicate is not null)
@@ -48,13 +52,15 @@ public sealed partial class PostgresDocumentStore : IDurableIngestionStore
             return new(duplicate, existingJob, true);
         }
 
-        if (latest is null && maxLogicalDocuments is int limit)
+        if (latestVisible is null && maxLogicalDocuments is int limit)
         {
-            var count = await db.Documents.Select(doc => new { doc.NotebookId, doc.LogicalDocKey }).Distinct().CountAsync(ct);
+            var count = await db.Documents
+                .Where(doc => doc.DeletedFromWorkspaceAtUtc == null)
+                .Select(doc => new { doc.NotebookId, doc.LogicalDocKey }).Distinct().CountAsync(ct);
             if (count >= limit) throw new LogicalDocumentQuotaException(limit);
         }
-        document.Version = checked((latest?.Version ?? 0) + 1);
-        document.ReplacesDocumentId = latest?.Id;
+        document.Version = checked((latestAll?.Version ?? 0) + 1);
+        document.ReplacesDocumentId = latestVisible?.Id;
         document.IsActive = false;
         db.Documents.Add(document);
         db.IngestionJobs.Add(job);
@@ -158,9 +164,9 @@ public sealed partial class PostgresDocumentStore : IDurableIngestionStore
         if (job is null || document.Id != job.DocumentId) return false;
 
         var reserved = await db.Documents.FirstOrDefaultAsync(doc => doc.Id == job.DocumentId, ct);
-        if (reserved is null) return false;
+        if (reserved is null || reserved.DeletedFromWorkspaceAtUtc is not null) return false;
         var active = await db.Documents.AsNoTracking().FirstOrDefaultAsync(doc => doc.NotebookId == reserved.NotebookId
-            && doc.LogicalDocKey == reserved.LogicalDocKey && doc.IsActive, ct);
+            && doc.LogicalDocKey == reserved.LogicalDocKey && doc.IsActive && doc.DeletedFromWorkspaceAtUtc == null, ct);
         var activate = active is null || active.Id == reserved.Id || active.Version < reserved.Version;
         if (activate && active is not null && active.Id != reserved.Id)
         {

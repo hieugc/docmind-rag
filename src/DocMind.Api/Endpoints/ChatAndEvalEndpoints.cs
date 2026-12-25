@@ -3,6 +3,7 @@ using DocMind.Application.Abstractions;
 using DocMind.Application.Services;
 using DocMind.Domain.Entities;
 using DocMind.Domain.Models;
+using DocMind.Infrastructure.AI;
 using DocMind.Infrastructure.Options;
 using Microsoft.Extensions.Options;
 
@@ -16,11 +17,12 @@ public static class ChatAndEvalEndpoints
             ChatRequest request,
             RagChatService chatService,
             IQuotaService quotaService,
-            IOptions<AiOptions> ai,
+            AiModelRouter router,
             HttpResponse response,
             CancellationToken ct) =>
         {
-            var provider = string.IsNullOrWhiteSpace(ai.Value.ApiKey) ? "Mock" : ai.Value.Provider;
+            var resolvedChat = await router.ResolveRoleSettingsAsync(AiRoutingRole.Chat, ct);
+            var provider = resolvedChat.IsMock ? "Mock" : resolvedChat.Provider;
             var (stream, failure) = await chatService.PrepareAnswerAsync(request, provider, ct);
             if (failure is not null)
             {
@@ -54,7 +56,16 @@ public static class ChatAndEvalEndpoints
                     response.HttpContext.RequestServices.GetRequiredService<ILoggerFactory>()
                         .CreateLogger("DocMind.Api.ChatStream")
                         .LogWarning("Chat stream failed ({FailureType})", ex.GetType().Name);
-                    var error = JsonSerializer.Serialize(new ChatStreamEvent("error", Error: "Answer generation failed. Please try again."), jsonOptions);
+                    var safeError = ex is System.ClientModel.ClientResultException { Status: var status } && status > 0
+                        ? status switch
+                        {
+                            429 => "AI provider rate limit exceeded (HTTP 429). Retry shortly or switch Chat model in Admin Settings.",
+                            401 or 403 => $"AI provider authentication failed (HTTP {status}). Check configured API key.",
+                            404 => "Configured AI model or endpoint returned HTTP 404. Switch Chat model in Admin Settings.",
+                            _ => $"AI provider request failed (HTTP {status})."
+                        }
+                        : "Answer generation failed. Please try again.";
+                    var error = JsonSerializer.Serialize(new ChatStreamEvent("error", Error: safeError), jsonOptions);
                     await response.WriteAsync($"data: {error}\n\n", ct);
                     await response.Body.FlushAsync(ct);
                     break;
@@ -162,8 +173,7 @@ public static class ChatAndEvalEndpoints
             IDocumentStore store,
             IReranker reranker,
             IQuotaService quotaService,
-            IOptions<AiOptions> ai,
-            IOptions<EmbeddingOptions> embedding,
+            AiModelRouter router,
             IReadOnlyList<EvalQuery>? queries,
             CancellationToken ct,
             EvaluationPipeline pipeline = EvaluationPipeline.Default,
@@ -193,13 +203,13 @@ public static class ChatAndEvalEndpoints
                 ];
 
             var report = await evaluator.EvaluateAsync(evalSet, topK, ct, pipeline, notebookId);
-            var isMock = ai.Value.Provider.Equals("Mock", StringComparison.OrdinalIgnoreCase) || string.IsNullOrWhiteSpace(ai.Value.ApiKey);
-            var provider = isMock ? "Mock" : ai.Value.Provider;
-            var resolvedEmb = ResolvedEmbeddingSettings.Resolve(ai.Value, embedding.Value);
+            var resolvedChat = await router.ResolveRoleSettingsAsync(AiRoutingRole.Chat, ct);
+            var resolvedEmb = await router.ResolveEmbeddingSettingsAsync(ct);
+            var provider = resolvedChat.IsMock ? "Mock" : resolvedChat.Provider;
             report = report with
             {
                 Provider = provider,
-                ChatModel = isMock ? null : ai.Value.ChatModel,
+                ChatModel = resolvedChat.IsMock ? null : resolvedChat.Model,
                 EmbeddingModel = resolvedEmb.IsMock ? null : resolvedEmb.Model
             };
             if (persist)

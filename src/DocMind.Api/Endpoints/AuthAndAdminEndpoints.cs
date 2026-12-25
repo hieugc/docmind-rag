@@ -4,6 +4,7 @@ using DocMind.Application.Abstractions;
 using DocMind.Application.Services;
 using DocMind.Domain.Entities;
 using DocMind.Domain.Models;
+using DocMind.Infrastructure.AI;
 using DocMind.Infrastructure.Auth;
 using DocMind.Infrastructure.Options;
 using Microsoft.Extensions.Options;
@@ -14,16 +15,23 @@ public static class AuthAndAdminEndpoints
 {
     public static void MapAuthAndAdminEndpoints(this IEndpointRouteBuilder app)
     {
-        app.MapGet("/api/health", (IOptions<AiOptions> ai, IOptions<EmbeddingOptions> embedding, IOptions<AuthOptions> auth, IReranker reranker) =>
+        app.MapGet("/api/health", async (
+            AiModelRouter router,
+            IOptions<AuthOptions> auth,
+            IReranker reranker,
+            CancellationToken ct) =>
         {
-            var effectiveProvider = string.IsNullOrWhiteSpace(ai.Value.ApiKey) ? "Mock" : ai.Value.Provider;
-            var resolvedEmb = ResolvedEmbeddingSettings.Resolve(ai.Value, embedding.Value);
+            var resolvedOcr = await router.ResolveRoleSettingsAsync(AiRoutingRole.VisionOcr, ct);
+            var resolvedChat = await router.ResolveRoleSettingsAsync(AiRoutingRole.Chat, ct);
+            var resolvedEmb = await router.ResolveEmbeddingSettingsAsync(ct);
             const string storeType = "PostgreSQL+pgvector";
             return Results.Ok(new
             {
                 status = "healthy",
-                provider = effectiveProvider,
-                chatModel = ai.Value.ChatModel,
+                provider = resolvedChat.Provider,
+                chatModel = resolvedChat.Model,
+                ocrProvider = resolvedOcr.Provider,
+                ocrModel = resolvedOcr.Model,
                 embeddingProvider = resolvedEmb.Provider,
                 embeddingModel = resolvedEmb.Model,
                 store = storeType,
