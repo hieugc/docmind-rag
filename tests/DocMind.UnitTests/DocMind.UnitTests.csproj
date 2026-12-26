@@ -24,4 +24,9 @@
     <ProjectReference Include="..\..\src\DocMind.Application\DocMind.Application.csproj" />
   </ItemGroup>
 
+  <ItemGroup>
+    <None Include="../../docs/benchmarks/multiformat-13-cases.json"
+          Link="multiformat-13-cases.json" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+
 </Project>

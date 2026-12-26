@@ -1,0 +1,95 @@
+[
+  {
+    "query": "When do bootstrap credentials expire for a new relay?",
+    "expectedSourceFile": "relay-operations.md",
+    "expectedKeywords": [
+      "36 hours"
+    ]
+  },
+  {
+    "query": "How often does the relay write a replication checkpoint?",
+    "expectedSourceFile": "relay-operations.md",
+    "expectedKeywords": [
+      "90 seconds"
+    ]
+  },
+  {
+    "query": "How long is the minimum observation window during a maintenance freeze?",
+    "expectedSourceFile": "relay-operations.md",
+    "expectedKeywords": [
+      "12-minute"
+    ]
+  },
+  {
+    "query": "Summarize the checkpoint and ownership checks that precede a planned failover.",
+    "expectedSourceFile": "relay-operations.md",
+    "expectedKeywords": [
+      "destination catches up",
+      "checkpoint identifiers"
+    ]
+  },
+  {
+    "query": "When is a regional backlog escalated to the network coordination desk?",
+    "expectedSourceFile": "relay-operations.md",
+    "expectedKeywords": [
+      "25 minutes"
+    ]
+  },
+  {
+    "query": "How long are checkpoint exports stored for operational review?",
+    "expectedSourceFile": "relay-operations.md",
+    "expectedKeywords": [
+      "45 days"
+    ]
+  },
+  {
+    "query": "How long is intake open for manifest snapshots during the offline drill?",
+    "expectedSourceFile": "offline-routing-drill.pdf",
+    "expectedKeywords": [
+      "45 minutes"
+    ]
+  },
+  {
+    "query": "Which hub validates batches in the offline routing diagram?",
+    "expectedSourceFile": "offline-routing-drill.pdf",
+    "expectedKeywords": [
+      "AMBER HUB"
+    ]
+  },
+  {
+    "query": "Which region owns the Quarterly checkpoint batch in the ledger?",
+    "expectedSourceFile": "regional-ledger.xlsx",
+    "expectedKeywords": [
+      "Quarterly checkpoint"
+    ]
+  },
+  {
+    "query": "Which desk approves the Amber queue?",
+    "expectedSourceFile": "routing-catalog.xml",
+    "expectedKeywords": [
+      "Meridian approval desk"
+    ]
+  },
+  {
+    "query": "thoi han xu ly su co bao mat",
+    "expectedSourceFile": "van-hanh-mien-nam.md",
+    "expectedKeywords": [
+      "30 phút"
+    ]
+  },
+  {
+    "query": "ban giao ca truc",
+    "expectedSourceFile": "van-hanh-mien-nam.md",
+    "expectedKeywords": [
+      "07:30",
+      "19:30"
+    ]
+  },
+  {
+    "query": "luu tru ho so kiem tra",
+    "expectedSourceFile": "van-hanh-mien-nam.md",
+    "expectedKeywords": [
+      "120 ngày"
+    ]
+  }
+]

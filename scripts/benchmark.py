@@ -36,20 +36,9 @@ MULTIFORMAT_TYPES = {
     "routing-catalog.xml": "application/xml",
     "van-hanh-mien-nam.md": "text/markdown",
 }
-MULTIFORMAT_CASES = (
-    ("When do bootstrap credentials expire for a new relay?", "relay-operations.md", ["36 hours"]),
-    ("How often does the relay write a replication checkpoint?", "relay-operations.md", ["90 seconds"]),
-    ("How long is the minimum observation window during a maintenance freeze?", "relay-operations.md", ["12-minute"]),
-    ("Summarize the checkpoint and ownership checks that precede a planned failover.", "relay-operations.md", ["destination catches up", "checkpoint identifiers"]),
-    ("When is a regional backlog escalated to the network coordination desk?", "relay-operations.md", ["25 minutes"]),
-    ("How long are checkpoint exports stored for operational review?", "relay-operations.md", ["45 days"]),
-    ("How long is intake open for manifest snapshots during the offline drill?", "offline-routing-drill.pdf", ["45 minutes"]),
-    ("Which hub validates batches in the offline routing diagram?", "offline-routing-drill.pdf", ["AMBER HUB"]),
-    ("Which region owns the Quarterly checkpoint batch in the ledger?", "regional-ledger.xlsx", ["Quarterly checkpoint"]),
-    ("Which desk approves the Amber queue?", "routing-catalog.xml", ["Meridian approval desk"]),
-    ("thoi han xu ly su co bao mat", "van-hanh-mien-nam.md", ["30 phút"]),
-    ("ban giao ca truc", "van-hanh-mien-nam.md", ["07:30", "19:30"]),
-    ("luu tru ho so kiem tra", "van-hanh-mien-nam.md", ["120 ngày"]),
+MULTIFORMAT_CASES = tuple(
+    (case["query"], case["expectedSourceFile"], case["expectedKeywords"])
+    for case in json.loads((ROOT / "docs/benchmarks/multiformat-13-cases.json").read_text(encoding="utf-8"))
 )
 
 OPENER = build_opener(HTTPCookieProcessor(http.cookiejar.CookieJar()))
