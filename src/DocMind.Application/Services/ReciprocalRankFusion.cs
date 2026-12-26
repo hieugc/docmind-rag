@@ -14,7 +14,10 @@ public static class ReciprocalRankFusion
         IReadOnlyList<RetrievalResult> vectorCandidates,
         IReadOnlyList<RetrievalResult> lexicalCandidates,
         int topK,
-        int k = DefaultK)
+        int k = DefaultK,
+        double vectorWeight = 1.0,
+        double lexicalWeight = 1.0,
+        IReadOnlyDictionary<Guid, double>? documentBoosts = null)
     {
         var byChunk = new Dictionary<Guid, FusionAccumulator>();
 
@@ -26,14 +29,14 @@ public static class ReciprocalRankFusion
                 item,
                 VectorScore: item.VectorScore,
                 LexicalScore: 0,
-                RrfScore: 1.0 / (k + rank));
+                RrfScore: vectorWeight / (k + rank));
         }
 
         for (var i = 0; i < lexicalCandidates.Count; i++)
         {
             var item = lexicalCandidates[i];
             var rank = i + 1;
-            var lexicalContribution = 1.0 / (k + rank);
+            var lexicalContribution = lexicalWeight / (k + rank);
 
             if (byChunk.TryGetValue(item.ChunkId, out var existing))
             {
@@ -54,6 +57,13 @@ public static class ReciprocalRankFusion
         }
 
         return byChunk.Values
+            .Select(x =>
+            {
+                if (documentBoosts is null || !documentBoosts.TryGetValue(x.Item.DocumentId, out var boost) || boost <= 0)
+                    return x;
+                var boosted = x.RrfScore * (1.0 + 0.85 * Math.Clamp(boost, 0.0, 1.0));
+                return x with { RrfScore = boosted };
+            })
             .OrderByDescending(x => x.RrfScore)
             .ThenByDescending(x => x.VectorScore)
             .Take(topK)

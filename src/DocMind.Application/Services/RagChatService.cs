@@ -245,30 +245,59 @@ public sealed class RagChatService(
             ? await reranker.RerankAsync(query, rawHits, topK, ct)
             : new RerankOutcome(rawHits.Take(topK).ToArray(), 0, false, false);
         var evidence = reranked.Results;
+        var topRerankScore = reranked.TopScore;
+        var filteredByCutoffCount = reranked.FilteredCount;
+        var scoreMap = reranked.Scores;
+        var cutoffAbstained = reranked.CutoffApplied && evidence.Count == 0;
         if (useTree && IsBroadQuery(query))
         {
             using var summaryActivity = DocMindTelemetry.ActivitySource.StartActivity("retrieval.tree_summaries");
             var summaries = await treeStore!.SearchSummariesAsync(vector, scope, Math.Min(topK, 2), ct);
             if (summaries.Count > 0)
             {
-                var merged = evidence.ToList();
-                foreach (var summary in summaries)
+                if (!cutoffAbstained)
                 {
-                    var index = merged.FindIndex(hit => hit.ChunkId == summary.ChunkId);
-                    if (index < 0) merged.Add(summary);
-                    else merged[index] = merged[index] with { ContextExcerpt = summary.ContextExcerpt };
+                    evidence = MergeSummaries(evidence, summaries);
                 }
-
-                evidence = merged;
+                else if (useReranker)
+                {
+                    // Broad queries still validate tree summaries against the reranker cutoff so
+                    // out-of-scope broad traps cannot bypass hard deterministic abstention.
+                    var scoredInputs = summaries
+                        .Select(s => string.IsNullOrWhiteSpace(s.ContextExcerpt) ? s : s with { Content = s.ContextExcerpt })
+                        .ToArray();
+                    var summaryOutcome = await reranker.RerankAsync(query, scoredInputs, Math.Min(topK, 2), ct);
+                    if (summaryOutcome.TopScore.HasValue)
+                    {
+                        topRerankScore = topRerankScore.HasValue
+                            ? Math.Max(topRerankScore.Value, summaryOutcome.TopScore.Value)
+                            : summaryOutcome.TopScore;
+                    }
+                    filteredByCutoffCount += summaryOutcome.FilteredCount;
+                    if (!summaryOutcome.CutoffApplied || summaryOutcome.Results.Count > 0)
+                    {
+                        var byChunkId = summaries.ToDictionary(s => s.ChunkId);
+                        evidence = summaryOutcome.Results
+                            .Select(r => byChunkId.GetValueOrDefault(r.ChunkId, r))
+                            .ToArray();
+                        if (summaryOutcome.Scores is { Count: > 0 })
+                        {
+                            var mergedScores = new Dictionary<Guid, double>(scoreMap ?? new Dictionary<Guid, double>());
+                            foreach (var pair in summaryOutcome.Scores)
+                                mergedScores[pair.Key] = pair.Value;
+                            scoreMap = mergedScores;
+                        }
+                    }
+                }
             }
         }
 
         var hits = useTree && evidence.Count > 0
             ? await treeStore!.ExpandContextAsync(evidence, scope, Math.Min(topK, 4), ct)
             : evidence;
-        if (reranked.Scores is { Count: > 0 } scoreMap && hits.Count > 0)
+        if (scoreMap is { Count: > 0 } resolvedScores && hits.Count > 0)
         {
-            hits = hits.Select(h => scoreMap.TryGetValue(h.ChunkId, out var score) ? h with { RerankScore = score } : h).ToArray();
+            hits = hits.Select(h => resolvedScores.TryGetValue(h.ChunkId, out var score) ? h with { RerankScore = score } : h).ToArray();
         }
         retrievalSw.Stop();
         DocMindTelemetry.RetrievalDurationMs.Record(retrievalSw.ElapsedMilliseconds);
@@ -276,8 +305,22 @@ public sealed class RagChatService(
         return (hits, new RetrievalMetrics(retrievalSw.ElapsedMilliseconds, embedSw.ElapsedMilliseconds,
             hits.Count, "", reranked.RerankMs, reranked.Reranked, reranked.FallbackUsed,
             Abstained: abstained,
-            TopRerankScore: reranked.TopScore,
-            FilteredByCutoffCount: reranked.FilteredCount), reranked.Results);
+            TopRerankScore: topRerankScore,
+            FilteredByCutoffCount: filteredByCutoffCount), reranked.Results);
+    }
+
+    private static IReadOnlyList<RetrievalResult> MergeSummaries(
+        IReadOnlyList<RetrievalResult> evidence,
+        IReadOnlyList<RetrievalResult> summaries)
+    {
+        var merged = evidence.ToList();
+        foreach (var summary in summaries)
+        {
+            var index = merged.FindIndex(hit => hit.ChunkId == summary.ChunkId);
+            if (index < 0) merged.Add(summary);
+            else merged[index] = merged[index] with { ContextExcerpt = summary.ContextExcerpt };
+        }
+        return merged;
     }
 
     private async Task<ChatSession> CreateSessionAsync(ChatRequest request, CancellationToken ct)

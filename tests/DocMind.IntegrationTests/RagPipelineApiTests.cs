@@ -377,8 +377,10 @@ public sealed class RagPipelineApiTests : IClassFixture<DocMindWebFactory>
         var rerankCalls = 0;
         using var rerankHandler = new StubRerankHandler(_ =>
         {
-            Interlocked.Increment(ref rerankCalls);
-            return """[{"index":0,"score":0.20}]""";
+            var call = Interlocked.Increment(ref rerankCalls);
+            // Call 1: quantum trap chunks (<0.5); Call 2: broad chunks (<0.5);
+            // Call 3: broad tree summary re-score (>=0.5); Call 4: quantum trap eval (<0.5).
+            return call == 3 ? """[{"index":0,"score":0.85}]""" : """[{"index":0,"score":0.20}]""";
         });
         var chatSpy = new CountingSpyChatClient();
         using var root = new DocMindWebFactory();
@@ -464,6 +466,60 @@ public sealed class RagPipelineApiTests : IClassFixture<DocMindWebFactory>
     private sealed class FixedHttpClientFactory(HttpMessageHandler handler) : IHttpClientFactory
     {
         public HttpClient CreateClient(string name) => new(handler, disposeHandler: false);
+    }
+
+    [Fact]
+    public async Task CrossEncoderCutoff_BroadTrapQueryDoesNotBypassCutoffWhenSummaryScoresLow()
+    {
+        using var spyChat = new CountingSpyChatClient();
+        using var root = new DocMindWebFactory();
+        using var factory = root.WithWebHostBuilder(b => b
+            .UseSetting("Rerank:Provider", "CrossEncoder")
+            .UseSetting("Rerank:Api", "Tei")
+            .UseSetting("Rerank:Endpoint", "https://fixture.test/rerank")
+            .UseSetting("Rerank:MinScore", "0.6")
+            .UseSetting("Rag:FullContextMaxTokens", "0")
+            .ConfigureTestServices(s =>
+            {
+                s.AddHttpClient("CrossEncoder").ConfigurePrimaryHttpMessageHandler(() => new LowScoringTeiHandler());
+                s.RemoveAll<IChatClient>();
+                s.AddSingleton<IChatClient>(spyChat);
+            }));
+        using var api = factory.CreateClient();
+        using var upload = await api.PostAsync("/api/documents",
+            CreateFileForm("hours.md", "Office hours run daily from 09:00 to 17:00 UTC.", "text/markdown"));
+        upload.EnsureSuccessStatusCode();
+        var queued = await upload.Content.ReadFromJsonAsync<JsonElement>();
+        await WaitForJobReadyAsync(api, queued.GetProperty("jobId").GetGuid());
+        var docId = queued.GetProperty("id").GetGuid();
+
+        spyChat.Calls = 0;
+        using var response = await api.PostAsJsonAsync("/api/chat/stream",
+            new ChatRequest("Summarize traffic fines in Decree 168", DocumentIds: [docId], TopK: 3));
+        response.EnsureSuccessStatusCode();
+        var raw = await response.Content.ReadAsStringAsync();
+        var citationsEvent = raw.Split('\n')
+            .Where(l => l.StartsWith("data:", StringComparison.Ordinal))
+            .Select(l => JsonSerializer.Deserialize<JsonElement>(l[5..]))
+            .Single(e => e.GetProperty("type").GetString() == "citations");
+
+        Assert.True(citationsEvent.GetProperty("metrics").GetProperty("abstained").GetBoolean());
+        Assert.Empty(citationsEvent.GetProperty("citations").EnumerateArray());
+        Assert.Equal(0, spyChat.Calls);
+    }
+
+    private sealed class LowScoringTeiHandler : HttpMessageHandler
+    {
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
+        {
+            using var doc = JsonDocument.Parse(await request.Content!.ReadAsStringAsync(ct));
+            var count = doc.RootElement.GetProperty("texts").GetArrayLength();
+            var scores = Enumerable.Range(0, count).Select(i => new { index = i, score = 0.05 });
+            return new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent(JsonSerializer.Serialize(scores), Encoding.UTF8, "application/json")
+            };
+        }
     }
 
     private sealed class CountingSpyChatClient : IChatClient

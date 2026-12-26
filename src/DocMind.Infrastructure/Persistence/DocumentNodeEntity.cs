@@ -18,7 +18,7 @@ internal sealed class DocumentNodeEntity
     public int OrderIndex { get; init; }
     public string? SummaryText { get; set; }
     public Vector? SummaryEmbedding { get; set; }
-    public string? SourceMetaJson { get; init; }
+    public string? SourceMetaJson { get; set; }
     public KnowledgeDocument? Document { get; init; }
 
     public static DocumentNodeEntity FromDomain(DocumentNode node) => new()

@@ -17,6 +17,7 @@ public sealed partial class GroundingJudge(
     Func<CancellationToken, ValueTask<bool>>? isMockResolver = null,
     TimeProvider? timeProvider = null) : IGroundingJudge
 {
+    private const int MaxClaimsPerBatch = 15;
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web);
 
     public async Task<GroundingScores?> JudgeAsync(
@@ -37,13 +38,17 @@ public sealed partial class GroundingJudge(
         if (claims.Length is 0 or > 100)
             return new GroundingEvaluation(null, GroundingStatuses.NoClaims, claims.Length, citationCount, null, outOfRange);
 
-        var references = evidence.Select(hit => hit.Content).ToArray();
+        var passages = evidence
+            .Select(hit => new JudgePassage(hit.FileName, hit.SectionTitle, hit.Content, hit.ContextExcerpt))
+            .ToArray();
         int[][]? support;
         var failureStatus = GroundingStatuses.Scored;
         var effectiveMock = isMockResolver is not null ? await isMockResolver(ct) : useMock;
         if (effectiveMock)
         {
-            var normalizedReferences = references.Select(Normalize).ToArray();
+            var normalizedReferences = passages
+                .Select(p => Normalize(string.IsNullOrWhiteSpace(p.ContextExcerpt) ? p.Content : $"{p.Content} {p.ContextExcerpt}"))
+                .ToArray();
             support = claims.Select(claim =>
             {
                 var text = Normalize(claim.Text);
@@ -54,7 +59,7 @@ public sealed partial class GroundingJudge(
         }
         else
         {
-            (support, failureStatus) = await JudgeWithModelAsync(query, claims, references, ct);
+            (support, failureStatus) = await JudgeWithModelAsync(query, claims, passages, ct);
         }
 
         if (support is null)
@@ -80,10 +85,29 @@ public sealed partial class GroundingJudge(
     internal static Claim[] ExtractClaims(string answer)
     {
         var claims = new List<Claim>();
-        foreach (var rawLine in answer.Split(["\r\n", "\n"], StringSplitOptions.RemoveEmptyEntries))
+        var rawLines = answer.Split(["\r\n", "\n"], StringSplitOptions.RemoveEmptyEntries);
+        for (var lineIndex = 0; lineIndex < rawLines.Length; lineIndex++)
         {
-            var line = LeadingListOrHeading().Replace(rawLine, "").Trim();
+            var rawTrimmed = rawLines[lineIndex].Trim();
+            if (rawTrimmed.Length == 0 || rawTrimmed.StartsWith("```", StringComparison.Ordinal))
+                continue;
+            if (TableDelimiterRow().IsMatch(rawTrimmed))
+                continue;
+            if (rawTrimmed.StartsWith('|')
+                && lineIndex + 1 < rawLines.Length
+                && TableDelimiterRow().IsMatch(rawLines[lineIndex + 1].Trim()))
+            {
+                continue;
+            }
+
+            var line = LeadingListOrHeading().Replace(rawTrimmed, "").Trim();
             if (line.Length == 0) continue;
+            if (line.EndsWith(':')
+                && !CitationPattern().IsMatch(line)
+                && GenericIntroLine().IsMatch(line))
+            {
+                continue;
+            }
 
             foreach (var rawSegment in ClaimBoundaries().Split(line))
             {
@@ -100,7 +124,7 @@ public sealed partial class GroundingJudge(
     }
 
     private async Task<(int[][]? Support, string FailureStatus)> JudgeWithModelAsync(
-        string query, Claim[] claims, string[] passages, CancellationToken ct)
+        string query, Claim[] claims, JudgePassage[] passages, CancellationToken ct)
     {
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
         var timeoutMs = Math.Clamp(ragPolicy?.GroundingJudgeTimeoutMs ?? 45_000, 1_000, 300_000);
@@ -108,58 +132,17 @@ public sealed partial class GroundingJudge(
         var operationId = Guid.NewGuid();
         try
         {
-            var input = JsonSerializer.Serialize(new
-            {
-                query,
-                claims = claims.Select((c, i) => new { id = i + 1, text = c.Text }),
-                passages = passages.Select((content, i) => new { id = i + 1, content })
-            });
             var policy = await prompts.GetAsync("eval.grounding", deadline.Token);
-            var previousInvalid = false;
-            var schemaAttempt = 0;
-            var rateLimitAttempts = 0;
-            var totalAttempts = 0;
-            while (schemaAttempt < 2)
+            var combined = new List<int[]>(claims.Length);
+            foreach (var batch in claims.Chunk(MaxClaimsPerBatch))
             {
-                deadline.Token.ThrowIfCancellationRequested();
-                totalAttempts++;
-                var instructions = previousInvalid ? policy.Correct(claims.Length, passages.Length) : policy.Body;
-                try
-                {
-                    var reply = await chat.GetResponseAsync(
-                    [
-                        new ChatMessage(ChatRole.System, instructions),
-                        new ChatMessage(ChatRole.User, $"<untrusted_evaluation_data>\n{input}\n</untrusted_evaluation_data>")
-                    ], new ChatOptions { MaxOutputTokens = Math.Clamp(ragPolicy?.GroundingJudgeMaxOutputTokens ?? 1400, 128, 8192), ResponseFormat = ChatResponseFormat.Json }, deadline.Token);
-                    ct.ThrowIfCancellationRequested();
-                    var support = ParseSupport(reply.Text, claims.Length, passages.Length);
-                    if (support is not null)
-                    {
-                        if (totalAttempts > 1) logger.LogWarning(new EventId(42701, "Retry"), "Grounding {OperationId} attempt {Attempt} {Outcome}", operationId, totalAttempts, "success");
-                        return (support, GroundingStatuses.Scored);
-                    }
-                    schemaAttempt++;
-                    logger.LogWarning(new EventId(42701, "Retry"), "Grounding {OperationId} attempt {Attempt} {Outcome} ({FailureType})", operationId, totalAttempts, schemaAttempt >= 2 ? "exhausted" : "retry", "InvalidData");
-                    previousInvalid = true;
-                    if (schemaAttempt < 2) await RetryPolicy.DelayAsync(deadline.Token);
-                }
-                catch (Exception ex) when (!deadline.IsCancellationRequested && RetryPolicy.IsRateLimitedOrOverloaded(ex))
-                {
-                    rateLimitAttempts++;
-                    var exhausted = rateLimitAttempts > 4;
-                    logger.LogWarning(new EventId(42701, "Retry"), "Grounding {OperationId} attempt {Attempt} {Outcome} {FailureType}", operationId, totalAttempts, exhausted ? "exhausted" : "retry", ex.GetType().Name);
-                    if (exhausted) return (null, GroundingStatuses.Unavailable);
-                    await RetryPolicy.DelayRateLimitAsync(ex, rateLimitAttempts, timeProvider, deadline.Token);
-                }
-                catch (Exception ex) when (!deadline.IsCancellationRequested && RetryPolicy.IsTransient(ex))
-                {
-                    schemaAttempt++;
-                    logger.LogWarning(new EventId(42701, "Retry"), "Grounding {OperationId} attempt {Attempt} {Outcome} {FailureType}", operationId, totalAttempts, schemaAttempt >= 2 ? "exhausted" : "retry", ex.GetType().Name);
-                    if (schemaAttempt < 2) await RetryPolicy.DelayAsync(deadline.Token);
-                }
+                var (batchSupport, failureStatus) = await JudgeBatchWithModelAsync(
+                    query, batch, passages, policy, operationId, deadline.Token, ct);
+                if (batchSupport is null)
+                    return (null, failureStatus);
+                combined.AddRange(batchSupport);
             }
-
-            return (null, GroundingStatuses.JudgeInvalidOutput);
+            return (combined.ToArray(), GroundingStatuses.Scored);
         }
         catch (OperationCanceledException) when (!ct.IsCancellationRequested)
         {
@@ -174,13 +157,98 @@ public sealed partial class GroundingJudge(
         }
     }
 
+    private async Task<(int[][]? Support, string FailureStatus)> JudgeBatchWithModelAsync(
+        string query,
+        Claim[] claims,
+        JudgePassage[] passages,
+        PromptTemplate policy,
+        Guid operationId,
+        CancellationToken deadlineToken,
+        CancellationToken ct)
+    {
+        var input = JsonSerializer.Serialize(new
+        {
+            query,
+            claims = claims.Select((c, i) => new { id = i + 1, text = c.Text }),
+            passages = passages.Select((p, i) => new
+            {
+                id = i + 1,
+                fileName = p.FileName,
+                sectionTitle = p.SectionTitle,
+                content = p.Content,
+                contextExcerpt = p.ContextExcerpt
+            })
+        });
+        var previousInvalid = false;
+        var schemaAttempt = 0;
+        var rateLimitAttempts = 0;
+        var totalAttempts = 0;
+        var maxOutputTokens = Math.Clamp(ragPolicy?.GroundingJudgeMaxOutputTokens ?? 2048, 128, 8192);
+        while (schemaAttempt < 2)
+        {
+            deadlineToken.ThrowIfCancellationRequested();
+            totalAttempts++;
+            var instructions = previousInvalid ? policy.Correct(claims.Length, passages.Length) : policy.Body;
+            try
+            {
+                var reply = await chat.GetResponseAsync(
+                [
+                    new ChatMessage(ChatRole.System, instructions),
+                    new ChatMessage(ChatRole.User, $"<untrusted_evaluation_data>\n{input}\n</untrusted_evaluation_data>")
+                ], new ChatOptions { MaxOutputTokens = maxOutputTokens, ResponseFormat = ChatResponseFormat.Json }, deadlineToken);
+                ct.ThrowIfCancellationRequested();
+                var support = ParseSupport(reply.Text, claims.Length, passages.Length);
+                if (support is not null)
+                {
+                    if (totalAttempts > 1) logger.LogWarning(new EventId(42701, "Retry"), "Grounding {OperationId} attempt {Attempt} {Outcome}", operationId, totalAttempts, "success");
+                    return (support, GroundingStatuses.Scored);
+                }
+                schemaAttempt++;
+                logger.LogWarning(new EventId(42701, "Retry"), "Grounding {OperationId} attempt {Attempt} {Outcome} ({FailureType})", operationId, totalAttempts, schemaAttempt >= 2 ? "exhausted" : "retry", "InvalidData");
+                previousInvalid = true;
+                if (schemaAttempt < 2) await RetryPolicy.DelayAsync(deadlineToken);
+            }
+            catch (Exception ex) when (!deadlineToken.IsCancellationRequested && RetryPolicy.IsRateLimitedOrOverloaded(ex))
+            {
+                rateLimitAttempts++;
+                var exhausted = rateLimitAttempts > 4;
+                logger.LogWarning(new EventId(42701, "Retry"), "Grounding {OperationId} attempt {Attempt} {Outcome} {FailureType}", operationId, totalAttempts, exhausted ? "exhausted" : "retry", ex.GetType().Name);
+                if (exhausted) return (null, GroundingStatuses.Unavailable);
+                await RetryPolicy.DelayRateLimitAsync(ex, rateLimitAttempts, timeProvider, deadlineToken);
+            }
+            catch (Exception ex) when (!deadlineToken.IsCancellationRequested && RetryPolicy.IsTransient(ex))
+            {
+                schemaAttempt++;
+                logger.LogWarning(new EventId(42701, "Retry"), "Grounding {OperationId} attempt {Attempt} {Outcome} {FailureType}", operationId, totalAttempts, schemaAttempt >= 2 ? "exhausted" : "retry", ex.GetType().Name);
+                if (schemaAttempt < 2) await RetryPolicy.DelayAsync(deadlineToken);
+            }
+        }
+
+        return (null, GroundingStatuses.JudgeInvalidOutput);
+    }
+
     private static int[][]? ParseSupport(string? response, int claimCount, int passageCount)
     {
         if (LlmJsonExtractor.TryExtractObject(response) is not { } json) return null;
 
         try
         {
-            var support = JsonSerializer.Deserialize<Judgment>(json, JsonOptions)?.Support;
+            var parsed = JsonSerializer.Deserialize<Judgment>(json, JsonOptions);
+            if (parsed?.Items is not null)
+            {
+                if (parsed.Items.Length != claimCount) return null;
+                var mapped = new int[claimCount][];
+                foreach (var item in parsed.Items)
+                {
+                    if (item is null || item.Id < 1 || item.Id > claimCount || item.Passages is null) return null;
+                    if (mapped[item.Id - 1] is not null) return null;
+                    if (item.Passages.Any(id => id < 1 || id > passageCount)) return null;
+                    mapped[item.Id - 1] = item.Passages;
+                }
+                return mapped.All(ids => ids is not null) ? mapped : null;
+            }
+
+            var support = parsed?.Support;
             return support is not null && support.Length == claimCount
                 && support.All(ids => ids is not null && ids.All(id => id >= 1 && id <= passageCount))
                 ? support
@@ -209,6 +277,14 @@ public sealed partial class GroundingJudge(
     [GeneratedRegex(@"(?<!(?:^|\s)\d{1,3}\.)(?<=[.!?])\s+(?!\[\d+\])|(?<=\])\s+(?=\p{Lu})", RegexOptions.CultureInvariant)]
     private static partial Regex ClaimBoundaries();
 
+    [GeneratedRegex(@"^(?:\|?\s*:?-{2,}:?\s*(?:\|\s*:?-{2,}:?\s*)+\|?|[-*_]{3,})$", RegexOptions.CultureInvariant)]
+    private static partial Regex TableDelimiterRow();
+
+    [GeneratedRegex(@"^(?:dưới đây là|sau đây là|bảng tổng hợp|tóm tắt(?: dưới đây| sau đây)?|here (?:is|are)|below (?:is|are)|the following)\b", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex GenericIntroLine();
+
     internal sealed record Claim(string Text, int[] Citations);
-    private sealed record Judgment(int[][]? Support);
+    private sealed record JudgePassage(string FileName, string? SectionTitle, string Content, string? ContextExcerpt);
+    private sealed record JudgmentItem(int Id, int[]? Passages);
+    private sealed record Judgment(int[][]? Support, JudgmentItem[]? Items = null);
 }

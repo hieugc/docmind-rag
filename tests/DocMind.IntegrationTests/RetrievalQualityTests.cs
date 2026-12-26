@@ -868,6 +868,190 @@ public sealed class RetrievalQualityTests
         }
     }
 
+    [Fact]
+    public async Task StructuredTableQuery_NaturalLanguageProseWithoutColumnMatch_FallsBackToNull()
+    {
+        using var factory = new DocMindWebFactory();
+        using var scope = factory.Services.CreateScope();
+        var services = scope.ServiceProvider;
+        const string csv = "Region,Amount\nNorth,10\nSouth,20\n";
+        var doc = await IngestAsync(services, Encoding.UTF8.GetBytes(csv), "Orders.csv", "text/csv");
+
+        var service = ActivatorUtilities.CreateInstance<StructuredTableQueryService>(services);
+        var scopeFilter = new RetrievalScope(doc.NotebookId, null, null, null);
+
+        var proseResult = await service.TryAnswerAsync(
+            "What is the maximum clock frequency of the STM32H743 microcontroller Cortex-M7 core?",
+            scopeFilter);
+        Assert.Null(proseResult);
+
+        var invalidSql = await service.TryAnswerAsync("SUM(MissingCol) FROM Orders", scopeFilter);
+        Assert.NotNull(invalidSql);
+        Assert.Contains("missing", invalidSql!.Text, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [PostgresFact]
+    public async Task TwoStageTopicRouting_PrioritizesTargetDocumentOverBoilerplateDistractors()
+    {
+        using var db = TestPostgresDatabase.Create();
+        var tenant = new MutableTenantContext();
+        tenant.Set(Guid.NewGuid(), null, "Admin", true);
+        await using var ctx = new DocMindDbContext(
+            new DbContextOptionsBuilder<DocMindDbContext>().UseNpgsql(db.ConnectionString, n => n.UseVector()).Options,
+            tenant);
+        var postgres = new PostgresDocumentStore(ctx, tenant);
+        var notebook = await postgres.EnsureDefaultNotebookAsync();
+
+        static float[] MakeVector(float x, float y)
+        {
+            var vec = new float[1536];
+            vec[0] = x;
+            vec[1] = y;
+            return vec;
+        }
+
+        KnowledgeDocument BuildWithRootSummary(string fileName, string content, float[] chunkVec, float[] summaryVec, string category)
+        {
+            var doc = new KnowledgeDocument
+            {
+                TenantId = tenant.TenantId,
+                NotebookId = notebook.Id,
+                FileName = fileName,
+                ContentType = "text/markdown",
+                ContentHash = Guid.NewGuid().ToString("N"),
+                Status = DocumentStatus.Indexed,
+                ChunkCount = 1,
+                TreeRevision = 1
+            };
+            var root = DocumentTreeBuilder.CreateRoot(doc) with
+            {
+                SummaryText = content,
+                SummaryEmbedding = summaryVec,
+                SourceMetaJson = DocumentSourceMeta.Serialize(new DocumentSourceMeta())
+            };
+            var section = new DocumentNode
+            {
+                Id = Guid.NewGuid(),
+                TenantId = tenant.TenantId,
+                NotebookId = notebook.Id,
+                DocumentId = doc.Id,
+                ParentId = root.Id,
+                Path = $"{root.Path}.n_01",
+                NodeType = DocumentNodeType.Section,
+                Title = category,
+                Depth = 1,
+                OrderIndex = 1
+            };
+            doc.Nodes.Add(root);
+            doc.Nodes.Add(section);
+            doc.Chunks.Add(new DocumentChunk
+            {
+                DocumentId = doc.Id,
+                NodeId = section.Id,
+                ChunkIndex = 0,
+                Content = content,
+                SectionTitle = category,
+                Embedding = chunkVec
+            });
+            return doc;
+        }
+
+        for (var i = 1; i <= 4; i++)
+        {
+            await postgres.SaveAsync(BuildWithRootSummary(
+                $"distractor-{i}.md",
+                "Bao cao tinh hinh phat hanh trai phieu doanh nghiep thi truong nam 2025. Bao cao tinh hinh phat hanh trai phieu.",
+                MakeVector(0.71f, 0.70f),
+                MakeVector(0.05f, 0.99f),
+                "Noise"));
+        }
+
+        var target = BuildWithRootSummary(
+            "bond-market-report.md",
+            "Tong khoi luong trai phieu doanh nghiep nam 2025 dat 420 nghin ty dong.",
+            MakeVector(0.70f, 0.71f),
+            MakeVector(0.99f, 0.05f),
+            "Finance");
+        await postgres.SaveAsync(target);
+
+        var hits = await postgres.HybridSearchAsync(
+            "tinh hinh phat hanh trai phieu doanh nghiep nam 2025",
+            MakeVector(1f, 0f),
+            topK: 1,
+            notebookId: notebook.Id);
+
+        Assert.Equal(target.Id, Assert.Single(hits).DocumentId);
+    }
+
+    [Fact]
+    public async Task GroundingJudge_ExposesContextExcerptAndFileName_FiltersStructuralMarkdown_AndBatchesOver15Claims()
+    {
+        var answerLines = new List<string>
+        {
+            "Dưới đây là bảng tổng hợp chi tiết:",
+            "| Chỉ tiêu | Giá trị |",
+            "|---|---|"
+        };
+        for (var i = 1; i <= 18; i++)
+            answerLines.Add($"{i}. Chỉ tiêu số {i} đạt giá trị 99.{i}% [1].");
+
+        using var chat = new BatchRecordingJudgeClient();
+        var judge = new GroundingJudge(chat, NullLogger<GroundingJudge>.Instance, useMock: false, prompts: PromptBaselineTests.Session());
+        var evidence = new RetrievalResult(
+            Guid.NewGuid(),
+            Guid.NewGuid(),
+            "mof-report.pdf",
+            0,
+            "Bảng tổng hợp chỉ tiêu chính.",
+            "Bảng 1",
+            null,
+            0,
+            0,
+            0,
+            ContextExcerpt: "Detail row 18 verified at 99.18%.");
+
+        var detailed = await judge.JudgeDetailedAsync("Tóm tắt các chỉ tiêu?", string.Join('\n', answerLines), [evidence]);
+
+        Assert.Equal(GroundingStatuses.Scored, detailed.Status);
+        Assert.Equal(1.0, detailed.Scores?.FaithfulnessScore);
+        Assert.Equal(1.0, detailed.Scores?.CitationAccuracy);
+        Assert.True(chat.Batches.Count >= 2, $"Expected >=2 batches for 18 claims, got {chat.Batches.Count}.");
+
+        var allClaims = chat.Batches.SelectMany(b => b.Claims).ToArray();
+        Assert.DoesNotContain(allClaims, c => c.Contains("|---|", StringComparison.Ordinal));
+        Assert.DoesNotContain(allClaims, c => c.StartsWith("Dưới đây là", StringComparison.OrdinalIgnoreCase));
+        Assert.Equal(18, allClaims.Length);
+        Assert.Equal("mof-report.pdf", chat.Batches[0].FirstPassageFileName);
+        Assert.Equal("Detail row 18 verified at 99.18%.", chat.Batches[0].FirstPassageContextExcerpt);
+    }
+
+    private sealed class BatchRecordingJudgeClient() : DelegatingChatClient(new MockChatClient())
+    {
+        public sealed record CapturedBatch(string[] Claims, string? FirstPassageFileName, string? FirstPassageContextExcerpt);
+        public List<CapturedBatch> Batches { get; } = [];
+
+        public override Task<ChatResponse> GetResponseAsync(
+            IEnumerable<ChatMessage> messages, ChatOptions? options = null, CancellationToken cancellationToken = default)
+        {
+            var payload = ReadPayload(messages.Last().Text ?? "", "untrusted_evaluation_data");
+            var claims = payload.GetProperty("claims").EnumerateArray()
+                .Select(c => c.GetProperty("text").GetString() ?? "")
+                .ToArray();
+            var passage = payload.GetProperty("passages")[0];
+            var fileName = passage.TryGetProperty("fileName", out var fn) ? fn.GetString() : null;
+            var excerpt = passage.TryGetProperty("contextExcerpt", out var ex) ? ex.GetString() : null;
+            Batches.Add(new CapturedBatch(claims, fileName, excerpt));
+
+            if (Batches.Count % 2 == 0)
+            {
+                var items = Enumerable.Range(1, claims.Length).Select(id => new { id, passages = new[] { 1 } }).ToArray();
+                return Task.FromResult(new ChatResponse(new ChatMessage(ChatRole.Assistant, JsonSerializer.Serialize(new { items }))));
+            }
+            var support = Enumerable.Repeat(new[] { 1 }, claims.Length).ToArray();
+            return Task.FromResult(new ChatResponse(new ChatMessage(ChatRole.Assistant, JsonSerializer.Serialize(new { support }))));
+        }
+    }
+
     private static KnowledgeDocument BuildDocument(Guid tenant, Guid notebook, string text, string fileName = "vietnamese.md")
     {
         var doc = new KnowledgeDocument

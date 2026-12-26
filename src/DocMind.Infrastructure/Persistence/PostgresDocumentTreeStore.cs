@@ -76,6 +76,7 @@ public sealed partial class PostgresDocumentStore
             var summary = summaries[entity.Id];
             entity.SummaryText = summary.SummaryText;
             entity.SummaryEmbedding = summary.SummaryEmbedding is null ? null : new Vector(summary.SummaryEmbedding);
+            entity.SourceMetaJson = summary.SourceMetaJson;
         }
         await db.SaveChangesAsync(ct);
         await tx.CommitAsync(ct);
@@ -191,6 +192,71 @@ public sealed partial class PostgresDocumentStore
             var breadcrumb = DocumentTreeContext.BuildBreadcrumb(evidence.NodeId, lookup);
             return breadcrumb is null ? evidence : evidence with { Breadcrumb = breadcrumb };
         }).ToArray();
+    }
+
+    public async Task<IReadOnlyList<RoutedDocumentScore>> RouteDocumentScoresAsync(
+        string query,
+        float[] queryEmbedding,
+        RetrievalScope scope,
+        int maxDocuments = 4,
+        CancellationToken ct = default)
+    {
+        if (scope.DocumentId.HasValue || scope.NodeIds is { Count: > 0 } || scope.DocumentIds is { Count: > 0 and <= 3 })
+            return [];
+
+        var scopedDocuments = ScopedDocuments(scope);
+        var totalDocs = await scopedDocuments.CountAsync(ct);
+        if (totalDocs <= 3) return [];
+
+        var embedding = new Vector(queryEmbedding);
+        var roots = await db.Nodes.AsNoTracking()
+            .Where(node => scopedDocuments.Any(doc => doc.Id == node.DocumentId)
+                && node.NodeType == DocumentNodeType.Document
+                && node.SummaryEmbedding != null)
+            .Select(node => new
+            {
+                node.DocumentId,
+                FileName = node.Document!.FileName,
+                node.SummaryText,
+                node.SourceMetaJson,
+                Distance = node.SummaryEmbedding!.CosineDistance(embedding)
+            })
+            .ToListAsync(ct);
+        if (roots.Count == 0) return [];
+
+        var queryTerms = AccentInsensitiveText.ExtractQueryTerms(query);
+        var scored = new List<RoutedDocumentScore>(roots.Count);
+        foreach (var root in roots)
+        {
+            var semanticScore = double.IsFinite(root.Distance)
+                ? Math.Clamp(1.0 - root.Distance, 0.0, 1.0)
+                : 0.0;
+            var meta = DocumentSourceMeta.Deserialize(root.SourceMetaJson);
+            var tagSource = string.Join(' ', new[]
+            {
+                root.FileName,
+                meta?.Category ?? string.Empty,
+                meta?.Tags is { Count: > 0 } ? string.Join(' ', meta.Tags) : string.Empty
+            });
+            var metaTerms = AccentInsensitiveText.Terms(tagSource).ToHashSet(StringComparer.Ordinal);
+            var summaryTerms = AccentInsensitiveText.Terms(root.SummaryText ?? string.Empty).ToHashSet(StringComparer.Ordinal);
+
+            var metaHits = queryTerms.Length == 0 ? 0.0 : queryTerms.Count(metaTerms.Contains) / (double)queryTerms.Length;
+            var summaryHits = queryTerms.Length == 0 ? 0.0 : queryTerms.Count(summaryTerms.Contains) / (double)queryTerms.Length;
+            var combined = Math.Min(1.0, semanticScore + 0.12 * metaHits + 0.05 * summaryHits);
+            scored.Add(new RoutedDocumentScore(root.DocumentId, combined));
+        }
+
+        var ordered = scored.OrderByDescending(x => x.Score).ThenBy(x => x.DocumentId).ToList();
+        var topScore = ordered[0].Score;
+        if (topScore <= 0.12) return [];
+
+        var threshold = Math.Max(0.15, topScore * 0.65);
+        var selected = ordered
+            .Where((item, index) => index == 0 || item.Score >= threshold)
+            .Take(Math.Clamp(maxDocuments, 1, 8))
+            .ToArray();
+        return selected;
     }
 
     private IQueryable<KnowledgeDocument> ScopedDocuments(RetrievalScope scope)

@@ -200,6 +200,59 @@ public sealed class ContextualRetrievalTests
     }
 
     [Fact]
+    public async Task CrossEncoder_IncludesSafeStructuralPathAndSectionWithoutLeakingFileName()
+    {
+        string[]? capturedTexts = null;
+        string? rawPayload = null;
+        var handler = new CaptureTeiHandler(body =>
+        {
+            rawPayload = body;
+            using var doc = JsonDocument.Parse(body);
+            capturedTexts = doc.RootElement.GetProperty("texts").EnumerateArray().Select(e => e.GetString()!).ToArray();
+        });
+        using var root = new DocMindWebFactory();
+        using var factory = root.WithWebHostBuilder(b => b
+            .UseSetting("Rerank:Provider", "CrossEncoder")
+            .UseSetting("Rerank:Api", "Tei")
+            .UseSetting("Rerank:Endpoint", "https://fixture.test/rerank")
+            .ConfigureTestServices(s => s.AddHttpClient("CrossEncoder").ConfigurePrimaryHttpMessageHandler(() => handler)));
+        using var scope = factory.Services.CreateScope();
+        var ranker = scope.ServiceProvider.GetRequiredService<IReranker>();
+
+        var xmlCandidate = new RetrievalResult(
+            Guid.NewGuid(), Guid.NewGuid(), "secret-invoice.xml", 1,
+            "Network cable", "Name", null, 0.8, 0, 0.8,
+            SourceMeta: new DocumentSourceMeta(Xpath: "/*[local-name()='Invoice' and namespace-uri()='urn:test']/*[local-name()='InvoiceLine'][5]/*[local-name()='Item']/*[local-name()='Name']"));
+        var tableCandidate = new RetrievalResult(
+            Guid.NewGuid(), Guid.NewGuid(), "secret-report.docx", 2,
+            "| Books | 1 |", "Tables", null, 0.7, 0, 0.7);
+        var plainCandidate = new RetrievalResult(
+            Guid.NewGuid(), Guid.NewGuid(), "secret-plain.txt", 3,
+            "plain body", null, null, 0.6, 0, 0.6);
+
+        await ranker.RerankAsync("What Cat5 item appears on InvoiceLine 5?", [xmlCandidate, tableCandidate, plainCandidate], 3);
+
+        Assert.NotNull(capturedTexts);
+        Assert.DoesNotContain("secret-invoice.xml", rawPayload);
+        Assert.DoesNotContain("secret-report.docx", rawPayload);
+        Assert.DoesNotContain("secret-plain.txt", rawPayload);
+        Assert.Contains("Invoice / InvoiceLine[5] / Item / Name", capturedTexts![0], StringComparison.Ordinal);
+        Assert.Contains("Network cable", capturedTexts[0], StringComparison.Ordinal);
+        Assert.StartsWith("[Tables]\n| Books | 1 |", capturedTexts[1], StringComparison.Ordinal);
+        Assert.Equal("plain body", capturedTexts[2]);
+    }
+
+    private sealed class CaptureTeiHandler(Action<string> onBody) : HttpMessageHandler
+    {
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
+        {
+            onBody(await request.Content!.ReadAsStringAsync(ct));
+            const string payload = """[{"index":0,"score":0.9},{"index":1,"score":0.5},{"index":2,"score":0.1}]""";
+            return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(payload) };
+        }
+    }
+
+    [Fact]
     public async Task DocumentIngestion_SubBatchesChunks_AndClampsOversizedEmbeddingInputOnly()
     {
         var recorder = new RecordingEmbeddingGenerator();
@@ -489,6 +542,75 @@ public sealed class ContextualRetrievalTests
             var tree = await sp.GetRequiredService<IDocumentTreeStore>().GetTreeAsync(docId);
             Assert.NotNull(tree);
             Assert.False(tree!.Document.SummaryPending);
+        }
+    }
+
+    [Fact]
+    public async Task DocumentTreeSummary_ExtractsCategoryAndTagsIntoRootMetadata_WhilePreservingPlainText()
+    {
+        using var root = new DocMindWebFactory();
+        using var factory = root.WithWebHostBuilder(b => b.ConfigureTestServices(s =>
+        {
+            s.RemoveAll<IChatClient>();
+            s.AddSingleton<IChatClient>(new RootJsonSummaryClient());
+        }));
+        using var scope = factory.Services.CreateScope();
+        var sp = scope.ServiceProvider;
+        var treeService = new DocumentTreeSummaryService(
+            sp.GetRequiredService<IChatClient>(),
+            sp.GetRequiredService<IEmbeddingGenerator<string, Embedding<float>>>(),
+            useMock: false,
+            PromptBaselineTests.Session());
+
+        var doc = new DocMind.Domain.Entities.KnowledgeDocument
+        {
+            FileName = "bond-report.pdf",
+            ContentType = "application/pdf",
+            ContentHash = "bond-hash"
+        };
+        var rootNode = DocumentTreeBuilder.CreateRoot(doc);
+        var section = new DocMind.Domain.Entities.DocumentNode
+        {
+            Id = Guid.NewGuid(),
+            TenantId = doc.TenantId,
+            NotebookId = doc.NotebookId,
+            DocumentId = doc.Id,
+            ParentId = rootNode.Id,
+            Path = $"{rootNode.Path}.sec_1",
+            NodeType = DocMind.Domain.Entities.DocumentNodeType.Section,
+            Title = "Chi tiết",
+            Depth = 1,
+            OrderIndex = 1
+        };
+        var chunk = new DocMind.Domain.Entities.DocumentChunk
+        {
+            DocumentId = doc.Id,
+            ChunkIndex = 0,
+            NodeId = section.Id,
+            Content = "Tổng khối lượng trái phiếu phát hành năm 2025."
+        };
+
+        var summarized = await treeService.SummarizeAsync([rootNode, section], [chunk]);
+        var updatedRoot = Assert.Single(summarized, n => n.NodeType == DocMind.Domain.Entities.DocumentNodeType.Document);
+        var updatedSection = Assert.Single(summarized, n => n.NodeType == DocMind.Domain.Entities.DocumentNodeType.Section);
+
+        Assert.Equal("Tóm tắt thị trường trái phiếu.", updatedRoot.SummaryText);
+        Assert.Equal("Chi tiết mục 1.", updatedSection.SummaryText);
+        var rootMeta = DocumentSourceMeta.Deserialize(updatedRoot.SourceMetaJson);
+        Assert.Equal("Finance/Accounting", rootMeta?.Category);
+        Assert.Contains("trái phiếu", rootMeta?.Tags ?? []);
+    }
+
+    private sealed class RootJsonSummaryClient() : DelegatingChatClient(new MockChatClient())
+    {
+        public override Task<ChatResponse> GetResponseAsync(
+            IEnumerable<ChatMessage> messages, ChatOptions? options = null, CancellationToken cancellationToken = default)
+        {
+            var userText = messages.LastOrDefault()?.Text ?? "";
+            var reply = userText.Contains("bond-report.pdf", StringComparison.Ordinal)
+                ? """{"category":"Finance/Accounting","tags":["trái phiếu","2025"],"summary":"Tóm tắt thị trường trái phiếu."}"""
+                : "Chi tiết mục 1.";
+            return Task.FromResult(new ChatResponse(new ChatMessage(ChatRole.Assistant, reply)));
         }
     }
 

@@ -60,7 +60,7 @@ public sealed class RagOptions
     public int? ChatMaxOutputTokens { get; set; }
     public int QueryRewriteMaxOutputTokens { get; set; } = 250;
     public int TreeSummaryMaxOutputTokens { get; set; } = 300;
-    public int GroundingJudgeMaxOutputTokens { get; set; } = 1400;
+    public int GroundingJudgeMaxOutputTokens { get; set; } = 2048;
     public int EvaluationMaxOutputTokens { get; set; } = 1200;
     public int QueryRewriteTimeoutMs { get; set; } = 8000;
     public bool EnableQueryRewrite { get; set; } = true;

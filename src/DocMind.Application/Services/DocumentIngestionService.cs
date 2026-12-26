@@ -303,11 +303,36 @@ public sealed partial class DocumentIngestionService(
         doc.Nodes.AddRange(builder.Build());
         doc.ChunkCount = drafts.Count;
 
+        if (summaryService is not null)
+        {
+            try
+            {
+                var summaryDrafts = drafts.Select(draft => new DocumentChunk
+                {
+                    DocumentId = doc.Id,
+                    ChunkIndex = draft.Index,
+                    NodeId = draft.NodeId,
+                    Content = draft.Content
+                }).ToArray();
+                var summarized = await summaryService.SummarizeAsync(doc.Nodes, summaryDrafts, ct);
+                doc.Nodes.Clear();
+                doc.Nodes.AddRange(summarized);
+                doc.SummaryPending = false;
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                System.Diagnostics.Activity.Current?.AddEvent(new("document.summary.deferred"));
+            }
+        }
+
+        var rootMeta = DocumentSourceMeta.Deserialize(
+            doc.Nodes.FirstOrDefault(n => n.NodeType == DocumentNodeType.Document)?.SourceMetaJson);
+
         var embedSw = Stopwatch.StartNew();
         var stage3Ref = stageContext?.ResolvedStage3ConfigHash ?? hash;
         var stage4Hash = ComputeStage4ConfigHash(stage3Ref, maxChars, overlapChars, embeddingPolicy);
         var activeStageStore = stageContext?.StageStore ?? stageStore;
-        var embedInputs = drafts.Select(d => EmbeddingText(doc.FileName, d)).ToArray();
+        var embedInputs = drafts.Select(d => EmbeddingText(doc.FileName, d, rootMeta)).ToArray();
         var inputHashes = embedInputs.Select(HashTextHex).ToArray();
 
         stageContext?.Tracker.UpdateEmbed("Processing", 0, drafts.Count, 0, 0);
@@ -380,20 +405,6 @@ public sealed partial class DocumentIngestionService(
 
         doc.Sheets.AddRange(SpreadsheetProfiles.Create(doc, sheets));
 
-        if (summaryService is not null)
-        {
-            try
-            {
-                var summarized = await summaryService.SummarizeAsync(doc.Nodes, doc.Chunks, ct);
-                doc.Nodes.Clear();
-                doc.Nodes.AddRange(summarized);
-                doc.SummaryPending = false;
-            }
-            catch (Exception ex) when (ex is not OperationCanceledException)
-            {
-                System.Diagnostics.Activity.Current?.AddEvent(new("document.summary.deferred"));
-            }
-        }
         embedSw.Stop();
         if (stageContext is not null)
         {
@@ -521,9 +532,11 @@ public sealed partial class DocumentIngestionService(
                 DocumentSourceMeta.Serialize(meta with { FigureUrl = null }));
     }
 
-    private string EmbeddingText(string fileName, ChunkDraft draft)
+    private string EmbeddingText(string fileName, ChunkDraft draft, DocumentSourceMeta? rootMeta = null)
         => embeddingPolicy?.ContextualPrefix == true
-            ? new EmbeddingContext(fileName, draft.PageNumber, draft.SectionTitle).Prefix(draft.Content)
+            ? new EmbeddingContext(
+                fileName, draft.PageNumber, draft.SectionTitle, rootMeta?.Category, rootMeta?.Tags)
+                .Prefix(draft.Content)
             : draft.Content;
 
     public async Task<DocumentChunk?> ReindexChunkAsync(

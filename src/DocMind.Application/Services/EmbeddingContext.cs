@@ -2,10 +2,19 @@ using Microsoft.Extensions.AI;
 
 namespace DocMind.Application.Services;
 
-public sealed record EmbeddingContext(string Document, int? Page, string? Section)
+public sealed record EmbeddingContext(
+    string Document,
+    int? Page,
+    string? Section,
+    string? Category = null,
+    IReadOnlyList<string>? Tags = null)
 {
     public string Prefix(string content)
-        => $"[{Document} | {(Page.HasValue ? $"Page {Page}" : "")} | {Section}]\n{content}";
+    {
+        var categoryPart = !string.IsNullOrWhiteSpace(Category) ? $" | Category: {Category}" : "";
+        var tagsPart = Tags is { Count: > 0 } ? $" | Tags: {string.Join(", ", Tags)}" : "";
+        return $"[{Document}{categoryPart}{tagsPart} | {(Page.HasValue ? $"Page {Page}" : "")} | {Section}]\n{content}";
+    }
 }
 
 public sealed record EmbeddingPolicy(
@@ -20,7 +29,7 @@ public sealed record RagContextPolicy(
     int? ChatMaxOutputTokens = null,
     int QueryRewriteMaxOutputTokens = 250,
     int TreeSummaryMaxOutputTokens = 300,
-    int GroundingJudgeMaxOutputTokens = 1400,
+    int GroundingJudgeMaxOutputTokens = 2048,
     int EvaluationMaxOutputTokens = 1200,
     int QueryRewriteTimeoutMs = 8000,
     bool EnableQueryRewrite = true,

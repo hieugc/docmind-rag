@@ -452,10 +452,25 @@ public sealed partial class PostgresDocumentStore(
             })
             .ToListAsync(ct);
 
-    public Task<EmbeddingContext?> GetEmbeddingContextAsync(Guid chunkId, CancellationToken ct = default)
-        => db.Chunks.AsNoTracking()
+    public async Task<EmbeddingContext?> GetEmbeddingContextAsync(Guid chunkId, CancellationToken ct = default)
+    {
+        var row = await db.Chunks.AsNoTracking()
             .Where(c => c.Id == chunkId && c.Document != null && c.Document.DeletedFromWorkspaceAtUtc == null)
-            .Select(c => new EmbeddingContext(c.Document!.FileName, c.PageNumber, c.SectionTitle)).FirstOrDefaultAsync(ct);
+            .Select(c => new
+            {
+                c.Document!.FileName,
+                c.PageNumber,
+                c.SectionTitle,
+                RootMetaJson = db.Nodes
+                    .Where(n => n.DocumentId == c.DocumentId && n.NodeType == DocumentNodeType.Document)
+                    .Select(n => n.SourceMetaJson)
+                    .FirstOrDefault()
+            })
+            .FirstOrDefaultAsync(ct);
+        if (row is null) return null;
+        var rootMeta = DocumentSourceMeta.Deserialize(row.RootMetaJson);
+        return new EmbeddingContext(row.FileName, row.PageNumber, row.SectionTitle, rootMeta?.Category, rootMeta?.Tags);
+    }
 
     public async Task<DocumentChunk?> UpdateChunkAsync(
         Guid chunkId,
@@ -794,30 +809,37 @@ public sealed partial class PostgresDocumentStore(
         var scope = new RetrievalScope(notebookId, documentIdFilter, documentIds, selectedNodeIds);
         var baseQuery = ScopedChunks(scope);
 
-        var vectorHits = await baseQuery
-            .Where(c => c.Embedding != null)
-            .Select(c => new
-            {
-                c.Id,
-                c.DocumentId,
-                FileName = c.Document!.FileName,
-                c.ChunkIndex,
-                c.Content,
-                c.SectionTitle,
-                c.PageNumber,
-                c.IsOcr,
-                c.OcrConfidence,
-                c.NeedsReview,
-                c.NodeId,
-                c.SourceMetaJson,
-                Distance = c.Embedding!.CosineDistance(queryVector)
-            })
-            .OrderBy(x => x.Distance)
-            .Take(candidateLimit)
-            .ToListAsync(ct);
+        var routed = vectorOnly
+            ? []
+            : await RouteDocumentScoresAsync(query, queryEmbedding, scope, Math.Clamp(topK, 3, 5), ct);
+        var routedDocIds = routed.Select(r => r.DocumentId).ToArray();
+        var docBoosts = routed.Count > 0 ? routed.ToDictionary(r => r.DocumentId, r => r.Score) : null;
 
-        var vectorResults = vectorHits
-            .Select(x => new RetrievalResult(
+        async Task<List<RetrievalResult>> QueryVectorAsync(IQueryable<DocumentChunkEntity> source, int limit)
+        {
+            var rows = await source
+                .Where(c => c.Embedding != null)
+                .Select(c => new
+                {
+                    c.Id,
+                    c.DocumentId,
+                    FileName = c.Document!.FileName,
+                    c.ChunkIndex,
+                    c.Content,
+                    c.SectionTitle,
+                    c.PageNumber,
+                    c.IsOcr,
+                    c.OcrConfidence,
+                    c.NeedsReview,
+                    c.NodeId,
+                    c.SourceMetaJson,
+                    Distance = c.Embedding!.CosineDistance(queryVector)
+                })
+                .OrderBy(x => x.Distance)
+                .Take(limit)
+                .ToListAsync(ct);
+
+            return rows.Select(x => new RetrievalResult(
                 x.Id,
                 x.DocumentId,
                 x.FileName,
@@ -833,15 +855,58 @@ public sealed partial class PostgresDocumentStore(
                 NeedsReview: x.NeedsReview,
                 NodeId: x.NodeId,
                 SourceMeta: DocumentSourceMeta.Deserialize(x.SourceMetaJson)))
-            .ToList();
+                .ToList();
+        }
+
+        List<RetrievalResult> vectorResults;
+        if (routedDocIds.Length > 0)
+        {
+            var routedLimit = Math.Max(topK * 2, 12);
+            var routedVector = await QueryVectorAsync(baseQuery.Where(c => routedDocIds.Contains(c.DocumentId)), routedLimit);
+            var globalVector = await QueryVectorAsync(baseQuery, candidateLimit);
+            vectorResults = routedVector
+                .Concat(globalVector)
+                .DistinctBy(x => x.ChunkId)
+                .Take(candidateLimit)
+                .ToList();
+        }
+        else
+        {
+            vectorResults = await QueryVectorAsync(baseQuery, candidateLimit);
+        }
 
         if (vectorOnly) return vectorResults.Take(topK).ToArray();
 
-        var lexicalResults = AccentInsensitiveText.HasCjk(query)
-            ? await SearchCjkLexicalAsync(baseQuery, query, candidateLimit, ct)
-            : await SearchCascadingUnaccentFtsAsync(baseQuery, query, topK, candidateLimit, ct);
+        async Task<List<RetrievalResult>> QueryLexicalAsync(IQueryable<DocumentChunkEntity> source, int limit)
+            => AccentInsensitiveText.HasCjk(query)
+                ? await SearchCjkLexicalAsync(source, query, limit, ct)
+                : await SearchCascadingUnaccentFtsAsync(source, query, topK, limit, ct);
 
-        return ReciprocalRankFusion.Fuse(vectorResults, lexicalResults, topK);
+        List<RetrievalResult> lexicalResults;
+        if (routedDocIds.Length > 0)
+        {
+            var routedLexical = await QueryLexicalAsync(
+                baseQuery.Where(c => routedDocIds.Contains(c.DocumentId)),
+                Math.Max(topK * 2, 12));
+            var globalLexical = await QueryLexicalAsync(baseQuery, candidateLimit);
+            lexicalResults = routedLexical
+                .Concat(globalLexical)
+                .DistinctBy(x => x.ChunkId)
+                .Take(candidateLimit)
+                .ToList();
+        }
+        else
+        {
+            lexicalResults = await QueryLexicalAsync(baseQuery, candidateLimit);
+        }
+
+        return ReciprocalRankFusion.Fuse(
+            vectorResults,
+            lexicalResults,
+            topK,
+            vectorWeight: 1.0,
+            lexicalWeight: 0.72,
+            documentBoosts: docBoosts);
     }
 
     private async Task<List<RetrievalResult>> SearchCjkLexicalAsync(

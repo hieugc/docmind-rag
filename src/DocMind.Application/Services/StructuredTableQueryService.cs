@@ -15,8 +15,10 @@ public sealed partial class StructuredTableQueryService(IStructuredTableStore ta
     public async Task<StructuredTableAnswer?> TryAnswerAsync(string query, RetrievalScope scope, CancellationToken ct = default)
     {
         if (query.Length > 4000 || (!AnalyticalIntent().IsMatch(query) && !RowFilterIntent().IsMatch(query))) return null;
+        var hasExplicitSyntax = HasExplicitTableSyntax(query);
         var selection = await tables.ReadTablesAsync(scope, RowBudget, ct);
         if (!selection.HasSpreadsheets) return null;
+        if (!hasExplicitSyntax && (selection.ExceedsBudget || selection.Sheets.Count == 0)) return null;
         if (selection.ExceedsBudget) return Unavailable("The selection exceeds the exact calculation limit. Select a sheet or row batch.");
         if (selection.Sheets.Count == 0) return Unavailable("Rebuild or re-upload the spreadsheet to enable exact calculations.");
 
@@ -25,24 +27,33 @@ public sealed partial class StructuredTableQueryService(IStructuredTableStore ta
             var request = Parse(query);
             var sheets = selection.Sheets.Where(sheet => request.Sheet is null
                 || MatchName(request.Sheet, sheet.Profile.Name) || MatchName(request.Sheet, sheet.FileName)).ToArray();
+            if (!hasExplicitSyntax && request.Sheet is not null && sheets.Length == 0) return null;
             if (request.Sheet is null && sheets.Length > 1)
             {
                 var named = sheets.Where(sheet => query.Contains(sheet.Profile.Name, StringComparison.OrdinalIgnoreCase)).ToArray();
                 if (named.Length != 0) sheets = named;
             }
 
-            if (sheets.Length != 1) return Unavailable("Specify one selected sheet using FROM and its sheet name.");
+            if (sheets.Length != 1)
+                return hasExplicitSyntax ? Unavailable("Specify one selected sheet using FROM and its sheet name.") : null;
             return Execute(request, sheets[0], ct);
         }
         catch (InvalidDataException ex)
         {
-            return Unavailable(ex.Message);
+            // Natural language questions containing words like "maximum" or "total" should fall through
+            // to semantic/hybrid RAG instead of failing on unmatched spreadsheet columns.
+            return hasExplicitSyntax ? Unavailable(ex.Message) : null;
         }
         catch (OverflowException)
         {
             return Unavailable("This calculation exceeds the supported decimal range.");
         }
     }
+
+    private static bool HasExplicitTableSyntax(string query)
+        => ParenthesizedAggregate().IsMatch(query)
+            || RowFilterIntent().IsMatch(query)
+            || GroupByIntent().IsMatch(query);
 
     private static StructuredTableAnswer Execute(TableRequest request, TableSheetEvidence sheet, CancellationToken ct)
     {
@@ -282,6 +293,13 @@ public sealed partial class StructuredTableQueryService(IStructuredTableStore ta
     [GeneratedRegex(@"\b(?<operation>sum|total|count|how many|avg|average|min|minimum|max|maximum|tổng|đếm|trung bình|nhỏ nhất|lớn nhất)\b\s*(?:\(\s*(?<column>[^)]+)\s*\)|(?:of\s+)?(?<column>.*))",
         RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
     private static partial Regex AggregateExpression();
+
+    [GeneratedRegex(@"\b(sum|total|count|how many|avg|average|min|minimum|max|maximum|tổng|đếm|trung bình|nhỏ nhất|lớn nhất)\s*\(",
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex ParenthesizedAggregate();
+
+    [GeneratedRegex(@"\bgroup\s+by\b", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex GroupByIntent();
 
     [GeneratedRegex(@"\bwhere\s+[^=<>!]+[=<>]", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
     private static partial Regex RowFilterIntent();

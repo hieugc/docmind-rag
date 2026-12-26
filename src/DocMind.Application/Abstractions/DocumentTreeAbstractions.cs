@@ -24,6 +24,8 @@ public sealed record DocumentTreeSnapshot(
 
 public sealed record PendingDocumentTree(Guid TenantId, Guid DocumentId);
 
+public sealed record RoutedDocumentScore(Guid DocumentId, double Score);
+
 public interface IDocumentTreeStore
 {
     Task<DocumentTreeSnapshot?> GetTreeAsync(Guid documentId, CancellationToken ct = default);
@@ -38,4 +40,8 @@ public interface IDocumentTreeStore
 
     Task<IReadOnlyList<RetrievalResult>> SearchSummariesAsync(
         float[] queryEmbedding, RetrievalScope scope, int topK, CancellationToken ct = default);
+
+    Task<IReadOnlyList<RoutedDocumentScore>> RouteDocumentScoresAsync(
+        string query, float[] queryEmbedding, RetrievalScope scope, int maxDocuments = 4, CancellationToken ct = default)
+        => Task.FromResult<IReadOnlyList<RoutedDocumentScore>>([]);
 }

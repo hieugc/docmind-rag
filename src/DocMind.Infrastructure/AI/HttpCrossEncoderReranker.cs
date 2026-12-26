@@ -2,12 +2,13 @@ using System.Diagnostics;
 using System.Net.Http.Headers;
 using System.Net.Http.Json;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 using DocMind.Application.Services;
 using DocMind.Domain.Models;
 
 namespace DocMind.Infrastructure.AI;
 
-public sealed class HttpCrossEncoderReranker(IHttpClientFactory clients, Uri endpoint, string api,
+public sealed partial class HttpCrossEncoderReranker(IHttpClientFactory clients, Uri endpoint, string api,
     string? model, string? key, int timeoutMs, double? minScore = null) : IReranker
 {
     public bool IsEnabled => true;
@@ -26,7 +27,7 @@ public sealed class HttpCrossEncoderReranker(IHttpClientFactory clients, Uri end
         {
             using var client = clients.CreateClient("CrossEncoder");
             client.MaxResponseContentBufferSize = 1024 * 1024;
-            var passages = candidates.Select(c => c.Content).ToArray();
+            var passages = candidates.Select(FormatPassage).ToArray();
             var tei = api == "tei";
             using var request = new HttpRequestMessage(HttpMethod.Post, endpoint)
             {
@@ -77,4 +78,44 @@ public sealed class HttpCrossEncoderReranker(IHttpClientFactory clients, Uri end
             return new(candidates.Take(count).ToArray(), clock.ElapsedMilliseconds, false, true);
         }
     }
+
+    private static string FormatPassage(RetrievalResult candidate)
+    {
+        var parts = new List<string>(3);
+        var cleanXpath = SimplifyXpath(candidate.SourceMeta?.Xpath);
+        if (!string.IsNullOrWhiteSpace(cleanXpath))
+            parts.Add(cleanXpath);
+        if (!string.IsNullOrWhiteSpace(candidate.SourceMeta?.Sheet))
+            parts.Add($"Sheet: {candidate.SourceMeta.Sheet}");
+        var section = candidate.SectionTitle?.Trim();
+        if (!string.IsNullOrWhiteSpace(section)
+            && (cleanXpath is null || !cleanXpath.EndsWith(section, StringComparison.OrdinalIgnoreCase))
+            && !string.Equals(section, candidate.FileName, StringComparison.OrdinalIgnoreCase)
+            && !string.Equals(section, Path.GetFileNameWithoutExtension(candidate.FileName), StringComparison.OrdinalIgnoreCase))
+        {
+            parts.Add(section);
+        }
+
+        return parts.Count == 0 ? candidate.Content : $"[{string.Join(" | ", parts)}]\n{candidate.Content}";
+    }
+
+    private static string? SimplifyXpath(string? xpath)
+    {
+        if (string.IsNullOrWhiteSpace(xpath)) return null;
+        var steps = xpath.Split('/', StringSplitOptions.RemoveEmptyEntries);
+        if (steps.Length == 0) return null;
+        var cleaned = new List<string>(steps.Length);
+        foreach (var step in steps)
+        {
+            var match = LocalNameStep().Match(step);
+            if (match.Success)
+                cleaned.Add($"{match.Groups[1].Value}{match.Groups[2].Value}");
+            else
+                cleaned.Add(step);
+        }
+        return cleaned.Count == 0 ? null : string.Join(" / ", cleaned);
+    }
+
+    [GeneratedRegex(@"^\*\[local-name\(\)='([^']+)'[^\]]*\](\[\d+\])?$", RegexOptions.CultureInvariant)]
+    private static partial Regex LocalNameStep();
 }

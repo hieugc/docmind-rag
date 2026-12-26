@@ -103,7 +103,35 @@ services:
       timeout: 3s
       retries: 12
 
+  tei:
+    profiles: [rerank]
+    image: ghcr.io/huggingface/text-embeddings-inference:cpu-arm64-1.10
+    restart: unless-stopped
+    environment:
+      OMP_NUM_THREADS: ${DOCMIND_TEI_THREADS:-2}
+      MKL_NUM_THREADS: ${DOCMIND_TEI_THREADS:-2}
+    command:
+      - "--model-id"
+      - "${DOCMIND_TEI_MODEL:-csylabs/bge-reranker-v2-m3-int8-onnx}"
+      - "--max-batch-tokens"
+      - "${DOCMIND_TEI_MAX_BATCH_TOKENS:-2048}"
+      - "--max-batch-requests"
+      - "${DOCMIND_TEI_MAX_BATCH_REQUESTS:-4}"
+      - "--max-client-batch-size"
+      - "${DOCMIND_TEI_MAX_CLIENT_BATCH_SIZE:-32}"
+    ports:
+      - "127.0.0.1:${DOCMIND_TEI_PORT:-8081}:80"
+    volumes:
+      - docmind_tei_cache:/data
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:80/health || exit 1"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+      start_period: 15s
+
 volumes:
   docmind_pgdata:
   docmind_uploads:
   docmind_retry_logs:
+  docmind_tei_cache:

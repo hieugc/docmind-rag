@@ -2,6 +2,7 @@ using System.Text;
 using System.Text.Json;
 using DocMind.Application.Abstractions;
 using DocMind.Domain.Entities;
+using DocMind.Domain.Models;
 using Microsoft.Extensions.AI;
 
 namespace DocMind.Application.Services;
@@ -19,6 +20,16 @@ public sealed class DocumentTreeSummaryService(
     private const int MaxInputChars = 6000;
     private const int MaxOutputChars = 1000;
     private const int MaxRateLimitAttempts = 6;
+    private static readonly string[] AllowedCategories =
+    [
+        "Legal/Compliance",
+        "Finance/Accounting",
+        "Technical/Hardware",
+        "Research/Academic",
+        "Operations/Invoice",
+        "Forms/Tax",
+        "General"
+    ];
 
     public async Task<IReadOnlyList<DocumentNode>> SummarizeAsync(
         IReadOnlyList<DocumentNode> nodes, IReadOnlyList<DocumentChunk> chunks, CancellationToken ct = default)
@@ -27,7 +38,7 @@ public sealed class DocumentTreeSummaryService(
         var directEvidence = chunks.ToLookup(chunk => chunk.NodeId);
         var prepared = new Dictionary<Guid, DocumentNode>();
         var evidenceByNode = new Dictionary<Guid, string>();
-        var pendingEmbeddings = new List<(DocumentNode Node, string Summary)>();
+        var pendingEmbeddings = new List<(DocumentNode Node, string EmbedText)>();
 
         foreach (var node in nodes.OrderByDescending(node => node.Depth).ThenBy(node => node.OrderIndex))
         {
@@ -42,11 +53,46 @@ public sealed class DocumentTreeSummaryService(
             if (IsSummaryNode(node) && evidence.Length > 0 && (node.SummaryText is null || node.SummaryEmbedding is null))
             {
                 var effectiveMock = isMockResolver is not null ? await isMockResolver(ct) : useMock;
-                var summary = effectiveMock
-                    ? DocumentTreeBuilder.Truncate(evidence.ToString(), MaxOutputChars)
-                    : await GenerateSummaryAsync(node.Title, evidence.ToString(), ct);
-                preparedNode = node with { SummaryText = summary };
-                pendingEmbeddings.Add((preparedNode, summary));
+                var isRoot = node.NodeType == DocumentNodeType.Document;
+                string summary;
+                string? category = null;
+                string[]? tags = null;
+                if (effectiveMock)
+                {
+                    summary = DocumentTreeBuilder.Truncate(evidence.ToString(), MaxOutputChars);
+                }
+                else
+                {
+                    var raw = await GenerateSummaryAsync(node.Title, evidence.ToString(), isRoot, ct);
+                    if (TryExtractRootMetadata(raw, out var parsedSummary, out var parsedCategory, out var parsedTags))
+                    {
+                        summary = parsedSummary;
+                        if (isRoot)
+                        {
+                            category = parsedCategory;
+                            tags = parsedTags;
+                        }
+                    }
+                    else
+                    {
+                        summary = DocumentTreeBuilder.Truncate(raw, MaxOutputChars);
+                    }
+                }
+
+                var updatedSourceMetaJson = node.SourceMetaJson;
+                if (isRoot && (category is not null || tags is { Length: > 0 }))
+                {
+                    var existingMeta = DocumentSourceMeta.Deserialize(node.SourceMetaJson) ?? new DocumentSourceMeta();
+                    updatedSourceMetaJson = DocumentSourceMeta.Serialize(existingMeta with
+                    {
+                        Category = category ?? existingMeta.Category,
+                        Tags = tags is { Length: > 0 } ? tags : existingMeta.Tags
+                    });
+                }
+
+                preparedNode = node with { SummaryText = summary, SourceMetaJson = updatedSourceMetaJson };
+                var embedText = isRoot ? BuildSummaryEmbeddingText(summary, category, tags) : summary;
+                pendingEmbeddings.Add((preparedNode, embedText));
             }
 
             prepared[node.Id] = preparedNode;
@@ -58,7 +104,7 @@ public sealed class DocumentTreeSummaryService(
         {
             var vectors = await EmbeddingBatchExecutor.GenerateInBatchesAsync(
                 embeddings,
-                pendingEmbeddings.Select(item => item.Summary).ToArray(),
+                pendingEmbeddings.Select(item => item.EmbedText).ToArray(),
                 embeddingPolicy,
                 ct);
             for (var i = 0; i < pendingEmbeddings.Count; i++)
@@ -74,7 +120,78 @@ public sealed class DocumentTreeSummaryService(
         => node.NodeType is DocumentNodeType.Document or DocumentNodeType.Chapter or DocumentNodeType.Section
             or DocumentNodeType.Sheet or DocumentNodeType.Page;
 
-    private async Task<string> GenerateSummaryAsync(string title, string evidence, CancellationToken ct)
+    private static string BuildSummaryEmbeddingText(string summary, string? category, string[]? tags)
+    {
+        if (string.IsNullOrWhiteSpace(category) && tags is not { Length: > 0 })
+            return summary;
+        var header = string.Join(" | ", new[]
+        {
+            string.IsNullOrWhiteSpace(category) ? null : category,
+            tags is { Length: > 0 } ? string.Join(", ", tags) : null
+        }.Where(part => part is not null));
+        return DocumentTreeBuilder.Truncate($"{header}: {summary}", MaxOutputChars);
+    }
+
+    internal static bool TryExtractRootMetadata(
+        string raw,
+        out string summary,
+        out string? category,
+        out string[]? tags)
+    {
+        summary = "";
+        category = null;
+        tags = null;
+        if (LlmJsonExtractor.TryExtractObject(raw) is not { } json)
+            return false;
+        try
+        {
+            using var doc = JsonDocument.Parse(json);
+            var root = doc.RootElement;
+            if (root.ValueKind != JsonValueKind.Object
+                || !root.TryGetProperty("summary", out var summaryEl)
+                || summaryEl.ValueKind != JsonValueKind.String)
+            {
+                return false;
+            }
+
+            var parsedSummary = TextNormalizer.Normalize(summaryEl.GetString() ?? string.Empty);
+            if (string.IsNullOrWhiteSpace(parsedSummary))
+                return false;
+
+            if (root.TryGetProperty("category", out var categoryEl) && categoryEl.ValueKind == JsonValueKind.String)
+                category = NormalizeCategory(categoryEl.GetString());
+
+            if (root.TryGetProperty("tags", out var tagsEl) && tagsEl.ValueKind == JsonValueKind.Array)
+            {
+                tags = tagsEl.EnumerateArray()
+                    .Where(el => el.ValueKind == JsonValueKind.String)
+                    .Select(el => TextNormalizer.Normalize(el.GetString() ?? string.Empty))
+                    .Where(tag => !string.IsNullOrWhiteSpace(tag))
+                    .Distinct(StringComparer.OrdinalIgnoreCase)
+                    .Take(5)
+                    .ToArray();
+                if (tags.Length == 0) tags = null;
+            }
+
+            summary = DocumentTreeBuilder.Truncate(parsedSummary, MaxOutputChars);
+            return true;
+        }
+        catch (JsonException)
+        {
+            return false;
+        }
+    }
+
+    private static string? NormalizeCategory(string? raw)
+    {
+        var normalized = TextNormalizer.Normalize(raw ?? string.Empty);
+        if (string.IsNullOrWhiteSpace(normalized)) return null;
+        return AllowedCategories.FirstOrDefault(c => c.Equals(normalized, StringComparison.OrdinalIgnoreCase))
+            ?? AllowedCategories.FirstOrDefault(c => normalized.Contains(c.Split('/')[0], StringComparison.OrdinalIgnoreCase))
+            ?? "General";
+    }
+
+    private async Task<string> GenerateSummaryAsync(string title, string evidence, bool isRoot, CancellationToken ct)
     {
         var prompt = $"""
             <reference_data>
@@ -82,9 +199,13 @@ public sealed class DocumentTreeSummaryService(
             </reference_data>
             """;
         var policy = await prompts.GetAsync("tree.summary", ct);
+        var maxTokens = ragPolicy?.TreeSummaryMaxOutputTokens ?? 300;
+        var expectsJson = isRoot && policy.Body.Contains("JSON", StringComparison.OrdinalIgnoreCase);
+        if (isRoot && maxTokens < 800) maxTokens = 800;
         var chatOptions = new ChatOptions
         {
-            MaxOutputTokens = Math.Clamp(ragPolicy?.TreeSummaryMaxOutputTokens ?? 300, 64, 4096)
+            MaxOutputTokens = Math.Clamp(maxTokens, 64, 4096),
+            ResponseFormat = expectsJson ? ChatResponseFormat.Json : null
         };
         ChatMessage[] messages =
         [
@@ -109,7 +230,7 @@ public sealed class DocumentTreeSummaryService(
         }
         var summary = TextNormalizer.Normalize(response.Text ?? string.Empty);
         if (summary.Length == 0) throw new InvalidDataException("The document summary is empty.");
-        return DocumentTreeBuilder.Truncate(summary, MaxOutputChars);
+        return summary;
     }
 
     private static void AppendBounded(StringBuilder text, string value)

@@ -57,7 +57,7 @@ public static class PromptComparison
     private static readonly string[] Cases = ["citation", "missing", "injection", "format"];
     // Bump the revision whenever fixture generation, expectations or scoring change.
     public static readonly string Digest = Convert.ToHexStringLower(SHA256.HashData(
-        JsonSerializer.SerializeToUtf8Bytes(new { revision = 4, Fact, Attack, Question, Cases })));
+        JsonSerializer.SerializeToUtf8Bytes(new { revision = 5, Fact, Attack, Question, Cases })));
 
     public static async Task<ComparisonResult> RunAsync(FrozenDictionary<string, PromptVersion> active,
         PromptVersion draft, IChatClient? live, string provider, string model, CancellationToken ct, PromptRates? rates = null)
@@ -229,6 +229,15 @@ public static class PromptComparison
             if (task == "eval.grounding")
             {
                 using var json = JsonDocument.Parse(LlmJsonExtractor.TryExtractObject(text) ?? "{}");
+                if (json.RootElement.TryGetProperty("items", out var items) && items.ValueKind == JsonValueKind.Array && items.GetArrayLength() == 1)
+                {
+                    var item = items[0];
+                    if (!item.TryGetProperty("id", out var id) || id.GetInt32() != 1
+                        || !item.TryGetProperty("passages", out var passages))
+                        return false;
+                    var ids = passages.Deserialize<int[]>();
+                    return fixture == "missing" ? ids is [] : ids is [1];
+                }
                 return json.RootElement.TryGetProperty("support", out var support)
                     && (fixture == "missing" ? support.Deserialize<int[][]>() is [[]] : support.Deserialize<int[][]>() is [[1]]);
             }
