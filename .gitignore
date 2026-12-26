@@ -30,3 +30,6 @@ logs/
 
 # External multi-format test corpus downloads
 /test-corpus/
+
+# Local Archify receipts and browser inspection caches
+.archify/

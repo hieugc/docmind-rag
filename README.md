@@ -44,10 +44,16 @@ pnpm dev
 ## PDF processing and recovery
 
 PDF ingestion uses a single fail-fast `LayoutDecoupledVision` pipeline:
-Poppler (`pdftoppm -scale-to 2000`) -> `OnnxDocLayoutDetector` (`doclayout_yolo.onnx`,
-discarding `abandon`/`header`/`footer`) -> `XyCutReadingOrder` -> granular SHA-256
-cache (`task:version:hash:mimeType:regionType:bytes`) -> batched `VisionLlmOcrService`
-(up to `MaxRegionsPerBatch=6`) -> `MarkdownAwareTextChunker`.
+`PdfPig` (page geometry & rotation only) -> Poppler (`pdftoppm -scale-to 2000`) ->
+`OnnxDocLayoutDetector` (`doclayout_yolo.onnx`, with `180°/90°/270°` layout recovery on
+empty upright detections and `abandon`/`header`/`footer` removal) -> `XyCutReadingOrder`
+-> optional `HighDpiRegionScalePx` (`<= 3200px`) crop for `table`/`isolate_formula`
+-> granular SHA-256 cache (`task:version:hash:mimeType:regionType:bytes`) ->
+`PromptTask`-grouped `VisionLlmOcrService` (up to `MaxRegionsPerBatch=6`) ->
+deterministic `OcrQualityValidator` (+ opt-in `VisionOcrEscalation`) ->
+`MarkdownAwareTextChunker`. Non-admin accounts truncate PDFs at pages `1..MaxOcrPagesPerFile` (`20`)
+before Stage 1, tracking `OriginalPageCount` vs `IndexedPageCount` and cumulative
+account OCR quotas.
 
 If the real Vision AI provider (`OpenAI`, `Gemini`, or `Ollama`), `doclayout_yolo.onnx`,
 or `pdftoppm` is missing or misconfigured outside automated tests, `/health/ready` and
@@ -86,12 +92,22 @@ chunks from the original, without carrying over manual chunk edits.
   CrossEncoder requires the full `Rerank__Endpoint` and `Rerank__Api` of
   [tei](https://huggingface.co/docs/text-embeddings-inference/en/quick_tour#re-rankers),
   [jina](https://jina.ai/reranker/) or
-  [cohere](https://docs.cohere.com/reference/rerank). Set `Rerank__Model`
-  for Jina or Cohere. TEI uses its served model. Only enable a service
-  authorized to receive queries and candidate text. Inject `Rerank__ApiKey`
-  at runtime if required. The default timeout is 2000 ms. On failure the
+  [cohere](https://docs.cohere.com/reference/rerank). For Apple Silicon / ARM64 hosts,
+  start the bundled TEI service (`csylabs/bge-reranker-v2-m3-int8-onnx`) via
+  `docker compose --profile rerank up -d tei`. Set `Rerank__MinScore` (e.g. `0.008`
+  for TEI) to enable **Layer-1 Hard Deterministic Abstention** when zero passages clear
+  the score cutoff (while still checking `IsBroadQuery` document summaries). Set
+  `Rerank__Model` for Jina or Cohere; TEI uses its served model. Only enable a service
+  authorized to receive queries and candidate text, inject `Rerank__ApiKey` at runtime
+  if required, and adjust `Rerank__TimeoutMs` (default `2000` ms). On failure the
   original hybrid ranking is retained. See [Compose settings](docker-compose.yml)
   and [source examples](.env.example).
+- `RagChatService.BuildMessages` places `<reference_data>` (`<source index="N">` flat XML
+  with surgical closed-tag escaping) directly after the system prompt for cross-provider
+  prefix caching, paired with `StreamingCitationFilter` (stripping `[0]` and `[k > N]`
+  in live chat while preserving raw eval outputs for `GroundingJudge`) and
+  Two-Stage Vector Topic Routing (`RouteDocumentScoresAsync` over root `Category`/`Tags`
+  plus summaries when scoped documents > 3).
 - CJK lexical search works without extensions. If `pg_trgm` is already
   available when applying `OptionalCjkTrigrams`, the migration builds a GIN
   index. Plan for disk space and write locks on large installations.
@@ -114,21 +130,29 @@ Evaluation at `/manage?tab=eval` displays six KPIs, comparable pipeline runs, an
 
 ## Architecture
 
+Interactive standalone diagrams (validated offline/browser views backed by source references):
+
+- [DocMind RAG System Architecture](docs/diagrams/docmind-architecture.html)
+- [3-Tier Adaptive RAG & Grounding Workflow](docs/diagrams/docmind-rag-workflow.html)
+- [LayoutDecoupledVision PDF Ingestion Workflow](docs/diagrams/docmind-pdf-ingestion.html)
+
 ```mermaid
 flowchart LR
-    UI["Next.js workspace"] -->|REST, SSE, session cookie| API["ASP.NET Core API"]
-    API --> APP["Ingestion, retrieval, Studio, evaluation"]
-    APP --> WORKER["Ingestion workers with renewable leases"]
-    APP --> AI["Microsoft.Extensions.AI"]
-    APP --> DB[("PostgreSQL 17: pgvector, ltree, unaccent")]
+    UI["Next.js 16 Workspace & Manage UI"] -->|REST, SSE, session cookie| API["ASP.NET Core 10 API + TenantAuth"]
+    API --> RAG["3-Tier RAG, Studio & GroundingJudge"]
+    API --> WORKER["DurableIngestionWorker (SKIP LOCKED)"]
+    RAG --> TEI["Opt-in Cross-Encoder (TEI / Jina / Cohere)"]
+    RAG --> AI["OpenAI / Gemini / Ollama (3-Role Router)"]
+    WORKER --> AI
+    RAG --> DB[("PostgreSQL 17: pgvector, ltree, unaccent FTS, docmind_prompts")]
     WORKER --> DB
     WORKER --> STORAGE[("Tenant-scoped Local or S3 object storage")]
 ```
 
-- **Ingestion** combines native PDF text and figure OCR, XML with namespace-aware XPath, DOCX, legacy Word via optional LibreOffice, spreadsheets, Markdown, text, and images. Upload signatures, package expansion limits, and OCR quotas apply before provider dispatch.
-- **Retrieval** combines vector cosine similarity with Vietnamese accent-insensitive full-text search via Reciprocal Rank Fusion. Broad questions retain ranked passages and receive up to two scoped tree summaries. Parent-child expansion adds context, and multi-turn queries are rewritten for retrieval. Spreadsheet queries support deterministic aggregation and source-row citations.
-- **Persistence** keeps original and figure assets under tenant-scoped keys. A replacement becomes active after indexing, and retrieval excludes archived versions. PostgreSQL uses `FOR UPDATE SKIP LOCKED` and renewable leases for concurrent worker claims.
-- **Isolation** uses tenant-scoped database queries and content streaming, invite-based sessions, per-account quotas, and separate liveness and readiness checks.
+- **Ingestion** enforces `LayoutDecoupledVision` for PDFs (geometry-only `PdfPig`, Poppler `2000px` rendering, DocLayout-YOLO ONNX with `180°/90°/270°` orientation recovery, `HighDpiRegionScalePx` up to `3200px` for tables/formulas, `OcrQualityValidator`, and opt-in `VisionOcrEscalation`), plus namespace-aware XML XPath, DOCX, optional LibreOffice `.doc`, spreadsheets, Markdown, text, and images. Magic-byte validation, XXE/Zip-Bomb guards, pre-Stage-1 page truncation (`1..MaxOcrPagesPerFile`), and cumulative OCR quotas apply before dispatch.
+- **Retrieval** routes queries across Tier-1 SQL (`StructuredTableQueryService` with natural-prose fallback), Tier-2 Full-Context (`<= 40k` tokens), and Tier-3 Two-Stage Vector Topic Routing (`Category`/`Tags` + root summaries) merged with `pgvector` HNSW cosine and Cascading 2-Tier `immutable_unaccent` GIN FTS (`ts_rank_cd`) via boosted RRF, optional ARM64 TEI Cross-Encoder (`MinScore` Hard Abstention + `IsBroadQuery` summary rescue), prefix-cached `<reference_data>` streaming, and `StreamingCitationFilter`.
+- **Persistence** keeps originals, Stage 1–4 artifacts, and page crops under tenant-scoped keys. Version replacements publish atomically (`IsActive`), `FOR UPDATE SKIP LOCKED` renewable leases drive concurrent ingestion, and `DocumentTreeSummaryWorker` yields whenever active ingestion leases run.
+- **Isolation & Cost Control** enforce `TenantAuthMiddleware` (`Enforced` / `DemoBypass`), two-way account disable/re-enable/TTL extension (`PATCH /api/admin/accounts/{id}`), non-admin soft-delete enforcement, `account_daily_usage` token telemetry, and `/health/live` + fail-fast `/health/ready`.
 
 ## Reproducible benchmark
 
@@ -200,6 +224,29 @@ The 13-question live Ollama run used `docmind-benchmark-vision:cpu` (Qwen2.5-VL 
 
 Retrieval latency includes reranking when enabled. Most reranker calls fell back in the CPU run, and judge coverage was low across all three pipelines. [Raw multi-format results](docs/benchmarks/v3.0.1-multiformat-ollama.json)
 
+### 10-document OpenAI & TEI ARM64 benchmark (`corpus-10-golden`)
+
+`--suite corpus-10-golden` ingests the 12-file public multi-format corpus (Vietnamese decrees & financial reports, Attention Is All You Need math/tables, trimmed ESP32-S3 datasheet, IRS Form 1040, Japanese IPA security whitepaper, skewed & 180°-rotated scans, Financial Sample `.xlsx`, GRDC `.docx`, UBL 2.1 `.xml`), runs 25 golden queries at `topK = 5`, executes 5 SQL/XPath/FTS functional checks, and tests 5 unanswerable trap queries (`docs/benchmarks/corpus-10-golden.json`).
+
+To reproduce on Apple Silicon (`OpenAI gpt-4.1-mini` + `text-embedding-3-small` + bundled ARM64 TEI `BAAI/bge-reranker-v2-m3` INT8 ONNX with `Rerank__MinScore=0.008`):
+
+```bash
+python3 scripts/download_test_corpus.py
+docker compose --profile rerank up -d --wait tei
+python3 scripts/benchmark.py --suite corpus-10-golden --api http://127.0.0.1:5080 \
+  --out /tmp/corpus-10-calibrated.json
+```
+
+Calibrated A/B results (`corpus-10-result.json` before routing/prompt/TEI tuning vs `corpus-10-calibrated-result.json` with Two-Stage Topic Routing, `<reference_data>` prefix-cache ordering, `v2` prompts for `chat.answer`/`eval.grounding`/`tree.summary`, and `Rerank__MinScore=0.008`):
+
+| Pipeline | Recall@5 (Before -> After) | MRR (Before -> After) | Faithfulness | Citation Accuracy | Citation Recall | Judge Coverage | Avg retrieval |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `VectorOnly` | `0.76 -> 0.76` | `0.5313 -> 0.4893` | `0.8581` | `0.6600 -> 0.7600` | `0.5007 -> 0.6200` | `25/25` (`100%`) | `14.56 ms` |
+| `HybridRrf` | `0.68 -> 0.72` | `0.5180 -> 0.4880` | `0.8581` | `0.5900 -> 0.7400` | `0.4567 -> 0.6000` | `25/25` (`100%`) | `147.72 ms` |
+| `Default` (`Tree + TEI`) | `0.68 -> 0.76` | `0.5180 -> 0.5827` | `0.9000` | `0.6667 -> 0.8456` | `0.5083 -> 0.6851` | `24/25 -> 25/25` | `4,779.24 ms` (`25/25` reranked) |
+
+All `5/5` functional checks and `5/5` unanswerable trap queries passed (`2/5 -> 5/5`), with `0/25` false refusals (`Trap #1` `0.003475` and `Trap #3` `0.002606` triggered Layer-1 Hard Abstention; domain-adjacent traps passed via Layer-2 `chat.answer v2` refusal). [Calibrated 10-corpus results](docs/benchmarks/corpus-10-calibrated-result.json)
+
 ## PostgreSQL migrations
 
 Only Development migrates on startup by default. A missing or empty override
@@ -225,6 +272,7 @@ connectivity and vector availability only. It cannot confirm schema currency.
 
 ## Documentation and verification
 
+- [System Architecture Diagram (HTML)](docs/diagrams/docmind-architecture.html) · [3-Tier RAG Workflow (HTML)](docs/diagrams/docmind-rag-workflow.html) · [PDF Ingestion Workflow (HTML)](docs/diagrams/docmind-pdf-ingestion.html)
 - [Live Feature Inventory (`docs/FEATURES.md`)](docs/FEATURES.md)
 - [Specification](docs/SPEC.md)
 - [Business Specification (v3.1 Invariants)](docs/BUSINESS-SPEC.md)
