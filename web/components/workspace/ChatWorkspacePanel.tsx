@@ -22,7 +22,7 @@ function CitedText({ message, onCitation }: { message: Message; onCitation: (cit
   return message.content.split(/(\[\d+\])/g).map((part, index) => {
     const citation = /^\[(\d+)\]$/.test(part) ? citations.find((item) => item.index === Number(part.slice(1, -1))) : undefined;
     return citation ? <button type="button" key={index} title={formatCitation(citation)} onClick={() => onCitation(citation, citations)}
-      className="mx-0.5 rounded border border-indigo-500/40 bg-indigo-500/10 px-1 font-mono text-xs text-indigo-400">{part}</button>
+      className="mx-0.5 rounded border border-indigo-500/40 bg-indigo-500/10 px-1 font-mono text-xs text-tone-indigo">{part}</button>
       : <Fragment key={index}>{part}</Fragment>;
   });
 }
@@ -93,12 +93,12 @@ export function ChatWorkspacePanel({ notebookId, messages, scope, busy, failure,
             onClick={() => setTab(entry.type)} className={`min-h-10 border-b-2 text-xs ${tab === entry.type ? "border-indigo-500" : "border-transparent text-ws-muted"}`}>
             {entry.title}
           </button>)}
-          <button type="button" disabled={pending || locked || !scope.documentIds.length} className="my-1 flex items-center gap-1 text-xs text-indigo-400"
+          <button type="button" disabled={pending || locked || !scope.documentIds.length} className="my-1 flex items-center gap-1 text-xs text-tone-indigo"
             onClick={() => void generate(true)}><Headphones size={13} /> Audio Overview</button>
         </nav>
       </div>
       {failure && (
-        <div role="alert" className="mx-3 mt-3 flex flex-wrap items-start gap-2 rounded-xl border border-rose-500/60 bg-rose-500/10 p-3 text-xs text-rose-500 sm:mx-5">
+        <div role="alert" className="mx-3 mt-3 flex flex-wrap items-start gap-2 rounded-xl border border-rose-500/60 bg-rose-500/10 p-3 text-xs text-tone-rose sm:mx-5">
           <ShieldAlert size={16} className="shrink-0" />
           <span className="min-w-0 flex-1 break-words">
             {failure.status === 429 && <strong>HTTP 429 · Quota reached. </strong>}
@@ -131,7 +131,7 @@ export function ChatWorkspacePanel({ notebookId, messages, scope, busy, failure,
             <div className="mx-auto flex max-w-3xl min-w-0 flex-col gap-3">
               {messages.length === 0 && !busy && authReady && (
                 <div className="ws-card mt-4 p-4 sm:p-6">
-                  <Sparkles size={19} className="text-indigo-400" />
+                  <Sparkles size={19} className="text-tone-indigo" />
                   <h2 className="mt-2 text-base font-semibold">Ask your notebook</h2>
                   {!scope.documentIds.length ? <p className="mt-1 text-sm text-ws-muted">Select an indexed source to start.</p> :
                     <div className="mt-3 grid gap-2">
@@ -153,7 +153,7 @@ export function ChatWorkspacePanel({ notebookId, messages, scope, busy, failure,
                   <TruncatedSourceBanner sources={message.metrics?.truncatedSources} />
                   <article className="ws-card p-3 sm:p-4">
                     <div className="mb-2 flex flex-wrap items-center justify-between gap-1.5">
-                      <span className="inline-flex items-center gap-1 rounded border border-indigo-500/40 bg-indigo-500/10 px-2 py-0.5 font-mono text-[11px] tabular-nums text-indigo-400">
+                      <span className="inline-flex items-center gap-1 rounded border border-indigo-500/40 bg-indigo-500/10 px-2 py-0.5 font-mono text-[11px] tabular-nums text-tone-indigo">
                         <Sparkles size={13} /> {message.metrics ? `${message.metrics.provider} · ${message.metrics.retrievalMs} ms${message.metrics.fullContextUsed ? " · Full context" : message.metrics.reranked ? " · Reranked" : ""}` : "DocMind"}
                       </span>
                       {message.content && <button type="button" className="ws-button" disabled={pinned.has(message.id)}
@@ -185,7 +185,7 @@ export function ChatWorkspacePanel({ notebookId, messages, scope, busy, failure,
                                 else next.add(message.id);
                                 return next;
                               })}
-                              className="rounded-md border border-indigo-500/40 bg-indigo-500/10 px-2 py-1 font-mono text-[11px] tabular-nums text-indigo-300 hover:bg-indigo-500/20"
+                              className="rounded-md border border-indigo-500/40 bg-indigo-500/10 px-2 py-1 font-mono text-[11px] tabular-nums text-tone-indigo hover:bg-indigo-500/20"
                             >
                               {isExpanded ? "Collapse sources" : `Show all ${message.citations.length} sources (+${hiddenCount})`}
                             </button>

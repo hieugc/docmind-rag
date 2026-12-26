@@ -105,7 +105,7 @@ export function EvalPanel() {
   return (
     <div className="mx-auto flex w-full min-w-0 max-w-7xl flex-col gap-4 bg-background px-3 py-4 text-foreground sm:gap-6 sm:px-6 sm:py-6">
       <div className="flex min-w-0 flex-wrap items-center justify-between gap-2">
-        <span className="inline-flex items-center gap-1.5 font-mono text-xs text-ws-muted"><Activity size={14} className="text-indigo-400" />
+        <span className="inline-flex items-center gap-1.5 font-mono text-xs text-ws-muted"><Activity size={14} className="text-tone-indigo" />
           {latest ? `${latest.provider} · ${total} cases` : "Evaluation"}
         </span>
         <div className="flex flex-wrap gap-2">
@@ -119,14 +119,14 @@ export function EvalPanel() {
           </button>
         </div>
       </div>
-      {error && <p className="rounded-lg border border-rose-500/50 bg-rose-500/10 p-3 text-xs text-rose-400" role="alert">{error}</p>}
+      {error && <p className="rounded-lg border border-rose-500/50 bg-rose-500/10 p-3 text-xs text-tone-rose" role="alert">{error}</p>}
       <section aria-label="Latest evaluation metrics" className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
         {cards.map((metric) => (
           <article className="ws-card p-4" key={metric.label}>
             <p className="text-xs text-ws-muted">{metric.label}</p>
             <p className="mt-3 text-2xl font-semibold tracking-tight tabular-nums sm:text-3xl">{metric.value}</p>
             {metric.scored != null && total > 0 && (
-              <p className={`mt-1 text-[11px] ${metric.warn ? "text-amber-500" : "text-ws-muted"}`}>
+              <p className={`mt-1 text-[11px] ${metric.warn ? "text-tone-amber" : "text-ws-muted"}`}>
                 {metric.scored} of {total} cases scored{metric.warn ? " (coverage < 90%)" : ""}
               </p>
             )}
@@ -144,7 +144,7 @@ export function EvalPanel() {
               <h3 className="text-sm font-medium">{item.label}</h3>
               <p className="mt-1 text-xs leading-relaxed text-ws-muted">{item.detail}</p>
               {matched ? <>
-                <p className="mt-2 break-words font-mono text-[11px] text-indigo-400">{matched.provider}{matched.report?.chatModel ? ` · ${matched.report.chatModel}` : ""}</p>
+                <p className="mt-2 break-words font-mono text-[11px] text-tone-indigo">{matched.provider}{matched.report?.chatModel ? ` · ${matched.report.chatModel}` : ""}</p>
                 <dl className="mt-3 grid grid-cols-2 gap-2 border-t border-ws-line pt-2 text-xs tabular-nums">
                   {[
                     [`Recall@${matched.topK}`, percent(matched.recallAtK)],
@@ -181,7 +181,7 @@ export function EvalPanel() {
             <button type="button" aria-expanded={expanded === run.id} className="flex w-full min-w-0 flex-wrap items-center justify-between gap-2 bg-ws-rail p-3 text-left text-xs hover:bg-ws-hover"
               onClick={() => setExpanded((current) => current === run.id ? undefined : run.id)}>
               <span className="flex min-w-0 items-center gap-1.5">
-                <ChevronDown size={14} className={expanded === run.id ? "text-indigo-400" : "-rotate-90 text-ws-muted"} />
+                <ChevronDown size={14} className={expanded === run.id ? "text-tone-indigo" : "-rotate-90 text-ws-muted"} />
                 <span>{new Date(run.createdAtUtc).toLocaleString()}</span>
               </span>
               <span className="min-w-0 break-words font-mono">{run.provider}{run.report?.chatModel ? ` · ${run.report.chatModel}` : ""}</span>
@@ -194,12 +194,12 @@ export function EvalPanel() {
                 <div key={index} className="rounded-lg border border-ws-line p-3 text-xs">
                   <p className="break-words font-medium">{item.query}</p>
                   <div className="mt-2 flex flex-wrap gap-x-3 gap-y-1 text-ws-muted tabular-nums">
-                    <span className={item.hitAtK ? "text-emerald-500" : "text-rose-400"}>{item.hitAtK ? "Hit" : "Miss"}</span>
+                    <span className={item.hitAtK ? "text-tone-emerald" : "text-tone-rose"}>{item.hitAtK ? "Hit" : "Miss"}</span>
                     <span>Faithfulness {percent(item.faithfulnessScore)}</span><span>Citation {percent(item.citationAccuracy)}</span>
                     {item.citationRecall != null && <span>Recall {percent(item.citationRecall)}</span>}
                     {item.groundingStatus && <span className="font-mono">{item.groundingStatus}</span>}
                     {item.topRerankScore != null && <span className="font-mono">TopScore {fixed(item.topRerankScore)}</span>}
-                    {item.abstained && <span className="text-amber-500">Abstained</span>}
+                    {item.abstained && <span className="text-tone-amber">Abstained</span>}
                     <span>{latency(item.retrievalMs)}</span>
                     {(item.reranked || item.rerankFallback) && <span>{item.rerankFallback ? "Reranker fallback" : "Reranked"}</span>}
                   </div>

@@ -186,6 +186,7 @@ export interface AudioOverview {
   title: string;
   mode: string;
   audioUrl?: string | null;
+  fallbackReason?: string | null;
   script: { speaker: string; text: string; audioUrl?: string | null }[];
 }
 

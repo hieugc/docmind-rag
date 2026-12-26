@@ -60,6 +60,11 @@ export function AudioPlayer({ overview }: { overview: AudioOverview }) {
         <h2 className="max-w-48 text-sm font-medium">{overview.title}</h2>
         <span className="rounded bg-ws-hover px-1.5 py-1 font-mono text-[10px] text-ws-muted">{hasClips ? "OpenAI TTS · MP3" : "Web Speech"}</span>
       </div>
+      {!hasClips && (
+        <p role="status" className="mt-2 rounded-lg border border-amber-500/35 bg-amber-500/10 px-2.5 py-1.5 text-[11px] text-tone-amber">
+          {overview.fallbackReason ?? "OpenAI TTS unavailable — switched cleanly to browser Web Speech."}
+        </p>
+      )}
       {hasClips ? (
         <audio controls crossOrigin="use-credentials" aria-label="Play the current speaker" className="mt-2 w-full max-w-full"
           ref={audio} src={turn?.audioUrl ? `${API_URL}${turn.audioUrl}` : undefined}
@@ -73,7 +78,7 @@ export function AudioPlayer({ overview }: { overview: AudioOverview }) {
               if (playing && "speechSynthesis" in window) { speechGeneration.current++; window.speechSynthesis.cancel(); setPlaying(false); }
               else seek(active);
             }}>{playing ? <Pause size={14} /> : <Play size={14} />}</button>
-          <AudioLines size={20} className="text-indigo-400" />
+          <AudioLines size={20} className="text-tone-indigo" />
           <span className="text-[11px] tabular-nums text-ws-muted">{active + 1} / {overview.script.length}</span>
         </div>
       )}

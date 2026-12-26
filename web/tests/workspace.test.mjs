@@ -432,3 +432,12 @@ test("apiJson handles HTTP 204 No Content without throwing JSON parse error", as
   const result = await apiJson("/api/documents/doc-1", { method: "DELETE" });
   assert.equal(result, undefined);
 });
+
+test("AudioPlayer surfaces fallbackReason in WebSpeech mode and uses light-dark tokens", async () => {
+  const fs = await import("node:fs");
+  const player = fs.readFileSync(new URL("../components/workspace/AudioPlayer.tsx", import.meta.url), "utf8");
+  assert.match(player, /overview\.fallbackReason/);
+  assert.match(player, /text-tone-amber/);
+  assert.match(player, /text-tone-indigo/);
+  assert.doesNotMatch(player, /text-indigo-400/);
+});

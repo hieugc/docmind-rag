@@ -149,7 +149,7 @@ export function TreeSourcesPanel({ documents, choices, onChoice, onUpload, onSee
             }} />
           <span className="min-w-0 break-words text-[13px]">
             {node.sourceMeta?.xpath ?? (node.nodeType === "Section" && node.title.startsWith("Page ") ? "Page text" : node.title)}
-            {node.nodeType === "Figure" && <span className="mt-1 block w-fit rounded bg-amber-500/15 px-1.5 text-[11px] text-amber-400">Figure OCR</span>}
+            {node.nodeType === "Figure" && <span className="mt-1 block w-fit rounded bg-amber-500/15 px-1.5 text-[11px] text-tone-amber">Figure OCR</span>}
           </span>
         </div>
         {childrenOpen && children.length > 0 && <ul>{children.map((entry) => nodeRow(document, tree, entry, selection, depth + 1))}</ul>}
@@ -199,7 +199,7 @@ export function TreeSourcesPanel({ documents, choices, onChoice, onUpload, onSee
                 <div className="min-w-0 flex-1">
                   <div className="flex min-w-0 items-center justify-between gap-1">
                     <button type="button" onClick={() => onPreview(doc)} disabled={doc.status !== "Indexed"}
-                      title={doc.fileName} className="flex min-w-0 flex-1 items-center gap-1 truncate text-left text-xs hover:text-indigo-400">
+                      title={doc.fileName} className="flex min-w-0 flex-1 items-center gap-1 truncate text-left text-xs hover:text-tone-indigo">
                       <FileText size={12} className="shrink-0" /><span className="truncate">{doc.fileName}</span>
                     </button>
                     {onDismissDocument && (
@@ -209,32 +209,32 @@ export function TreeSourcesPanel({ documents, choices, onChoice, onUpload, onSee
                         title="Remove from workspace — keeps Admin logs"
                         aria-label={`Remove ${doc.fileName} from workspace`}
                         onClick={() => void removeDocument(doc)}
-                        className="shrink-0 rounded p-0.5 text-ws-muted transition-colors hover:bg-rose-500/15 hover:text-rose-300 disabled:opacity-40"
+                        className="shrink-0 rounded p-0.5 text-ws-muted transition-colors hover:bg-rose-500/15 hover:text-tone-rose disabled:opacity-40"
                       >
                         <Trash2 size={12} />
                       </button>
                     )}
                   </div>
                   <div className="mt-1 flex flex-wrap gap-1 text-[11px]">
-                    <span className={`rounded border px-1.5 ${active ? "border-indigo-500/50 bg-indigo-500/15 text-indigo-300" : doc.status === "Failed" ? "border-rose-500/40 bg-rose-500/15 text-rose-300" : "border-ws-line"}`}>
+                    <span className={`rounded border px-1.5 ${active ? "border-indigo-500/50 bg-indigo-500/15 text-tone-indigo" : doc.status === "Failed" ? "border-rose-500/40 bg-rose-500/15 text-tone-rose" : "border-ws-line"}`}>
                       {doc.status === "Indexed" ? `v${doc.version ?? 1} ${active ? "Active" : "Archived"}` : doc.status}
                     </span>
                     {stageLabel && (
-                      <span className="inline-flex items-center gap-1 rounded border border-indigo-500/40 bg-indigo-500/10 px-1.5 font-mono text-[10px] text-indigo-300 tabular-nums">
+                      <span className="inline-flex items-center gap-1 rounded border border-indigo-500/40 bg-indigo-500/10 px-1.5 font-mono text-[10px] text-tone-indigo tabular-nums">
                         <Loader2 size={10} className="animate-spin" /> {stageLabel}
                       </span>
                     )}
                     {doc.originalPageCount != null && doc.indexedPageCount != null && doc.originalPageCount > doc.indexedPageCount && (
                       <span
                         title={`Demo limit: only pages 1–${doc.indexedPageCount} of ${doc.originalPageCount} were OCR-indexed.`}
-                        className="rounded border border-amber-500/40 bg-amber-500/15 px-1.5 text-amber-500 tabular-nums"
+                        className="rounded border border-amber-500/40 bg-amber-500/15 px-1.5 text-tone-amber tabular-nums"
                       >
                         1–{doc.indexedPageCount} / {doc.originalPageCount}p · demo limit
                       </span>
                     )}
                     <span className="rounded bg-ws-hover px-1.5 text-ws-muted">{doc.fileName.split(".").at(-1)?.toUpperCase()} · {doc.chunkCount} chunks</span>
                   </div>
-                  {doc.errorMessage && <p className="mt-1 text-xs text-rose-400">{doc.errorMessage}</p>}
+                  {doc.errorMessage && <p className="mt-1 text-xs text-tone-rose">{doc.errorMessage}</p>}
                 </div>
               </div>
               {loading.has(doc.id) && <p className="ml-6 mt-2 text-xs text-ws-muted">Loading tree…</p>}
@@ -252,7 +252,7 @@ export function TreeSourcesPanel({ documents, choices, onChoice, onUpload, onSee
           <div className="flex items-center justify-between gap-2 border-b border-ws-line pb-1.5">
             <span className="truncate text-[11px] font-medium tabular-nums">{formatUploadQueueHeader(uploadQueue)}</span>
             {onClearSettledQueue && uploadQueue.some((q) => q.status === "ready" || q.status === "failed") && (
-              <button type="button" onClick={onClearSettledQueue} className="shrink-0 text-[11px] text-indigo-400 hover:text-indigo-300">
+              <button type="button" onClick={onClearSettledQueue} className="shrink-0 text-[11px] text-tone-indigo hover:underline">
                 Clear done
               </button>
             )}
@@ -261,13 +261,13 @@ export function TreeSourcesPanel({ documents, choices, onChoice, onUpload, onSee
             {uploadQueue.map((item) => {
               const badgeClass =
                 item.status === "ready"
-                  ? "border-emerald-500/40 bg-emerald-500/15 text-emerald-300"
+                  ? "border-emerald-500/40 bg-emerald-500/15 text-tone-emerald"
                   : item.status === "failed"
-                    ? "border-rose-500/40 bg-rose-500/15 text-rose-300"
+                    ? "border-rose-500/40 bg-rose-500/15 text-tone-rose"
                     : item.status === "processing"
-                      ? "border-indigo-500/40 bg-indigo-500/15 text-indigo-200"
+                      ? "border-indigo-500/40 bg-indigo-500/15 text-tone-indigo"
                       : item.status === "uploading"
-                        ? "border-indigo-400/30 bg-ws-hover text-indigo-300"
+                        ? "border-indigo-400/30 bg-ws-hover text-tone-indigo"
                         : "border-ws-line bg-ws-rail text-ws-muted";
               const statusLabel =
                 item.status === "ready"
@@ -300,7 +300,7 @@ export function TreeSourcesPanel({ documents, choices, onChoice, onUpload, onSee
                     )}
                   </div>
                   {item.status === "failed" && item.error && (
-                    <p className="mt-0.5 break-words text-[10px] text-rose-300">{item.error}</p>
+                    <p className="mt-0.5 break-words text-[10px] text-tone-rose">{item.error}</p>
                   )}
                 </div>
               );
@@ -312,7 +312,7 @@ export function TreeSourcesPanel({ documents, choices, onChoice, onUpload, onSee
         onDragOver={(event) => { event.preventDefault(); setDragging(true); }} onDragLeave={() => setDragging(false)}
         onDrop={(event) => { event.preventDefault(); setDragging(false); onUpload(Array.from(event.dataTransfer.files)); }}
         className={`mt-2.5 grid w-full shrink-0 justify-items-center gap-1 rounded-xl border border-dashed p-3 text-xs ${dragging ? "border-indigo-500 bg-indigo-500/10" : "border-ws-line bg-ws-card hover:border-indigo-500/60"}`}>
-        <Upload size={17} className="text-indigo-400" />
+        <Upload size={17} className="text-tone-indigo" />
         <span aria-live="polite" className="font-mono text-[11px] tabular-nums text-ws-muted">
           {uploading ? uploadProgress || "Processing queued files…" : `Drop files or browse${maxDocuments ? ` (max ${maxDocuments})` : ""}`}
         </span>

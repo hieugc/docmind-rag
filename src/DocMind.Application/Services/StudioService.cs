@@ -181,9 +181,10 @@ public sealed partial class StudioService(
         var id = Guid.NewGuid();
         string? audioUrl = null;
         var mode = "WebSpeech";
+        string? fallbackReason = null;
 
-        var clips = await audioSynthesizer.SynthesizeDialogueAsync(script, ct);
-        if (clips is not null && clips.Count == script.Count && clips.All(clip => clip.Length > 0))
+        var outcome = await audioSynthesizer.SynthesizeWithFallbackAsync(script, ct);
+        if (outcome.Clips is { } clips && clips.Count == script.Count && clips.All(clip => clip.Length > 0))
         {
             using var combined = new MemoryStream();
             var withAudio = new AudioDialogueTurn[script.Count];
@@ -199,6 +200,10 @@ public sealed partial class StudioService(
             audioUrl = $"/api/audio/{id}.mp3";
             mode = "OpenAITts";
         }
+        else
+        {
+            fallbackReason = outcome.FallbackReason ?? "OpenAI TTS unavailable — switched cleanly to browser Web Speech.";
+        }
 
         return new AudioOverviewResult(
             Id: id,
@@ -207,7 +212,8 @@ public sealed partial class StudioService(
             Mode: mode,
             AudioUrl: audioUrl,
             Script: script,
-            CreatedAtUtc: DateTimeOffset.UtcNow);
+            CreatedAtUtc: DateTimeOffset.UtcNow,
+            FallbackReason: fallbackReason);
     }
 
     public byte[]? GetAudioBytes(Guid audioId)

@@ -59,7 +59,7 @@ export default function Home() {
           )}
         </div>
         <div data-tour="ws-manage" className="flex min-w-0 flex-wrap items-center gap-2">
-          {quota && <span title={quota.isBypass ? undefined : `Session expires ${quota.expiresAtUtc}`} className={`rounded-full border px-2.5 py-1 text-[11px] tabular-nums ${failure?.status === 429 ? "border-rose-500/50 text-rose-400" : "border-ws-line text-ws-muted"}`}>
+          {quota && <span title={quota.isBypass ? undefined : `Session expires ${quota.expiresAtUtc}`} className={`rounded-full border px-2.5 py-1 text-[11px] tabular-nums ${failure?.status === 429 ? "border-rose-500/50 text-tone-rose" : "border-ws-line text-ws-muted"}`}>
             <span className="mr-1 inline-block size-1.5 rounded-full bg-indigo-500" />
             {quota.isBypass
               ? `Demo workspace · ${filesUsed}/${maxFiles} files`
@@ -82,13 +82,13 @@ export default function Home() {
         </div>
       </header>
       {failure?.status === 401 && (
-        <div role="alert" className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-amber-200 sm:px-6">
+        <div role="alert" className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-tone-amber sm:px-6">
           <span>Authentication required — sign in with your provisioned User account, Invite Token, or Admin Key.</span>
           <Link href="/login?next=/" className="ws-button ws-primary">Go to Sign In</Link>
         </div>
       )}
       {engineStatus && !engineStatus.ready && engineStatus.code === "OCR_ENGINE_UNAVAILABLE" && (
-        <div role="alert" className="flex shrink-0 flex-wrap items-center gap-2 border-b border-rose-500/40 bg-rose-500/10 px-3 py-2 text-xs text-rose-400 sm:px-6">
+        <div role="alert" className="flex shrink-0 flex-wrap items-center gap-2 border-b border-rose-500/40 bg-rose-500/10 px-3 py-2 text-xs text-tone-rose sm:px-6">
           <ShieldAlert size={15} className="shrink-0" />
           <span className="min-w-0 flex-1 break-words">
             <strong>OCR_ENGINE_UNAVAILABLE:</strong> Vision OCR Engine unavailable — configure AI Provider, <code className="font-mono">doclayout_yolo.onnx</code>, and <code className="font-mono">pdftoppm</code> before uploading PDFs.

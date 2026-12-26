@@ -76,7 +76,7 @@ export function NotesDrawer({ notebookId, revision, onPinned, onClose, onFailure
           <div className="flex flex-wrap gap-1.5">
             <button type="submit" className="ws-button ws-primary" disabled={pending || !edit.content.trim()}>Save note</button>
             <button type="button" className="ws-button" onClick={() => setEdit(null)}>Cancel</button>
-            {edit.id && <button type="button" className="ws-button text-rose-400" onClick={() => void deleteNote(edit.id!)}>Delete</button>}
+            {edit.id && <button type="button" className="ws-button text-tone-rose" onClick={() => void deleteNote(edit.id!)}>Delete</button>}
           </div>
         </form>
       )}
@@ -84,10 +84,10 @@ export function NotesDrawer({ notebookId, revision, onPinned, onClose, onFailure
         {notes.length === 0 && !edit && <p className="text-xs text-ws-muted">Pin an answer or add a note to this notebook.</p>}
         {notes.map((note) => (
           <article key={note.id} className="ws-card p-3">
-            <button type="button" className="w-full break-words text-left text-sm font-medium hover:text-indigo-400"
+            <button type="button" className="w-full break-words text-left text-sm font-medium hover:text-tone-indigo"
               onClick={() => setEdit(note)}>{note.title}</button>
             <p className="mt-1 line-clamp-3 break-words text-xs text-ws-muted">{note.content}</p>
-            <button type="button" className={`mt-2 inline-flex items-center gap-1 rounded-md px-2 py-1 text-xs ${note.isPinnedAsSource ? "bg-emerald-500/15 text-emerald-400" : "bg-ws-hover"}`}
+            <button type="button" className={`mt-2 inline-flex items-center gap-1 rounded-md px-2 py-1 text-xs ${note.isPinnedAsSource ? "bg-emerald-500/15 text-tone-emerald" : "bg-ws-hover"}`}
               disabled={pending} onClick={() => void pin(note)}><Pin size={12} /> {note.isPinnedAsSource ? "Pinned as Source" : "Pin as Source"}</button>
           </article>
         ))}

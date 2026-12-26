@@ -23,7 +23,10 @@ Open [the workspace](http://localhost:3000). Use **Load sample documents** or dr
 - **Legacy Word** — Set `DOCMIND_INSTALL_LIBREOFFICE=true` for `.doc` conversion.
 - **PDF ingestion** — Single fail-fast `LayoutDecoupledVision` pipeline (Poppler rasterization -> DocLayout-YOLO ONNX -> XY-Cut ordering -> batched Vision OCR -> `MarkdownAwareTextChunker`). Set `DOCMIND_INSTALL_POPPLER=true`, mount `doclayout_yolo.onnx` (`Ingestion__LayoutModelPath`), and configure a real Vision provider for PDF ingestion. Existing indexed versions are not automatically reprocessed.
 - **Ports and API origin** — Set `DOCMIND_DB_PORT`, `DOCMIND_API_PORT`, or `DOCMIND_WEB_PORT` as needed. `DOCMIND_PUBLIC_API_URL` is the browser-visible address and is baked into the web image at build time.
-- **Deployment** — Use `DOCMIND_ENVIRONMENT=Production`, `DOCMIND_AUTH_MODE=Enforced`, and supply database, signing, and admin secrets through the environment. Deploy the web and API behind HTTPS with the deployed web origin in `Cors:AllowedOrigins`. Give worker replicas shared S3 storage or a shared volume. Follow the [migration steps](#postgresql-migrations) before starting replicas.
+- **Deployment** — Use [`docker-compose.prod.yml`](docker-compose.prod.yml) (`ASPNETCORE_ENVIRONMENT=Production`, `Auth__Mode=Enforced`, `Persistence__AutoMigrateOnStartup=false`, `Api__TrustCloudflareHeaders=true`, and optional `cloudflared` under `--profile tunnel`). Supply `DOCMIND_DB_PASSWORD`, `DOCMIND_SIGNING_KEY`, `DOCMIND_ADMIN_API_KEY`, `DOCMIND_PUBLIC_API_URL`, `DOCMIND_PUBLIC_WEB_URL`, and `CLOUDFLARE_TUNNEL_TOKEN` via environment, apply [PostgreSQL migrations](#postgresql-migrations) first, then start:
+  ```bash
+  docker compose -f docker-compose.yml -f docker-compose.prod.yml --profile full --profile tunnel up -d --build
+  ```
 - **API reference** — OpenAPI and Scalar are available in Development. Outside Development, set `OpenApi__Enabled=true` on the API or `DOCMIND_OPENAPI_ENABLED=true` in Compose to expose `/openapi/v1.json` and `/scalar/v1`.
 
 </details>

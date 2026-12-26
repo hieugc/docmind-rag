@@ -89,9 +89,16 @@ public sealed record ChunkDraft(
     DocumentSourceMeta? SourceMeta = null,
     Guid? NodeId = null);
 
+public sealed record AudioSynthesisOutcome(IReadOnlyList<byte[]>? Clips, string? FallbackReason = null);
+
 public interface IAudioSpeechSynthesizer
 {
     Task<IReadOnlyList<byte[]>?> SynthesizeDialogueAsync(IReadOnlyList<AudioDialogueTurn> script, CancellationToken ct = default);
+
+    async Task<AudioSynthesisOutcome> SynthesizeWithFallbackAsync(
+        IReadOnlyList<AudioDialogueTurn> script,
+        CancellationToken ct = default)
+        => new(await SynthesizeDialogueAsync(script, ct), null);
 }
 
 public sealed record AccountPatch(

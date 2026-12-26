@@ -152,7 +152,7 @@ div.driver-popover.docmind-tour-popover {
   color: var(--foreground);
   border: 1px solid var(--tour-accent);
   border-radius: 0.75rem;
-  box-shadow: 0 20px 25px -5px rgb(0 0 0 / 0.55);
+  box-shadow: 0 20px 25px -5px light-dark(rgb(15 23 42 / 0.16), rgb(0 0 0 / 0.55));
   max-width: 22rem;
 }
 

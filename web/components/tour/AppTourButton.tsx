@@ -37,7 +37,7 @@ export function AppTourButton({ surface, className = "ws-button" }: AppTourButto
       aria-label="Open interactive guide"
       title="Interactive UI guide"
     >
-      <HelpCircle size={13} className="text-indigo-400" />
+      <HelpCircle size={13} className="text-tone-indigo" />
       Guide
     </button>
   );

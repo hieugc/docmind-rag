@@ -1,0 +1,53 @@
+# Production & Cloudflare Tunnel override for docker-compose.yml.
+# Usage:
+#   docker compose -f docker-compose.yml -f docker-compose.prod.yml --profile full --profile tunnel up -d --build
+# Required runtime secrets before starting Production:
+#   DOCMIND_SIGNING_KEY, DOCMIND_ADMIN_API_KEY, DOCMIND_DB_PASSWORD,
+#   DOCMIND_PUBLIC_API_URL, DOCMIND_PUBLIC_WEB_URL, CLOUDFLARE_TUNNEL_TOKEN.
+services:
+  db:
+    restart: unless-stopped
+
+  api:
+    restart: unless-stopped
+    environment:
+      ASPNETCORE_ENVIRONMENT: Production
+      Persistence__AutoMigrateOnStartup: "false"
+      Auth__Mode: Enforced
+      Auth__SigningKey: ${DOCMIND_SIGNING_KEY:-}
+      Auth__AdminApiKey: ${DOCMIND_ADMIN_API_KEY:-}
+      Api__TrustCloudflareHeaders: "true"
+      Api__ForwardLimit: ${DOCMIND_FORWARD_LIMIT:-1}
+      Api__TrustedProxies__0: ${DOCMIND_TRUSTED_PROXY_IP:-127.0.0.1}
+      Api__TrustedNetworks__0: ${DOCMIND_CLOUDFLARED_CIDR:-172.16.0.0/12}
+      Api__TrustedNetworks__1: 192.168.0.0/16
+      Api__TrustedNetworks__2: 10.0.0.0/8
+      Cors__AllowedOrigins__0: ${DOCMIND_PUBLIC_WEB_URL:-http://localhost:3000}
+      Cors__AllowedOrigins__1: ${DOCMIND_PUBLIC_WEB_URL_ALT:-http://127.0.0.1:3000}
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "--silent", "http://localhost:8080/health/ready"]
+      interval: 10s
+      timeout: 3s
+      retries: 10
+      start_period: 10s
+
+  web:
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/').then(r=>process.exit(r.ok?0:1),()=>process.exit(1))"]
+      interval: 10s
+      timeout: 3s
+      retries: 10
+
+  cloudflared:
+    profiles: [tunnel]
+    image: cloudflare/cloudflared:latest
+    restart: unless-stopped
+    command: tunnel --no-autoupdate run
+    environment:
+      TUNNEL_TOKEN: ${CLOUDFLARE_TUNNEL_TOKEN:-}
+    depends_on:
+      api:
+        condition: service_healthy
+      web:
+        condition: service_healthy

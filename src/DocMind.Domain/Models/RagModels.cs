@@ -96,7 +96,8 @@ public sealed record AudioOverviewResult(
     string Mode,
     string? AudioUrl,
     IReadOnlyList<AudioDialogueTurn> Script,
-    DateTimeOffset CreatedAtUtc);
+    DateTimeOffset CreatedAtUtc,
+    string? FallbackReason = null);
 
 public sealed record CreateNoteRequest(string Title, string Content);
 public sealed record CreateNotebookRequest(string Title, string? Description = null);

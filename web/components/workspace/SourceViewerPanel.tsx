@@ -123,12 +123,12 @@ export function SourceViewerPanel({ citation, siblings, answer, onChoose, onClos
       <div className="min-h-0 flex-1 space-y-3 overflow-y-auto p-3 sm:p-4">
         <header className="flex min-w-0 items-center gap-2">
           <p className="min-w-0 flex-1 truncate font-mono text-[11px] text-ws-muted" title={citation.fileName}>{citation.fileName}</p>
-          <a href={`${API_URL}${path}`} aria-label="Download original document" className="shrink-0 text-indigo-400"><Download size={15} /></a>
+          <a href={`${API_URL}${path}`} aria-label="Download original document" className="shrink-0 text-tone-indigo"><Download size={15} /></a>
         </header>
 
         {mode === "pdf" && <>
           <PdfCanvas path={path} page={page} bbox={displayMeta?.bbox} onError={handlePdfError} />
-          {previewError && <p role="alert" className="text-xs text-amber-500">{previewError}</p>}
+          {previewError && <p role="alert" className="text-xs text-tone-amber">{previewError}</p>}
           {canReOcr && !showsFigure && <button type="button" className="ws-button" disabled={working} onClick={() => void reOcr()}>
             <RefreshCw size={13} /> Re-OCR Page (Bypass Cache)
           </button>}
@@ -139,7 +139,7 @@ export function SourceViewerPanel({ citation, siblings, answer, onChoose, onClos
 
         {mode === "pdf" && showsFigure && (
           <div className="ws-card space-y-2 p-3">
-            <h3 className={`flex flex-wrap items-center gap-1 rounded-md p-2 text-xs ${(chunk?.needsReview ?? citation.needsReview) ? "bg-amber-500/15 text-amber-500" : "text-ws-muted"}`}>
+            <h3 className={`flex flex-wrap items-center gap-1 rounded-md p-2 text-xs ${(chunk?.needsReview ?? citation.needsReview) ? "bg-amber-500/15 text-tone-amber" : "text-ws-muted"}`}>
               <AlertTriangle size={14} /> Extracted Figure OCR
               {(chunk?.ocrConfidence ?? citation.ocrConfidence) != null && ` · ${Math.round((chunk?.ocrConfidence ?? citation.ocrConfidence ?? 0) * 100)}% confidence`}
               {(chunk?.needsReview ?? citation.needsReview) && " · Needs Review"}
@@ -160,7 +160,7 @@ export function SourceViewerPanel({ citation, siblings, answer, onChoose, onClos
             <button type="button" className="ws-button ws-primary mt-2" disabled={working || !draft.trim()} onClick={() => void save()}>Save &amp; Re-embed</button>
           </div>
         )}
-        {statusText && <p role="status" className="text-xs text-emerald-500">{statusText}</p>}
+        {statusText && <p role="status" className="text-xs text-tone-emerald">{statusText}</p>}
       </div>
     </section>
   );
@@ -222,7 +222,7 @@ function SheetEvidence({ citation, answer, onFailure }: { citation: Citation; an
       </section>
     )}
     {answer && <div className="ws-card p-3">
-      <h3 className="text-xs font-semibold text-indigo-400">Referenced answer</h3>
+      <h3 className="text-xs font-semibold text-tone-indigo">Referenced answer</h3>
       <p className="mt-1 whitespace-pre-wrap break-words text-xs">{answer}</p>
     </div>}
   </div>;
@@ -289,10 +289,10 @@ function XmlEvidence({ path, xpath, onFailure }: { path: string; xpath?: string 
   useEffect(() => { focus.current?.scrollIntoView({ block: "nearest" }); }, [lines]);
 
   return <section className="ws-card overflow-hidden">
-    <h3 className="border-b border-ws-line p-3 font-mono text-xs break-all text-indigo-400">{xpath ?? "XML document"}</h3>
+    <h3 className="border-b border-ws-line p-3 font-mono text-xs break-all text-tone-indigo">{xpath ?? "XML document"}</h3>
     <div className="max-h-[68dvh] overflow-auto p-2 font-mono text-xs leading-6">
       {lines.map((line, index) => <div key={index} ref={line.focused ? focus : undefined} data-xpath-selected={line.focused || undefined}
-        style={{ paddingInlineStart: Math.min(line.depth, 12) * 10 }} className={`whitespace-pre-wrap break-all ${line.focused ? "rounded border border-indigo-500 bg-indigo-500/15 text-indigo-300" : ""}`}>{line.text}</div>)}
+        style={{ paddingInlineStart: Math.min(line.depth, 12) * 10 }} className={`whitespace-pre-wrap break-all ${line.focused ? "rounded border border-indigo-500 bg-indigo-500/15 text-tone-indigo" : ""}`}>{line.text}</div>)}
     </div>
   </section>;
 }

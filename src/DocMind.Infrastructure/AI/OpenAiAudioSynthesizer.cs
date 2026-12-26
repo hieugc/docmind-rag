@@ -1,49 +1,77 @@
 using System.ClientModel;
 using DocMind.Application.Abstractions;
 using DocMind.Domain.Models;
+using Microsoft.Extensions.Logging;
 using OpenAI;
 using OpenAI.Audio;
 
 namespace DocMind.Infrastructure.AI;
 
-public sealed class OpenAiAudioSynthesizer(Func<CancellationToken, ValueTask<OpenAIClient?>> resolveClient) : IAudioSpeechSynthesizer
+public sealed class OpenAiAudioSynthesizer(
+    Func<CancellationToken, ValueTask<OpenAIClient?>> resolveClient,
+    ILogger<OpenAiAudioSynthesizer>? logger = null) : IAudioSpeechSynthesizer
 {
     public OpenAiAudioSynthesizer()
-        : this((OpenAIClient?)null)
+        : this((OpenAIClient?)null, null)
     {
     }
 
-    public OpenAiAudioSynthesizer(OpenAIClient? staticClient)
-        : this(_ => ValueTask.FromResult(staticClient))
+    public OpenAiAudioSynthesizer(OpenAIClient? staticClient, ILogger<OpenAiAudioSynthesizer>? logger = null)
+        : this(_ => ValueTask.FromResult(staticClient), logger)
     {
     }
 
     public async Task<IReadOnlyList<byte[]>?> SynthesizeDialogueAsync(
         IReadOnlyList<AudioDialogueTurn> script,
         CancellationToken ct = default)
+        => (await SynthesizeWithFallbackAsync(script, ct)).Clips;
+
+    public async Task<AudioSynthesisOutcome> SynthesizeWithFallbackAsync(
+        IReadOnlyList<AudioDialogueTurn> script,
+        CancellationToken ct = default)
     {
-        if (script.Count == 0) return null;
+        if (script.Count == 0)
+            return new AudioSynthesisOutcome(null, "Empty dialogue script; using browser Web Speech.");
+
         var client = await resolveClient(ct);
-        if (client is null) return null;
+        if (client is null)
+            return new AudioSynthesisOutcome(null, "OpenAI TTS requires an active native OpenAI key; using browser Web Speech.");
 
-        var audioClient = client.GetAudioClient("tts-1");
-        var clips = new List<byte[]>(script.Count);
-
-        foreach (var turn in script)
+        try
         {
-            var voice = turn.Speaker.Contains("Maya", StringComparison.OrdinalIgnoreCase)
-                ? GeneratedSpeechVoice.Nova
-                : GeneratedSpeechVoice.Alloy;
+            var audioClient = client.GetAudioClient("tts-1");
+            var clips = new List<byte[]>(script.Count);
 
-            BinaryData audioData = await audioClient.GenerateSpeechAsync(
-                turn.Text,
-                voice,
-                new SpeechGenerationOptions { ResponseFormat = GeneratedSpeechFormat.Mp3 },
-                ct);
+            foreach (var turn in script)
+            {
+                var voice = turn.Speaker.Contains("Maya", StringComparison.OrdinalIgnoreCase)
+                    ? GeneratedSpeechVoice.Nova
+                    : GeneratedSpeechVoice.Alloy;
 
-            clips.Add(audioData.ToArray());
+                BinaryData audioData = await audioClient.GenerateSpeechAsync(
+                    turn.Text,
+                    voice,
+                    new SpeechGenerationOptions { ResponseFormat = GeneratedSpeechFormat.Mp3 },
+                    ct);
+
+                clips.Add(audioData.ToArray());
+            }
+
+            return new AudioSynthesisOutcome(clips);
         }
-
-        return clips;
+        catch (ClientResultException ex)
+        {
+            logger?.LogWarning(ex, "OpenAI TTS fallback activated due to HTTP {StatusCode}.", ex.Status);
+            var message = ex.Status is 401 or 403
+                ? $"OpenAI TTS access unavailable (HTTP {ex.Status}: model/key permissions) — switched cleanly to browser Web Speech."
+                : $"OpenAI TTS temporarily unavailable (HTTP {ex.Status}) — switched cleanly to browser Web Speech.";
+            return new AudioSynthesisOutcome(null, message);
+        }
+        catch (Exception ex) when (ex is HttpRequestException or TimeoutException
+            || (ex is OperationCanceledException && !ct.IsCancellationRequested))
+        {
+            logger?.LogWarning(ex, "OpenAI TTS fallback activated ({FailureType}).", ex.GetType().Name);
+            return new AudioSynthesisOutcome(null, "OpenAI TTS endpoint unreachable — switched cleanly to browser Web Speech.");
+        }
     }
 }

@@ -330,8 +330,9 @@ public static class DependencyInjection
         services.AddKeyedSingleton<IChatClient>("ocr-vision-bounded-retry",
             (sp, _) => new DynamicAiRoleChatClient(sp.GetRequiredService<AiModelRouter>(), AiRoutingRole.VisionOcr, boundedNoSdkRetry: true));
         services.AddSingleton<IOcrEscalationResolver, RouterOcrEscalationResolver>();
-        services.AddSingleton<IAudioSpeechSynthesizer>(
-            sp => new OpenAiAudioSynthesizer(ct => sp.GetRequiredService<AiModelRouter>().GetAudioOpenAiClientAsync(ct)));
+        services.AddSingleton<IAudioSpeechSynthesizer>(sp => new OpenAiAudioSynthesizer(
+            ct => sp.GetRequiredService<AiModelRouter>().GetAudioOpenAiClientAsync(ct),
+            sp.GetService<Microsoft.Extensions.Logging.ILogger<OpenAiAudioSynthesizer>>()));
     }
 
     internal static void RegisterAiClients(IServiceCollection services, AiOptions ai, EmbeddingOptions? emb = null)
@@ -349,7 +350,9 @@ public static class DependencyInjection
                 sp.GetRequiredService<TimeProvider>()));
             services.AddKeyedSingleton<IChatClient>("bounded-retry", (sp, _) => sp.GetRequiredService<IChatClient>());
             services.AddKeyedSingleton<IChatClient>("ocr-vision-bounded-retry", (_, _) => new MockChatClient());
-            services.AddSingleton<IAudioSpeechSynthesizer>(new OpenAiAudioSynthesizer());
+            services.AddSingleton<IAudioSpeechSynthesizer>(sp => new OpenAiAudioSynthesizer(
+                (OpenAIClient?)null,
+                sp.GetService<Microsoft.Extensions.Logging.ILogger<OpenAiAudioSynthesizer>>()));
             return;
         }
 
@@ -382,8 +385,9 @@ public static class DependencyInjection
             sp.GetRequiredService<IServiceScopeFactory>(),
             sp.GetRequiredService<Microsoft.AspNetCore.Http.IHttpContextAccessor>(),
             sp.GetRequiredService<TimeProvider>()));
-        services.AddSingleton<IAudioSpeechSynthesizer>(
-            new OpenAiAudioSynthesizer(isOpenAiNative ? openAiClient : null));
+        services.AddSingleton<IAudioSpeechSynthesizer>(sp => new OpenAiAudioSynthesizer(
+            isOpenAiNative ? openAiClient : null,
+            sp.GetService<Microsoft.Extensions.Logging.ILogger<OpenAiAudioSynthesizer>>()));
     }
 
     private sealed class StaticOcrEscalationResolver(IChatClient client, string provider, string model) : IOcrEscalationResolver

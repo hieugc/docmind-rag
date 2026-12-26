@@ -1,17 +1,26 @@
+using System.ClientModel;
 using System.Net;
 using System.Net.Http.Headers;
 using System.Net.Http.Json;
 using System.Runtime.CompilerServices;
 using System.Text;
 using System.Text.Json;
+using DocMind.Application.Abstractions;
 using DocMind.Domain.Entities;
 using DocMind.Domain.Models;
+using DocMind.Infrastructure.AI;
+using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
+using Microsoft.AspNetCore.Hosting.Server;
+using Microsoft.AspNetCore.Hosting.Server.Features;
+using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.AspNetCore.TestHost;
 using Microsoft.Extensions.AI;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
+using Microsoft.Extensions.Logging;
+using OpenAI;
 
 namespace DocMind.IntegrationTests;
 
@@ -541,6 +550,53 @@ public sealed class RagPipelineApiTests : IClassFixture<DocMindWebFactory>
 
         public object? GetService(Type serviceType, object? serviceKey = null) => null;
         public void Dispose() { }
+    }
+
+    [Theory]
+    [InlineData(401)]
+    [InlineData(403)]
+    public async Task AudioOverview_FallsBackGracefullyToWebSpeech_WhenTtsReturnsHttpError(int statusCode)
+    {
+        var serverBuilder = WebApplication.CreateBuilder();
+        serverBuilder.Logging.ClearProviders();
+        serverBuilder.WebHost.UseUrls("http://127.0.0.1:0");
+        await using var ttsServer = serverBuilder.Build();
+        ttsServer.MapPost("/v1/audio/speech", () => Results.StatusCode(statusCode));
+        await ttsServer.StartAsync();
+        var endpoint = ttsServer.Services.GetRequiredService<IServer>().Features.Get<IServerAddressesFeature>()!.Addresses.First().TrimEnd('/') + "/v1";
+
+        using var factory = new WebApplicationFactory<Program>().WithWebHostBuilder(builder =>
+        {
+            TestPostgresDatabase.ConfigureWebHost(builder, enforcedAuth: false);
+            builder.ConfigureServices(services =>
+            {
+                services.RemoveAll<IAudioSpeechSynthesizer>();
+                var client = new OpenAIClient(
+                    new ApiKeyCredential("sk-restricted-tts-key"),
+                    new OpenAIClientOptions { Endpoint = new Uri(endpoint), RetryPolicy = new System.ClientModel.Primitives.ClientRetryPolicy(0) });
+                services.AddSingleton<IAudioSpeechSynthesizer>(new OpenAiAudioSynthesizer(client));
+            });
+        });
+        using var client = factory.CreateClient();
+
+        var nbResp = await client.PostAsJsonAsync("/api/notebooks", new CreateNotebookRequest("Audio Fallback NB"));
+        nbResp.EnsureSuccessStatusCode();
+        var notebook = (await nbResp.Content.ReadFromJsonAsync<Notebook>())!;
+
+        using var form = CreateFileForm("notes.md", "# Release\n\nGraceful TTS fallback works cleanly without 500.", "text/markdown");
+        var uploadResp = await client.PostAsync($"/api/documents?notebookId={notebook.Id}", form);
+        uploadResp.EnsureSuccessStatusCode();
+        var jobId = (await uploadResp.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("jobId").GetGuid();
+        await WaitForJobReadyAsync(client, jobId);
+
+        var audioResp = await client.PostAsJsonAsync<IReadOnlyList<Guid>?>(
+            $"/api/notebooks/{notebook.Id}/audio-overview", null);
+        Assert.Equal(HttpStatusCode.OK, audioResp.StatusCode);
+
+        var json = await audioResp.Content.ReadFromJsonAsync<JsonElement>();
+        Assert.Equal("WebSpeech", json.GetProperty("mode").GetString());
+        Assert.True(json.GetProperty("script").GetArrayLength() >= 2);
+        Assert.False(string.IsNullOrWhiteSpace(json.GetProperty("fallbackReason").GetString()));
     }
 
     private static async Task WaitForJobReadyAsync(HttpClient client, Guid jobId)
