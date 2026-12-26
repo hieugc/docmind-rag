@@ -1,0 +1,14 @@
+namespace DocMind.Infrastructure.Options;
+
+public sealed class ApiOptions
+{
+    public const string SectionName = "Api";
+
+    public long MaxUploadBytes { get; set; } = 50L * 1024 * 1024;
+    public int RagRateLimitPermitsPerMinute { get; set; } = 60;
+    public int AuthRedeemRateLimitPermitsPerMinute { get; set; } = 10;
+    public string[] TrustedProxies { get; set; } = [];
+    public string[] TrustedNetworks { get; set; } = [];
+    public bool TrustCloudflareHeaders { get; set; } = true;
+    public int ForwardLimit { get; set; } = 1;
+}

@@ -1,64 +1,13 @@
+using System.Runtime.CompilerServices;
 using System.Text.Json;
 using DocMind.Application.Services;
-using System.Runtime.CompilerServices;
-using System.Security.Cryptography;
-using System.Text;
-using System.Text.RegularExpressions;
 using Microsoft.Extensions.AI;
 
 namespace DocMind.Infrastructure.AI;
 
 /// <summary>
-/// Deterministic embedding generator and grounded chat client used for zero-key local runs and tests.
-/// Projects token n-grams onto a unit-normalized vector so semantically overlapping queries match relevant chunks.
+/// Deterministic grounded chat client used for zero-key local runs and tests.
 /// </summary>
-public sealed partial class MockEmbeddingGenerator(int dimensions = 1536)
-    : IEmbeddingGenerator<string, Embedding<float>>
-{
-    public Task<GeneratedEmbeddings<Embedding<float>>> GenerateAsync(
-        IEnumerable<string> values,
-        EmbeddingGenerationOptions? options = null,
-        CancellationToken cancellationToken = default)
-    {
-        var results = new GeneratedEmbeddings<Embedding<float>>();
-        foreach (var text in values)
-        {
-            results.Add(new Embedding<float>(EmbedText(text, dimensions)));
-        }
-
-        return Task.FromResult(results);
-    }
-
-    public object? GetService(Type serviceType, object? serviceKey = null) => null;
-    public void Dispose() { }
-
-    internal static float[] EmbedText(string text, int dims)
-    {
-        var vector = new float[dims];
-        var tokens = TokenRegex().Matches(text.ToLowerInvariant());
-
-        foreach (Match match in tokens)
-        {
-            var token = match.Value;
-            var hash = SHA256.HashData(Encoding.UTF8.GetBytes(token));
-            var idx = Math.Abs(BitConverter.ToInt32(hash, 0)) % dims;
-            var sign = (hash[4] & 1) == 0 ? 1f : -1f;
-            vector[idx] += sign;
-        }
-
-        var norm = MathF.Sqrt(vector.Sum(v => v * v));
-        if (norm > 0)
-        {
-            for (var i = 0; i < dims; i++) vector[i] /= norm;
-        }
-
-        return vector;
-    }
-
-    [GeneratedRegex(@"[a-z0-9]{2,}", RegexOptions.Compiled)]
-    private static partial Regex TokenRegex();
-}
-
 public sealed class MockChatClient : IChatClient
 {
     public Task<ChatResponse> GetResponseAsync(

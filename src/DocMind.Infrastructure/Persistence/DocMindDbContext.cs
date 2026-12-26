@@ -287,25 +287,6 @@ internal sealed class AccountDailyUsage
     public long EmbeddingTokens { get; init; }
 }
 
-public sealed class DocumentChunkEntity
-{
-    public Guid Id { get; set; }
-    public Guid DocumentId { get; set; }
-    public Guid? NodeId { get; set; }
-    internal DocumentNodeEntity? Node { get; set; }
-    public int ChunkIndex { get; set; }
-    public required string Content { get; set; }
-    public string? SectionTitle { get; set; }
-    public int? PageNumber { get; set; }
-    public string? SourceMetaJson { get; set; }
-    public int TokenEstimate { get; set; }
-    public bool IsOcr { get; set; }
-    public double? OcrConfidence { get; set; }
-    public bool NeedsReview { get; set; }
-    public Vector? Embedding { get; set; }
-    public KnowledgeDocument? Document { get; set; }
-}
-
 internal sealed class DesignTimeDocMindDbContextFactory : IDesignTimeDbContextFactory<DocMindDbContext>
 {
     public DocMindDbContext CreateDbContext(string[] args)

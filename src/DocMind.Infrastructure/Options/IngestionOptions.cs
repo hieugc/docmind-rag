@@ -1,18 +1,5 @@
 namespace DocMind.Infrastructure.Options;
 
-public sealed class AuthOptions
-{
-    public const string SectionName = "Auth";
-
-    /// <summary>
-    /// "DemoBypass" (default for zero-config local/CI) or "Enforced" (Admin + Recruiter invite tokens).
-    /// </summary>
-    public string Mode { get; set; } = "DemoBypass";
-    public string SigningKey { get; set; } = "docmind-dev-signing-key-change-in-production-32bytes!";
-    public string AdminApiKey { get; set; } = "docmind-admin-dev-key";
-    public Guid DemoTenantId { get; set; } = Guid.Parse("11111111-1111-1111-1111-111111111111");
-}
-
 public sealed class IngestionOptions
 {
     public const string SectionName = "Ingestion";
@@ -57,17 +44,4 @@ public sealed class IngestionOptions
     public double MaxNativeTextNoiseRatio { get; set; } = 0.18;
 
     internal int OcrParallelism => Math.Clamp(MaxOcrParallelism, 1, 4);
-}
-
-public sealed class ApiOptions
-{
-    public const string SectionName = "Api";
-
-    public long MaxUploadBytes { get; set; } = 50L * 1024 * 1024;
-    public int RagRateLimitPermitsPerMinute { get; set; } = 60;
-    public int AuthRedeemRateLimitPermitsPerMinute { get; set; } = 10;
-    public string[] TrustedProxies { get; set; } = [];
-    public string[] TrustedNetworks { get; set; } = [];
-    public bool TrustCloudflareHeaders { get; set; } = true;
-    public int ForwardLimit { get; set; } = 1;
 }
