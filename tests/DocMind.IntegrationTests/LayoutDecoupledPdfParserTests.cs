@@ -473,6 +473,93 @@ public sealed class LayoutDecoupledPdfParserTests
         }
     }
 
+    [Fact]
+    public async Task RecoversUpsideDown180AndNonBlankEmptyLayoutPages()
+    {
+        byte[] BuildScanPng(bool blank)
+        {
+            using var bitmap = new SKBitmap(200, 200);
+            using var canvas = new SKCanvas(bitmap);
+            canvas.Clear(SKColors.White);
+            if (!blank)
+            {
+                using var paint = new SKPaint { Color = SKColors.Black };
+                canvas.DrawRect(40, 140, 120, 40, paint);
+            }
+            using var encoded = bitmap.Encode(SKEncodedImageFormat.Png, 100);
+            return encoded.ToArray();
+        }
+
+        var upsideDownPng = BuildScanPng(blank: false);
+        var pdfBytes = CreateSinglePagePdf();
+        var orientationDetector = new ContentOrientationStubDetector(png =>
+        {
+            using var bmp = SKBitmap.Decode(png)!;
+            var topHasInk = Enumerable.Range(0, 80).Any(y => bmp.GetPixel(100, y).Red < 100);
+            return topHasInk
+                ? [new LayoutRegion("plain_text", 40, 20, 160, 60, 0.94)]
+                : [new LayoutRegion("abandon", 40, 140, 160, 180, 0.65)];
+        });
+        var ocr = new RecordingBatchOcrService();
+        var parser = new LayoutDecoupledPdfParser(
+            orientationDetector,
+            ocr,
+            new FixedBytesRenderer(upsideDownPng),
+            new ReadyPdfEngine(),
+            new NoOpOcrPageStorage(),
+            Options.Create(new IngestionOptions { MaxRegionsPerBatch = 6, RegionCropPaddingPx = 0 }));
+
+        var segments180 = await parser.ParseAsync(new MemoryStream(pdfBytes), "upside-down.pdf");
+        var recovered = Assert.Single(segments180);
+        Assert.NotNull(recovered.SourceMeta?.Bbox);
+        Assert.Equal(80d, recovered.SourceMeta!.Bbox![0], precision: 6);
+        Assert.Equal(40d, recovered.SourceMeta.Bbox[1], precision: 6);
+        Assert.Equal(320d, recovered.SourceMeta.Bbox[2], precision: 6);
+        Assert.Equal(120d, recovered.SourceMeta.Bbox[3], precision: 6);
+
+        // If all 4 rotations still yield only noise on non-blank paper, fall back to a full-page region.
+        var alwaysNoiseParser = new LayoutDecoupledPdfParser(
+            new ContentOrientationStubDetector(_ => [new LayoutRegion("abandon", 10, 10, 30, 20, 0.50)]),
+            ocr,
+            new FixedBytesRenderer(upsideDownPng),
+            new ReadyPdfEngine(),
+            new NoOpOcrPageStorage(),
+            Options.Create(new IngestionOptions { MaxRegionsPerBatch = 6, RegionCropPaddingPx = 0 }));
+
+        var fallbackSegments = await alwaysNoiseParser.ParseAsync(new MemoryStream(pdfBytes), "full-fallback.pdf");
+        var fullPage = Assert.Single(fallbackSegments);
+        Assert.Equal([0d, 0d, 400d, 400d], fullPage.SourceMeta?.Bbox);
+
+        // Pure blank white pages stay empty with 0 OCR calls.
+        var blankOcr = new RecordingBatchOcrService();
+        var blankParser = new LayoutDecoupledPdfParser(
+            new ContentOrientationStubDetector(_ => []),
+            blankOcr,
+            new FixedBytesRenderer(BuildScanPng(blank: true)),
+            new ReadyPdfEngine(),
+            new NoOpOcrPageStorage(),
+            Options.Create(new IngestionOptions { MaxRegionsPerBatch = 6, RegionCropPaddingPx = 0 }));
+        Assert.Empty(await blankParser.ParseAsync(new MemoryStream(pdfBytes), "blank.pdf"));
+        Assert.Empty(blankOcr.Batches);
+    }
+
+    private sealed class FixedBytesRenderer(byte[] pagePng) : IPdfPageRenderer
+    {
+        public Task<OcrPageImageData> RenderPageAsync(string directory, string source, int page, CancellationToken ct,
+            (int X, int Y, int Width, int Height)? crop = null)
+            => Task.FromResult(new OcrPageImageData(pagePng, "image/png", new DocumentSourceMeta(Page: page)));
+    }
+
+    private sealed class ContentOrientationStubDetector(Func<byte[], IReadOnlyList<LayoutRegion>> detect)
+        : ILayoutDetector, IRawLayoutDetector
+    {
+        public string? UnavailableReason => null;
+        public Task<IReadOnlyList<LayoutRegion>> DetectAsync(byte[] pagePng, CancellationToken ct = default)
+            => Task.FromResult<IReadOnlyList<LayoutRegion>>(detect(pagePng).Where(r => !r.IsNoise).ToArray());
+        public Task<IReadOnlyList<LayoutRegion>> DetectAllAsync(byte[] pagePng, CancellationToken ct = default)
+            => Task.FromResult(detect(pagePng));
+    }
+
     private static PromptVersion CreateVisionPrompt(long version, string body)
     {
         var template = new PromptTemplate(body);

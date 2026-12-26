@@ -508,6 +508,73 @@ public sealed class OcrCacheAndReOcrTests
         }
     }
 
+    [PostgresFact]
+    public async Task VisionLlmOcrService_RetriesRateLimitWithoutBisectingBatch()
+    {
+        var recordedBatchSizes = new List<int>();
+        var timer = new InstantTimerProvider();
+        var calls = 0;
+        var scripted = new BatchAwareChatClient(messages =>
+        {
+            var imgCount = messages[1].Contents.OfType<DataContent>().Count();
+            recordedBatchSizes.Add(imgCount);
+            calls++;
+            if (calls <= 2)
+                throw new HttpRequestException("Gemini RPM limit", null, HttpStatusCode.TooManyRequests);
+            if (calls == 3)
+                throw new HttpRequestException("Gemini overloaded", null, HttpStatusCode.ServiceUnavailable);
+            return """[{"image":1,"markdown":"R1","confidence":0.95},{"image":2,"markdown":"R2","confidence":0.94},{"image":3,"markdown":"R3","confidence":0.93},{"image":4,"markdown":"R4","confidence":0.92}]""";
+        });
+
+        using var testDb = TestPostgresDatabase.Create();
+        var services = new ServiceCollection();
+        services.AddScoped<MutableTenantContext>();
+        services.AddScoped<ITenantContext>(sp => sp.GetRequiredService<MutableTenantContext>());
+        services.AddScoped(_ => PromptBaselineTests.Session());
+        services.AddSingleton<TimeProvider>(timer);
+        TestPostgresDatabase.AddPostgresStores(services, testDb.ConnectionString);
+        services.Configure<AiOptions>(o => { o.Provider = "Gemini"; o.ChatModel = "gemini-3.5-flash-lite"; });
+        services.Configure<AuthOptions>(_ => { });
+        services.Configure<IngestionOptions>(o => { o.MaxOcrPagesPerDay = 20; o.MaxOcrPagesPerFile = 10; o.MaxOcrCallsPerDay = 50; });
+        services.AddSingleton<IChatClient>(scripted);
+        services.AddSingleton<VisionLlmOcrService>();
+
+        await using var sp = services.BuildServiceProvider();
+        var ocr = sp.GetRequiredService<VisionLlmOcrService>();
+        var images = Enumerable.Range(1, 4)
+            .Select(i => new OcrPageImageData([(byte)(50 + i)], "image/png"))
+            .ToArray();
+
+        using (OcrIngestionScope.Begin(Guid.NewGuid(), Guid.NewGuid()))
+        {
+            var results = await OcrPageProcessor.ExtractAsync(ocr, images, 1, "rate-limit-p1", CancellationToken.None);
+            Assert.Equal(4, results.Count);
+            Assert.Equal(["R1", "R2", "R3", "R4"], results.Select(r => r.MarkdownText));
+            Assert.Equal([4, 4, 4, 4], recordedBatchSizes);
+            Assert.Equal(3, timer.Delays.Count);
+            Assert.All(timer.Delays, d => Assert.True(d >= TimeSpan.FromSeconds(2), $"Expected backoff >= 2s, got {d}"));
+        }
+    }
+
+    private sealed class InstantTimerProvider : TimeProvider
+    {
+        public List<TimeSpan> Delays { get; } = [];
+
+        public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period)
+        {
+            Delays.Add(dueTime);
+            _ = Task.Run(() => callback(state));
+            return new NoOpTimer();
+        }
+
+        private sealed class NoOpTimer : ITimer
+        {
+            public bool Change(TimeSpan dueTime, TimeSpan period) => true;
+            public void Dispose() { }
+            public ValueTask DisposeAsync() => ValueTask.CompletedTask;
+        }
+    }
+
     private sealed class BatchAwareChatClient(Func<ChatMessage[], string> respond) : IChatClient
     {
         public Task<ChatResponse> GetResponseAsync(

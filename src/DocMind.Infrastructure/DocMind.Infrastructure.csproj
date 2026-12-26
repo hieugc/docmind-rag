@@ -3,6 +3,7 @@
   <ItemGroup>
     <ProjectReference Include="..\DocMind.Application\DocMind.Application.csproj" />
     <ProjectReference Include="..\DocMind.Domain\DocMind.Domain.csproj" />
+    <InternalsVisibleTo Include="DocMind.IntegrationTests" />
   </ItemGroup>
 
   <ItemGroup>

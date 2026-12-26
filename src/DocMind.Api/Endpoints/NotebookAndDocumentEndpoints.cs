@@ -112,7 +112,9 @@ public static class NotebookAndDocumentEndpoints
                 return Results.BadRequest(new { error = "Uploaded file is empty." });
 
             var quota = await quotaService.GetCurrentQuotaAsync(ct);
-            var effectiveMaxDocs = quota?.MaxDocuments ?? (await settingsProvider.GetCurrentAsync(ct)).DefaultMaxDocumentsPerAccount;
+            var effectiveMaxDocs = quota is { IsBypass: false } && quota.Role.Equals("Admin", StringComparison.OrdinalIgnoreCase)
+                ? int.MaxValue
+                : quota?.MaxDocuments ?? (await settingsProvider.GetCurrentAsync(ct)).DefaultMaxDocumentsPerAccount;
             var maxBytes = Math.Min(ingestionOpts.Value.MaxFileSizeBytes,
                 quota is not null && !quota.IsBypass ? quota.MaxFileSizeBytes : long.MaxValue);
             if (file.Length > maxBytes)

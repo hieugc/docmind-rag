@@ -410,6 +410,56 @@ public sealed class DemoCostCapAndAccountLifecycleTests
         }
     }
 
+    [PostgresFact]
+    public async Task EnforcedAuth_AdminUploadsBypassDefaultMaxDocumentsLimit()
+    {
+        using var root = new EnforcedAuthWebFactory().WithWebHostBuilder(b =>
+            b.UseSetting("Ingestion:DefaultMaxDocumentsPerAccount", "2"));
+        using var admin = root.CreateClient(new WebApplicationFactoryClientOptions { HandleCookies = true });
+        using var tester = root.CreateClient(new WebApplicationFactoryClientOptions { HandleCookies = true });
+
+        Assert.Equal(HttpStatusCode.OK, (await admin.PostAsJsonAsync("/api/auth/admin/login", new { adminKey = "test-admin-key" })).StatusCode);
+
+        // Admin should upload more than DefaultMaxDocumentsPerAccount (2) without hitting document_limit_exceeded
+        for (var i = 0; i < 3; i++)
+        {
+            using var form = new MultipartFormDataContent();
+            using var content = new ByteArrayContent(Encoding.UTF8.GetBytes($"# Admin Doc {i}\n\nBenchmark fixture {i}."));
+            content.Headers.ContentType = new MediaTypeHeaderValue("text/markdown");
+            form.Add(content, "file", $"admin-doc-{i}.md");
+            var res = await admin.PostAsync("/api/documents", form);
+            Assert.Equal(HttpStatusCode.Accepted, res.StatusCode);
+        }
+
+        // Tester provisioned with default maxDocuments (inherits 2) still hits 429 on 3rd document
+        var createTester = await admin.PostAsJsonAsync("/api/admin/accounts", new
+        {
+            label = "Capped Tester",
+            email = "capped-tester@example.com",
+            password = "Password123!",
+            seedSampleDocs = false
+        });
+        Assert.Equal(HttpStatusCode.Created, createTester.StatusCode);
+        Assert.Equal(HttpStatusCode.OK, (await tester.PostAsJsonAsync("/api/auth/login", new
+        {
+            email = "capped-tester@example.com",
+            password = "Password123!"
+        })).StatusCode);
+
+        for (var i = 0; i < 3; i++)
+        {
+            using var form = new MultipartFormDataContent();
+            using var content = new ByteArrayContent(Encoding.UTF8.GetBytes($"# Tester Doc {i}\n\nBody {i}."));
+            content.Headers.ContentType = new MediaTypeHeaderValue("text/markdown");
+            form.Add(content, "file", $"tester-doc-{i}.md");
+            var res = await tester.PostAsync("/api/documents", form);
+            if (i < 2)
+                Assert.Equal(HttpStatusCode.Accepted, res.StatusCode);
+            else
+                Assert.Equal(HttpStatusCode.TooManyRequests, res.StatusCode);
+        }
+    }
+
     private static async Task<JsonElement> WaitForJobReadyAsync(HttpClient client, Guid jobId)
     {
         for (var i = 0; i < 60; i++)

@@ -13,7 +13,8 @@ public sealed class RetrievalEvaluator(
     IChatClient? chat = null,
     IGroundingJudge? groundingJudge = null,
     RagChatService? rag = null,
-    RagContextPolicy? ragPolicy = null)
+    RagContextPolicy? ragPolicy = null,
+    TimeProvider? timeProvider = null)
 {
     public async Task<EvalReport> EvaluateAsync(
         IReadOnlyList<EvalQuery> queries,
@@ -83,19 +84,32 @@ public sealed class RetrievalEvaluator(
                 try
                 {
                     var prompt = await prompts.GetAsync("chat.answer", answerDeadline.Token);
-                    var response = await chat.GetResponseAsync(RagChatService.BuildMessages(prompt.Body, item.Query, [], evidence),
-                        new ChatOptions { MaxOutputTokens = Math.Clamp(ragPolicy?.EvaluationMaxOutputTokens ?? 1200, 128, 8192) }, answerDeadline.Token);
-                    rawAnswer = response.Text ?? "";
+                    var chatOptions = new ChatOptions { MaxOutputTokens = Math.Clamp(ragPolicy?.EvaluationMaxOutputTokens ?? 1200, 128, 8192) };
+                    for (var rateAttempt = 1; ; rateAttempt++)
+                    {
+                        try
+                        {
+                            var response = await chat.GetResponseAsync(RagChatService.BuildMessages(prompt.Body, item.Query, [], evidence),
+                                chatOptions, answerDeadline.Token);
+                            rawAnswer = response.Text ?? "";
+                            break;
+                        }
+                        catch (Exception ex) when (!answerDeadline.IsCancellationRequested && rateAttempt <= 5 && RetryPolicy.IsRateLimitedOrOverloaded(ex))
+                        {
+                            await RetryPolicy.DelayRateLimitAsync(ex, rateAttempt, timeProvider, answerDeadline.Token);
+                        }
+                        catch (Exception ex) when (ex is not OperationCanceledException)
+                        {
+                            Activity.Current?.AddEvent(new("evaluation.grounding.unavailable"));
+                            evaluation = new GroundingEvaluation(null, GroundingStatuses.Unavailable);
+                            break;
+                        }
+                    }
                 }
                 catch (OperationCanceledException) when (!ct.IsCancellationRequested)
                 {
                     Activity.Current?.AddEvent(new("evaluation.answer.timeout"));
                     evaluation = new GroundingEvaluation(null, GroundingStatuses.AnswerTimeout);
-                }
-                catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested)
-                {
-                    Activity.Current?.AddEvent(new("evaluation.grounding.unavailable"));
-                    evaluation = new GroundingEvaluation(null, GroundingStatuses.Unavailable);
                 }
 
                 if (rawAnswer is not null)

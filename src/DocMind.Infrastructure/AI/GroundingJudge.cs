@@ -14,7 +14,8 @@ public sealed partial class GroundingJudge(
     bool useMock,
     PromptSession prompts,
     RagContextPolicy? ragPolicy = null,
-    Func<CancellationToken, ValueTask<bool>>? isMockResolver = null) : IGroundingJudge
+    Func<CancellationToken, ValueTask<bool>>? isMockResolver = null,
+    TimeProvider? timeProvider = null) : IGroundingJudge
 {
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web);
 
@@ -115,9 +116,13 @@ public sealed partial class GroundingJudge(
             });
             var policy = await prompts.GetAsync("eval.grounding", deadline.Token);
             var previousInvalid = false;
-            for (var attempt = 0; attempt < 2; attempt++)
+            var schemaAttempt = 0;
+            var rateLimitAttempts = 0;
+            var totalAttempts = 0;
+            while (schemaAttempt < 2)
             {
                 deadline.Token.ThrowIfCancellationRequested();
+                totalAttempts++;
                 var instructions = previousInvalid ? policy.Correct(claims.Length, passages.Length) : policy.Body;
                 try
                 {
@@ -130,17 +135,28 @@ public sealed partial class GroundingJudge(
                     var support = ParseSupport(reply.Text, claims.Length, passages.Length);
                     if (support is not null)
                     {
-                        if (attempt > 0) logger.LogWarning(new EventId(42701, "Retry"), "Grounding {OperationId} attempt {Attempt} {Outcome}", operationId, attempt + 1, "success");
+                        if (totalAttempts > 1) logger.LogWarning(new EventId(42701, "Retry"), "Grounding {OperationId} attempt {Attempt} {Outcome}", operationId, totalAttempts, "success");
                         return (support, GroundingStatuses.Scored);
                     }
-                    logger.LogWarning(new EventId(42701, "Retry"), "Grounding {OperationId} attempt {Attempt} {Outcome} ({FailureType})", operationId, attempt + 1, attempt == 1 ? "exhausted" : "retry", "InvalidData");
+                    schemaAttempt++;
+                    logger.LogWarning(new EventId(42701, "Retry"), "Grounding {OperationId} attempt {Attempt} {Outcome} ({FailureType})", operationId, totalAttempts, schemaAttempt >= 2 ? "exhausted" : "retry", "InvalidData");
                     previousInvalid = true;
+                    if (schemaAttempt < 2) await RetryPolicy.DelayAsync(deadline.Token);
+                }
+                catch (Exception ex) when (!deadline.IsCancellationRequested && RetryPolicy.IsRateLimitedOrOverloaded(ex))
+                {
+                    rateLimitAttempts++;
+                    var exhausted = rateLimitAttempts > 4;
+                    logger.LogWarning(new EventId(42701, "Retry"), "Grounding {OperationId} attempt {Attempt} {Outcome} {FailureType}", operationId, totalAttempts, exhausted ? "exhausted" : "retry", ex.GetType().Name);
+                    if (exhausted) return (null, GroundingStatuses.Unavailable);
+                    await RetryPolicy.DelayRateLimitAsync(ex, rateLimitAttempts, timeProvider, deadline.Token);
                 }
                 catch (Exception ex) when (!deadline.IsCancellationRequested && RetryPolicy.IsTransient(ex))
                 {
-                    logger.LogWarning(new EventId(42701, "Retry"), "Grounding {OperationId} attempt {Attempt} {Outcome} {FailureType}", operationId, attempt + 1, attempt == 1 ? "exhausted" : "retry", ex.GetType().Name);
+                    schemaAttempt++;
+                    logger.LogWarning(new EventId(42701, "Retry"), "Grounding {OperationId} attempt {Attempt} {Outcome} {FailureType}", operationId, totalAttempts, schemaAttempt >= 2 ? "exhausted" : "retry", ex.GetType().Name);
+                    if (schemaAttempt < 2) await RetryPolicy.DelayAsync(deadline.Token);
                 }
-                if (attempt < 1) await RetryPolicy.DelayAsync(deadline.Token);
             }
 
             return (null, GroundingStatuses.JudgeInvalidOutput);

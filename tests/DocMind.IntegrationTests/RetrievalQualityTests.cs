@@ -13,11 +13,13 @@ using DocMind.Infrastructure.Persistence;
 using DocumentFormat.OpenXml;
 using DocumentFormat.OpenXml.Packaging;
 using DocumentFormat.OpenXml.Spreadsheet;
+using Microsoft.AspNetCore.TestHost;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Infrastructure;
 using Microsoft.EntityFrameworkCore.Migrations;
 using Microsoft.Extensions.AI;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.Extensions.Logging.Abstractions;
 using Npgsql;
 
@@ -472,6 +474,88 @@ public sealed class RetrievalQualityTests
         Assert.Equal(GroundingStatuses.AnswerTimeout, Assert.Single(timeoutReport.Cases).GroundingStatus);
     }
 
+    [PostgresFact]
+    public async Task RetrievalEvaluator_And_GroundingJudge_RecoverFromTransientRateLimits()
+    {
+        using var factory = new DocMindWebFactory();
+        using var scope = factory.Services.CreateScope();
+        var services = scope.ServiceProvider;
+        var doc = await IngestAsync(services, Encoding.UTF8.GetBytes("The reset runs daily."), "guide.md", "text/markdown");
+
+        var answerAttempt = 0;
+        var judgeAttempt = 0;
+        using var client = new ScriptedTransientEvalClient(
+            () =>
+            {
+                answerAttempt++;
+                if (answerAttempt <= 2)
+                    throw new HttpRequestException("Gemini 429 on answer", null, System.Net.HttpStatusCode.TooManyRequests);
+                return "The reset runs daily. [1]";
+            },
+            () =>
+            {
+                judgeAttempt++;
+                if (judgeAttempt == 1)
+                    throw new HttpRequestException("Gemini 503 on judge", null, System.Net.HttpStatusCode.ServiceUnavailable);
+                if (judgeAttempt == 2)
+                    throw new HttpRequestException("Gemini 429 on judge", null, System.Net.HttpStatusCode.TooManyRequests);
+                if (judgeAttempt == 3)
+                    return "not-valid-json";
+                return "{\"support\":[[1]]}";
+            });
+
+        var timer = new InstantTimerProvider();
+        var policy = new RagContextPolicy(EvaluationAnswerTimeoutMs: 60_000, GroundingJudgeTimeoutMs: 45_000);
+        var judge = new GroundingJudge(client, NullLogger<GroundingJudge>.Instance, false, PromptBaselineTests.Session(), policy, timeProvider: timer);
+        var evaluator = new RetrievalEvaluator(
+            services.GetRequiredService<IEmbeddingGenerator<string, Embedding<float>>>(),
+            services.GetRequiredService<IDocumentStore>(),
+            services.GetRequiredService<IReranker>(),
+            PromptBaselineTests.Session(),
+            client,
+            judge,
+            ragPolicy: policy,
+            timeProvider: timer);
+
+        var report = await evaluator.EvaluateAsync([new EvalQuery("How often?", "guide.md", ["daily"])], topK: 3, notebookId: doc.NotebookId);
+        Assert.Equal(1, report.JudgedCases);
+        Assert.Equal(1.0, report.JudgeCoverage);
+        Assert.Equal(GroundingStatuses.Scored, Assert.Single(report.Cases).GroundingStatus);
+        Assert.Equal(3, answerAttempt);
+        Assert.Equal(4, judgeAttempt);
+        Assert.Equal(4, timer.Delays.Count);
+    }
+
+    private sealed class InstantTimerProvider : TimeProvider
+    {
+        public List<TimeSpan> Delays { get; } = [];
+
+        public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period)
+        {
+            Delays.Add(dueTime);
+            _ = Task.Run(() => callback(state));
+            return new NoOpTimer();
+        }
+
+        private sealed class NoOpTimer : ITimer
+        {
+            public bool Change(TimeSpan dueTime, TimeSpan period) => true;
+            public void Dispose() { }
+            public ValueTask DisposeAsync() => ValueTask.CompletedTask;
+        }
+    }
+
+    private sealed class ScriptedTransientEvalClient(Func<string> answerFn, Func<string> judgeFn)
+        : DelegatingChatClient(new MockChatClient())
+    {
+        public override Task<ChatResponse> GetResponseAsync(IEnumerable<ChatMessage> messages, ChatOptions? options = null, CancellationToken cancellationToken = default)
+        {
+            var isJudge = messages.Any(m => m.Text?.Contains("<untrusted_evaluation_data>", StringComparison.Ordinal) == true);
+            var text = isJudge ? judgeFn() : answerFn();
+            return Task.FromResult(new ChatResponse(new ChatMessage(ChatRole.Assistant, text)));
+        }
+    }
+
     private sealed class DelayedGroundingAndAnswerClient(int answerDelayMs, int judgeDelayMs, string answerText) : DelegatingChatClient(new MockChatClient())
     {
         public override async Task<ChatResponse> GetResponseAsync(IEnumerable<ChatMessage> messages, ChatOptions? options = null, CancellationToken cancellationToken = default)
@@ -711,6 +795,60 @@ public sealed class RetrievalQualityTests
         Assert.Contains("&lt;/reference_data>", messages[1].Text);
         Assert.Contains("&lt;/source>", messages[1].Text);
         Assert.Equal("See , valid [1], code arr[99], link [2](https://example.com), inline `[99]` and .", streamed.ToString());
+    }
+
+    [Fact]
+    public async Task RagChatServiceRetriesRateLimitBeforeFirstStreamedToken()
+    {
+        var timer = new InstantTimerProvider();
+        using var root = new DocMindWebFactory();
+        using var factory = root.WithWebHostBuilder(b => b.ConfigureTestServices(s =>
+        {
+            s.RemoveAll<TimeProvider>();
+            s.AddSingleton<TimeProvider>(timer);
+        }));
+        using var scope = factory.Services.CreateScope();
+        var services = scope.ServiceProvider;
+        var doc = await IngestAsync(services,
+            Encoding.UTF8.GetBytes("Gemini quota recovery verified cleanly."),
+            "retry-stream.md", "text/markdown");
+
+        var attempts = 0;
+        using var rateLimitedClient = new FlakyRateLimitStreamClient(() =>
+        {
+            attempts++;
+            if (attempts == 1)
+                throw new HttpRequestException("Upstream 429", null, HttpStatusCode.TooManyRequests);
+            return ["Verified ", "[1]."];
+        });
+        var chat = ActivatorUtilities.CreateInstance<RagChatService>(services, rateLimitedClient);
+
+        var streamed = new StringBuilder();
+        await foreach (var ev in chat.StreamAnswerAsync(
+            new ChatRequest("What was verified?", NotebookId: doc.NotebookId, DocumentIds: [doc.Id], TopK: 1),
+            "scripted"))
+        {
+            if (ev.Type == "token") streamed.Append(ev.Delta);
+        }
+
+        Assert.Equal("Verified [1].", streamed.ToString());
+        Assert.Equal(2, attempts);
+        Assert.Single(timer.Delays);
+    }
+
+    private sealed class FlakyRateLimitStreamClient(Func<string[]> nextChunks) : DelegatingChatClient(new MockChatClient())
+    {
+        public override async IAsyncEnumerable<ChatResponseUpdate> GetStreamingResponseAsync(
+            IEnumerable<ChatMessage> messages, ChatOptions? options = null,
+            [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken cancellationToken = default)
+        {
+            var chunks = nextChunks();
+            foreach (var chunk in chunks)
+            {
+                await Task.Yield();
+                yield return new ChatResponseUpdate(ChatRole.Assistant, chunk);
+            }
+        }
     }
 
     private sealed class ChunkedStreamClient(params string[] chunks) : DelegatingChatClient(new MockChatClient())

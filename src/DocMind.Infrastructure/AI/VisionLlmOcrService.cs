@@ -174,12 +174,16 @@ public sealed class VisionLlmOcrService(
             IReadOnlyList<OcrResult>? extracted = null;
             var operationId = Guid.NewGuid();
             var maxAttempts = slice.Count == 1 ? 2 : 1;
+            const int maxRateLimitAttempts = 6;
             var usedAttempts = 0;
+            var nonRateLimitAttempts = 0;
+            var rateLimitAttempts = 0;
 
-            for (var attempt = 1; attempt <= maxAttempts; attempt++)
+            while (nonRateLimitAttempts < maxAttempts)
             {
-                usedAttempts = attempt;
-                var totalAttempts = priorAttempts + attempt;
+                var attempt = nonRateLimitAttempts + 1;
+                usedAttempts++;
+                var totalAttempts = priorAttempts + usedAttempts;
                 if (telemetry is not null) telemetry.Attempts = Math.Max(telemetry.Attempts, totalAttempts);
                 ct.ThrowIfCancellationRequested();
                 try
@@ -213,10 +217,26 @@ public sealed class VisionLlmOcrService(
                             logger?.LogWarning(new EventId(42701, "Retry"), "Vision OCR {OperationId} attempt {Attempt} {Outcome}", operationId, totalAttempts, "success");
                         break;
                     }
+                    nonRateLimitAttempts++;
                     logger?.LogWarning(new EventId(42701, "Retry"), "Vision OCR {OperationId} attempt {Attempt} {Outcome} ({FailureType})", operationId, totalAttempts, attempt == maxAttempts ? "exhausted" : "retry", "InvalidData");
+                }
+                catch (Exception ex) when (!ct.IsCancellationRequested && RetryPolicy.IsRateLimitedOrOverloaded(ex))
+                {
+                    rateLimitAttempts++;
+                    logger?.LogWarning(new EventId(42701, "Retry"),
+                        "Vision OCR {OperationId} attempt {Attempt} {Outcome} ({FailureType})",
+                        operationId, totalAttempts, rateLimitAttempts >= maxRateLimitAttempts ? "exhausted" : "retry", FormatExceptionType(ex));
+                    if (rateLimitAttempts >= maxRateLimitAttempts)
+                    {
+                        RecordBatchFailure(telemetry, slice, totalAttempts, SafeDiagnosticError(ex));
+                        throw;
+                    }
+                    // Never bisect on 429/503: splitting multi-image batches amplifies upstream RPM pressure.
+                    await RetryPolicy.DelayRateLimitAsync(ex, rateLimitAttempts, timeProvider, ct);
                 }
                 catch (OperationCanceledException ex) when (!ct.IsCancellationRequested)
                 {
+                    nonRateLimitAttempts++;
                     logger?.LogWarning(new EventId(42701, "Retry"), "Vision OCR {OperationId} attempt {Attempt} {Outcome} ({FailureType})", operationId, totalAttempts, slice.Count == 1 && attempt == maxAttempts ? "exhausted" : "retry", "Timeout");
                     if (slice.Count > 1)
                     {
@@ -232,6 +252,7 @@ public sealed class VisionLlmOcrService(
                 }
                 catch (Exception ex) when (!ct.IsCancellationRequested && (ex is InvalidDataException or ArgumentOutOfRangeException || RetryPolicy.IsTransient(ex)))
                 {
+                    nonRateLimitAttempts++;
                     logger?.LogWarning(new EventId(42701, "Retry"), ex is System.ClientModel.ClientResultException ? null : ex,
                         "Vision OCR {OperationId} attempt {Attempt} {Outcome} ({FailureType})",
                         operationId, totalAttempts, slice.Count == 1 && attempt == maxAttempts ? "exhausted" : "retry", FormatExceptionType(ex));
@@ -422,32 +443,42 @@ public sealed class VisionLlmOcrService(
                 return (new OcrResult(cached.MarkdownText, cached.Confidence, cached.Warning, CacheHit: true), false);
         }
 
-        try
+        for (var attempt = 1; attempt <= 4; attempt++)
         {
-            var allowed = OcrIngestionScope.IsLayoutPipelineActive
-                ? await usageStore.TryReserveOcrApiCallAsync(today, maxCallsPerDay, ct)
-                : await usageStore.TryReservePageAsync(today, limit, ct);
-            if (!allowed)
-                return (null, false);
-
-            var messages = BuildMessages(item.Policy.Template.Body, [item.Image]);
-            using var callTimeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            callTimeout.CancelAfter(TimeSpan.FromSeconds(Math.Clamp(visionTimeoutSec, 1, 300)));
-            var response = await client.GetResponseAsync(messages, cancellationToken: callTimeout.Token);
-            ct.ThrowIfCancellationRequested();
-            if (accountUsageStore is not null)
+            try
             {
-                await accountUsageStore.RecordUsageAsync(
-                    tenantId, accountId, today, AiUsageCategory.Ocr,
-                    response.Usage?.InputTokenCount ?? 0, response.Usage?.OutputTokenCount ?? 0, ct);
+                var allowed = OcrIngestionScope.IsLayoutPipelineActive
+                    ? await usageStore.TryReserveOcrApiCallAsync(today, maxCallsPerDay, ct)
+                    : await usageStore.TryReservePageAsync(today, limit, ct);
+                if (!allowed)
+                    return (null, false);
+
+                var messages = BuildMessages(item.Policy.Template.Body, [item.Image]);
+                using var callTimeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                callTimeout.CancelAfter(TimeSpan.FromSeconds(Math.Clamp(visionTimeoutSec, 1, 300)));
+                var response = await client.GetResponseAsync(messages, cancellationToken: callTimeout.Token);
+                ct.ThrowIfCancellationRequested();
+                if (accountUsageStore is not null)
+                {
+                    await accountUsageStore.RecordUsageAsync(
+                        tenantId, accountId, today, AiUsageCategory.Ocr,
+                        response.Usage?.InputTokenCount ?? 0, response.Usage?.OutputTokenCount ?? 0, ct);
+                }
+                return (ParseResponse(response.Text ?? string.Empty, 1)[0], true);
             }
-            return (ParseResponse(response.Text ?? string.Empty, 1)[0], true);
+            catch (Exception ex) when (!ct.IsCancellationRequested && attempt < 4 && RetryPolicy.IsRateLimitedOrOverloaded(ex))
+            {
+                logger?.LogWarning("OCR single-region recovery retrying ({FailureType})", FormatExceptionType(ex));
+                await RetryPolicy.DelayRateLimitAsync(ex, attempt, timeProvider, ct);
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested)
+            {
+                logger?.LogWarning("OCR single-region recovery failed ({FailureType})", FormatExceptionType(ex));
+                return (null, true);
+            }
         }
-        catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested)
-        {
-            logger?.LogWarning("OCR single-region recovery failed ({FailureType})", FormatExceptionType(ex));
-            return (null, true);
-        }
+
+        return (null, true);
     }
 
     private static bool IsEscalationImprovement(

@@ -22,9 +22,11 @@ public sealed class RagChatService(
     IQueryRewriter? queryRewriter = null,
     IStructuredTableQueryService? tableQuery = null,
     RagContextPolicy? ragPolicy = null,
-    EmbeddingPolicy? embeddingPolicy = null)
+    EmbeddingPolicy? embeddingPolicy = null,
+    TimeProvider? timeProvider = null)
 {
     private const int MaxHistoryTokens = 2000;
+    private const int MaxStreamStartRateLimitAttempts = 4;
     private static readonly JsonSerializerOptions JsonOpts = new(JsonSerializerDefaults.Web);
 
     public async IAsyncEnumerable<ChatStreamEvent> StreamAnswerAsync(
@@ -150,24 +152,31 @@ public sealed class RagChatService(
             var messages = BuildMessages(prompt.Body, request.Query, history, hits, truncatedSources);
             var chatOpts = chatMaxOutputTokens is > 0 ? new ChatOptions { MaxOutputTokens = chatMaxOutputTokens } : null;
             var citationFilter = new StreamingCitationFilter(citations.Count);
-            await foreach (var update in chatClient.GetStreamingResponseAsync(messages, chatOpts, cancellationToken: ct))
+            await using var streamState = await OpenStreamWithRateLimitRetryAsync(messages, chatOpts, ct);
+            if (streamState.HasFirst)
             {
-                foreach (var usage in update.Contents.OfType<UsageContent>())
+                var hasNext = true;
+                while (hasNext)
                 {
-                    if (usage.Details.CachedInputTokenCount is long cached && cached > 0)
+                    var update = streamState.Enumerator.Current;
+                    foreach (var usage in update.Contents.OfType<UsageContent>())
                     {
-                        cachedInputTokens = (cachedInputTokens ?? 0) + cached;
-                        rootActivity?.SetTag("gen_ai.usage.cached_input_tokens", cachedInputTokens.Value);
+                        if (usage.Details.CachedInputTokenCount is long cached && cached > 0)
+                        {
+                            cachedInputTokens = (cachedInputTokens ?? 0) + cached;
+                            rootActivity?.SetTag("gen_ai.usage.cached_input_tokens", cachedInputTokens.Value);
+                        }
                     }
-                }
-                if (!string.IsNullOrEmpty(update.Text))
-                {
-                    var safeDelta = citationFilter.Process(update.Text);
-                    if (safeDelta.Length > 0)
+                    if (!string.IsNullOrEmpty(update.Text))
                     {
-                        answerBuilder.Append(safeDelta);
-                        yield return new ChatStreamEvent("token", Delta: safeDelta, SessionId: session?.Id);
+                        var safeDelta = citationFilter.Process(update.Text);
+                        if (safeDelta.Length > 0)
+                        {
+                            answerBuilder.Append(safeDelta);
+                            yield return new ChatStreamEvent("token", Delta: safeDelta, SessionId: session?.Id);
+                        }
                     }
+                    hasNext = await streamState.Enumerator.MoveNextAsync();
                 }
             }
             var tailDelta = citationFilter.Flush();
@@ -377,6 +386,44 @@ public sealed class RagChatService(
         return isVi
             ? $"{baseMsg}\n\nLưu ý bản demo: một số tài liệu chỉ mới được OCR giới hạn trang đầu ({summary}), thông tin ở các trang sau chưa được index."
             : $"{baseMsg}\n\nDemo limit note: some sources were only indexed up to page limits ({summary}), so later pages were omitted.";
+    }
+
+    private sealed class PendingStreamState(
+        IAsyncEnumerator<ChatResponseUpdate> enumerator,
+        bool hasFirst) : IAsyncDisposable
+    {
+        public IAsyncEnumerator<ChatResponseUpdate> Enumerator => enumerator;
+        public bool HasFirst => hasFirst;
+        public ValueTask DisposeAsync() => enumerator.DisposeAsync();
+    }
+
+    private async Task<PendingStreamState> OpenStreamWithRateLimitRetryAsync(
+        IReadOnlyList<ChatMessage> messages,
+        ChatOptions? chatOpts,
+        CancellationToken ct)
+    {
+        for (var attempt = 1; ; attempt++)
+        {
+            var enumerator = chatClient.GetStreamingResponseAsync(messages, chatOpts, cancellationToken: ct)
+                .GetAsyncEnumerator(ct);
+            try
+            {
+                var hasFirst = await enumerator.MoveNextAsync();
+                return new PendingStreamState(enumerator, hasFirst);
+            }
+            catch (Exception ex) when (!ct.IsCancellationRequested
+                && attempt < MaxStreamStartRateLimitAttempts
+                && RetryPolicy.IsRateLimitedOrOverloaded(ex))
+            {
+                await enumerator.DisposeAsync();
+                await RetryPolicy.DelayRateLimitAsync(ex, attempt, timeProvider, ct);
+            }
+            catch
+            {
+                await enumerator.DisposeAsync();
+                throw;
+            }
+        }
     }
 
     private static bool IsBroadQuery(string query)

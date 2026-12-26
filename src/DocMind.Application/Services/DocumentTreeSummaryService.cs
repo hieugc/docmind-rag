@@ -13,10 +13,12 @@ public sealed class DocumentTreeSummaryService(
     PromptSession prompts,
     EmbeddingPolicy? embeddingPolicy = null,
     RagContextPolicy? ragPolicy = null,
-    Func<CancellationToken, ValueTask<bool>>? isMockResolver = null)
+    Func<CancellationToken, ValueTask<bool>>? isMockResolver = null,
+    TimeProvider? timeProvider = null)
 {
     private const int MaxInputChars = 6000;
     private const int MaxOutputChars = 1000;
+    private const int MaxRateLimitAttempts = 6;
 
     public async Task<IReadOnlyList<DocumentNode>> SummarizeAsync(
         IReadOnlyList<DocumentNode> nodes, IReadOnlyList<DocumentChunk> chunks, CancellationToken ct = default)
@@ -80,11 +82,31 @@ public sealed class DocumentTreeSummaryService(
             </reference_data>
             """;
         var policy = await prompts.GetAsync("tree.summary", ct);
-        var response = await chat.GetResponseAsync(
+        var chatOptions = new ChatOptions
+        {
+            MaxOutputTokens = Math.Clamp(ragPolicy?.TreeSummaryMaxOutputTokens ?? 300, 64, 4096)
+        };
+        ChatMessage[] messages =
         [
             new ChatMessage(ChatRole.System, policy.Body),
             new ChatMessage(ChatRole.User, prompt)
-        ], new ChatOptions { MaxOutputTokens = Math.Clamp(ragPolicy?.TreeSummaryMaxOutputTokens ?? 300, 64, 4096) }, ct);
+        ];
+
+        ChatResponse response;
+        for (var attempt = 1; ; attempt++)
+        {
+            try
+            {
+                response = await chat.GetResponseAsync(messages, chatOptions, ct);
+                break;
+            }
+            catch (Exception ex) when (!ct.IsCancellationRequested
+                && attempt < MaxRateLimitAttempts
+                && RetryPolicy.IsRateLimitedOrOverloaded(ex))
+            {
+                await RetryPolicy.DelayRateLimitAsync(ex, attempt, timeProvider, ct);
+            }
+        }
         var summary = TextNormalizer.Normalize(response.Text ?? string.Empty);
         if (summary.Length == 0) throw new InvalidDataException("The document summary is empty.");
         return DocumentTreeBuilder.Truncate(summary, MaxOutputChars);

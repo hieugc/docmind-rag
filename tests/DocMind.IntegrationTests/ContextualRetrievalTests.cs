@@ -3,13 +3,20 @@ using System.Net.Http.Json;
 using System.Text.Json;
 using DocMind.Application.Abstractions;
 using DocMind.Application.Services;
+using DocMind.Domain.Entities;
 using DocMind.Domain.Models;
 using DocMind.Infrastructure.AI;
+using DocMind.Infrastructure.Auth;
+using DocMind.Infrastructure.Persistence;
+using DocMind.Infrastructure.Services;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.TestHost;
+using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.AI;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
+using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Logging.Abstractions;
 
 namespace DocMind.IntegrationTests;
 
@@ -294,6 +301,224 @@ public sealed class ContextualRetrievalTests
         });
         // 4 summary nodes with MaxBatchInputs = 2 must run in 2 batched calls ([2, 2]) rather than 4 sequential calls.
         Assert.Equal([2, 2], recorder.Batches.Select(b => b.Count).ToArray());
+    }
+
+    [Fact]
+    public async Task DocumentTreeSummary_RetriesRateLimitWithoutRestartingWholeTree()
+    {
+        var timer = new InstantTimerProvider();
+        using var root = new DocMindWebFactory();
+        using var factory = root.WithWebHostBuilder(b => b.ConfigureTestServices(s =>
+        {
+            s.RemoveAll<TimeProvider>();
+            s.AddSingleton<TimeProvider>(timer);
+        }));
+        using var scope = factory.Services.CreateScope();
+
+        var doc = new DocMind.Domain.Entities.KnowledgeDocument
+        {
+            FileName = "tree-retry.md",
+            ContentType = "text/markdown",
+            ContentHash = "tree-retry"
+        };
+        var docRoot = DocumentTreeBuilder.CreateRoot(doc);
+        var children = Enumerable.Range(1, 3).Select(i => new DocMind.Domain.Entities.DocumentNode
+        {
+            Id = Guid.NewGuid(),
+            TenantId = doc.TenantId,
+            NotebookId = doc.NotebookId,
+            DocumentId = doc.Id,
+            ParentId = docRoot.Id,
+            Path = $"doc.sec_{i}",
+            NodeType = DocMind.Domain.Entities.DocumentNodeType.Section,
+            Title = $"Section {i}",
+            Depth = 1,
+            OrderIndex = i - 1
+        }).ToArray();
+        DocMind.Domain.Entities.DocumentNode[] nodes = [docRoot, .. children];
+        var chunks = children.Select((c, i) => new DocMind.Domain.Entities.DocumentChunk
+        {
+            DocumentId = doc.Id,
+            ChunkIndex = i,
+            NodeId = c.Id,
+            Content = $"Evidence body for section {i + 1}."
+        }).ToArray();
+
+        var calls = 0;
+        using var chat = new RateLimitedSummaryClient(() =>
+        {
+            calls++;
+            if (calls == 2)
+                throw new HttpRequestException("Gemini 15 RPM burst", null, HttpStatusCode.TooManyRequests);
+            return "Grounded node summary.";
+        });
+        var summaryService = ActivatorUtilities.CreateInstance<DocumentTreeSummaryService>(
+            scope.ServiceProvider, chat, new MockEmbeddingGenerator(1536), false);
+
+        var summarized = await summaryService.SummarizeAsync(nodes, chunks);
+        Assert.Equal(4, summarized.Count);
+        Assert.All(summarized, n => Assert.False(string.IsNullOrWhiteSpace(n.SummaryText)));
+        Assert.Equal(5, calls);
+        Assert.Single(timer.Delays);
+    }
+
+    [Fact]
+    public async Task DocumentTreeSummaryWorker_YieldsDuringActiveIngestionAndBacksOffOnRateLimit()
+    {
+        var timer = new InstantTimerProvider();
+        var calls = 0;
+        using var chat = new RateLimitedSummaryClient(() =>
+        {
+            calls++;
+            if (calls <= 6)
+                throw new HttpRequestException("Gemini 15 RPM saturated", null, HttpStatusCode.TooManyRequests);
+            return "Worker recovered summary.";
+        });
+
+        using var root = new DocMindWebFactory();
+        using var factory = root.WithWebHostBuilder(b => b
+            .ConfigureTestServices(s =>
+            {
+                foreach (var d in s.Where(d => d.ServiceType == typeof(IHostedService)
+                    && d.ImplementationType == typeof(DocumentTreeSummaryWorker)).ToArray())
+                    s.Remove(d);
+                s.RemoveAll<TimeProvider>();
+                s.AddSingleton<TimeProvider>(timer);
+                s.RemoveAll<IChatClient>();
+                s.AddSingleton<IChatClient>(chat);
+                s.AddKeyedSingleton<IChatClient>("bounded-retry", (_, _) => chat);
+                s.RemoveAll<IEmbeddingGenerator<string, Embedding<float>>>();
+                s.AddSingleton<IEmbeddingGenerator<string, Embedding<float>>>(new MockEmbeddingGenerator(1536));
+                s.RemoveAll<DocumentTreeSummaryService>();
+                s.AddScoped<DocumentTreeSummaryService>(sp => new DocumentTreeSummaryService(
+                    chat,
+                    sp.GetRequiredService<IEmbeddingGenerator<string, Embedding<float>>>(),
+                    useMock: false,
+                    sp.GetRequiredService<PromptSession>(),
+                    sp.GetService<EmbeddingPolicy>(),
+                    sp.GetService<RagContextPolicy>(),
+                    timeProvider: timer));
+            }));
+
+        Guid docId;
+        Guid jobId;
+        Guid tenantId;
+        using (var seedScope = factory.Services.CreateScope())
+        {
+            var sp = seedScope.ServiceProvider;
+            tenantId = Guid.NewGuid();
+            sp.GetRequiredService<MutableTenantContext>().Set(tenantId, null, "Admin", true);
+            var store = sp.GetRequiredService<IDocumentStore>();
+            var notebook = await store.EnsureDefaultNotebookAsync();
+
+            var doc = new KnowledgeDocument
+            {
+                TenantId = tenantId,
+                NotebookId = notebook.Id,
+                FileName = "worker-backoff.md",
+                ContentType = "text/markdown",
+                ContentHash = Guid.NewGuid().ToString("N"),
+                Status = DocumentStatus.Indexed,
+                SummaryPending = true,
+                ChunkCount = 1
+            };
+            var rootNode = DocumentTreeBuilder.CreateRoot(doc);
+            doc.Nodes.Add(rootNode);
+            doc.Chunks.Add(new DocumentChunk
+            {
+                DocumentId = doc.Id,
+                ChunkIndex = 0,
+                NodeId = rootNode.Id,
+                Content = "Sample content awaiting background summary."
+            });
+            await store.SaveAsync(doc);
+
+            var db = sp.GetRequiredService<DocMindDbContext>();
+            var activeJob = new IngestionJob
+            {
+                TenantId = tenantId,
+                NotebookId = notebook.Id,
+                DocumentId = doc.Id,
+                FileName = doc.FileName,
+                ContentType = doc.ContentType,
+                ContentHash = doc.ContentHash,
+                StagingPath = "",
+                Status = IngestionJobStatus.Processing
+            };
+            db.IngestionJobs.Add(activeJob);
+            await db.SaveChangesAsync();
+            docId = doc.Id;
+            jobId = activeJob.Id;
+        }
+
+        var worker = new DocumentTreeSummaryWorker(
+            factory.Services.GetRequiredService<IServiceScopeFactory>(),
+            NullLogger<DocumentTreeSummaryWorker>.Instance,
+            timer);
+
+        // Active ingestion job must defer background tree summaries with 0 LLM calls.
+        Assert.False(await worker.RunPendingPassAsync(CancellationToken.None));
+        Assert.Equal(0, calls);
+
+        using (var finishScope = factory.Services.CreateScope())
+        {
+            var db = finishScope.ServiceProvider.GetRequiredService<DocMindDbContext>();
+            var job = await db.IngestionJobs.IgnoreQueryFilters().SingleAsync(j => j.Id == jobId);
+            job.Status = IngestionJobStatus.Ready;
+            await db.SaveChangesAsync();
+        }
+
+        // First exhausted pass (6 attempts inside DocumentTreeSummaryService) triggers a 15s worker cooldown.
+        Assert.False(await worker.RunPendingPassAsync(CancellationToken.None));
+        Assert.Equal(6, calls);
+
+        // Subsequent poll inside cooldown window skips without touching the LLM.
+        timer.Advance(TimeSpan.FromSeconds(5));
+        Assert.False(await worker.RunPendingPassAsync(CancellationToken.None));
+        Assert.Equal(6, calls);
+
+        // After cooldown expires, worker retries cleanly and clears SummaryPending.
+        timer.Advance(TimeSpan.FromSeconds(11));
+        Assert.True(await worker.RunPendingPassAsync(CancellationToken.None));
+        Assert.Equal(7, calls);
+
+        using (var checkScope = factory.Services.CreateScope())
+        {
+            var sp = checkScope.ServiceProvider;
+            sp.GetRequiredService<MutableTenantContext>().Set(tenantId, null, "Admin", true);
+            var tree = await sp.GetRequiredService<IDocumentTreeStore>().GetTreeAsync(docId);
+            Assert.NotNull(tree);
+            Assert.False(tree!.Document.SummaryPending);
+        }
+    }
+
+    private sealed class RateLimitedSummaryClient(Func<string> handler) : DelegatingChatClient(new MockChatClient())
+    {
+        public override Task<ChatResponse> GetResponseAsync(
+            IEnumerable<ChatMessage> messages, ChatOptions? options = null, CancellationToken cancellationToken = default)
+            => Task.FromResult(new ChatResponse(new ChatMessage(ChatRole.Assistant, handler())));
+    }
+
+    private sealed class InstantTimerProvider : TimeProvider
+    {
+        private DateTimeOffset _now = new(2026, 12, 26, 0, 0, 0, TimeSpan.Zero);
+        public List<TimeSpan> Delays { get; } = [];
+        public override DateTimeOffset GetUtcNow() => _now;
+        public void Advance(TimeSpan delta) => _now += delta;
+
+        public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period)
+        {
+            Delays.Add(dueTime);
+            _ = Task.Run(() => callback(state));
+            return new NoOpTimer();
+        }
+
+        private sealed class NoOpTimer : ITimer
+        {
+            public bool Change(TimeSpan dueTime, TimeSpan period) => true;
+            public void Dispose() { }
+            public ValueTask DisposeAsync() => ValueTask.CompletedTask;
+        }
     }
 
     private sealed class RecordingEmbeddingGenerator : IEmbeddingGenerator<string, Embedding<float>>

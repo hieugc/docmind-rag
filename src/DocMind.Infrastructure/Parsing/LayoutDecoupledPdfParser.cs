@@ -257,94 +257,112 @@ public sealed class LayoutDecoupledPdfParser(ILayoutDetector detector, IOcrServi
                 using var image = SKBitmap.Decode(pagePng) ?? throw new InvalidDataException("Invalid rendered page.");
 
                 var onnxSw = Stopwatch.StartNew();
-                var detected = detector is IRawLayoutDetector rawDetector
-                    ? await rawDetector.DetectAllAsync(pagePng, token)
-                    : await detector.DetectAsync(pagePng, token);
-                var onnxMs = onnxSw.ElapsedMilliseconds;
-
-                var xySw = Stopwatch.StartNew();
-                var discardedNoise = detected.Count(r => r.IsNoise);
-                var nonNoise = detected.Where(r => !r.IsNoise).ToArray();
-                var deduped = nonNoise.Distinct().ToArray();
-                var duplicateCount = nonNoise.Length - deduped.Length;
-                var regions = XyCutReadingOrder.Sort(deduped);
-                var xyCutMs = xySw.ElapsedMilliseconds;
-                if (regions.Count > policy.MaxRegionsPerPage)
-                    throw new InvalidDataException("Layout page exceeds region budget.");
-
-                var orderByRegion = new Dictionary<LayoutRegion, int>(regions.Count);
-                for (var idx = 0; idx < regions.Count; idx++) orderByRegion[regions[idx]] = idx;
-                var rawIndexByRegion = new Dictionary<LayoutRegion, int>(deduped.Length);
-                var seenDedup = new HashSet<LayoutRegion>();
-                var rawDetections = new List<OcrRawDetection>(detected.Count);
-                for (var rawIdx = 0; rawIdx < detected.Count; rawIdx++)
+                var detected = await DetectRegionsAsync(detector, pagePng, token);
+                var appliedRotation = 0;
+                SKBitmap? rotatedBitmap = null;
+                try
                 {
-                    var r = detected[rawIdx];
-                    var isNoise = r.IsNoise;
-                    var isDuplicate = !isNoise && !seenDedup.Add(r);
-                    if (!isNoise && !isDuplicate) rawIndexByRegion[r] = rawIdx;
-                    int? keptOrder = !isNoise && !isDuplicate && orderByRegion.TryGetValue(r, out var ord) ? ord : null;
-                    rawDetections.Add(new OcrRawDetection(rawIdx, r.RegionType, r.Left, r.Top, r.Right, r.Bottom,
-                        r.Confidence, isNoise, isDuplicate, keptOrder));
-                }
-
-                var cropSw = Stopwatch.StartNew();
-                var keptRegions = new List<Stage2KeptRegion>(regions.Count);
-                var cropPayloads = new List<(string AssetName, byte[] CropPng)>(regions.Count);
-                var cropMap = new Dictionary<string, byte[]>(regions.Count, StringComparer.Ordinal);
-                var geom = geometry[page - 1];
-                var figure = 0;
-                for (var rIdx = 0; rIdx < regions.Count; rIdx++)
-                {
-                    var region = regions[rIdx];
-                    var left = Math.Clamp((int)Math.Floor(region.Left) - policy.CropPaddingPx, 0, image.Width);
-                    var top = Math.Clamp((int)Math.Floor(region.Top) - policy.CropPaddingPx, 0, image.Height);
-                    var right = Math.Clamp((int)Math.Ceiling(region.Right) + policy.CropPaddingPx, 0, image.Width);
-                    var bottom = Math.Clamp((int)Math.Ceiling(region.Bottom) + policy.CropPaddingPx, 0, image.Height);
-                    if (right <= left || bottom <= top) throw new InvalidDataException("Invalid layout crop.");
-                    using var crop = new SKBitmap(right - left, bottom - top);
-                    if (!image.ExtractSubset(crop, new SKRectI(left, top, right, bottom)))
-                        throw new InvalidDataException("Cannot crop layout region.");
-                    using var encoded = crop.Encode(SKEncodedImageFormat.Png, 100);
-                    var cropBytes = encoded.ToArray();
-                    if (policy.HighDpiRegionScalePx > policy.RenderScalePx
-                        && region.RegionType is "table" or "isolate_formula"
-                        && File.Exists(pdfPath))
+                    if (!detected.Any(r => !r.IsNoise) && HasVisualContent(image))
                     {
-                        cropBytes = await TryRenderHighDpiCropAsync(
-                            pdfPath, workDir, page, image.Width, image.Height, region, policy, cropBytes, token);
+                        var recovered = await TryRecoverEmptyLayoutAsync(detector, image, detected, token);
+                        rotatedBitmap = recovered.RotatedBitmap;
+                        appliedRotation = recovered.RotationDegrees;
+                        detected = recovered.Detected;
                     }
-                    var bbox = PdfBox(region, image.Width, image.Height, geom.Left, geom.Bottom, geom.Width, geom.Height, geom.Rotation);
-                    var figIndex = region.RegionType is "figure" or "table" ? ++figure : (int?)null;
-                    var assetName = ObjectOcrPageStorage.AssetName(page, rIdx, "image/png");
-                    var rawIdx = rawIndexByRegion.GetValueOrDefault(region, rIdx);
-                    keptRegions.Add(new Stage2KeptRegion(
-                        rIdx, rawIdx, region.RegionType, region.Left, region.Top, region.Right, region.Bottom,
-                        bbox, region.Confidence, figIndex, assetName, string.Empty, string.Empty, cropBytes.LongLength));
-                    cropPayloads.Add((assetName, cropBytes));
-                    cropMap[assetName] = cropBytes;
+                    var onnxMs = onnxSw.ElapsedMilliseconds;
+
+                    var workImage = rotatedBitmap ?? image;
+                    var xySw = Stopwatch.StartNew();
+                    var discardedNoise = detected.Count(r => r.IsNoise);
+                    var nonNoise = detected.Where(r => !r.IsNoise).ToArray();
+                    var deduped = nonNoise.Distinct().ToArray();
+                    var duplicateCount = nonNoise.Length - deduped.Length;
+                    var regions = XyCutReadingOrder.Sort(deduped);
+                    var xyCutMs = xySw.ElapsedMilliseconds;
+                    if (regions.Count > policy.MaxRegionsPerPage)
+                        throw new InvalidDataException("Layout page exceeds region budget.");
+
+                    var orderByRegion = new Dictionary<LayoutRegion, int>(regions.Count);
+                    for (var idx = 0; idx < regions.Count; idx++) orderByRegion[regions[idx]] = idx;
+                    var rawIndexByRegion = new Dictionary<LayoutRegion, int>(deduped.Length);
+                    var seenDedup = new HashSet<LayoutRegion>();
+                    var rawDetections = new List<OcrRawDetection>(detected.Count);
+                    for (var rawIdx = 0; rawIdx < detected.Count; rawIdx++)
+                    {
+                        var r = detected[rawIdx];
+                        var isNoise = r.IsNoise;
+                        var isDuplicate = !isNoise && !seenDedup.Add(r);
+                        if (!isNoise && !isDuplicate) rawIndexByRegion[r] = rawIdx;
+                        int? keptOrder = !isNoise && !isDuplicate && orderByRegion.TryGetValue(r, out var ord) ? ord : null;
+                        var mappedRaw = MapRegionFromRotation(r, appliedRotation, image.Width, image.Height);
+                        rawDetections.Add(new OcrRawDetection(rawIdx, mappedRaw.RegionType, mappedRaw.Left, mappedRaw.Top,
+                            mappedRaw.Right, mappedRaw.Bottom, mappedRaw.Confidence, isNoise, isDuplicate, keptOrder));
+                    }
+
+                    var cropSw = Stopwatch.StartNew();
+                    var keptRegions = new List<Stage2KeptRegion>(regions.Count);
+                    var cropPayloads = new List<(string AssetName, byte[] CropPng)>(regions.Count);
+                    var cropMap = new Dictionary<string, byte[]>(regions.Count, StringComparer.Ordinal);
+                    var geom = geometry[page - 1];
+                    var figure = 0;
+                    for (var rIdx = 0; rIdx < regions.Count; rIdx++)
+                    {
+                        var region = regions[rIdx];
+                        var left = Math.Clamp((int)Math.Floor(region.Left) - policy.CropPaddingPx, 0, workImage.Width);
+                        var top = Math.Clamp((int)Math.Floor(region.Top) - policy.CropPaddingPx, 0, workImage.Height);
+                        var right = Math.Clamp((int)Math.Ceiling(region.Right) + policy.CropPaddingPx, 0, workImage.Width);
+                        var bottom = Math.Clamp((int)Math.Ceiling(region.Bottom) + policy.CropPaddingPx, 0, workImage.Height);
+                        if (right <= left || bottom <= top) throw new InvalidDataException("Invalid layout crop.");
+                        using var crop = new SKBitmap(right - left, bottom - top);
+                        if (!workImage.ExtractSubset(crop, new SKRectI(left, top, right, bottom)))
+                            throw new InvalidDataException("Cannot crop layout region.");
+                        using var encoded = crop.Encode(SKEncodedImageFormat.Png, 100);
+                        var cropBytes = encoded.ToArray();
+                        if (appliedRotation == 0
+                            && policy.HighDpiRegionScalePx > policy.RenderScalePx
+                            && region.RegionType is "table" or "isolate_formula"
+                            && File.Exists(pdfPath))
+                        {
+                            cropBytes = await TryRenderHighDpiCropAsync(
+                                pdfPath, workDir, page, image.Width, image.Height, region, policy, cropBytes, token);
+                        }
+                        var stage1Region = MapRegionFromRotation(region, appliedRotation, image.Width, image.Height);
+                        var bbox = PdfBox(stage1Region, image.Width, image.Height, geom.Left, geom.Bottom, geom.Width, geom.Height, geom.Rotation);
+                        var figIndex = stage1Region.RegionType is "figure" or "table" ? ++figure : (int?)null;
+                        var assetName = ObjectOcrPageStorage.AssetName(page, rIdx, "image/png");
+                        var rawIdx = rawIndexByRegion.GetValueOrDefault(region, rIdx);
+                        keptRegions.Add(new Stage2KeptRegion(
+                            rIdx, rawIdx, stage1Region.RegionType, stage1Region.Left, stage1Region.Top, stage1Region.Right, stage1Region.Bottom,
+                            bbox, stage1Region.Confidence, figIndex, assetName, string.Empty, string.Empty, cropBytes.LongLength));
+                        cropPayloads.Add((assetName, cropBytes));
+                        cropMap[assetName] = cropBytes;
+                    }
+                    var cropMs = cropSw.ElapsedMilliseconds;
+
+                    var artifact = new Stage2PageArtifact(
+                        page, image.Width, image.Height, discardedNoise, duplicateCount, onnxMs, xyCutMs, cropMs,
+                        string.Empty, string.Empty, pagePng.LongLength, rawDetections, keptRegions);
+
+                    if (stageStore is not null && stageCtx is not null)
+                    {
+                        await stageStore.SaveStage2PageAsync(
+                            stageCtx.TenantId, stageCtx.ContentHash, stage2Hash, artifact, pagePng, cropPayloads, token);
+                        artifact = await stageStore.TryGetStage2PageAsync(
+                            stageCtx.TenantId, stageCtx.ContentHash, stage2Hash, page, token) ?? artifact;
+                    }
+
+                    artifacts[page - 1] = artifact;
+                    inMemCrops[page - 1] = cropMap;
+                    inMemPreviews[page - 1] = pagePng;
+                    if (stageCtx is not null)
+                    {
+                        stageCtx.Tracker.RecordPage(IngestionStage.Layout, cached: false, onnxMs + xyCutMs + cropMs);
+                        await stageCtx.ReportAsync(null, token);
+                    }
                 }
-                var cropMs = cropSw.ElapsedMilliseconds;
-
-                var artifact = new Stage2PageArtifact(
-                    page, image.Width, image.Height, discardedNoise, duplicateCount, onnxMs, xyCutMs, cropMs,
-                    string.Empty, string.Empty, pagePng.LongLength, rawDetections, keptRegions);
-
-                if (stageStore is not null && stageCtx is not null)
+                finally
                 {
-                    await stageStore.SaveStage2PageAsync(
-                        stageCtx.TenantId, stageCtx.ContentHash, stage2Hash, artifact, pagePng, cropPayloads, token);
-                    artifact = await stageStore.TryGetStage2PageAsync(
-                        stageCtx.TenantId, stageCtx.ContentHash, stage2Hash, page, token) ?? artifact;
-                }
-
-                artifacts[page - 1] = artifact;
-                inMemCrops[page - 1] = cropMap;
-                inMemPreviews[page - 1] = pagePng;
-                if (stageCtx is not null)
-                {
-                    stageCtx.Tracker.RecordPage(IngestionStage.Layout, cached: false, onnxMs + xyCutMs + cropMs);
-                    await stageCtx.ReportAsync(null, token);
+                    rotatedBitmap?.Dispose();
                 }
             });
     }
@@ -792,9 +810,140 @@ public sealed class LayoutDecoupledPdfParser(ILayoutDetector detector, IOcrServi
     {
         var modelSig = GetModelSignature(detector, policy.LayoutModelPath);
         var payload = FormattableString.Invariant(
-            $"s2|v2|{modelSig}|{policy.LayoutConfidenceThreshold:R}|{policy.CropPaddingPx}|{policy.MinImageDimensionPx}|{policy.MinImageBytes}|{policy.MaxRegionsPerPage}|{policy.RenderScalePx}|{policy.HighDpiRegionScalePx}");
+            $"s2|v3|{modelSig}|{policy.LayoutConfidenceThreshold:R}|{policy.CropPaddingPx}|{policy.MinImageDimensionPx}|{policy.MinImageBytes}|{policy.MaxRegionsPerPage}|{policy.RenderScalePx}|{policy.HighDpiRegionScalePx}");
         return HashPrefix32(payload);
     }
+
+    private static Task<IReadOnlyList<LayoutRegion>> DetectRegionsAsync(
+        ILayoutDetector detector, byte[] pngBytes, CancellationToken ct)
+        => detector is IRawLayoutDetector rawDetector
+            ? rawDetector.DetectAllAsync(pngBytes, ct)
+            : detector.DetectAsync(pngBytes, ct);
+
+    private static async Task<(SKBitmap? RotatedBitmap, int RotationDegrees, IReadOnlyList<LayoutRegion> Detected)> TryRecoverEmptyLayoutAsync(
+        ILayoutDetector detector,
+        SKBitmap original,
+        IReadOnlyList<LayoutRegion> originalDetected,
+        CancellationToken ct)
+    {
+        foreach (var deg in new[] { 180, 90, 270 })
+        {
+            var rotated = RotateBitmap(original, deg);
+            try
+            {
+                using var encoded = rotated.Encode(SKEncodedImageFormat.Png, 100)
+                    ?? throw new InvalidDataException("Cannot encode rotated layout image.");
+                var candidate = await DetectRegionsAsync(detector, encoded.ToArray(), ct);
+                if (candidate.Any(r => !r.IsNoise))
+                    return (rotated, deg, candidate);
+                rotated.Dispose();
+            }
+            catch
+            {
+                rotated.Dispose();
+                throw;
+            }
+        }
+
+        // Fall back to a single low-confidence full-page region so non-blank scans still enter Vision OCR instead of failing empty.
+        var fallback = new LayoutRegion("plain_text", 0, 0, original.Width, original.Height, 0.50);
+        return (null, 0, [.. originalDetected, fallback]);
+    }
+
+    private static bool HasVisualContent(SKBitmap image)
+    {
+        if (image.Width < 4 || image.Height < 4) return false;
+        const int grid = 48;
+        var stepX = Math.Max(1, image.Width / grid);
+        var stepY = Math.Max(1, image.Height / grid);
+        Span<int> hist = stackalloc int[256];
+        var total = 0;
+        for (var y = 0; y < image.Height; y += stepY)
+        {
+            for (var x = 0; x < image.Width; x += stepX)
+            {
+                var c = image.GetPixel(x, y);
+                var luma = Math.Clamp((77 * c.Red + 150 * c.Green + 29 * c.Blue) >> 8, 0, 255);
+                hist[luma]++;
+                total++;
+            }
+        }
+
+        var cumulative = 0;
+        var median = 255;
+        var half = total / 2;
+        for (var i = 0; i < 256; i++)
+        {
+            cumulative += hist[i];
+            if (cumulative > half)
+            {
+                median = i;
+                break;
+            }
+        }
+
+        var distinct = 0;
+        for (var i = 0; i < 256; i++)
+        {
+            if (hist[i] > 0 && Math.Abs(i - median) >= 36)
+                distinct += hist[i];
+        }
+        return distinct >= 6;
+    }
+
+    private static SKBitmap RotateBitmap(SKBitmap source, int degrees)
+    {
+        var swap = degrees is 90 or 270;
+        var rotated = new SKBitmap(swap ? source.Height : source.Width, swap ? source.Width : source.Height);
+        using var canvas = new SKCanvas(rotated);
+        switch (degrees)
+        {
+            case 180:
+                canvas.Translate(source.Width, source.Height);
+                canvas.RotateDegrees(180);
+                break;
+            case 90:
+                canvas.Translate(source.Height, 0);
+                canvas.RotateDegrees(90);
+                break;
+            case 270:
+                canvas.Translate(0, source.Width);
+                canvas.RotateDegrees(270);
+                break;
+            default:
+                throw new ArgumentOutOfRangeException(nameof(degrees));
+        }
+        using var img = SKImage.FromBitmap(source);
+        canvas.DrawImage(img, 0f, 0f, SKSamplingOptions.Default);
+        return rotated;
+    }
+
+    private static LayoutRegion MapRegionFromRotation(LayoutRegion region, int rotDeg, int stage1Width, int stage1Height) => rotDeg switch
+    {
+        0 => region,
+        180 => region with
+        {
+            Left = Math.Clamp(stage1Width - region.Right, 0, stage1Width),
+            Top = Math.Clamp(stage1Height - region.Bottom, 0, stage1Height),
+            Right = Math.Clamp(stage1Width - region.Left, 0, stage1Width),
+            Bottom = Math.Clamp(stage1Height - region.Top, 0, stage1Height)
+        },
+        90 => region with
+        {
+            Left = Math.Clamp(region.Top, 0, stage1Width),
+            Top = Math.Clamp(stage1Height - region.Right, 0, stage1Height),
+            Right = Math.Clamp(region.Bottom, 0, stage1Width),
+            Bottom = Math.Clamp(stage1Height - region.Left, 0, stage1Height)
+        },
+        270 => region with
+        {
+            Left = Math.Clamp(stage1Width - region.Bottom, 0, stage1Width),
+            Top = Math.Clamp(region.Left, 0, stage1Height),
+            Right = Math.Clamp(stage1Width - region.Top, 0, stage1Width),
+            Bottom = Math.Clamp(region.Right, 0, stage1Height)
+        },
+        _ => throw new ArgumentOutOfRangeException(nameof(rotDeg))
+    };
 
     private static async Task<string> ComputeStage3HashAsync(
         RuntimePolicy policy,

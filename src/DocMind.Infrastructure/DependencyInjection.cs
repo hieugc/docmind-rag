@@ -174,19 +174,21 @@ public static class DependencyInjection
                 isMockChat,
                 sp.GetRequiredService<PromptSession>(),
                 sp.GetService<RagContextPolicy>(),
-                async ct => (await router.ResolveRoleSettingsAsync(AiRoutingRole.Chat, ct)).IsMock);
+                async ct => (await router.ResolveRoleSettingsAsync(AiRoutingRole.Chat, ct)).IsMock,
+                sp.GetService<TimeProvider>());
         });
         services.AddScoped(sp =>
         {
             var router = sp.GetRequiredService<AiModelRouter>();
             return new DocumentTreeSummaryService(
-                sp.GetRequiredService<IChatClient>(),
+                sp.GetRequiredKeyedService<IChatClient>("bounded-retry"),
                 sp.GetRequiredService<IEmbeddingGenerator<string, Embedding<float>>>(),
                 isMockChat,
                 sp.GetRequiredService<PromptSession>(),
                 sp.GetService<EmbeddingPolicy>(),
                 sp.GetService<RagContextPolicy>(),
-                async ct => (await router.ResolveRoleSettingsAsync(AiRoutingRole.Chat, ct)).IsMock);
+                async ct => (await router.ResolveRoleSettingsAsync(AiRoutingRole.Chat, ct)).IsMock,
+                sp.GetService<TimeProvider>());
         });
         if (resolvedOcr.IsMock && !hasDynamicProviders)
         {
