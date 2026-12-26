@@ -76,6 +76,7 @@ internal sealed class TestPostgresDatabase : IDisposable
         services.AddScoped<PostgresDocumentStore>();
         services.AddScoped<IDocumentStore>(sp => sp.GetRequiredService<PostgresDocumentStore>());
         services.AddScoped<IOcrCacheStore>(sp => sp.GetRequiredService<PostgresDocumentStore>());
+        services.AddScoped<IEmbeddingCacheStore>(sp => sp.GetRequiredService<PostgresDocumentStore>());
         services.AddScoped<IOcrUsageStore>(sp => sp.GetRequiredService<PostgresDocumentStore>());
         services.AddScoped<IAccountUsageStore>(sp => sp.GetRequiredService<PostgresDocumentStore>());
         services.AddScoped<IPageChunkStore>(sp => sp.GetRequiredService<PostgresDocumentStore>());

@@ -137,7 +137,7 @@ public sealed partial class LayoutDecoupledPdfParser(ILayoutDetector detector, I
                 await stageStore.SaveStage3ManifestAsync(stageCtx.TenantId, stageCtx.ContentHash, stage3Hash, manifest, ct);
             }
 
-            return results.SelectMany(r => r).ToArray();
+            return DocumentTextPostProcessor.LinkCrossPageTables(results.SelectMany(r => r).ToArray());
         }
         finally
         {

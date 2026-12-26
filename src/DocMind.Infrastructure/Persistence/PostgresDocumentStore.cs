@@ -10,7 +10,7 @@ namespace DocMind.Infrastructure.Persistence;
 public sealed partial class PostgresDocumentStore(
     DocMindDbContext db,
     ITenantContext tenantContext,
-    ISystemSettingsProvider? settingsProvider = null) : IDocumentStore, IOcrCacheStore, IPageChunkStore, IOcrUsageStore, IAccountUsageStore, IDocumentTreeStore, IStructuredTableStore, IAdminOcrInspectorStore
+    ISystemSettingsProvider? settingsProvider = null) : IDocumentStore, IOcrCacheStore, IEmbeddingCacheStore, IPageChunkStore, IOcrUsageStore, IAccountUsageStore, IDocumentTreeStore, IStructuredTableStore, IAdminOcrInspectorStore
 {
     private const int MaxListResults = 500;
 

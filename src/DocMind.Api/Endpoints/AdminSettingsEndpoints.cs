@@ -153,7 +153,11 @@ public static class AdminSettingsEndpoints
         try
         {
             var embeddings = sp.GetRequiredService<IEmbeddingGenerator<string, Embedding<float>>>();
-            var result = await embeddings.GenerateAsync(["DocMind diagnostic ping"], cancellationToken: timeoutCts.Token);
+            var probeOptions = new EmbeddingGenerationOptions
+            {
+                AdditionalProperties = new AdditionalPropertiesDictionary { [DocMind.Infrastructure.AI.CachingEmbeddingGenerator.BypassPropertyKey] = true }
+            };
+            var result = await embeddings.GenerateAsync(["DocMind diagnostic ping"], probeOptions, timeoutCts.Token);
             sw.Stop();
             var dims = result.Count > 0 ? result[0].Vector.Length : 0;
             if (dims != 1536)

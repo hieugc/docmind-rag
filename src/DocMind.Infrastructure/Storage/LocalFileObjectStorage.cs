@@ -4,9 +4,26 @@ using Microsoft.Extensions.Options;
 
 namespace DocMind.Infrastructure.Storage;
 
-public sealed class LocalFileObjectStorage(IOptions<ObjectStorageOptions> options) : IObjectStorage
+public sealed class LocalFileObjectStorage(IOptions<ObjectStorageOptions> options) : IObjectStorage, IObjectStorageReadiness
 {
     private readonly string _root = Path.GetFullPath(options.Value.LocalRoot);
+
+    public async Task CheckReadinessAsync(CancellationToken ct = default)
+    {
+        ct.ThrowIfCancellationRequested();
+        Directory.CreateDirectory(_root);
+        var probePath = Path.Combine(_root, $".health-probe-{Guid.NewGuid():N}");
+        try
+        {
+            await File.WriteAllBytesAsync(probePath, [1], ct);
+            _ = await File.ReadAllBytesAsync(probePath, ct);
+        }
+        finally
+        {
+            if (File.Exists(probePath))
+                File.Delete(probePath);
+        }
+    }
 
     public async Task PutAsync(string key, Stream content, string contentType, string? sha256 = null, CancellationToken ct = default)
     {

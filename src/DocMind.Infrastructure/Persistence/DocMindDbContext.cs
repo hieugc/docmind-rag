@@ -24,6 +24,7 @@ public sealed class DocMindDbContext(
     public DbSet<StoredChatMessage> ChatMessages => Set<StoredChatMessage>();
     public DbSet<EvalRun> EvalRuns => Set<EvalRun>();
     public DbSet<OcrCacheEntry> OcrCacheEntries => Set<OcrCacheEntry>();
+    public DbSet<EmbeddingCacheEntry> EmbeddingCacheEntries => Set<EmbeddingCacheEntry>();
     public DbSet<SystemSettings> SystemSettings => Set<SystemSettings>();
 
     public static string ImmutableUnaccent(string value)
@@ -243,6 +244,19 @@ public sealed class DocMindDbContext(
             entity.Property(x => x.MarkdownText).IsRequired();
             entity.Property(x => x.Warning).HasMaxLength(512);
             entity.HasIndex(x => new { x.TenantId, x.ImageHash, x.Provider, x.Model }).IsUnique();
+            entity.HasQueryFilter(x => x.TenantId == tenantContext.TenantId);
+        });
+
+        modelBuilder.Entity<EmbeddingCacheEntry>(entity =>
+        {
+            entity.ToTable("embedding_cache_entries");
+            entity.HasKey(x => x.Id);
+            entity.Property(x => x.TextHash).HasMaxLength(64).IsRequired();
+            entity.Property(x => x.Provider).HasMaxLength(32).IsRequired();
+            entity.Property(x => x.Model).HasMaxLength(128).IsRequired();
+            entity.Property(x => x.Embedding).HasColumnType("real[]").IsRequired();
+            entity.HasIndex(x => new { x.TenantId, x.TextHash, x.Provider, x.Model, x.Dimensions }).IsUnique();
+            entity.HasIndex(x => new { x.TenantId, x.LastAccessedAtUtc });
             entity.HasQueryFilter(x => x.TenantId == tenantContext.TenantId);
         });
 

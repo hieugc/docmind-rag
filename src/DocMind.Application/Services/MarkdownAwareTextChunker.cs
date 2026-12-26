@@ -187,9 +187,16 @@ public sealed partial class MarkdownAwareTextChunker : ITextChunker
             if (trimmed.StartsWith("<table", StringComparison.OrdinalIgnoreCase))
             {
                 var table = new StringBuilder(line);
+                var openCount = CountOccurrencesIgnoreCase(line, "<table");
+                var closeCount = CountOccurrencesIgnoreCase(line, "</table>");
                 i++;
-                while (!table.ToString().Contains("</table>", StringComparison.OrdinalIgnoreCase) && i < lines.Length)
-                    table.Append('\n').Append(lines[i++]);
+                while ((closeCount == 0 || openCount > closeCount) && i < lines.Length)
+                {
+                    var nextLine = lines[i++];
+                    table.Append('\n').Append(nextLine);
+                    openCount += CountOccurrencesIgnoreCase(nextLine, "<table");
+                    closeCount += CountOccurrencesIgnoreCase(nextLine, "</table>");
+                }
                 blocks.Add(new MarkdownBlock(BlockKind.HtmlTable, table.ToString()));
                 continue;
             }
@@ -205,16 +212,33 @@ public sealed partial class MarkdownAwareTextChunker : ITextChunker
             if (fenceLength >= 3)
             {
                 var sb = new StringBuilder(line);
+                var bodySb = new StringBuilder();
+                var closed = false;
                 i++;
                 while (i < lines.Length)
                 {
-                    sb.Append('\n').Append(lines[i]);
-                    var closing = lines[i++].Trim();
+                    var currentLine = lines[i++];
+                    sb.Append('\n').Append(currentLine);
+                    var closing = currentLine.Trim();
                     var closingLength = FenceLength(closing);
                     if (closingLength >= fenceLength && closing[0] == trimmed[0] && closingLength == closing.Length)
+                    {
+                        closed = true;
                         break;
+                    }
+                    if (bodySb.Length > 0) bodySb.Append('\n');
+                    bodySb.Append(currentLine);
                 }
-                blocks.Add(new MarkdownBlock(BlockKind.FencedCode, sb.ToString()));
+                var unwrapped = closed ? bodySb.ToString().Trim() : string.Empty;
+                if (closed && unwrapped.StartsWith("<table", StringComparison.OrdinalIgnoreCase)
+                    && unwrapped.EndsWith("</table>", StringComparison.OrdinalIgnoreCase))
+                {
+                    blocks.Add(new MarkdownBlock(BlockKind.HtmlTable, unwrapped));
+                }
+                else
+                {
+                    blocks.Add(new MarkdownBlock(BlockKind.FencedCode, sb.ToString()));
+                }
                 continue;
             }
 
@@ -438,22 +462,53 @@ public sealed partial class MarkdownAwareTextChunker : ITextChunker
             segment.SourceMeta);
     }
 
+    private static int CountOccurrencesIgnoreCase(string haystack, string needle)
+    {
+        var count = 0;
+        var index = 0;
+        while ((index = haystack.IndexOf(needle, index, StringComparison.OrdinalIgnoreCase)) >= 0)
+        {
+            count++;
+            index += needle.Length;
+        }
+        return count;
+    }
+
     private static IReadOnlyList<string> SplitHtmlTable(string table, int maxChars)
     {
         if (table.Length <= maxChars) return [table];
         const RegexOptions flags = RegexOptions.IgnoreCase | RegexOptions.Singleline;
-        var opening = Regex.Match(table, @"<table\b[^>]*>", flags).Value;
-        var header = Regex.Match(table, @"<thead\b[^>]*>.*?</thead>", flags).Value;
-        var body = header.Length == 0 ? table : table.Replace(header, "", StringComparison.Ordinal);
-        var rows = Regex.Matches(body, @"<tr\b[^>]*>.*?</tr>", flags).Select(m => m.Value).ToList();
+        var openMatch = Regex.Match(table, @"<table\b[^>]*>", flags);
+        var opening = openMatch.Success ? openMatch.Value : "<table>";
+        const string suffix = "</tbody></table>";
+
+        ExtractTopLevelHtmlTableParts(table, out var header, out var rows);
+        var repeatedHeaderRow = string.Empty;
         if (header.Length == 0 && rows.Count > 0 && rows[0].Contains("<th", StringComparison.OrdinalIgnoreCase))
         {
             header = "<thead>" + rows[0] + "</thead>";
             rows.RemoveAt(0);
         }
-        if (rows.Count == 0) return [table];
-        var prefix = opening + header + "<tbody>";
-        const string suffix = "</tbody></table>";
+        else if (header.Length == 0 && rows.Count > 1
+            && opening.Length + rows[0].Length + "<tbody>".Length + suffix.Length < maxChars * 0.65)
+        {
+            repeatedHeaderRow = rows[0];
+            rows.RemoveAt(0);
+        }
+
+        if (rows.Count == 0)
+            return SplitOversizedHtmlFallback(opening, header, table, suffix, maxChars);
+
+        var prefix = opening + header + "<tbody>" + repeatedHeaderRow;
+        if (prefix.Length + suffix.Length >= maxChars - 16)
+        {
+            prefix = opening + header + "<tbody>";
+            if (!string.IsNullOrEmpty(repeatedHeaderRow))
+                rows.Insert(0, repeatedHeaderRow);
+            if (prefix.Length + suffix.Length >= maxChars - 16)
+                prefix = opening + "<tbody>";
+        }
+
         var chunks = new List<string>();
         var current = new StringBuilder(prefix);
         foreach (var row in rows)
@@ -463,11 +518,176 @@ public sealed partial class MarkdownAwareTextChunker : ITextChunker
                 chunks.Add(current + suffix);
                 current.Clear().Append(prefix);
             }
-            current.Append(row);
+
+            if (current.Length + row.Length + suffix.Length <= maxChars)
+            {
+                current.Append(row);
+            }
+            else
+            {
+                if (current.Length > prefix.Length)
+                {
+                    chunks.Add(current + suffix);
+                    current.Clear().Append(prefix);
+                }
+
+                foreach (var splitChunk in SplitOversizedHtmlRow(prefix, row, suffix, maxChars))
+                    chunks.Add(splitChunk);
+            }
         }
         if (current.Length > prefix.Length) chunks.Add(current + suffix);
-        return chunks;
+        return chunks.Count > 0 ? chunks : [table];
     }
+
+    private static void ExtractTopLevelHtmlTableParts(string table, out string thead, out List<string> bodyRows)
+    {
+        thead = string.Empty;
+        bodyRows = [];
+        var matches = HtmlStructureTagRegex().Matches(table);
+        var tableDepth = 0;
+        var theadStart = -1;
+        var inThead = false;
+        var rowStart = -1;
+        var rowDepth = 0;
+
+        foreach (Match m in matches)
+        {
+            var tag = m.Value;
+            if (tag.StartsWith("<table", StringComparison.OrdinalIgnoreCase))
+            {
+                tableDepth++;
+            }
+            else if (tag.StartsWith("</table", StringComparison.OrdinalIgnoreCase))
+            {
+                if (tableDepth > 0) tableDepth--;
+            }
+            else if (tableDepth == 1)
+            {
+                if (tag.StartsWith("<thead", StringComparison.OrdinalIgnoreCase))
+                {
+                    if (!inThead && thead.Length == 0)
+                    {
+                        inThead = true;
+                        theadStart = m.Index;
+                    }
+                }
+                else if (tag.StartsWith("</thead", StringComparison.OrdinalIgnoreCase))
+                {
+                    if (inThead)
+                    {
+                        inThead = false;
+                        thead = table[theadStart..(m.Index + m.Length)];
+                    }
+                }
+                else if (!inThead)
+                {
+                    if (tag.StartsWith("<tr", StringComparison.OrdinalIgnoreCase))
+                    {
+                        if (rowDepth == 0) rowStart = m.Index;
+                        rowDepth++;
+                    }
+                    else if (tag.StartsWith("</tr", StringComparison.OrdinalIgnoreCase) && rowDepth > 0)
+                    {
+                        rowDepth--;
+                        if (rowDepth == 0 && rowStart >= 0)
+                        {
+                            bodyRows.Add(table[rowStart..(m.Index + m.Length)]);
+                            rowStart = -1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private static List<string> SplitOversizedHtmlRow(string prefix, string row, string suffix, int maxChars)
+    {
+        const RegexOptions flags = RegexOptions.IgnoreCase | RegexOptions.Singleline;
+        var cellMatches = Regex.Matches(row, @"<t[dh]\b[^>]*>.*?</t[dh]>", flags);
+        if (cellMatches.Count == 0)
+        {
+            var stripped = Regex.Replace(row, @"<[^>]+>", " ").Trim();
+            var payload = string.IsNullOrEmpty(stripped) ? row : stripped;
+            const string rowWrapStart = "<tr><td>";
+            const string rowWrapEnd = "</td></tr>";
+            var budget = Math.Max(1, maxChars - prefix.Length - suffix.Length - rowWrapStart.Length - rowWrapEnd.Length);
+            return SplitTextOnWordBounds(payload, budget)
+                .Select(piece => $"{prefix}{rowWrapStart}{piece}{rowWrapEnd}{suffix}")
+                .ToList();
+        }
+
+        // Keep compact leading label cells on every fragment while splitting oversized cell bodies.
+        var maxIdx = 0;
+        for (var i = 1; i < cellMatches.Count; i++)
+        {
+            if (cellMatches[i].Value.Length > cellMatches[maxIdx].Value.Length)
+                maxIdx = i;
+        }
+
+        var leadCells = new StringBuilder();
+        for (var i = 0; i < cellMatches.Count; i++)
+        {
+            if (i == maxIdx) continue;
+            var candidate = leadCells.ToString() + cellMatches[i].Value;
+            if (prefix.Length + candidate.Length + 32 + suffix.Length < maxChars)
+                leadCells.Append(cellMatches[i].Value);
+        }
+
+        var bigCell = cellMatches[maxIdx].Value;
+        var openCell = Regex.Match(bigCell, @"^<t[dh]\b[^>]*>", flags).Value;
+        var closeCell = bigCell.EndsWith("</th>", StringComparison.OrdinalIgnoreCase) ? "</th>" : "</td>";
+        var inner = bigCell[openCell.Length..^closeCell.Length];
+        var fixedWrap = $"{prefix}<tr>{leadCells}{openCell}";
+        var endWrap = $"{closeCell}</tr>{suffix}";
+        var cellBudget = maxChars - fixedWrap.Length - endWrap.Length;
+        if (cellBudget < 16)
+        {
+            fixedWrap = $"{prefix}<tr>{openCell}";
+            cellBudget = Math.Max(1, maxChars - fixedWrap.Length - endWrap.Length);
+        }
+
+        return SplitTextOnWordBounds(inner, cellBudget)
+            .Select(piece => $"{fixedWrap}{piece}{endWrap}")
+            .ToList();
+    }
+
+    private static List<string> SplitOversizedHtmlFallback(string opening, string header, string table, string suffix, int maxChars)
+    {
+        var prefix = opening + header + "<tbody><tr><td>";
+        var fullSuffix = "</td></tr>" + suffix;
+        if (prefix.Length + fullSuffix.Length >= maxChars - 16)
+            prefix = opening + "<tbody><tr><td>";
+        var budget = Math.Max(1, maxChars - prefix.Length - fullSuffix.Length);
+        var plain = Regex.Replace(table, @"<[^>]+>", " ").Trim();
+        return SplitTextOnWordBounds(string.IsNullOrEmpty(plain) ? table : plain, budget)
+            .Select(piece => $"{prefix}{piece}{fullSuffix}")
+            .ToList();
+    }
+
+    private static List<string> SplitTextOnWordBounds(string text, int maxChars)
+    {
+        var results = new List<string>();
+        var start = 0;
+        while (start < text.Length)
+        {
+            if (text.Length - start <= maxChars)
+            {
+                results.Add(text[start..].Trim());
+                break;
+            }
+            var end = start + maxChars;
+            var split = text.LastIndexOfAny([' ', '\n', '\t'], end - 1, Math.Min(maxChars / 2, end - start));
+            if (split > start) end = split + 1;
+            end = MoveBeforeSurrogatePair(text, end);
+            results.Add(text[start..end].TrimEnd());
+            start = end;
+            while (start < text.Length && char.IsWhiteSpace(text[start])) start++;
+        }
+        return results;
+    }
+
+    [GeneratedRegex(@"</?(?:table|thead|tr)\b[^>]*>", RegexOptions.IgnoreCase)]
+    private static partial Regex HtmlStructureTagRegex();
 
     private enum BlockKind { Heading, Paragraph, Table, HtmlTable, FencedCode, DisplayMath }
     private sealed record MarkdownBlock(BlockKind Kind, string Text);

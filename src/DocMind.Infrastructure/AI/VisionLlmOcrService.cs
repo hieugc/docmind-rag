@@ -593,6 +593,7 @@ public sealed class VisionLlmOcrService(
             }
         }
 
+        text = UnwrapMarkdownPreamble(text.Trim());
         text = text.Trim();
         if (string.IsNullOrWhiteSpace(text) || IsVlmRefusalText(text) || !text.Any(char.IsLetterOrDigit))
             return string.Empty;

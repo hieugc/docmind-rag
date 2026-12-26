@@ -47,6 +47,8 @@ services:
       Embedding__Dimensions: ${DOCMIND_EMBEDDING_DIMENSIONS:-1536}
       Embedding__RequestDimensions: ${DOCMIND_EMBEDDING_REQUEST_DIMENSIONS:-false}
       Embedding__ContextualPrefix: ${DOCMIND_CONTEXTUAL_PREFIX:-false}
+      Embedding__CacheEnabled: ${DOCMIND_EMBEDDING_CACHE_ENABLED:-true}
+      Embedding__CacheTtlDays: ${DOCMIND_EMBEDDING_CACHE_TTL_DAYS:-30}
       Rag__FullContextMaxTokens: ${DOCMIND_FULL_CONTEXT_MAX_TOKENS:-40000}
       Rag__EvaluationAnswerTimeoutMs: ${DOCMIND_EVAL_ANSWER_TIMEOUT_MS:-60000}
       Rag__GroundingJudgeTimeoutMs: ${DOCMIND_GROUNDING_JUDGE_TIMEOUT_MS:-45000}

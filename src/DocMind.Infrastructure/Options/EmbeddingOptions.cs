@@ -19,6 +19,8 @@ public sealed class EmbeddingOptions
     public string? Model { get; set; }
     public int? Dimensions { get; set; }
     public bool? RequestDimensions { get; set; }
+    public bool CacheEnabled { get; set; } = true;
+    public int CacheTtlDays { get; set; } = 30;
 }
 
 public sealed record ResolvedEmbeddingSettings(

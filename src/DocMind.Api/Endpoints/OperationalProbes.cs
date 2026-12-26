@@ -1,4 +1,6 @@
 using System.Data.Common;
+using Amazon.S3;
+using DocMind.Application.Abstractions;
 using DocMind.Infrastructure.Parsing;
 using DocMind.Infrastructure.Persistence;
 using Microsoft.EntityFrameworkCore;
@@ -17,12 +19,29 @@ public static class OperationalProbes
     {
         if (await context.RequestServices.GetRequiredService<PdfEngineReadiness>().GetUnavailableReasonAsync(context.RequestAborted) is { } reason)
             return Results.Json(new { code = "OCR_ENGINE_UNAVAILABLE", error = reason }, statusCode: 503);
+
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(context.RequestAborted);
+        deadline.CancelAfter(TimeSpan.FromSeconds(3));
+
+        var storageReadiness = context.RequestServices.GetService<IObjectStorageReadiness>();
+        if (storageReadiness is not null)
+        {
+            try
+            {
+                await storageReadiness.CheckReadinessAsync(deadline.Token);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or AmazonS3Exception
+                or HttpRequestException or TimeoutException or NotSupportedException
+                || ex is OperationCanceledException && !context.RequestAborted.IsCancellationRequested)
+            {
+                return Results.Json(new { code = "STORAGE_UNAVAILABLE", error = "Object storage is unavailable." }, statusCode: 503);
+            }
+        }
+
         var db = context.RequestServices.GetService<DocMindDbContext>();
         if (db is null)
             return Results.Ok();
 
-        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(context.RequestAborted);
-        deadline.CancelAfter(TimeSpan.FromSeconds(3));
         try
         {
             await db.Database.OpenConnectionAsync(deadline.Token);

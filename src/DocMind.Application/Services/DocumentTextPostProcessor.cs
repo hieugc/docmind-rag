@@ -1,5 +1,7 @@
 using System.Text.RegularExpressions;
 using DocMind.Application.Abstractions;
+using DocMind.Domain.Entities;
+using DocMind.Domain.Models;
 
 namespace DocMind.Application.Services;
 
@@ -138,4 +140,151 @@ public static partial class DocumentTextPostProcessor
             return match.Value;
         });
     }
+
+    public static IReadOnlyList<ParsedSegment> LinkCrossPageTables(IReadOnlyList<ParsedSegment> segments)
+    {
+        if (segments.Count < 2) return segments;
+
+        var nonEmptyIndices = new List<int>(segments.Count);
+        for (var i = 0; i < segments.Count; i++)
+        {
+            if (!string.IsNullOrWhiteSpace(segments[i].Text))
+                nonEmptyIndices.Add(i);
+        }
+        if (nonEmptyIndices.Count < 2) return segments;
+
+        var colCounts = new int[segments.Count];
+        for (var k = 0; k < nonEmptyIndices.Count; k++)
+        {
+            var idx = nonEmptyIndices[k];
+            if (TryGetTableColumnCount(segments[idx], out var cols))
+                colCounts[idx] = cols;
+        }
+
+        ParsedSegment[]? updated = null;
+        var pos = 0;
+        while (pos < nonEmptyIndices.Count)
+        {
+            var firstIdx = nonEmptyIndices[pos];
+            var cols = colCounts[firstIdx];
+            if (cols < 2 || segments[firstIdx].PageNumber is not int startPage)
+            {
+                pos++;
+                continue;
+            }
+
+            var runEndPos = pos;
+            var expectedNextPage = startPage + 1;
+            while (runEndPos + 1 < nonEmptyIndices.Count)
+            {
+                var nextIdx = nonEmptyIndices[runEndPos + 1];
+                if (segments[nextIdx].PageNumber != expectedNextPage || colCounts[nextIdx] != cols)
+                    break;
+                runEndPos++;
+                expectedNextPage++;
+            }
+
+            if (runEndPos > pos)
+            {
+                updated ??= segments.ToArray();
+                var endPage = segments[nonEmptyIndices[runEndPos]].PageNumber!.Value;
+                var baseTitle = StripPagePrefix(segments[firstIdx].SectionTitle);
+                var sharedTitle = string.IsNullOrWhiteSpace(baseTitle)
+                    || string.Equals(baseTitle, "table", StringComparison.OrdinalIgnoreCase)
+                    ? $"Pages {startPage}–{endPage} — table"
+                    : $"{baseTitle} (Pages {startPage}–{endPage})";
+                var sharedBranch = new DocumentBranch(
+                    $"table-pages-{startPage}-{endPage}",
+                    DocumentNodeType.Table,
+                    sharedTitle,
+                    new DocumentSourceMeta(Page: startPage));
+
+                for (var r = pos; r <= runEndPos; r++)
+                {
+                    var segIdx = nonEmptyIndices[r];
+                    var seg = updated[segIdx];
+                    updated[segIdx] = seg with
+                    {
+                        SectionTitle = sharedTitle,
+                        TreePath = [sharedBranch]
+                    };
+                }
+            }
+
+            pos = runEndPos + 1;
+        }
+
+        return updated ?? segments;
+    }
+
+    internal static bool TryGetTableColumnCount(ParsedSegment segment, out int columns)
+    {
+        columns = 0;
+        var unwrapped = UnwrapFencedHtmlTable(segment.Text);
+        if (unwrapped.StartsWith("<table", StringComparison.OrdinalIgnoreCase))
+        {
+            var firstRow = FirstHtmlRowRegex().Match(unwrapped);
+            if (!firstRow.Success) return false;
+            var total = 0;
+            foreach (Match cell in HtmlCellColSpanRegex().Matches(firstRow.Value))
+            {
+                if (cell.Groups[1].Success && int.TryParse(cell.Groups[1].Value, out var span) && span > 0)
+                    total += span;
+                else
+                    total++;
+            }
+            columns = total;
+            return columns >= 2;
+        }
+
+        var lines = unwrapped.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        if (lines.Length >= 2 && lines[0].Contains('|') && lines[1].Contains('|') && MarkdownTableSeparatorRegex().IsMatch(lines[1]))
+        {
+            var parts = lines[0].Trim().Trim('|').Split('|');
+            columns = parts.Length;
+            return columns >= 2;
+        }
+
+        return false;
+    }
+
+    internal static string UnwrapFencedHtmlTable(string text)
+    {
+        var trimmed = text.Trim();
+        if (!trimmed.StartsWith("```", StringComparison.Ordinal)) return trimmed;
+        var firstNewline = trimmed.IndexOf('\n');
+        var lastFence = trimmed.LastIndexOf("```", StringComparison.Ordinal);
+        if (firstNewline <= 0 || lastFence <= firstNewline) return trimmed;
+        var header = trimmed[..firstNewline].Trim();
+        if (header is not ("```" or "```html" or "```markdown" or "```md")) return trimmed;
+        var trailing = trimmed[(lastFence + 3)..];
+        if (!string.IsNullOrWhiteSpace(trailing)) return trimmed;
+        var inner = trimmed[(firstNewline + 1)..lastFence].Trim();
+        return inner.StartsWith("<table", StringComparison.OrdinalIgnoreCase)
+            && inner.EndsWith("</table>", StringComparison.OrdinalIgnoreCase)
+            ? inner
+            : trimmed;
+    }
+
+    private static string StripPagePrefix(string? title)
+    {
+        if (string.IsNullOrWhiteSpace(title)) return string.Empty;
+        var cleaned = PagePrefixRegex().Replace(title.Trim(), string.Empty).Trim();
+        return PageRangeSuffixRegex().Replace(cleaned, string.Empty).Trim();
+    }
+
+    [GeneratedRegex(@"<tr\b[^>]*>.*?</tr>", RegexOptions.IgnoreCase | RegexOptions.Singleline)]
+    private static partial Regex FirstHtmlRowRegex();
+
+    [GeneratedRegex(@"<t[dh]\b(?:[^>]*\bcolspan\s*=\s*[""']?(\d+)[""']?)?[^>]*>", RegexOptions.IgnoreCase)]
+    private static partial Regex HtmlCellColSpanRegex();
+
+    [GeneratedRegex(@"^\|?\s*:?-{2,}:?\s*(?:\|\s*:?-{2,}:?\s*)+\|?$")]
+    private static partial Regex MarkdownTableSeparatorRegex();
+
+    [GeneratedRegex(@"^(?:Pages?\s+\d+(?:[–-]\d+)?\s*[—:-]\s*)")]
+    private static partial Regex PagePrefixRegex();
+
+    [GeneratedRegex(@"\s*\(Pages\s+\d+[–-]\d+\)$")]
+    private static partial Regex PageRangeSuffixRegex();
 }

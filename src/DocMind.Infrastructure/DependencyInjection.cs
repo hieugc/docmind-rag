@@ -71,6 +71,7 @@ public static class DependencyInjection
             options.UseNpgsql(connStr, npgsql => npgsql.UseVector()));
         services.AddScoped<IDocumentStore, PostgresDocumentStore>();
         services.AddScoped<IOcrCacheStore>(sp => (PostgresDocumentStore)sp.GetRequiredService<IDocumentStore>());
+        services.AddScoped<IEmbeddingCacheStore>(sp => (PostgresDocumentStore)sp.GetRequiredService<IDocumentStore>());
         services.AddScoped<IPageChunkStore>(sp => (PostgresDocumentStore)sp.GetRequiredService<IDocumentStore>());
         services.AddScoped<IOcrUsageStore>(sp => (PostgresDocumentStore)sp.GetRequiredService<IDocumentStore>());
         services.AddScoped<IAccountUsageStore>(sp => (PostgresDocumentStore)sp.GetRequiredService<IDocumentStore>());
@@ -104,6 +105,8 @@ public static class DependencyInjection
         {
             throw new InvalidOperationException("Storage:Provider must be Local or S3.");
         }
+
+        services.AddSingleton<IObjectStorageReadiness>(sp => (IObjectStorageReadiness)sp.GetRequiredService<IObjectStorage>());
 
         services.AddSingleton<FileSystemOcrPageStorage>();
         services.AddSingleton<ObjectOcrPageStorage>();
@@ -299,12 +302,19 @@ public static class DependencyInjection
             return;
         }
 
-        services.AddSingleton<IEmbeddingGenerator<string, Embedding<float>>>(
-            sp => new UsageTrackingEmbeddingGenerator(
+        services.AddKeyedSingleton<IEmbeddingGenerator<string, Embedding<float>>>("uncached-embedding",
+            (sp, _) => new UsageTrackingEmbeddingGenerator(
                 new DynamicAiEmbeddingGenerator(sp.GetRequiredService<AiModelRouter>()),
                 sp.GetRequiredService<IServiceScopeFactory>(),
                 sp.GetRequiredService<Microsoft.AspNetCore.Http.IHttpContextAccessor>(),
                 sp.GetRequiredService<TimeProvider>()));
+        RegisterCachedScopedEmbeddingGenerator(
+            services,
+            async (sp, ct) =>
+            {
+                var resolved = await sp.GetRequiredService<AiModelRouter>().ResolveEmbeddingSettingsAsync(ct);
+                return (resolved.Provider, resolved.Model, resolved.Dimensions, resolved.IsMock);
+            });
         services.AddSingleton<IChatClient>(
             sp => new UsageTrackingChatClient(
                 new DynamicAiRoleChatClient(sp.GetRequiredService<AiModelRouter>(), AiRoutingRole.Chat, boundedNoSdkRetry: false),
@@ -392,19 +402,20 @@ public static class DependencyInjection
     {
         if (emb.IsMock)
         {
-            services.AddSingleton<IEmbeddingGenerator<string, Embedding<float>>>(
-                sp => new UsageTrackingEmbeddingGenerator(
+            services.AddKeyedSingleton<IEmbeddingGenerator<string, Embedding<float>>>("uncached-embedding",
+                (sp, _) => new UsageTrackingEmbeddingGenerator(
                     new MockEmbeddingGenerator(emb.Dimensions),
                     sp.GetRequiredService<IServiceScopeFactory>(),
                     sp.GetRequiredService<Microsoft.AspNetCore.Http.IHttpContextAccessor>(),
                     sp.GetRequiredService<TimeProvider>()));
+            RegisterCachedScopedEmbeddingGenerator(services, (_, _) => ValueTask.FromResult((emb.Provider, emb.Model, emb.Dimensions, emb.IsMock)));
             return;
         }
 
         if (string.IsNullOrWhiteSpace(emb.ApiKey))
         {
-            services.AddSingleton<IEmbeddingGenerator<string, Embedding<float>>>(
-                new UnavailableEmbeddingGenerator(
+            services.AddScoped<IEmbeddingGenerator<string, Embedding<float>>>(
+                _ => new UnavailableEmbeddingGenerator(
                     $"Embedding:ApiKey is required for embedding provider '{emb.Provider}' when Ai:Provider uses a different endpoint."));
             return;
         }
@@ -416,12 +427,28 @@ public static class DependencyInjection
             ? new EmbeddingGeneratorBuilder<string, Embedding<float>>(embeddings)
                 .ConfigureOptions(options => options.Dimensions ??= emb.Dimensions).Build()
             : embeddings;
-        services.AddSingleton<IEmbeddingGenerator<string, Embedding<float>>>(
-            sp => new UsageTrackingEmbeddingGenerator(
+        services.AddKeyedSingleton<IEmbeddingGenerator<string, Embedding<float>>>("uncached-embedding",
+            (sp, _) => new UsageTrackingEmbeddingGenerator(
                 innerEmbeddings,
                 sp.GetRequiredService<IServiceScopeFactory>(),
                 sp.GetRequiredService<Microsoft.AspNetCore.Http.IHttpContextAccessor>(),
                 sp.GetRequiredService<TimeProvider>()));
+        RegisterCachedScopedEmbeddingGenerator(services, (_, _) => ValueTask.FromResult((emb.Provider, emb.Model, emb.Dimensions, emb.IsMock)));
+    }
+
+    private static void RegisterCachedScopedEmbeddingGenerator(
+        IServiceCollection services,
+        Func<IServiceProvider, CancellationToken, ValueTask<(string Provider, string Model, int Dimensions, bool IsMock)>> resolveTarget)
+    {
+        services.AddScoped<IEmbeddingGenerator<string, Embedding<float>>>(sp =>
+            new CachingEmbeddingGenerator(
+                sp.GetRequiredKeyedService<IEmbeddingGenerator<string, Embedding<float>>>("uncached-embedding"),
+                sp.GetRequiredService<ITenantContext>(),
+                sp.GetRequiredService<IEmbeddingCacheStore>(),
+                sp.GetRequiredService<Microsoft.Extensions.Options.IOptions<EmbeddingOptions>>(),
+                sp.GetRequiredService<TimeProvider>(),
+                sp.GetService<Microsoft.Extensions.Logging.ILogger<CachingEmbeddingGenerator>>(),
+                ct => resolveTarget(sp, ct)));
     }
 
     private static OpenAIClientOptions CreateOpenAiClientOptions(string provider, string? baseUrl)

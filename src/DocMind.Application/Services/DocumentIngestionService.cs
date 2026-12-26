@@ -857,7 +857,7 @@ public sealed partial class DocumentIngestionService(
             consolidated.Add(current);
         }
 
-        return consolidated;
+        return DocumentTextPostProcessor.LinkCrossPageTables(consolidated);
     }
 
     private static bool CanMergeOcrProse(ParsedSegment prev, ParsedSegment curr, int maxChars)
