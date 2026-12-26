@@ -1,5 +1,5 @@
-import { API_URL } from "./apiOrigin.mjs";
 import type { Quota } from "@/components/workspace/types";
+import { apiJson, apiRequest, HttpError, jsonBody } from "./httpClient.ts";
 
 export interface SessionStatus {
   authMode: "DemoBypass" | "Enforced";
@@ -35,58 +35,38 @@ export function extractErrorMessage(err: unknown, fallback: string): string {
   return fallback;
 }
 
-async function parseError(res: Response, fallback: string): Promise<AuthActionError> {
-  const detail = await res.json().catch(() => null);
-  return {
-    status: res.status,
-    code: typeof detail?.code === "string" ? detail.code : undefined,
-    message: typeof detail?.error === "string" && detail.error.trim() ? detail.error : fallback,
-  };
-}
-
 export async function fetchSessionStatus(signal?: AbortSignal): Promise<SessionStatus | null> {
-  const res = await fetch(`${API_URL}/api/auth/me`, { credentials: "include", signal });
-  if (res.status === 401 || res.status === 403) return null;
-  if (!res.ok) throw await parseError(res, `Session check failed (${res.status}).`);
-  return res.json();
+  try {
+    return await apiJson<SessionStatus>("/api/auth/me", { signal });
+  } catch (err) {
+    if (err instanceof HttpError && (err.status === 401 || err.status === 403)) {
+      return null;
+    }
+    throw err;
+  }
 }
 
 export async function loginWithPassword(email: string, password: string): Promise<{ role: string; label: string }> {
-  const res = await fetch(`${API_URL}/api/auth/login`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    credentials: "include",
-    body: JSON.stringify({ email, password }),
+  return apiJson<{ role: string; label: string }>("/api/auth/login", {
+    ...jsonBody({ email, password }),
+    statusMessages: { 401: "Invalid email or password." },
   });
-  if (!res.ok) throw await parseError(res, "Invalid email or password.");
-  return res.json();
 }
 
 export async function loginWithAdminKey(adminKey: string): Promise<{ role: string; label: string }> {
-  const res = await fetch(`${API_URL}/api/auth/admin/login`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    credentials: "include",
-    body: JSON.stringify({ adminKey }),
+  return apiJson<{ role: string; label: string }>("/api/auth/admin/login", {
+    ...jsonBody({ adminKey }),
+    statusMessages: { 401: "Invalid admin key." },
   });
-  if (!res.ok) throw await parseError(res, "Invalid admin key.");
-  return res.json();
 }
 
 export async function redeemInviteToken(inviteToken: string): Promise<{ role: string; label: string }> {
-  const res = await fetch(`${API_URL}/api/auth/redeem`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    credentials: "include",
-    body: JSON.stringify({ inviteToken }),
+  return apiJson<{ role: string; label: string }>("/api/auth/redeem", {
+    ...jsonBody({ inviteToken }),
+    statusMessages: { 401: "Invalid, expired, or revoked invite token." },
   });
-  if (!res.ok) throw await parseError(res, "Invalid, expired, or revoked invite token.");
-  return res.json();
 }
 
 export async function logoutSession(): Promise<void> {
-  await fetch(`${API_URL}/api/auth/logout`, {
-    method: "POST",
-    credentials: "include",
-  });
+  await apiRequest("/api/auth/logout", { method: "POST" });
 }

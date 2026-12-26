@@ -1,4 +1,10 @@
-import { API_URL as ADMIN_API_URL } from "../../../lib/apiOrigin.mjs";
+import {
+  API_URL as ADMIN_API_URL,
+  AdminApiError,
+  adminHeaders,
+  adminJson,
+  adminRequest,
+} from "../../../lib/httpClient.ts";
 import type { AccountUsageTelemetry, UpdateAccountPatch } from "../accountUsage";
 import type {
   AdminInspectorChunk,
@@ -51,47 +57,7 @@ export interface ProvisionAccountPayload {
   maxTotalOcrPages: number;
 }
 
-export { ADMIN_API_URL };
-
-export class AdminApiError extends Error {
-  readonly status: number;
-  readonly resetAtUtc?: string;
-  readonly code?: string;
-
-  constructor(status: number, message: string, resetAtUtc?: string, code?: string) {
-    super(message);
-    this.status = status;
-    this.resetAtUtc = resetAtUtc;
-    this.code = code;
-  }
-}
-
-export function adminHeaders(adminKey: string, extra?: HeadersInit): Headers {
-  const headers = new Headers(extra);
-  if (adminKey.trim()) headers.set("X-Admin-Key", adminKey.trim());
-  return headers;
-}
-
-export async function adminRequest(path: string, adminKey: string, init: RequestInit = {}): Promise<Response> {
-  const response = await fetch(`${ADMIN_API_URL}${path}`, {
-    ...init,
-    headers: adminHeaders(adminKey, init.headers),
-    credentials: "include",
-  });
-  if (response.ok) return response;
-
-  const detail = await response.json().catch(() => null);
-  const message =
-    response.status === 401
-      ? "Admin authentication required. Enter X-Admin-Key or sign in."
-      : response.status === 403
-        ? "Admin role required to inspect cross-tenant OCR diagnostics."
-        : detail?.error ??
-          (response.status === 429
-            ? "OCR or request rate limit reached."
-            : `Inspector request failed (${response.status}).`);
-  throw new AdminApiError(response.status, message, detail?.resetAtUtc, detail?.code);
-}
+export { ADMIN_API_URL, AdminApiError, adminHeaders, adminJson, adminRequest };
 
 export async function fetchInspectorDocuments(
   adminKey: string,

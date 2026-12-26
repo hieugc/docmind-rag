@@ -278,6 +278,7 @@ public static class PromptComparison
         public Task<Notebook?> GetNotebookAsync(Guid id, CancellationToken ct = default) => throw new NotSupportedException();
         public Task SaveNotebookAsync(Notebook notebook, CancellationToken ct = default) => throw new NotSupportedException();
         public Task<bool> DeleteNotebookAsync(Guid id, CancellationToken ct = default) => throw new NotSupportedException();
+        public Task<bool> DismissNotebookFromWorkspaceAsync(Guid id, CancellationToken ct = default) => throw new NotSupportedException();
         public Task<KnowledgeDocument?> FindByHashAsync(string contentHash, Guid notebookId, CancellationToken ct = default) => throw new NotSupportedException();
         public Task<KnowledgeDocument?> GetAsync(Guid id, CancellationToken ct = default) => throw new NotSupportedException();
         public Task<IReadOnlyList<KnowledgeDocument>> ListAsync(Guid? notebookId = null, CancellationToken ct = default) => throw new NotSupportedException();

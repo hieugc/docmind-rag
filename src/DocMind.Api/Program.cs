@@ -1,3 +1,4 @@
+using System.Net;
 using System.Threading.RateLimiting;
 using DocMind.Api.Endpoints;
 using DocMind.Api.Middleware;
@@ -7,6 +8,7 @@ using DocMind.Infrastructure;
 using DocMind.Infrastructure.Options;
 using DocMind.Infrastructure.Persistence;
 using Microsoft.AspNetCore.Http.Features;
+using Microsoft.AspNetCore.HttpOverrides;
 using Microsoft.AspNetCore.RateLimiting;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Options;
@@ -46,6 +48,25 @@ builder.Configuration.GetSection(ApiOptions.SectionName).Bind(apiOptions);
 var maxUploadBytes = Math.Clamp(apiOptions.MaxUploadBytes, 1024L, 512L * 1024 * 1024);
 var ragPermitsPerMin = Math.Clamp(apiOptions.RagRateLimitPermitsPerMinute, 1, 10_000);
 var redeemPermitsPerMin = Math.Clamp(apiOptions.AuthRedeemRateLimitPermitsPerMinute, 1, 1000);
+var trustedProxyIps = apiOptions.TrustedProxies
+    .Where(v => !string.IsNullOrWhiteSpace(v))
+    .Select(v => IPAddress.TryParse(v.Trim(), out var ip) ? ip : throw new InvalidDataException($"Invalid Api:TrustedProxies entry '{v}'."))
+    .ToArray();
+var trustedProxyNetworks = apiOptions.TrustedNetworks
+    .Where(v => !string.IsNullOrWhiteSpace(v))
+    .Select(v => System.Net.IPNetwork.TryParse(v.Trim(), out var net) ? net : throw new InvalidDataException($"Invalid Api:TrustedNetworks entry '{v}'."))
+    .ToArray();
+
+builder.Services.Configure<ForwardedHeadersOptions>(options =>
+{
+    options.ForwardedHeaders = ForwardedHeaders.XForwardedFor | ForwardedHeaders.XForwardedProto;
+    options.ForwardLimit = Math.Clamp(apiOptions.ForwardLimit, 1, 10);
+    foreach (var proxyIp in trustedProxyIps)
+        options.KnownProxies.Add(proxyIp);
+    foreach (var network in trustedProxyNetworks)
+        options.KnownIPNetworks.Add(network);
+});
+
 builder.WebHost.ConfigureKestrel(k => k.Limits.MaxRequestBodySize = maxUploadBytes);
 builder.Services.Configure<FormOptions>(o => o.MultipartBodyLengthLimit = maxUploadBytes);
 
@@ -124,6 +145,33 @@ if (app.Environment.IsDevelopment())
     app.UseDeveloperExceptionPage();
 }
 
+var forwardedOptsSnapshot = app.Services.GetRequiredService<IOptions<ForwardedHeadersOptions>>().Value;
+if (apiOptions.TrustCloudflareHeaders)
+{
+    app.Use(async (context, next) =>
+    {
+        context.Items["DocMind.TrustedProxyPeer"] = IsTrustedProxyPeer(context.Connection.RemoteIpAddress, forwardedOptsSnapshot);
+        await next();
+    });
+}
+
+app.UseForwardedHeaders();
+
+if (apiOptions.TrustCloudflareHeaders)
+{
+    app.Use(async (context, next) =>
+    {
+        if (context.Items.TryGetValue("DocMind.TrustedProxyPeer", out var rawTrusted)
+            && rawTrusted is true
+            && context.Request.Headers.TryGetValue("CF-Connecting-IP", out var cfHeader)
+            && IPAddress.TryParse(cfHeader.ToString().Split(',')[0].Trim(), out var cfIp))
+        {
+            context.Connection.RemoteIpAddress = cfIp;
+        }
+        await next();
+    });
+}
+
 app.UseCors();
 app.UseTenantAuth();
 app.UseRateLimiter();
@@ -150,6 +198,19 @@ public partial class Program
 {
     public static bool ShouldMigrateOnStartup(IConfiguration configuration, IHostEnvironment environment)
         => configuration.GetValue<bool?>("Persistence:AutoMigrateOnStartup") ?? environment.IsDevelopment();
+
+    private static bool IsTrustedProxyPeer(IPAddress? remoteIp, ForwardedHeadersOptions options)
+    {
+        if (remoteIp is null) return false;
+        var normalized = remoteIp.IsIPv4MappedToIPv6 ? remoteIp.MapToIPv4() : remoteIp;
+        if (IPAddress.IsLoopback(normalized) || IPAddress.IsLoopback(remoteIp)) return true;
+        if (options.KnownProxies.Contains(remoteIp) || options.KnownProxies.Contains(normalized)) return true;
+        foreach (var network in options.KnownIPNetworks)
+        {
+            if (network.Contains(remoteIp) || network.Contains(normalized)) return true;
+        }
+        return false;
+    }
 
     public static void ValidateProductionSecurity(IConfiguration configuration, IHostEnvironment environment)
     {

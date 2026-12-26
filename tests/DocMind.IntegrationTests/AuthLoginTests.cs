@@ -36,6 +36,60 @@ public sealed class AuthLoginTests
         Assert.Equal(HttpStatusCode.Unauthorized, resB.StatusCode);
     }
 
+    [PostgresFact]
+    public async Task AuthRateLimiter_HonorsTrustedProxyAndCloudflareIp_ButIgnoresUntrustedSpoofedHeaders()
+    {
+        using var root = new EnforcedAuthWebFactory().WithWebHostBuilder(b => b.ConfigureServices(s =>
+            s.AddSingleton<IStartupFilter, TestClientIpStartupFilter>()));
+
+        // Loopback proxy (e.g. cloudflared) forwarding distinct real edge client IPs via CF-Connecting-IP / X-Forwarded-For
+        using var cfClient1 = root.CreateClient();
+        cfClient1.DefaultRequestHeaders.Add("X-Test-Client-Ip", "127.0.0.1");
+        cfClient1.DefaultRequestHeaders.Add("CF-Connecting-IP", "203.0.113.101");
+        cfClient1.DefaultRequestHeaders.Add("X-Forwarded-For", "203.0.113.101");
+        cfClient1.DefaultRequestHeaders.Add("X-Forwarded-Proto", "https");
+
+        using var cfClient2 = root.CreateClient();
+        cfClient2.DefaultRequestHeaders.Add("X-Test-Client-Ip", "127.0.0.1");
+        cfClient2.DefaultRequestHeaders.Add("CF-Connecting-IP", "203.0.113.202");
+        cfClient2.DefaultRequestHeaders.Add("X-Forwarded-For", "203.0.113.202");
+
+        for (var i = 0; i < 10; i++)
+        {
+            var res = await cfClient1.PostAsJsonAsync("/api/auth/login", new { email = "cf1@example.com", password = "wrong" });
+            Assert.Equal(HttpStatusCode.Unauthorized, res.StatusCode);
+        }
+
+        Assert.Equal(HttpStatusCode.TooManyRequests,
+            (await cfClient1.PostAsJsonAsync("/api/auth/login", new { email = "cf1@example.com", password = "wrong" })).StatusCode);
+
+        // Distinct client behind the same loopback tunnel must NOT be locked out
+        Assert.Equal(HttpStatusCode.Unauthorized,
+            (await cfClient2.PostAsJsonAsync("/api/auth/login", new { email = "cf2@example.com", password = "wrong" })).StatusCode);
+
+        // Direct untrusted peer spoofing rotating CF-Connecting-IP & X-Forwarded-For cannot bypass its real IP limit
+        using var spoofer = root.CreateClient();
+        spoofer.DefaultRequestHeaders.Add("X-Test-Client-Ip", "198.51.100.99");
+        for (var i = 0; i < 10; i++)
+        {
+            using var req = new HttpRequestMessage(HttpMethod.Post, "/api/auth/login")
+            {
+                Content = JsonContent.Create(new { email = "spoof@example.com", password = "wrong" })
+            };
+            req.Headers.Add("CF-Connecting-IP", $"192.0.2.{i + 1}");
+            req.Headers.Add("X-Forwarded-For", $"192.0.2.{i + 1}");
+            Assert.Equal(HttpStatusCode.Unauthorized, (await spoofer.SendAsync(req)).StatusCode);
+        }
+
+        using var throttledSpoof = new HttpRequestMessage(HttpMethod.Post, "/api/auth/login")
+        {
+            Content = JsonContent.Create(new { email = "spoof@example.com", password = "wrong" })
+        };
+        throttledSpoof.Headers.Add("CF-Connecting-IP", "192.0.2.250");
+        throttledSpoof.Headers.Add("X-Forwarded-For", "192.0.2.250");
+        Assert.Equal(HttpStatusCode.TooManyRequests, (await spoofer.SendAsync(throttledSpoof)).StatusCode);
+    }
+
     private sealed class TestClientIpStartupFilter : IStartupFilter
     {
         public Action<IApplicationBuilder> Configure(Action<IApplicationBuilder> next) => app =>

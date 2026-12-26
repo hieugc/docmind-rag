@@ -182,6 +182,125 @@ public sealed class DemoCostCapAndAccountLifecycleTests
         Assert.Equal(1, reloaded.RequestsUsedToday);
     }
 
+    [PostgresFact]
+    public async Task NonAdminDeleteNotebook_PreservesDocumentsAndOcrInspectorLogs_WhileFreeingWorkspaceAndQuota()
+    {
+        using var root = new EnforcedAuthWebFactory();
+        using var admin = root.CreateClient(new WebApplicationFactoryClientOptions { HandleCookies = true });
+        using var tester = root.CreateClient(new WebApplicationFactoryClientOptions { HandleCookies = true });
+
+        Assert.Equal(HttpStatusCode.OK, (await admin.PostAsJsonAsync("/api/auth/admin/login", new { adminKey = "test-admin-key" })).StatusCode);
+
+        var createTester = await admin.PostAsJsonAsync("/api/admin/accounts", new
+        {
+            label = "Notebook SoftDelete Tester",
+            email = "nbtester@example.com",
+            password = "Password123!",
+            maxDocuments = 5,
+            maxRequestsPerDay = 30,
+            seedSampleDocs = false
+        });
+        Assert.Equal(HttpStatusCode.Created, createTester.StatusCode);
+
+        Assert.Equal(HttpStatusCode.OK, (await tester.PostAsJsonAsync("/api/auth/login", new
+        {
+            email = "nbtester@example.com",
+            password = "Password123!"
+        })).StatusCode);
+
+        var createNb = await tester.PostAsJsonAsync("/api/notebooks", new { title = "Recruiter Case A" });
+        Assert.Equal(HttpStatusCode.Created, createNb.StatusCode);
+        var nbId = (await createNb.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("id").GetGuid();
+
+        using var form = new MultipartFormDataContent();
+        using var content = new ByteArrayContent(Encoding.UTF8.GetBytes("# Case A\n\nConfidential marker nb-secret-907."));
+        content.Headers.ContentType = new MediaTypeHeaderValue("text/markdown");
+        form.Add(content, "file", "case-a.md");
+        var uploadRes = await tester.PostAsync($"/api/documents?notebookId={nbId:D}", form);
+        Assert.Equal(HttpStatusCode.Accepted, uploadRes.StatusCode);
+        var uploadJson = await uploadRes.Content.ReadFromJsonAsync<JsonElement>();
+        var docId = uploadJson.GetProperty("id").GetGuid();
+        await WaitForJobReadyAsync(tester, uploadJson.GetProperty("jobId").GetGuid());
+
+        // Non-Admin DELETE /api/notebooks/{id} without ?preserveLogs=true
+        var delNbRes = await tester.DeleteAsync($"/api/notebooks/{nbId:D}");
+        Assert.Equal(HttpStatusCode.NoContent, delNbRes.StatusCode);
+
+        // Notebook vanishes from user's /api/notebooks and documents leave workspace
+        var notebooks = await tester.GetFromJsonAsync<JsonElement[]>("/api/notebooks");
+        Assert.DoesNotContain(notebooks!, nb => nb.GetProperty("id").GetGuid() == nbId);
+        var docs = await tester.GetFromJsonAsync<JsonElement[]>("/api/documents");
+        Assert.DoesNotContain(docs!, d => d.GetProperty("id").GetGuid() == docId);
+
+        // Notebook slot is freed cleanly (default MaxNotebooks=3 allows creating another notebook beyond prior count)
+        var secondNb = await tester.PostAsJsonAsync("/api/notebooks", new { title = "Replacement Notebook" });
+        Assert.Equal(HttpStatusCode.Created, secondNb.StatusCode);
+
+        // Retained in Admin OCR Inspector with readable fallback notebook label and full page/purge inspectability
+        var inspectorList = await admin.GetFromJsonAsync<JsonElement>("/api/admin/ocr-inspector/documents");
+        var inspected = Assert.Single(
+            inspectorList.GetProperty("documents").EnumerateArray(),
+            d => d.GetProperty("documentId").GetGuid() == docId);
+        Assert.True(inspected.GetProperty("isWorkspaceDeleted").GetBoolean());
+        Assert.Equal("Deleted Notebook", inspected.GetProperty("notebookTitle").GetString());
+
+        var pageRes = await admin.GetAsync($"/api/admin/ocr-inspector/documents/{docId:D}/pages/1");
+        Assert.Equal(HttpStatusCode.OK, pageRes.StatusCode);
+
+        // Admin Purge must also succeed cleanly even though the parent Notebook row was dismissed
+        var purgeRes = await admin.DeleteAsync($"/api/admin/ocr-inspector/documents/{docId:D}");
+        Assert.Equal(HttpStatusCode.NoContent, purgeRes.StatusCode);
+    }
+
+    [PostgresFact]
+    public async Task PatchAccountEndpoint_PreservesConcurrentUsageCounters()
+    {
+        using var root = new EnforcedAuthWebFactory();
+        using var admin = root.CreateClient(new WebApplicationFactoryClientOptions { HandleCookies = true });
+        using var tester = root.CreateClient(new WebApplicationFactoryClientOptions { HandleCookies = true });
+
+        Assert.Equal(HttpStatusCode.OK, (await admin.PostAsJsonAsync("/api/auth/admin/login", new { adminKey = "test-admin-key" })).StatusCode);
+
+        var createRes = await admin.PostAsJsonAsync("/api/admin/accounts", new
+        {
+            label = "HTTP Patch Counter Tester",
+            email = "patchcounter@example.com",
+            password = "Password123!",
+            maxDocuments = 5,
+            maxRequestsPerDay = 25,
+            seedSampleDocs = false
+        });
+        Assert.Equal(HttpStatusCode.Created, createRes.StatusCode);
+        var accountId = (await createRes.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("id").GetGuid();
+
+        Assert.Equal(HttpStatusCode.OK, (await tester.PostAsJsonAsync("/api/auth/login", new
+        {
+            email = "patchcounter@example.com",
+            password = "Password123!"
+        })).StatusCode);
+
+        using var form = new MultipartFormDataContent();
+        using var content = new ByteArrayContent(Encoding.UTF8.GetBytes("# Doc\n\nQuota telemetry content."));
+        content.Headers.ContentType = new MediaTypeHeaderValue("text/markdown");
+        form.Add(content, "file", "quota.md");
+        var uploadRes = await tester.PostAsync("/api/documents", form);
+        Assert.Equal(HttpStatusCode.Accepted, uploadRes.StatusCode);
+
+        var beforeMe = await tester.GetFromJsonAsync<JsonElement>("/api/auth/me");
+        Assert.Equal(1, beforeMe.GetProperty("quota").GetProperty("requestsUsedToday").GetInt32());
+
+        var patchRes = await admin.PatchAsJsonAsync($"/api/admin/accounts/{accountId:D}", new
+        {
+            maxDocuments = 9,
+            extendHours = 24
+        });
+        Assert.Equal(HttpStatusCode.OK, patchRes.StatusCode);
+
+        var afterMe = await tester.GetFromJsonAsync<JsonElement>("/api/auth/me");
+        Assert.Equal(9, afterMe.GetProperty("quota").GetProperty("maxDocuments").GetInt32());
+        Assert.Equal(1, afterMe.GetProperty("quota").GetProperty("requestsUsedToday").GetInt32());
+    }
+
     [Fact]
     public async Task LayoutDecoupledPdfParser_TruncatesExceedingMaxOcrPagesPerFile_AndChargesOnePhysicalPageAcrossMixedBatches()
     {

@@ -43,8 +43,15 @@ public static class NotebookAndDocumentEndpoints
         });
 
         app.MapDelete("/api/notebooks/{id:guid}", async (Guid id, IDocumentStore store,
-            IDurableIngestionStore durableStore, IOcrPageStorage pageStorage, IPdfStageStore stageStore, CancellationToken ct) =>
+            IDurableIngestionStore durableStore, IOcrPageStorage pageStorage, IPdfStageStore stageStore,
+            ITenantContext tenantContext, bool preserveLogs = false, CancellationToken ct = default) =>
         {
+            if (preserveLogs || !tenantContext.IsAdmin)
+            {
+                var dismissed = await store.DismissNotebookFromWorkspaceAsync(id, ct);
+                return dismissed ? Results.NoContent() : Results.NotFound();
+            }
+
             var docs = await store.ListAsync(id, ct);
             var deleted = await store.DeleteNotebookAsync(id, ct);
             if (!deleted) return Results.NotFound();

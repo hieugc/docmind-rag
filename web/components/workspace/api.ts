@@ -1,4 +1,11 @@
-import { API_URL } from "../../lib/apiOrigin.mjs";
+import {
+  API_URL,
+  ApiError,
+  apiJson,
+  apiRequest,
+  HttpError,
+  jsonBody,
+} from "../../lib/httpClient.ts";
 import type {
   Citation,
   EngineStatus,
@@ -9,52 +16,24 @@ import type {
   WorkspaceFailure,
 } from "./types";
 
-export { API_URL };
-
-class ApiError extends Error {
-  constructor(readonly status: number, message: string, readonly resetAtUtc?: string, readonly code?: string) {
-    super(message);
-  }
-}
-
-export async function apiRequest(path: string, init: RequestInit = {}) {
-  const response = await fetch(`${API_URL}${path}`, { ...init, credentials: "include" });
-  if (response.ok) return response;
-  const detail = await response.json().catch(() => null);
-  const message = response.status === 401 ? "Session expired or invalid — please sign in at /login to continue."
-    : response.status === 403 ? "Your account cannot access this workspace."
-    : detail?.error ?? (response.status === 429 ? "Your daily quota has been reached." : `Request failed (${response.status}).`);
-  throw new ApiError(response.status, message, detail?.resetAtUtc, detail?.code);
-}
-
-export async function apiJson<T>(path: string, init?: RequestInit): Promise<T> {
-  const response = await apiRequest(path, init);
-  if (response.status === 204 || response.headers.get("content-length") === "0") {
-    return undefined as T;
-  }
-  const text = await response.text();
-  return (text ? JSON.parse(text) : undefined) as T;
-}
+export { API_URL, apiJson, apiRequest, jsonBody };
 
 export async function checkEngineReadiness(signal?: AbortSignal): Promise<EngineStatus> {
   try {
-    const response = await fetch(`${API_URL}/health/ready`, { credentials: "include", signal });
-    if (response.ok) return { ready: true };
-    const detail = await response.json().catch(() => null);
-    return {
-      ready: false,
-      code: detail?.code,
-      error: detail?.error ?? `Readiness check returned HTTP ${response.status}.`,
-      reason: detail?.reason,
-    };
+    await apiRequest("/health/ready", { signal });
+    return { ready: true };
   } catch (error) {
     if (error instanceof DOMException && error.name === "AbortError") throw error;
+    if (error instanceof HttpError) {
+      return {
+        ready: false,
+        code: error.code,
+        error: error.message,
+        reason: error.reason,
+      };
+    }
     return { ready: true };
   }
-}
-
-export function jsonBody(body: unknown, method = "POST"): RequestInit {
-  return { method, headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) };
 }
 
 export function failureFrom(error: unknown): WorkspaceFailure {

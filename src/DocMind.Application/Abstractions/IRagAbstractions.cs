@@ -113,6 +113,7 @@ public interface IDocumentStore
     Task<Notebook?> GetNotebookAsync(Guid id, CancellationToken ct = default);
     Task SaveNotebookAsync(Notebook notebook, CancellationToken ct = default);
     Task<bool> DeleteNotebookAsync(Guid id, CancellationToken ct = default);
+    Task<bool> DismissNotebookFromWorkspaceAsync(Guid id, CancellationToken ct = default);
 
     Task<KnowledgeDocument?> FindByHashAsync(string contentHash, Guid notebookId, CancellationToken ct = default);
     Task<KnowledgeDocument?> GetAsync(Guid id, CancellationToken ct = default);

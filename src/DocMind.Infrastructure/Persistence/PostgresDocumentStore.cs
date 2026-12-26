@@ -52,9 +52,52 @@ public sealed partial class PostgresDocumentStore(
         foreach (var documentId in docs)
             await AddObjectDeletionAsync(documentId, ct);
         await db.IngestionJobs.Where(job => job.NotebookId == id).ExecuteDeleteAsync(ct);
+        await db.Documents.Where(doc => doc.NotebookId == id).ExecuteDeleteAsync(ct);
+        await CleanupNotebookWorkspaceEntitiesAsync(id, ct);
         var deleted = await db.Notebooks.Where(notebook => notebook.Id == id).ExecuteDeleteAsync(ct);
         await transaction.CommitAsync(ct);
         return deleted > 0;
+    }
+
+    public async Task<bool> DismissNotebookFromWorkspaceAsync(Guid id, CancellationToken ct = default)
+    {
+        await using var transaction = await db.Database.BeginTransactionAsync(ct);
+        if (!await db.Notebooks.AnyAsync(notebook => notebook.Id == id, ct)) return false;
+        await LockNotebookAsync(id, ct);
+        var now = DateTimeOffset.UtcNow;
+
+        // Soft-dismiss all documents inside the notebook and preserve completed/failed job logs for Admin OCR Inspector.
+        await db.Documents
+            .Where(doc => doc.NotebookId == id && doc.DeletedFromWorkspaceAtUtc == null)
+            .ExecuteUpdateAsync(s => s
+                .SetProperty(d => d.DeletedFromWorkspaceAtUtc, now)
+                .SetProperty(d => d.IsActive, false)
+                .SetProperty(d => d.IsSelected, false)
+                .SetProperty(d => d.SummaryPending, false), ct);
+
+        await db.IngestionJobs
+            .Where(job => job.NotebookId == id && (job.Status == IngestionJobStatus.Queued
+                || job.Status == IngestionJobStatus.Uploading || job.Status == IngestionJobStatus.Processing))
+            .ExecuteUpdateAsync(s => s
+                .SetProperty(j => j.Status, IngestionJobStatus.Failed)
+                .SetProperty(j => j.ErrorMessage, "Notebook deleted from workspace.")
+                .SetProperty(j => j.CompletedAtUtc, now)
+                .SetProperty(j => j.LeaseId, (Guid?)null)
+                .SetProperty(j => j.LockedUntilUtc, (DateTimeOffset?)null), ct);
+
+        await CleanupNotebookWorkspaceEntitiesAsync(id, ct);
+        var deleted = await db.Notebooks.Where(notebook => notebook.Id == id).ExecuteDeleteAsync(ct);
+        await transaction.CommitAsync(ct);
+        return deleted > 0;
+    }
+
+    private async Task CleanupNotebookWorkspaceEntitiesAsync(Guid notebookId, CancellationToken ct)
+    {
+        var sessionIds = db.ChatSessions.Where(s => s.NotebookId == notebookId).Select(s => s.Id);
+        await db.ChatMessages.Where(m => sessionIds.Contains(m.SessionId)).ExecuteDeleteAsync(ct);
+        await db.ChatSessions.Where(s => s.NotebookId == notebookId).ExecuteDeleteAsync(ct);
+        await db.Notes.Where(n => n.NotebookId == notebookId).ExecuteDeleteAsync(ct);
+        await db.StudioArtifacts.Where(a => a.NotebookId == notebookId).ExecuteDeleteAsync(ct);
     }
 
     public Task<KnowledgeDocument?> FindByHashAsync(string contentHash, Guid notebookId, CancellationToken ct = default)
@@ -211,7 +254,12 @@ public sealed partial class PostgresDocumentStore(
         await using var transaction = await db.Database.BeginTransactionAsync(ct);
         var doc = await db.Documents.AsNoTracking().FirstOrDefaultAsync(item => item.Id == id, ct);
         if (doc is null) return false;
-        await LockNotebookAsync(doc.NotebookId, ct);
+
+        // Lock parent notebook row if still present; orphaned soft-deleted docs from deleted notebooks remain purgeable.
+        await db.Notebooks.FromSqlInterpolated($"""
+            SELECT * FROM notebooks WHERE "Id" = {doc.NotebookId} AND "TenantId" = {tenantContext.TenantId} FOR UPDATE
+            """).AsNoTracking().SingleOrDefaultAsync(ct);
+
         await db.IngestionJobs.Where(job => job.DocumentId == id).ExecuteDeleteAsync(ct);
         var deleted = await db.Documents.Where(item => item.Id == id).ExecuteDeleteAsync(ct);
         if (deleted > 0) await AddObjectDeletionAsync(id, ct);

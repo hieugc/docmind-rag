@@ -1,8 +1,9 @@
 "use client";
 
 import { useCallback, useEffect, useState } from "react";
-import { API_URL, DEV_ADMIN_KEY } from "./apiOrigin.mjs";
+import { DEV_ADMIN_KEY } from "./apiOrigin.mjs";
 import { fetchSessionStatus } from "./authClient";
+import { apiJson } from "./httpClient";
 
 const ADMIN_KEY_STORAGE = "docmind.adminKey";
 
@@ -25,21 +26,16 @@ export function useAdminAuth() {
   useEffect(() => {
     const controller = new AbortController();
     Promise.all([
-      fetch(`${API_URL}/api/health`, { credentials: "include", signal: controller.signal }),
+      apiJson<{ authMode?: string }>("/api/health", { signal: controller.signal }).catch(() => null),
       fetchSessionStatus(controller.signal).catch(() => null),
     ])
-      .then(async ([healthRes, session]) => {
+      .then(([healthBody, session]) => {
         if (controller.signal.aborted) return;
-        if (healthRes.ok) {
-          const body: { authMode?: string } = await healthRes.json().catch(() => ({}));
-          if (!controller.signal.aborted) {
-            setAuthMode(body.authMode === "Enforced" ? "Enforced" : "DemoBypass");
-          }
+        if (healthBody) {
+          setAuthMode(healthBody.authMode === "Enforced" ? "Enforced" : "DemoBypass");
         }
-        if (!controller.signal.aborted) {
-          setIsAdminSession(session?.quota.role === "Admin" && !session.quota.isBypass);
-          setSessionLabel(session?.quota.label ?? null);
-        }
+        setIsAdminSession(session?.quota.role === "Admin" && !session.quota.isBypass);
+        setSessionLabel(session?.quota.label ?? null);
       })
       .catch(() => {
         if (!controller.signal.aborted) {

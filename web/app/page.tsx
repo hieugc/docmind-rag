@@ -197,7 +197,7 @@ function NotebookWorkspace({ workspace }: { workspace: Workspace }) {
 
         <div className={`${right ? "absolute inset-y-0 right-0 z-20 w-[min(440px,100%)] shadow-xl" : "hidden"} min-h-0 min-w-0 overflow-hidden border-l border-ws-line bg-ws-rail lg:static lg:block lg:w-auto`}>
           {right === "source" && citation ? (
-            <SourceViewerPanel key={`${citation.documentId}:${citation.chunkId}`} citation={citation} siblings={siblings}
+            <SourceViewerPanel key={citation.documentId} citation={citation} siblings={siblings}
               answer={answer} onChoose={(selected) => setCitation(selected)} onClose={() => setRight(null)} onFailure={report} />
           ) : (
             <aside className="h-full min-w-0 space-y-4 overflow-y-auto p-3 sm:p-4" aria-label="Notebook notes and audio">

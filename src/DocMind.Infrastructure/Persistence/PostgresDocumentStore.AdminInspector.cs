@@ -69,7 +69,7 @@ public sealed partial class PostgresDocumentStore
                 d.Id,
                 d.TenantId,
                 d.NotebookId,
-                notebookTitles.GetValueOrDefault(d.NotebookId, d.NotebookId.ToString("D")),
+                notebookTitles.GetValueOrDefault(d.NotebookId, "Deleted Notebook"),
                 d.FileName,
                 d.ContentType,
                 d.FileSizeBytes,
@@ -106,8 +106,8 @@ public sealed partial class PostgresDocumentStore
         if (doc is null) return null;
 
         var notebook = await db.Notebooks.IgnoreQueryFilters().AsNoTracking()
-            .FirstOrDefaultAsync(n => n.Id == doc.NotebookId, ct);
-        if (notebook is null) return null;
+            .FirstOrDefaultAsync(n => n.Id == doc.NotebookId, ct)
+            ?? new Notebook { Id = doc.NotebookId, TenantId = doc.TenantId, Title = "Deleted Notebook" };
 
         var latestJob = await db.IngestionJobs.IgnoreQueryFilters().AsNoTracking()
             .Where(j => j.DocumentId == documentId)

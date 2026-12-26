@@ -1,3 +1,5 @@
+import { httpRequest } from "../../lib/httpClient.ts";
+
 export interface AccountUsageTelemetry {
   ocrPagesToday: number;
   ocrApiCallsToday: number;
@@ -86,13 +88,11 @@ export async function updateProvisionedAccount(
   id: string,
   patch: UpdateAccountPatch,
 ): Promise<Response> {
-  return fetch(`${apiUrl}/api/admin/accounts/${id}`, {
+  return httpRequest(`/api/admin/accounts/${id}`, {
+    baseUrl: apiUrl,
+    adminKey,
     method: "PATCH",
-    headers: {
-      "Content-Type": "application/json",
-      "X-Admin-Key": adminKey,
-    },
-    credentials: "include",
+    headers: { "Content-Type": "application/json" },
     body: JSON.stringify(patch),
   });
 }

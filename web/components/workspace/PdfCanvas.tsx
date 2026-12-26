@@ -8,12 +8,17 @@ export function PdfCanvas({ path, page, bbox, onError }: { path: string; page: n
   const canvas = useRef<HTMLCanvasElement>(null);
   const holder = useRef<HTMLDivElement>(null);
   const highlightRef = useRef<HTMLDivElement>(null);
+  const onErrorRef = useRef(onError);
   const [width, setWidth] = useState(0);
   const [loadedDoc, setLoadedDoc] = useState<{ path: string; doc: PDFDocumentProxy } | null>(null);
   const [renderKey, setRenderKey] = useState(0);
   const [highlight, setHighlight] = useState<{ left: number; top: number; width: number; height: number }>();
   const activeDoc = loadedDoc?.path === path ? loadedDoc.doc : null;
   const pages = activeDoc?.numPages;
+
+  useEffect(() => {
+    onErrorRef.current = onError;
+  }, [onError]);
 
   useEffect(() => {
     const element = holder.current;
@@ -37,12 +42,12 @@ export function PdfCanvas({ path, page, bbox, onError }: { path: string; page: n
         return;
       }
       setLoadedDoc({ path, doc: document });
-    })().catch((error) => { if (alive) onError(error); });
+    })().catch((error) => { if (alive) onErrorRef.current(error); });
     return () => {
       alive = false;
       void loading?.destroy().catch(() => {});
     };
-  }, [onError, path]);
+  }, [path]);
 
   useEffect(() => {
     if (!activeDoc || !width) return;
@@ -73,12 +78,12 @@ export function PdfCanvas({ path, page, bbox, onError }: { path: string; page: n
       rendering = sourcePage.render({ canvas: element, viewport, transform: ratio === 1 ? undefined : [ratio, 0, 0, ratio, 0, 0] });
       await rendering.promise;
       if (alive) setRenderKey((current) => current + 1);
-    })().catch((error) => { if (alive) onError(error); });
+    })().catch((error) => { if (alive) onErrorRef.current(error); });
     return () => {
       alive = false;
       rendering?.cancel();
     };
-  }, [activeDoc, bbox, onError, page, width]);
+  }, [activeDoc, bbox, page, width]);
 
   useEffect(() => {
     if (highlight && highlightRef.current) {

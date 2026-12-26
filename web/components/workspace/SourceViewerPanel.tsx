@@ -29,28 +29,31 @@ export function SourceViewerPanel({ citation, siblings, answer, onChoose, onClos
   const path = `/api/documents/${citation.documentId}/content`;
   const meta = citation.sourceMeta;
   const page = meta?.page ?? citation.pageNumber ?? 1;
-  const [chunk, setChunk] = useState<Chunk>();
-  const [draft, setDraft] = useState("");
-  const [status, setStatus] = useState("");
+  const [chunks, setChunks] = useState<Chunk[]>([]);
+  const [draftEdit, setDraftEdit] = useState<{ chunkId: string; text: string } | null>(null);
+  const [status, setStatus] = useState<{ chunkId: string; text: string } | null>(null);
   const [working, setWorking] = useState(false);
   const [canReOcr, setCanReOcr] = useState(false);
   const [previewError, setPreviewError] = useState<string>();
   const handlePdfError = useCallback((error: unknown) => {
     setPreviewError(error instanceof Error ? error.message : "The PDF could not be rendered.");
   }, []);
+  const chunk = citation.chunkId ? chunks.find((item) => item.id === citation.chunkId) : undefined;
+  const draft = draftEdit?.chunkId === citation.chunkId ? draftEdit.text : (chunk?.content ?? "");
+  const statusText = status?.chunkId === citation.chunkId ? status.text : "";
+  const setDraft = (text: string) => {
+    if (citation.chunkId) setDraftEdit({ chunkId: citation.chunkId, text });
+  };
   const displayMeta = chunk?.sourceMeta ?? meta;
   const showsFigure = chunk?.isOcr || citation.isOcr;
 
   useEffect(() => {
-    if (!citation.chunkId) return;
     const request = new AbortController();
     void apiJson<Chunk[]>(`/api/documents/${citation.documentId}/chunks`, { signal: request.signal })
-      .then((items) => {
-        const source = items.find((item) => item.id === citation.chunkId);
-        if (source) { setChunk(source); setDraft(source.content); }
-      }).catch((error) => { if (!request.signal.aborted) onFailure(error); });
+      .then((items) => setChunks(items))
+      .catch((error) => { if (!request.signal.aborted) onFailure(error); });
     return () => request.abort();
-  }, [citation.documentId, citation.chunkId, onFailure]);
+  }, [citation.documentId, onFailure]);
 
   useEffect(() => {
     if (mode !== "pdf" || showsFigure) return;
@@ -63,13 +66,18 @@ export function SourceViewerPanel({ citation, siblings, answer, onChoose, onClos
 
   async function reOcr() {
     setWorking(true);
-    setStatus("");
+    setStatus(null);
     try {
       const response = await apiJson<{ chunks: Chunk[] }>(`/api/documents/${citation.documentId}/pages/${page}/re-ocr`, { method: "POST" });
       const next = response.chunks.find((item) => displayMeta?.figureIndex && item.sourceMeta?.figureIndex === displayMeta.figureIndex)
         ?? response.chunks.find((item) => item.isOcr);
-      if (next) { setChunk(next); setDraft(next.content); }
-      setStatus("Page re-OCR completed.");
+      if (next) {
+        setChunks((current) => current.some((item) => item.id === next.id)
+          ? current.map((item) => (item.id === next.id ? next : item))
+          : [...current, next]);
+        setDraftEdit({ chunkId: citation.chunkId, text: next.content });
+      }
+      setStatus({ chunkId: citation.chunkId, text: "Page re-OCR completed." });
     } catch (error) {
       onFailure(error);
     } finally {
@@ -80,11 +88,13 @@ export function SourceViewerPanel({ citation, siblings, answer, onChoose, onClos
   async function save() {
     if (!chunk || !draft.trim()) return;
     setWorking(true);
-    setStatus("");
+    setStatus(null);
     try {
       await apiJson(`/api/chunks/${chunk.id}`, jsonBody({ content: draft, markReviewed: true }, "PATCH"));
-      setChunk({ ...chunk, content: draft, needsReview: false });
-      setStatus("Saved and re-embedded.");
+      setChunks((current) => current.map((item) => (
+        item.id === chunk.id ? { ...item, content: draft, needsReview: false } : item
+      )));
+      setStatus({ chunkId: citation.chunkId, text: "Saved and re-embedded." });
     } catch (error) {
       onFailure(error);
     } finally {
@@ -150,7 +160,7 @@ export function SourceViewerPanel({ citation, siblings, answer, onChoose, onClos
             <button type="button" className="ws-button ws-primary mt-2" disabled={working || !draft.trim()} onClick={() => void save()}>Save &amp; Re-embed</button>
           </div>
         )}
-        {status && <p role="status" className="text-xs text-emerald-500">{status}</p>}
+        {statusText && <p role="status" className="text-xs text-emerald-500">{statusText}</p>}
       </div>
     </section>
   );

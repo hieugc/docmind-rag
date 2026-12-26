@@ -300,3 +300,34 @@ test("client app and component files contain no hardcoded dev admin key or dupli
     }
   }
 });
+
+test("frontend modules route all HTTP calls through web/lib/httpClient.ts and PdfCanvas loads strictly by path", async () => {
+  const fs = await import("node:fs");
+  const path = await import("node:path");
+  const httpClientPath = path.resolve("lib/httpClient.ts");
+  assert.equal(fs.existsSync(httpClientPath), true, "Expected centralized web/lib/httpClient.ts");
+
+  const scanDirs = [path.resolve("app"), path.resolve("components"), path.resolve("lib")];
+  for (const dir of scanDirs) {
+    for (const entry of fs.readdirSync(dir, { recursive: true, withFileTypes: true })) {
+      if (!entry.isFile() || !/\.(ts|tsx|mjs)$/.test(entry.name)) continue;
+      const fullPath = path.join(entry.parentPath, entry.name);
+      if (fullPath === httpClientPath) continue;
+      const source = fs.readFileSync(fullPath, "utf8");
+      assert.equal(/\bfetch\s*\(/.test(source), false, `Unexpected direct fetch() call in ${fullPath}; route via lib/httpClient.ts`);
+    }
+  }
+
+  const pdfCanvasSource = fs.readFileSync(path.resolve("components/workspace/PdfCanvas.tsx"), "utf8");
+  assert.match(pdfCanvasSource, /onErrorRef/, "PdfCanvas should store onError in a ref");
+  assert.match(pdfCanvasSource, /\},\s*\[path\]\);/, "PdfCanvas loader useEffect dependency array must be strictly [path]");
+
+  const homePageSource = fs.readFileSync(path.resolve("app/page.tsx"), "utf8");
+  assert.match(homePageSource, /<SourceViewerPanel\s+key=\{citation\.documentId\}/, "SourceViewerPanel must key on citation.documentId so same-PDF citations reuse PdfCanvas");
+
+  const httpCore = await import("../lib/httpClient.ts");
+  const workspaceApi = await import("../components/workspace/api.ts");
+  assert.equal(workspaceApi.apiRequest, httpCore.apiRequest);
+  assert.equal(workspaceApi.apiJson, httpCore.apiJson);
+  assert.equal(adminRequest, httpCore.adminRequest);
+});
