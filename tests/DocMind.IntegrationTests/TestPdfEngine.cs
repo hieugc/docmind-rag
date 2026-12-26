@@ -26,6 +26,6 @@ internal static class TestPdfEngine
     private sealed class ReadyFixture : PdfEngineReadiness
     {
         public ReadyFixture() : base(null!, null!, Options.Create(new AiOptions())) { }
-        public override string? UnavailableReason => null;
+        public override ValueTask<string?> GetUnavailableReasonAsync(CancellationToken ct = default) => ValueTask.FromResult<string?>(null);
     }
 }

@@ -210,9 +210,9 @@ public sealed class AiModelRouter(
         });
     }
 
-    public OpenAIClient? GetAudioOpenAiClient()
+    public async ValueTask<OpenAIClient?> GetAudioOpenAiClientAsync(CancellationToken ct = default)
     {
-        var eff = settingsProvider.GetCurrentAsync(CancellationToken.None).AsTask().GetAwaiter().GetResult();
+        var eff = await settingsProvider.GetCurrentAsync(ct);
         var resolved = ResolvedChatSettings.ResolveChat(
             aiOptions.Value, chatOptions.Value, providersOptions.Value, eff.ChatProvider, eff.ChatModel);
         if (resolved.IsMock || !resolved.Provider.Equals("OpenAI", StringComparison.OrdinalIgnoreCase)

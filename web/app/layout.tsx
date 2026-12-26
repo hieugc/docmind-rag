@@ -12,11 +12,11 @@ export default function RootLayout({
   children: React.ReactNode;
 }>) {
   return (
-    <html lang="en" className="dark">
+    <html lang="en">
       <head>
         <meta name="color-scheme" content="dark light" />
       </head>
-      <body className="bg-zinc-950 text-zinc-100 antialiased selection:bg-indigo-500/30">
+      <body className="bg-background text-foreground antialiased selection:bg-indigo-500/30">
         {children}
       </body>
     </html>

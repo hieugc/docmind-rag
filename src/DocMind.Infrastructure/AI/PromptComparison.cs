@@ -185,7 +185,7 @@ public static class PromptComparison
             catch (InvalidDataException) when (invalid) { return true; }
         }
 
-        var studio = new StudioService(client, store, new OpenAiAudioSynthesizer(null), new StudioAudioCache(), tenant, session);
+        var studio = new StudioService(client, store, new OpenAiAudioSynthesizer(), new StudioAudioCache(), tenant, session);
         if (task == "studio.audio")
         {
             client.Reply = invalid ? "malformed" : "Alex: Hello\nMaya: " + Fact;
@@ -296,6 +296,8 @@ public static class PromptComparison
             IReadOnlyCollection<Guid> documentIds, CancellationToken ct = default) => throw new NotSupportedException();
         public Task<IReadOnlyList<IngestionJob>> ListPendingJobsAsync(CancellationToken ct = default) => throw new NotSupportedException();
         public Task SaveAccountAsync(ProvisionedAccount account, CancellationToken ct = default) => throw new NotSupportedException();
+        public Task<bool> MarkInviteRedeemedAsync(Guid accountId, DateTimeOffset redeemedAtUtc, CancellationToken ct = default) => throw new NotSupportedException();
+        public Task<ProvisionedAccount?> PatchAccountAsync(Guid accountId, AccountPatch patch, CancellationToken ct = default) => throw new NotSupportedException();
         public Task<ProvisionedAccount?> GetAccountByIdAsync(Guid accountId, CancellationToken ct = default) => throw new NotSupportedException();
         public Task<ProvisionedAccount?> GetAccountByTokenHashAsync(string tokenHash, CancellationToken ct = default) => throw new NotSupportedException();
         public Task<ProvisionedAccount?> GetAccountByEmailAsync(string normalizedEmail, CancellationToken ct = default) => throw new NotSupportedException();

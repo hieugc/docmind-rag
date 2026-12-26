@@ -425,3 +425,10 @@ test("summarizeAccountTelemetry and updateProvisionedAccount enforce two-way PAT
   assert.equal(calls[0].init.headers["X-Admin-Key"], "adm-123");
   assert.deepEqual(JSON.parse(calls[0].init.body), { isRevoked: true, extendHours: 48 });
 });
+
+test("apiJson handles HTTP 204 No Content without throwing JSON parse error", async (t) => {
+  const { apiJson } = await import("../components/workspace/api.ts");
+  t.mock.method(globalThis, "fetch", async () => new Response(null, { status: 204 }));
+  const result = await apiJson("/api/documents/doc-1", { method: "DELETE" });
+  assert.equal(result, undefined);
+});

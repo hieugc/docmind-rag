@@ -20,13 +20,13 @@ const STAGE_ENTRIES: { key: keyof PdfStageSummary; code: string; title: string }
 function chipTone(status: string): string {
   switch (status) {
     case "Ready":
-      return "border-emerald-500/35 bg-emerald-500/15 text-emerald-300";
+      return "border-emerald-500/35 bg-emerald-500/10 text-tone-emerald";
     case "Processing":
-      return "border-indigo-500/50 bg-indigo-500/15 text-indigo-200";
+      return "border-indigo-500/45 bg-indigo-500/15 text-tone-indigo";
     case "Failed":
-      return "border-rose-500/50 bg-rose-500/15 text-rose-300";
+      return "border-rose-500/45 bg-rose-500/10 text-tone-rose";
     default:
-      return "border-zinc-700/80 bg-zinc-900 text-zinc-400";
+      return "border-ws-line bg-ws-hover text-ws-muted";
   }
 }
 

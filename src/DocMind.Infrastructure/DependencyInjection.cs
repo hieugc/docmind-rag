@@ -151,9 +151,20 @@ public static class DependencyInjection
             || !string.IsNullOrWhiteSpace(providersOptions.Ollama.BaseUrl);
         var isMockChat = resolvedChat.IsMock;
         services.AddSingleton(new ChunkingPolicy(ingestionOptions.ChunkMaxChars, ingestionOptions.ChunkOverlapChars));
-        services.AddScoped(sp => new PromptSession(sp.GetRequiredService<IPromptSource>(),
-            sp.GetRequiredService<Microsoft.Extensions.Logging.ILogger<PromptSession>>(),
-            isMockChat ? "Mock" : resolvedChat.Provider, isMockChat ? "Mock" : resolvedChat.Model));
+        services.AddScoped(sp =>
+        {
+            var router = sp.GetRequiredService<AiModelRouter>();
+            return new PromptSession(
+                sp.GetRequiredService<IPromptSource>(),
+                sp.GetRequiredService<Microsoft.Extensions.Logging.ILogger<PromptSession>>(),
+                isMockChat ? "Mock" : resolvedChat.Provider,
+                isMockChat ? "Mock" : resolvedChat.Model,
+                async ct =>
+                {
+                    var current = await router.ResolveRoleSettingsAsync(AiRoutingRole.Chat, ct);
+                    return current.IsMock ? ("Mock", "Mock") : (current.Provider, current.Model);
+                });
+        });
         services.AddScoped<IQueryRewriter>(sp =>
         {
             var router = sp.GetRequiredService<AiModelRouter>();
@@ -310,7 +321,7 @@ public static class DependencyInjection
             (sp, _) => new DynamicAiRoleChatClient(sp.GetRequiredService<AiModelRouter>(), AiRoutingRole.VisionOcr, boundedNoSdkRetry: true));
         services.AddSingleton<IOcrEscalationResolver, RouterOcrEscalationResolver>();
         services.AddSingleton<IAudioSpeechSynthesizer>(
-            sp => new OpenAiAudioSynthesizer(sp.GetRequiredService<AiModelRouter>().GetAudioOpenAiClient()));
+            sp => new OpenAiAudioSynthesizer(ct => sp.GetRequiredService<AiModelRouter>().GetAudioOpenAiClientAsync(ct)));
     }
 
     internal static void RegisterAiClients(IServiceCollection services, AiOptions ai, EmbeddingOptions? emb = null)
@@ -328,7 +339,7 @@ public static class DependencyInjection
                 sp.GetRequiredService<TimeProvider>()));
             services.AddKeyedSingleton<IChatClient>("bounded-retry", (sp, _) => sp.GetRequiredService<IChatClient>());
             services.AddKeyedSingleton<IChatClient>("ocr-vision-bounded-retry", (_, _) => new MockChatClient());
-            services.AddSingleton<IAudioSpeechSynthesizer>(new OpenAiAudioSynthesizer(null));
+            services.AddSingleton<IAudioSpeechSynthesizer>(new OpenAiAudioSynthesizer());
             return;
         }
 

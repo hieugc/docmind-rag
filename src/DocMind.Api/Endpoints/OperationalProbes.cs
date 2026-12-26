@@ -15,7 +15,7 @@ public static class OperationalProbes
 
     private static async Task<IResult> CheckReadinessAsync(HttpContext context)
     {
-        if (context.RequestServices.GetRequiredService<PdfEngineReadiness>().UnavailableReason is { } reason)
+        if (await context.RequestServices.GetRequiredService<PdfEngineReadiness>().GetUnavailableReasonAsync(context.RequestAborted) is { } reason)
             return Results.Json(new { code = "OCR_ENGINE_UNAVAILABLE", error = reason }, statusCode: 503);
         var db = context.RequestServices.GetService<DocMindDbContext>();
         if (db is null)

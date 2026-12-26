@@ -1,7 +1,7 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
-import type { PDFDocumentLoadingTask, RenderTask } from "pdfjs-dist";
+import type { PDFDocumentLoadingTask, PDFDocumentProxy, RenderTask } from "pdfjs-dist";
 import { API_URL } from "./api";
 
 export function PdfCanvas({ path, page, bbox, onError }: { path: string; page: number; bbox?: number[] | null; onError: (error: unknown) => void }) {
@@ -9,9 +9,11 @@ export function PdfCanvas({ path, page, bbox, onError }: { path: string; page: n
   const holder = useRef<HTMLDivElement>(null);
   const highlightRef = useRef<HTMLDivElement>(null);
   const [width, setWidth] = useState(0);
-  const [pages, setPages] = useState<number>();
+  const [loadedDoc, setLoadedDoc] = useState<{ path: string; doc: PDFDocumentProxy } | null>(null);
   const [renderKey, setRenderKey] = useState(0);
   const [highlight, setHighlight] = useState<{ left: number; top: number; width: number; height: number }>();
+  const activeDoc = loadedDoc?.path === path ? loadedDoc.doc : null;
+  const pages = activeDoc?.numPages;
 
   useEffect(() => {
     const element = holder.current;
@@ -22,19 +24,32 @@ export function PdfCanvas({ path, page, bbox, onError }: { path: string; page: n
   }, []);
 
   useEffect(() => {
-    if (!width) return;
     let alive = true;
     let loading: PDFDocumentLoadingTask | undefined;
-    let rendering: RenderTask | undefined;
     void (async () => {
       const pdf = await import("pdfjs-dist");
       if (!alive) return;
       pdf.GlobalWorkerOptions.workerSrc = new URL("pdfjs-dist/build/pdf.worker.min.mjs", import.meta.url).toString();
       loading = pdf.getDocument({ url: `${API_URL}${path}`, withCredentials: true });
       const document = await loading.promise;
-      if (!alive) return;
-      setPages(document.numPages);
-      const sourcePage = await document.getPage(page);
+      if (!alive) {
+        void loading.destroy().catch(() => {});
+        return;
+      }
+      setLoadedDoc({ path, doc: document });
+    })().catch((error) => { if (alive) onError(error); });
+    return () => {
+      alive = false;
+      void loading?.destroy().catch(() => {});
+    };
+  }, [onError, path]);
+
+  useEffect(() => {
+    if (!activeDoc || !width) return;
+    let alive = true;
+    let rendering: RenderTask | undefined;
+    void (async () => {
+      const sourcePage = await activeDoc.getPage(page);
       if (!alive || !canvas.current) return;
       const base = sourcePage.getViewport({ scale: 1 });
       const viewport = sourcePage.getViewport({ scale: width / base.width });
@@ -62,9 +77,8 @@ export function PdfCanvas({ path, page, bbox, onError }: { path: string; page: n
     return () => {
       alive = false;
       rendering?.cancel();
-      void loading?.destroy().catch(() => {});
     };
-  }, [bbox, onError, page, path, width]);
+  }, [activeDoc, bbox, onError, page, width]);
 
   useEffect(() => {
     if (highlight && highlightRef.current) {

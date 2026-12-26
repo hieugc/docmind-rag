@@ -10,11 +10,23 @@ const {
   buildOverlayBoxes,
   buildPipelineStages,
   fetchAdminSettings,
+  listProvisionedAccounts,
+  patchProvisionedAccount,
+  provisionAccount,
   resetAdminSettings,
   testAdminAiConfig,
   updateAdminSettings,
 } = await import(
   "../components/manage/ocr-inspector/adminApi.ts"
+);
+const {
+  buildSettingsPatch,
+  computeEffectiveFullCtxPreview,
+  resolveProviderCapabilities,
+  snapshotToDraft,
+  snapshotToRouting,
+} = await import(
+  "../components/manage/settings/settingsSchema.ts"
 );
 
 test("adminReprocessDocument sends selected fromStage query and X-Admin-Key", async (t) => {
@@ -182,6 +194,96 @@ test("admin settings API helpers use centralized origin, X-Admin-Key, and preser
   await adminPurgeDocument("k1", "doc-99");
   assert.equal(globalThis.fetch.mock.calls[0].arguments[0], origin + "/api/admin/ocr-inspector/documents/doc-99");
   assert.equal(globalThis.fetch.mock.calls[0].arguments[1].method, "DELETE");
+});
+
+test("account admin helpers reuse adminRequest with X-Admin-Key and credentials", async (t) => {
+  const fetchMock = t.mock.method(globalThis, "fetch", async (url, init) => {
+    if (init?.method === "POST") return Response.json({ inviteToken: "dm_tok" });
+    if (init?.method === "PATCH") return Response.json({ id: "acc-1", isRevoked: true });
+    return Response.json([{ id: "acc-1", label: "Demo User" }]);
+  });
+
+  const list = await listProvisionedAccounts("k-acct");
+  assert.equal(list.length, 1);
+  assert.equal(fetchMock.mock.calls[0].arguments[0], origin + "/api/admin/accounts");
+  assert.equal(new Headers(fetchMock.mock.calls[0].arguments[1].headers).get("X-Admin-Key"), "k-acct");
+
+  const created = await provisionAccount("k-acct", {
+    label: "Tester",
+    email: null,
+    password: null,
+    maxNotebooks: 3,
+    maxDocuments: 5,
+    maxRequestsPerDay: 50,
+    ttlHours: 48,
+    seedSampleDocs: false,
+    maxOcrPagesPerFile: 20,
+    maxOcrPagesPerDay: 150,
+    maxTotalOcrPages: 100,
+  });
+  assert.equal(created.inviteToken, "dm_tok");
+
+  const patched = await patchProvisionedAccount("k-acct", "acc-1", { isRevoked: true });
+  assert.equal(patched.isRevoked, true);
+  assert.equal(fetchMock.mock.calls[2].arguments[0], origin + "/api/admin/accounts/acc-1");
+});
+
+test("settingsSchema builds clear and override patches and synthesizes capabilities without hardcoded stale models", () => {
+  const baseSettings = {
+    renderScalePx: 2000,
+    popplerTimeoutSeconds: 15,
+    layoutConfidenceThreshold: 0.25,
+    regionCropPaddingPx: 10,
+    maxRegionsPerBatch: 6,
+    maxRegionsPerPage: 500,
+    needsReviewThreshold: 0.75,
+    visionOcrTimeoutSeconds: 45,
+    maxOcrParallelism: 3,
+    maxOcrPagesPerFile: 30,
+    maxOcrPagesPerDay: 300,
+    inspectorListLimit: 100,
+    maxDiagnosticsBytes: 4194304,
+    defaultMaxDocumentsPerAccount: 10,
+    ocrProvider: "OpenAI",
+    ocrModel: "gpt-4.1-mini",
+    chatProvider: "OpenAI",
+    chatModel: "gpt-4.1-mini",
+    chatContextWindowTokens: 0,
+    chatMaxOutputTokens: null,
+    fullContextMaxTokens: 40000,
+    effectiveFullContextMaxTokens: 40000,
+    embeddingProvider: "OpenAI",
+    embeddingModel: "text-embedding-3-small",
+  };
+  const snapshot = {
+    settings: { ...baseSettings, renderScalePx: 2400 },
+    defaults: { ...baseSettings },
+    overrides: { renderScalePx: 2400 },
+    baseline: { embeddingProvider: "OpenAI", embeddingModel: "text-embedding-3-small" },
+  };
+
+  const drafts = snapshotToDraft(snapshot);
+  const routing = snapshotToRouting(snapshot);
+  assert.equal(drafts.renderScalePx, "2400");
+  assert.equal(computeEffectiveFullCtxPreview("40000", "32768"), 19660);
+
+  const patch = buildSettingsPatch(
+    snapshot,
+    { ...drafts, maxOcrParallelism: "2" },
+    new Set(["renderScalePx"]),
+    { ...routing, chatModel: "gpt-4o-mini" },
+    new Set(),
+  );
+  assert.deepEqual(patch, {
+    renderScalePx: null,
+    maxOcrParallelism: 2,
+    chatModel: "gpt-4o-mini",
+  });
+
+  const resolved = resolveProviderCapabilities(snapshot);
+  assert.equal(resolved.length, 1);
+  assert.deepEqual(resolved[0].models, ["gpt-4.1-mini"]);
+  assert.deepEqual(resolved[0].embeddingModels, ["text-embedding-3-small"]);
 });
 
 test("client app and component files contain no hardcoded dev admin key or duplicate API_URL", async () => {

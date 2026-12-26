@@ -3,12 +3,55 @@ using System.Net.Http.Headers;
 using System.Net.Http.Json;
 using System.Text;
 using System.Text.Json;
+using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Mvc.Testing;
+using Microsoft.Extensions.DependencyInjection;
 
 namespace DocMind.IntegrationTests;
 
 public sealed class AuthLoginTests
 {
+    [PostgresFact]
+    public async Task AuthRateLimiter_PartitionsByClientIp_SoOneClientCannotLockOutAnother()
+    {
+        using var root = new EnforcedAuthWebFactory().WithWebHostBuilder(b => b.ConfigureServices(s =>
+            s.AddSingleton<IStartupFilter, TestClientIpStartupFilter>()));
+        using var clientA = root.CreateClient();
+        clientA.DefaultRequestHeaders.Add("X-Test-Client-Ip", "198.51.100.10");
+        using var clientB = root.CreateClient();
+        clientB.DefaultRequestHeaders.Add("X-Test-Client-Ip", "198.51.100.20");
+
+        for (var i = 0; i < 10; i++)
+        {
+            var res = await clientA.PostAsJsonAsync("/api/auth/login", new { email = "a@example.com", password = "wrong" });
+            Assert.Equal(HttpStatusCode.Unauthorized, res.StatusCode);
+        }
+
+        var throttledA = await clientA.PostAsJsonAsync("/api/auth/login", new { email = "a@example.com", password = "wrong" });
+        Assert.Equal(HttpStatusCode.TooManyRequests, throttledA.StatusCode);
+
+        // Distinct client IP must remain unaffected by client A's exhausted quota
+        var resB = await clientB.PostAsJsonAsync("/api/auth/login", new { email = "b@example.com", password = "wrong" });
+        Assert.Equal(HttpStatusCode.Unauthorized, resB.StatusCode);
+    }
+
+    private sealed class TestClientIpStartupFilter : IStartupFilter
+    {
+        public Action<IApplicationBuilder> Configure(Action<IApplicationBuilder> next) => app =>
+        {
+            app.Use(async (ctx, nextMiddleware) =>
+            {
+                if (ctx.Request.Headers.TryGetValue("X-Test-Client-Ip", out var raw)
+                    && IPAddress.TryParse(raw.ToString(), out var ip))
+                {
+                    ctx.Connection.RemoteIpAddress = ip;
+                }
+                await nextMiddleware();
+            });
+            next(app);
+        };
+    }
     [PostgresFact]
     public async Task AdminAndUserLogin_CookieAuth_EnforcesRoleAndTenantIsolation()
     {

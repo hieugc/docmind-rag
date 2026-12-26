@@ -182,25 +182,22 @@ public sealed partial class StudioService(
         string? audioUrl = null;
         var mode = "WebSpeech";
 
-        if (audioSynthesizer.IsEnabled)
+        var clips = await audioSynthesizer.SynthesizeDialogueAsync(script, ct);
+        if (clips is not null && clips.Count == script.Count && clips.All(clip => clip.Length > 0))
         {
-            var clips = await audioSynthesizer.SynthesizeDialogueAsync(script, ct);
-            if (clips is not null && clips.Count == script.Count && clips.All(clip => clip.Length > 0))
+            using var combined = new MemoryStream();
+            var withAudio = new AudioDialogueTurn[script.Count];
+            for (var index = 0; index < script.Count; index++)
             {
-                using var combined = new MemoryStream();
-                var withAudio = new AudioDialogueTurn[script.Count];
-                for (var index = 0; index < script.Count; index++)
-                {
-                    var clipId = Guid.NewGuid();
-                    audioCache.Set(tenantContext.TenantId, clipId, clips[index]);
-                    withAudio[index] = script[index] with { AudioUrl = $"/api/audio/{clipId}.mp3" };
-                    await combined.WriteAsync(clips[index], ct);
-                }
-                audioCache.Set(tenantContext.TenantId, id, combined.ToArray());
-                script = withAudio;
-                audioUrl = $"/api/audio/{id}.mp3";
-                mode = "OpenAITts";
+                var clipId = Guid.NewGuid();
+                audioCache.Set(tenantContext.TenantId, clipId, clips[index]);
+                withAudio[index] = script[index] with { AudioUrl = $"/api/audio/{clipId}.mp3" };
+                await combined.WriteAsync(clips[index], ct);
             }
+            audioCache.Set(tenantContext.TenantId, id, combined.ToArray());
+            script = withAudio;
+            audioUrl = $"/api/audio/{id}.mp3";
+            mode = "OpenAITts";
         }
 
         return new AudioOverviewResult(

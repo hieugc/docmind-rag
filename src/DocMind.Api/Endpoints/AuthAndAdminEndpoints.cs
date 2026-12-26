@@ -68,8 +68,7 @@ public static class AuthAndAdminEndpoints
 
             if (account.InviteRedeemedAtUtc is null)
             {
-                account.InviteRedeemedAtUtc = DateTimeOffset.UtcNow;
-                await store.SaveAccountAsync(account, ct);
+                await store.MarkInviteRedeemedAsync(account.Id, DateTimeOffset.UtcNow, ct);
             }
 
             var claims = new AuthClaimPayload(account.Id, account.TenantId, account.Role.ToString(), account.Label, account.ExpiresAtUtc);
@@ -360,8 +359,8 @@ public static class AuthAndAdminEndpoints
             IDocumentStore store,
             CancellationToken ct) =>
         {
-            var account = await store.GetAccountByIdAsync(id, ct);
-            if (account is null) return Results.NotFound();
+            var existing = await store.GetAccountByIdAsync(id, ct);
+            if (existing is null) return Results.NotFound();
 
             if (req.MaxOcrPagesPerFile is < 0 || req.MaxOcrPagesPerDay is < 0 || req.MaxTotalOcrPages is < 0
                 || req.MaxDocuments is <= 0 || req.MaxRequestsPerDay is <= 0)
@@ -370,21 +369,30 @@ public static class AuthAndAdminEndpoints
             }
 
             var now = DateTimeOffset.UtcNow;
-            if (req.IsRevoked is bool revoked) account.IsRevoked = revoked;
+            DateTimeOffset? nextExpires = null;
             if (req.ExpiresAtUtc is DateTimeOffset exactExpires)
-                account.ExpiresAtUtc = exactExpires;
+                nextExpires = exactExpires;
             else if (req.ExtendHours is int extendHours && extendHours > 0)
             {
-                var baseTime = account.ExpiresAtUtc > now ? account.ExpiresAtUtc : now;
-                account.ExpiresAtUtc = baseTime.AddHours(Math.Clamp(extendHours, 1, 24 * 365));
+                var baseTime = existing.ExpiresAtUtc > now ? existing.ExpiresAtUtc : now;
+                nextExpires = baseTime.AddHours(Math.Clamp(extendHours, 1, 24 * 365));
             }
-            if (req.MaxDocuments is int maxDocs) account.MaxDocuments = Math.Clamp(maxDocs, 1, 1000);
-            if (req.MaxRequestsPerDay is int maxReqs) account.MaxRequestsPerDay = Math.Clamp(maxReqs, 1, 1000);
-            if (req.MaxOcrPagesPerFile.HasValue) account.MaxOcrPagesPerFile = req.MaxOcrPagesPerFile.Value;
-            if (req.MaxOcrPagesPerDay.HasValue) account.MaxOcrPagesPerDay = req.MaxOcrPagesPerDay.Value;
-            if (req.MaxTotalOcrPages.HasValue) account.MaxTotalOcrPages = req.MaxTotalOcrPages.Value;
 
-            await store.SaveAccountAsync(account, ct);
+            var patch = new AccountPatch(
+                IsRevoked: req.IsRevoked,
+                ExpiresAtUtc: nextExpires,
+                MaxDocuments: req.MaxDocuments is int maxDocs ? Math.Clamp(maxDocs, 1, 1000) : null,
+                MaxRequestsPerDay: req.MaxRequestsPerDay is int maxReqs ? Math.Clamp(maxReqs, 1, 1000) : null,
+                HasMaxOcrPagesPerFile: req.MaxOcrPagesPerFile.HasValue,
+                MaxOcrPagesPerFile: req.MaxOcrPagesPerFile,
+                HasMaxOcrPagesPerDay: req.MaxOcrPagesPerDay.HasValue,
+                MaxOcrPagesPerDay: req.MaxOcrPagesPerDay,
+                HasMaxTotalOcrPages: req.MaxTotalOcrPages.HasValue,
+                MaxTotalOcrPages: req.MaxTotalOcrPages);
+
+            var account = await store.PatchAccountAsync(id, patch, ct);
+            if (account is null) return Results.NotFound();
+
             return Results.Ok(new
             {
                 account.Id,
@@ -401,10 +409,8 @@ public static class AuthAndAdminEndpoints
 
         app.MapPost("/api/admin/accounts/{id:guid}/revoke", async (Guid id, IDocumentStore store, CancellationToken ct) =>
         {
-            var account = await store.GetAccountByIdAsync(id, ct);
+            var account = await store.PatchAccountAsync(id, new AccountPatch(IsRevoked: true), ct);
             if (account is null) return Results.NotFound();
-            account.IsRevoked = true;
-            await store.SaveAccountAsync(account, ct);
             return Results.Ok(new { account.Id, account.IsRevoked });
         });
     }

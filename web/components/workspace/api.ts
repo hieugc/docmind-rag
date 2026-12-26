@@ -29,7 +29,11 @@ export async function apiRequest(path: string, init: RequestInit = {}) {
 
 export async function apiJson<T>(path: string, init?: RequestInit): Promise<T> {
   const response = await apiRequest(path, init);
-  return response.json();
+  if (response.status === 204 || response.headers.get("content-length") === "0") {
+    return undefined as T;
+  }
+  const text = await response.text();
+  return (text ? JSON.parse(text) : undefined) as T;
 }
 
 export async function checkEngineReadiness(signal?: AbortSignal): Promise<EngineStatus> {

@@ -27,6 +27,14 @@ export function sanitizeUserNextPath(raw: string | null | undefined): string {
   return path;
 }
 
+export function extractErrorMessage(err: unknown, fallback: string): string {
+  if (err instanceof Error && err.message.trim()) return err.message;
+  if (err && typeof err === "object" && "message" in err && typeof err.message === "string" && err.message.trim()) {
+    return err.message;
+  }
+  return fallback;
+}
+
 async function parseError(res: Response, fallback: string): Promise<AuthActionError> {
   const detail = await res.json().catch(() => null);
   return {

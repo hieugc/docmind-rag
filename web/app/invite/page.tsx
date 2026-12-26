@@ -4,8 +4,7 @@ import { useState } from "react";
 import { useRouter } from "next/navigation";
 import Link from "next/link";
 import { ArrowRight, Gauge, KeyRound, Lock, ShieldCheck, Timer } from "lucide-react";
-
-import { API_URL } from "@/lib/apiOrigin.mjs";
+import { extractErrorMessage, redeemInviteToken } from "@/lib/authClient";
 
 export default function RecruiterInvitePage() {
   const router = useRouter();
@@ -19,64 +18,55 @@ export default function RecruiterInvitePage() {
     setError(null);
     setIsSubmitting(true);
     try {
-      const res = await fetch(`${API_URL}/api/auth/redeem`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        credentials: "include",
-        body: JSON.stringify({ inviteToken: token.trim() }),
-      });
-      const body = await res.json().catch(() => ({}));
-      if (!res.ok) {
-        throw new Error(body.error ?? "Invalid or expired invite token.");
-      }
+      await redeemInviteToken(token.trim());
       router.push("/");
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to redeem invite token.");
+      setError(extractErrorMessage(err, "Invalid, expired, or revoked invite token."));
     } finally {
       setIsSubmitting(false);
     }
   };
 
   return (
-    <div className="flex min-h-dvh flex-col bg-zinc-950 text-zinc-100">
-      <header className="flex w-full flex-wrap items-center justify-between gap-2 border-b border-zinc-800 bg-panel-low px-4 py-3 sm:px-6">
+    <div className="flex min-h-dvh flex-col bg-background text-foreground">
+      <header className="flex w-full flex-wrap items-center justify-between gap-2 border-b border-ws-line bg-ws-rail px-4 py-3 sm:px-6">
         <Link href="/" className="flex items-center gap-3">
           <span className="dm-brand">
             <ShieldCheck className="h-4 w-4" />
           </span>
           <div className="flex items-center gap-2">
             <span className="text-sm font-semibold">DocMind RAG</span>
-            <span className="rounded border border-zinc-700 bg-zinc-900 px-2 py-0.5 text-[11px] font-medium text-zinc-400">
-              v2.1
+            <span className="rounded border border-ws-line bg-ws-hover px-2 py-0.5 text-[11px] font-medium text-ws-muted">
+              v3.1
             </span>
           </div>
         </Link>
-        <span className="text-xs text-zinc-400">Enterprise Knowledge Base</span>
+        <span className="text-xs text-ws-muted">Enterprise Knowledge Base</span>
       </header>
 
       <main className="flex flex-1 items-center justify-center px-4 py-9 sm:py-14">
-        <article className="dm-card flex w-full max-w-[28rem] flex-col gap-5 p-5 shadow-xl shadow-black/30 sm:p-7">
+        <article className="dm-card flex w-full max-w-[28rem] flex-col gap-5 p-5 shadow-xl sm:p-7">
           <header className="flex flex-col gap-2">
             <div className="flex items-center gap-2.5">
-              <ShieldCheck className="h-5 w-5 text-indigo-400" />
+              <ShieldCheck className="h-5 w-5 text-tone-indigo" />
               <h1 className="text-xl font-semibold tracking-tight">Recruiter Access Gate</h1>
             </div>
-            <p className="text-sm text-zinc-400">
+            <p className="text-sm text-ws-muted">
               Enter your admin-issued invite token to open an isolated evaluation workspace.
             </p>
           </header>
 
           {error && (
-            <div role="alert" className="rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-xs text-rose-300">
+            <div role="alert" className="rounded-lg border border-rose-500/35 bg-rose-500/10 px-3 py-2 text-xs text-tone-rose">
               {error}
             </div>
           )}
 
           <form onSubmit={(e) => void handleRedeem(e)} className="flex flex-col gap-4">
             <label className="flex flex-col gap-1.5">
-              <span className="text-xs font-medium text-zinc-200">Admin-issued Invite Token</span>
+              <span className="text-xs font-medium text-foreground">Admin-issued Invite Token</span>
               <div className="relative flex items-center">
-                <KeyRound className="pointer-events-none absolute left-3 h-4 w-4 text-zinc-500" />
+                <KeyRound className="pointer-events-none absolute left-3 h-4 w-4 text-ws-muted" />
                 <input
                   type="text"
                   value={token}
@@ -87,7 +77,7 @@ export default function RecruiterInvitePage() {
                   className="dm-field w-full py-2.5 pl-10 font-mono"
                 />
               </div>
-              <span className="text-[11px] text-zinc-500">
+              <span className="text-[11px] text-ws-muted">
                 Single-use credential provisioned by your DocMind administrator.
               </span>
             </label>
@@ -102,34 +92,34 @@ export default function RecruiterInvitePage() {
             </button>
           </form>
 
-          <section aria-label="Included recruiter access scope" className="flex flex-col gap-3 border-t border-zinc-700/70 pt-4">
-            <h2 className="text-xs font-medium text-zinc-400">What limited recruiter access includes</h2>
+          <section aria-label="Included recruiter access scope" className="flex flex-col gap-3 border-t border-ws-line pt-4">
+            <h2 className="text-xs font-medium text-ws-muted">What limited recruiter access includes</h2>
             <ul className="flex flex-col gap-3">
               <li className="flex items-start gap-3">
-                <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded border border-zinc-700 bg-zinc-800 text-indigo-400">
+                <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded border border-ws-line bg-ws-hover text-tone-indigo">
                   <Lock className="h-3.5 w-3.5" />
                 </div>
                 <div>
-                  <p className="text-xs font-medium text-zinc-200">Isolated workspace</p>
-                  <p className="text-xs text-zinc-400">Private notebooks with access scoped to your invite.</p>
+                  <p className="text-xs font-medium text-foreground">Isolated workspace</p>
+                  <p className="text-xs text-ws-muted">Private notebooks with access scoped to your invite.</p>
                 </div>
               </li>
               <li className="flex items-start gap-3">
-                <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded border border-zinc-700 bg-zinc-800 text-indigo-400">
+                <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded border border-ws-line bg-ws-hover text-tone-indigo">
                   <Gauge className="h-3.5 w-3.5" />
                 </div>
                 <div>
-                  <p className="text-xs font-medium text-zinc-200">Daily request quota</p>
-                  <p className="text-xs text-zinc-400">Capped grounded RAG queries &amp; uploads per 24-hour window.</p>
+                  <p className="text-xs font-medium text-foreground">Daily request quota</p>
+                  <p className="text-xs text-ws-muted">Capped grounded RAG queries &amp; uploads per 24-hour window.</p>
                 </div>
               </li>
               <li className="flex items-start gap-3">
-                <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded border border-zinc-700 bg-zinc-800 text-indigo-400">
+                <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded border border-ws-line bg-ws-hover text-tone-indigo">
                   <Timer className="h-3.5 w-3.5" />
                 </div>
                 <div>
-                  <p className="text-xs font-medium text-zinc-200">Expiration timer</p>
-                  <p className="text-xs text-zinc-400">Time-boxed evaluation TTL with automatic session revocation.</p>
+                  <p className="text-xs font-medium text-foreground">Expiration timer</p>
+                  <p className="text-xs text-ws-muted">Time-boxed evaluation TTL with automatic session revocation.</p>
                 </div>
               </li>
             </ul>
@@ -137,9 +127,9 @@ export default function RecruiterInvitePage() {
         </article>
       </main>
 
-      <footer className="flex w-full flex-wrap items-center justify-center gap-3 border-t border-zinc-800 px-4 py-4 text-center text-xs text-zinc-400">
+      <footer className="flex w-full flex-wrap items-center justify-center gap-3 border-t border-ws-line px-4 py-4 text-center text-xs text-ws-muted">
         <span>Need a new token? Contact your workspace admin.</span>
-        <Link href="/login" className="text-indigo-400 underline hover:text-indigo-300">Sign in with Email &amp; Password or Admin Key</Link>
+        <Link href="/login" className="text-tone-indigo underline hover:opacity-80">Sign in with Email &amp; Password or Admin Key</Link>
       </footer>
     </div>
   );

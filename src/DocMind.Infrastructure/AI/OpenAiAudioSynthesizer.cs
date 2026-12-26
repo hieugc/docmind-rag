@@ -6,15 +6,25 @@ using OpenAI.Audio;
 
 namespace DocMind.Infrastructure.AI;
 
-public sealed class OpenAiAudioSynthesizer(OpenAIClient? client) : IAudioSpeechSynthesizer
+public sealed class OpenAiAudioSynthesizer(Func<CancellationToken, ValueTask<OpenAIClient?>> resolveClient) : IAudioSpeechSynthesizer
 {
-    public bool IsEnabled => client is not null;
+    public OpenAiAudioSynthesizer()
+        : this((OpenAIClient?)null)
+    {
+    }
+
+    public OpenAiAudioSynthesizer(OpenAIClient? staticClient)
+        : this(_ => ValueTask.FromResult(staticClient))
+    {
+    }
 
     public async Task<IReadOnlyList<byte[]>?> SynthesizeDialogueAsync(
         IReadOnlyList<AudioDialogueTurn> script,
         CancellationToken ct = default)
     {
-        if (client is null || script.Count == 0) return null;
+        if (script.Count == 0) return null;
+        var client = await resolveClient(ct);
+        if (client is null) return null;
 
         var audioClient = client.GetAudioClient("tts-1");
         var clips = new List<byte[]>(script.Count);

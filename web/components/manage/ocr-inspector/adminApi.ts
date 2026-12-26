@@ -1,4 +1,5 @@
 import { API_URL as ADMIN_API_URL } from "../../../lib/apiOrigin.mjs";
+import type { AccountUsageTelemetry, UpdateAccountPatch } from "../accountUsage";
 import type {
   AdminInspectorChunk,
   AdminInspectorListResponse,
@@ -11,6 +12,44 @@ import type {
   SystemSettingsOverrides,
   SystemSettingsSnapshot,
 } from "./types";
+
+export interface AdminProvisionedAccount {
+  id: string;
+  label: string;
+  email?: string | null;
+  hasPassword?: boolean;
+  role: string;
+  tenantId: string;
+  maxNotebooks: number;
+  maxDocuments: number;
+  maxFileSizeBytes: number;
+  maxRequestsPerDay: number;
+  maxOcrPagesPerFile?: number;
+  maxOcrPagesPerDay?: number;
+  maxTotalOcrPages?: number;
+  totalOcrPagesUsed?: number;
+  requestsUsedToday: number;
+  quotaResetAtUtc: string;
+  expiresAtUtc: string;
+  isRevoked: boolean;
+  inviteRedeemedAtUtc?: string | null;
+  createdAtUtc: string;
+  usage?: AccountUsageTelemetry | null;
+}
+
+export interface ProvisionAccountPayload {
+  label: string;
+  email: string | null;
+  password: string | null;
+  maxNotebooks: number;
+  maxDocuments: number;
+  maxRequestsPerDay: number;
+  ttlHours: number;
+  seedSampleDocs: boolean;
+  maxOcrPagesPerFile: number;
+  maxOcrPagesPerDay: number;
+  maxTotalOcrPages: number;
+}
 
 export { ADMIN_API_URL };
 
@@ -167,6 +206,39 @@ export async function testAdminAiConfig(adminKey: string): Promise<AdminAiDiagno
 
 export async function adminPurgeDocument(adminKey: string, documentId: string): Promise<void> {
   await adminRequest(`/api/admin/ocr-inspector/documents/${documentId}`, adminKey, { method: "DELETE" });
+}
+
+export async function listProvisionedAccounts(
+  adminKey: string,
+  signal?: AbortSignal,
+): Promise<AdminProvisionedAccount[]> {
+  const res = await adminRequest("/api/admin/accounts", adminKey, { signal });
+  return res.json();
+}
+
+export async function provisionAccount(
+  adminKey: string,
+  payload: ProvisionAccountPayload,
+): Promise<{ inviteToken: string }> {
+  const res = await adminRequest("/api/admin/accounts", adminKey, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  return res.json();
+}
+
+export async function patchProvisionedAccount(
+  adminKey: string,
+  id: string,
+  patch: UpdateAccountPatch,
+): Promise<AdminProvisionedAccount> {
+  const res = await adminRequest(`/api/admin/accounts/${id}`, adminKey, {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(patch),
+  });
+  return res.json();
 }
 
 export function buildOverlayBoxes(

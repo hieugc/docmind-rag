@@ -83,11 +83,15 @@ builder.Services.AddRateLimiter(options =>
             QueueLimit = 0
         });
     });
-    options.AddFixedWindowLimiter("auth-redeem", o =>
+    options.AddPolicy("auth-redeem", httpContext =>
     {
-        o.PermitLimit = redeemPermitsPerMin;
-        o.Window = TimeSpan.FromMinutes(1);
-        o.QueueLimit = 0;
+        var ip = httpContext.Connection.RemoteIpAddress?.ToString() ?? "unknown";
+        return RateLimitPartition.GetFixedWindowLimiter(ip, _ => new FixedWindowRateLimiterOptions
+        {
+            PermitLimit = redeemPermitsPerMin,
+            Window = TimeSpan.FromMinutes(1),
+            QueueLimit = 0
+        });
     });
 });
 

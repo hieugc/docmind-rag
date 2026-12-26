@@ -606,7 +606,7 @@ public sealed class LayoutDecoupledPdfParserTests
     private sealed class ReadyPdfEngine : PdfEngineReadiness
     {
         public ReadyPdfEngine() : base(null!, null!, Options.Create(new AiOptions())) { }
-        public override string? UnavailableReason => null;
+        public override ValueTask<string?> GetUnavailableReasonAsync(CancellationToken ct = default) => ValueTask.FromResult<string?>(null);
     }
 
     private sealed class StubRenderer(int delayPageOneMs) : IPdfPageRenderer

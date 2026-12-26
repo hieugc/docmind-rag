@@ -91,9 +91,20 @@ public sealed record ChunkDraft(
 
 public interface IAudioSpeechSynthesizer
 {
-    bool IsEnabled { get; }
     Task<IReadOnlyList<byte[]>?> SynthesizeDialogueAsync(IReadOnlyList<AudioDialogueTurn> script, CancellationToken ct = default);
 }
+
+public sealed record AccountPatch(
+    bool? IsRevoked = null,
+    DateTimeOffset? ExpiresAtUtc = null,
+    int? MaxDocuments = null,
+    int? MaxRequestsPerDay = null,
+    bool HasMaxOcrPagesPerFile = false,
+    int? MaxOcrPagesPerFile = null,
+    bool HasMaxOcrPagesPerDay = false,
+    int? MaxOcrPagesPerDay = null,
+    bool HasMaxTotalOcrPages = false,
+    int? MaxTotalOcrPages = null);
 
 public interface IDocumentStore
 {
@@ -135,6 +146,8 @@ public interface IDocumentStore
     Task<IReadOnlyList<IngestionJob>> ListPendingJobsAsync(CancellationToken ct = default);
 
     Task SaveAccountAsync(ProvisionedAccount account, CancellationToken ct = default);
+    Task<bool> MarkInviteRedeemedAsync(Guid accountId, DateTimeOffset redeemedAtUtc, CancellationToken ct = default);
+    Task<ProvisionedAccount?> PatchAccountAsync(Guid accountId, AccountPatch patch, CancellationToken ct = default);
     Task<ProvisionedAccount?> GetAccountByIdAsync(Guid accountId, CancellationToken ct = default);
     Task<ProvisionedAccount?> GetAccountByTokenHashAsync(string tokenHash, CancellationToken ct = default);
     Task<ProvisionedAccount?> GetAccountByEmailAsync(string normalizedEmail, CancellationToken ct = default);

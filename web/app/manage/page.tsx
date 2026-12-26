@@ -44,9 +44,9 @@ function ManageConsoleContent() {
   }
 
   return (
-    <div className="flex min-h-dvh flex-col bg-zinc-950 text-zinc-100 lg:h-dvh">
-      <header className="shrink-0 bg-panel-low">
-        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-zinc-800 px-4 py-3 sm:px-6">
+    <div className="flex min-h-dvh flex-col bg-background text-foreground lg:h-dvh">
+      <header className="shrink-0 bg-ws-rail">
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-ws-line px-4 py-3 sm:px-6">
           <div className="flex items-center gap-2.5">
             <span className="dm-brand"><Settings2 className="size-4" /></span>
             <h1 className="text-sm font-semibold sm:text-base">DocMind Management</h1>
@@ -77,7 +77,7 @@ function ManageConsoleContent() {
           </div>
         </div>
 
-        <nav data-tour="manage-tabs" aria-label="Management sections" className="flex flex-wrap items-center gap-x-3 gap-y-0.5 border-b border-zinc-800 px-4 sm:gap-x-6 sm:px-6">
+        <nav data-tour="manage-tabs" aria-label="Management sections" className="flex flex-wrap items-center gap-x-3 gap-y-0.5 border-b border-ws-line px-4 sm:gap-x-6 sm:px-6">
           {TABS.map((tab) => {
             const Icon = tab.icon;
             const active = activeTab === tab.id;
@@ -91,8 +91,8 @@ function ManageConsoleContent() {
                 onClick={() => selectTab(tab.id)}
                 className={`inline-flex min-h-10 items-center gap-1.5 border-b-2 px-1 text-xs font-medium sm:px-2 ${
                   active
-                    ? "border-indigo-400 text-indigo-200"
-                    : "border-transparent text-zinc-400 hover:border-zinc-700 hover:text-zinc-100"
+                    ? "border-indigo-500 text-tone-indigo"
+                    : "border-transparent text-ws-muted hover:border-ws-line hover:text-foreground"
                 }`}
               >
                 <Icon className="h-3.5 w-3.5" />
@@ -117,7 +117,7 @@ function ManageConsoleContent() {
 
 export default function ManageConsolePage() {
   return (
-    <Suspense fallback={<div className="flex h-screen items-center justify-center bg-zinc-950 text-xs text-zinc-400">Loading management console...</div>}>
+    <Suspense fallback={<div className="flex h-screen items-center justify-center bg-background text-xs text-ws-muted">Loading management console...</div>}>
       <ManageConsoleContent />
     </Suspense>
   );

@@ -65,7 +65,12 @@ public interface IPromptSource
 
 public sealed class PromptUnavailableException() : Exception("System prompt unavailable.");
 
-public sealed class PromptSession(IPromptSource source, ILogger<PromptSession> logger, string provider, string model)
+public sealed class PromptSession(
+    IPromptSource source,
+    ILogger<PromptSession> logger,
+    string provider,
+    string model,
+    Func<CancellationToken, ValueTask<(string Provider, string Model)>>? modelResolver = null)
 {
     private readonly object sync = new();
     private Task<FrozenDictionary<string, PromptVersion>>? pinned;
@@ -79,19 +84,26 @@ public sealed class PromptSession(IPromptSource source, ILogger<PromptSession> l
         Task<FrozenDictionary<string, PromptVersion>> snapshot;
         lock (sync) snapshot = pinned ??= source.ReadAsync(ct);
         var versions = await snapshot.WaitAsync(ct);
+        var activeProvider = provider;
+        var activeModel = model;
+        if (modelResolver is not null)
+        {
+            (activeProvider, activeModel) = await modelResolver(ct);
+        }
+
         if (!versions.TryGetValue(task, out var entry) || entry.Task != task || !entry.IsValid())
         {
-            logger.LogWarning("Prompt unavailable for {Task} on {Provider} {Model}", task, provider, model);
+            logger.LogWarning("Prompt unavailable for {Task} on {Provider} {Model}", task, activeProvider, activeModel);
             throw new PromptUnavailableException();
         }
 
         Activity.Current?.AddEvent(new ActivityEvent("prompt.selected", tags: new ActivityTagsCollection
         {
             ["prompt.task"] = task, ["prompt.version"] = entry.Version, ["prompt.hash"] = entry.Hash,
-            ["prompt.revision"] = entry.Revision, ["ai.provider"] = provider, ["ai.model"] = model
+            ["prompt.revision"] = entry.Revision, ["ai.provider"] = activeProvider, ["ai.model"] = activeModel
         }));
         logger.LogInformation("Prompt {Task} version {Version} hash {Hash} revision {Revision} on {Provider} {Model}",
-            task, entry.Version, entry.Hash, entry.Revision, provider, model);
+            task, entry.Version, entry.Hash, entry.Revision, activeProvider, activeModel);
         return entry;
     }
 }

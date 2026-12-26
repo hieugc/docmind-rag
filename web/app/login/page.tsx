@@ -4,7 +4,14 @@ import { Suspense, useState } from "react";
 import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
 import { AlertCircle, ArrowRight, BookOpen, KeyRound, Lock, Mail, ShieldCheck, Ticket } from "lucide-react";
-import { loginWithAdminKey, loginWithPassword, redeemInviteToken, sanitizeNextPath, sanitizeUserNextPath } from "@/lib/authClient";
+import {
+  extractErrorMessage,
+  loginWithAdminKey,
+  loginWithPassword,
+  redeemInviteToken,
+  sanitizeNextPath,
+  sanitizeUserNextPath,
+} from "@/lib/authClient";
 
 type LoginTab = "user" | "admin";
 
@@ -33,7 +40,7 @@ function UnifiedLoginContent() {
       await loginWithPassword(email.trim(), password);
       router.push(sanitizeUserNextPath(nextPath));
     } catch (err) {
-      setError(err instanceof Error ? err.message : (err as { message?: string })?.message ?? "Invalid email or password.");
+      setError(extractErrorMessage(err, "Invalid email or password."));
     } finally {
       setSubmitting(false);
     }
@@ -48,7 +55,7 @@ function UnifiedLoginContent() {
       await redeemInviteToken(inviteToken.trim());
       router.push(sanitizeUserNextPath(nextPath));
     } catch (err) {
-      setError(err instanceof Error ? err.message : (err as { message?: string })?.message ?? "Invalid, expired, or revoked invite token.");
+      setError(extractErrorMessage(err, "Invalid, expired, or revoked invite token."));
     } finally {
       setSubmitting(false);
     }
@@ -63,14 +70,14 @@ function UnifiedLoginContent() {
       await loginWithAdminKey(adminKey.trim());
       router.push(sanitizeNextPath(nextPath, "/manage"));
     } catch (err) {
-      setError(err instanceof Error ? err.message : (err as { message?: string })?.message ?? "Invalid admin key.");
+      setError(extractErrorMessage(err, "Invalid admin key."));
     } finally {
       setSubmitting(false);
     }
   }
 
   return (
-    <div className="flex min-h-dvh flex-col justify-between bg-zinc-950 px-4 py-6 text-zinc-100">
+    <div className="flex min-h-dvh flex-col justify-between bg-background px-4 py-6 text-foreground">
       <div className="flex flex-1 items-center justify-center">
         <article className="dm-card flex w-full max-w-md flex-col gap-5 p-6 shadow-2xl">
           <header className="flex flex-col gap-2">
@@ -78,7 +85,7 @@ function UnifiedLoginContent() {
               <span className="dm-brand size-9"><BookOpen className="size-4" /></span>
               <div>
                 <h1 className="text-xl font-semibold tracking-tight">DocMind Sign-In</h1>
-                <p className="text-xs text-zinc-400">Sign in with your provisioned account or admin key</p>
+                <p className="text-xs text-ws-muted">Sign in with your provisioned account or admin key</p>
               </div>
             </div>
           </header>
@@ -86,7 +93,7 @@ function UnifiedLoginContent() {
           <div
             role="tablist"
             aria-label="Authentication mode"
-            className="grid grid-cols-2 gap-1 rounded-md border border-zinc-800 bg-panel-low p-1"
+            className="grid grid-cols-2 gap-1 rounded-md border border-ws-line bg-ws-rail p-1"
           >
             <button
               type="button"
@@ -98,8 +105,8 @@ function UnifiedLoginContent() {
               }}
               className={`min-h-9 rounded px-3 text-xs font-medium transition-colors ${
                 activeTab === "user"
-                  ? "border border-zinc-700 bg-panel-high text-zinc-100"
-                  : "border border-transparent text-zinc-400 hover:text-zinc-200"
+                  ? "border border-ws-line bg-ws-hover text-foreground"
+                  : "border border-transparent text-ws-muted hover:text-foreground"
               }`}
             >
               User Sign-In
@@ -114,8 +121,8 @@ function UnifiedLoginContent() {
               }}
               className={`min-h-9 rounded px-3 text-xs font-medium transition-colors ${
                 activeTab === "admin"
-                  ? "border border-zinc-700 bg-panel-high text-zinc-100"
-                  : "border border-transparent text-zinc-400 hover:text-zinc-200"
+                  ? "border border-ws-line bg-ws-hover text-foreground"
+                  : "border border-transparent text-ws-muted hover:text-foreground"
               }`}
             >
               Admin Sign-In
@@ -123,8 +130,8 @@ function UnifiedLoginContent() {
           </div>
 
           {error && (
-            <div role="alert" className="flex items-start gap-2 rounded-md border border-rose-500/40 bg-rose-500/10 px-3 py-2.5 text-xs text-rose-200">
-              <AlertCircle className="mt-0.5 size-4 shrink-0 text-rose-400" />
+            <div role="alert" className="flex items-start gap-2 rounded-md border border-rose-500/40 bg-rose-500/10 px-3 py-2.5 text-xs text-tone-rose">
+              <AlertCircle className="mt-0.5 size-4 shrink-0 text-rose-500" />
               <p className="min-w-0 flex-1 break-words">{error}</p>
             </div>
           )}
@@ -134,9 +141,9 @@ function UnifiedLoginContent() {
               {!useInvite ? (
                 <form onSubmit={(e) => void handleUserPasswordLogin(e)} className="flex flex-col gap-3.5">
                   <label className="flex flex-col gap-1.5">
-                    <span className="text-xs font-medium text-zinc-300">Email</span>
+                    <span className="text-xs font-medium text-foreground">Email</span>
                     <div className="relative flex items-center">
-                      <Mail className="pointer-events-none absolute left-3 size-4 text-zinc-500" />
+                      <Mail className="pointer-events-none absolute left-3 size-4 text-ws-muted" />
                       <input
                         type="email"
                         required
@@ -150,9 +157,9 @@ function UnifiedLoginContent() {
                   </label>
 
                   <label className="flex flex-col gap-1.5">
-                    <span className="text-xs font-medium text-zinc-300">Password</span>
+                    <span className="text-xs font-medium text-foreground">Password</span>
                     <div className="relative flex items-center">
-                      <Lock className="pointer-events-none absolute left-3 size-4 text-zinc-500" />
+                      <Lock className="pointer-events-none absolute left-3 size-4 text-ws-muted" />
                       <input
                         type="password"
                         required
@@ -177,9 +184,9 @@ function UnifiedLoginContent() {
               ) : (
                 <form onSubmit={(e) => void handleInviteRedeem(e)} className="flex flex-col gap-3.5">
                   <label className="flex flex-col gap-1.5">
-                    <span className="text-xs font-medium text-zinc-300">Single-Use Invite Token</span>
+                    <span className="text-xs font-medium text-foreground">Single-Use Invite Token</span>
                     <div className="relative flex items-center">
-                      <KeyRound className="pointer-events-none absolute left-3 size-4 text-zinc-500" />
+                      <KeyRound className="pointer-events-none absolute left-3 size-4 text-ws-muted" />
                       <input
                         type="text"
                         required
@@ -204,19 +211,19 @@ function UnifiedLoginContent() {
                 </form>
               )}
 
-              <div className="flex flex-col gap-2 border-t border-zinc-800 pt-3">
+              <div className="flex flex-col gap-2 border-t border-ws-line pt-3">
                 <button
                   type="button"
                   onClick={() => {
                     setUseInvite((cur) => !cur);
                     setError(null);
                   }}
-                  className="inline-flex items-center justify-center gap-1.5 text-xs font-medium text-indigo-400 hover:text-indigo-300"
+                  className="inline-flex items-center justify-center gap-1.5 text-xs font-medium text-tone-indigo hover:opacity-80"
                 >
                   <Ticket className="size-3.5" />
                   {useInvite ? "Sign in with Email & Password instead" : "Use Invite Token instead"}
                 </button>
-                <p className="text-center text-[11px] text-zinc-500">
+                <p className="text-center text-[11px] text-ws-muted">
                   Accounts are provisioned by an administrator. Self-signup is disabled.
                 </p>
               </div>
@@ -225,9 +232,9 @@ function UnifiedLoginContent() {
             <section role="tabpanel" aria-label="Admin Sign-In" className="flex flex-col gap-4">
               <form onSubmit={(e) => void handleAdminLogin(e)} className="flex flex-col gap-3.5">
                 <label className="flex flex-col gap-1.5">
-                  <span className="text-xs font-medium text-zinc-300">Admin Key</span>
+                  <span className="text-xs font-medium text-foreground">Admin Key</span>
                   <div className="relative flex items-center">
-                    <KeyRound className="pointer-events-none absolute left-3 size-4 text-amber-400" />
+                    <KeyRound className="pointer-events-none absolute left-3 size-4 text-tone-amber" />
                     <input
                       type="password"
                       required
@@ -238,7 +245,7 @@ function UnifiedLoginContent() {
                       className="dm-field w-full pl-9 font-mono text-xs"
                     />
                   </div>
-                  <span className="text-[11px] text-zinc-500">
+                  <span className="text-[11px] text-ws-muted">
                     Issues a signed HttpOnly session cookie for /manage, OCR Inspector, Settings &amp; Accounts.
                   </span>
                 </label>
@@ -257,9 +264,9 @@ function UnifiedLoginContent() {
         </article>
       </div>
 
-      <footer className="mx-auto flex w-full max-w-4xl flex-wrap items-center justify-between gap-2 border-t border-zinc-900 pt-4 text-[11px] text-zinc-500">
+      <footer className="mx-auto flex w-full max-w-4xl flex-wrap items-center justify-between gap-2 border-t border-ws-line pt-4 text-[11px] text-ws-muted">
         <span>DocMind RAG · Provisioned access &amp; admin console</span>
-        <Link href="/" className="text-zinc-400 hover:text-zinc-200">Return to Workspace</Link>
+        <Link href="/" className="text-ws-muted hover:text-foreground">Return to Workspace</Link>
       </footer>
     </div>
   );
@@ -267,7 +274,7 @@ function UnifiedLoginContent() {
 
 export default function LoginPage() {
   return (
-    <Suspense fallback={<div className="flex h-dvh items-center justify-center bg-zinc-950 text-xs text-zinc-400">Loading sign-in…</div>}>
+    <Suspense fallback={<div className="flex h-dvh items-center justify-center bg-background text-xs text-ws-muted">Loading sign-in…</div>}>
       <UnifiedLoginContent />
     </Suspense>
   );

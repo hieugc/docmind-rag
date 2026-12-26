@@ -51,10 +51,14 @@
   --color-foreground: var(--foreground);
   --color-primary: #494bd6;
   --color-primary-hover: #4547c3;
-  --color-panel: #18181b;
-  --color-panel-low: #111114;
-  --color-panel-high: #222226;
-  --color-muted: #a1a1aa;
+  --color-panel: var(--workspace-card);
+  --color-panel-low: var(--workspace-rail);
+  --color-panel-high: var(--workspace-hover);
+  --color-muted: var(--workspace-muted);
+  --color-tone-indigo: var(--tone-indigo);
+  --color-tone-emerald: var(--tone-emerald);
+  --color-tone-amber: var(--tone-amber);
+  --color-tone-rose: var(--tone-rose);
   --font-sans: Inter, ui-sans-serif, system-ui, sans-serif;
   --font-mono: "JetBrains Mono", ui-monospace, monospace;
 }
@@ -78,7 +82,7 @@ body {
 
 @layer components {
   .dm-button {
-    @apply inline-flex min-h-8 shrink-0 items-center justify-center gap-1.5 rounded-md border border-zinc-700 bg-panel-high px-3 py-1.5 text-xs font-medium text-zinc-200 hover:bg-zinc-800 disabled:cursor-not-allowed disabled:opacity-50;
+    @apply inline-flex min-h-8 shrink-0 items-center justify-center gap-1.5 rounded-md border border-ws-line bg-ws-hover px-3 py-1.5 text-xs font-medium text-foreground hover:border-indigo-500/60 disabled:cursor-not-allowed disabled:opacity-50;
   }
 
   .dm-primary {
@@ -86,19 +90,19 @@ body {
   }
 
   .dm-icon {
-    @apply inline-flex size-8 shrink-0 items-center justify-center rounded-md text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100;
+    @apply inline-flex size-8 shrink-0 items-center justify-center rounded-md text-ws-muted hover:bg-ws-hover hover:text-foreground;
   }
 
   .dm-field {
-    @apply min-w-0 rounded-md border border-zinc-700 bg-zinc-950 px-3 py-2 text-sm text-zinc-100 placeholder:text-zinc-500;
+    @apply min-w-0 rounded-md border border-ws-line bg-background px-3 py-2 text-sm text-foreground placeholder:text-ws-muted;
   }
 
   .dm-card {
-    @apply rounded-lg border border-zinc-800 bg-panel;
+    @apply rounded-lg border border-ws-line bg-ws-card;
   }
 
   .dm-brand {
-    @apply inline-flex size-8 shrink-0 items-center justify-center rounded-md border border-indigo-500/30 bg-indigo-500/15 text-indigo-300;
+    @apply inline-flex size-8 shrink-0 items-center justify-center rounded-md border border-indigo-500/30 bg-indigo-500/15 text-tone-indigo;
   }
 }
 
@@ -108,6 +112,10 @@ body {
   --workspace-line: light-dark(#dedee4, #2b2b30);
   --workspace-hover: light-dark(#efeff6, #222226);
   --workspace-muted: light-dark(#575761, #a1a1aa);
+  --tone-indigo: light-dark(#4338ca, #a5b4fc);
+  --tone-emerald: light-dark(#047857, #6ee7b7);
+  --tone-amber: light-dark(#b45309, #fcd34d);
+  --tone-rose: light-dark(#be123c, #fda4af);
   --tour-surface: light-dark(#ffffff, #222226);
   --tour-primary: light-dark(#494bd6, #494bd6);
   --tour-accent: light-dark(#494bd6, #6366f1);

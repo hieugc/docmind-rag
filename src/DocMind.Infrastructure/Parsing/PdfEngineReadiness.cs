@@ -14,59 +14,57 @@ public class PdfEngineReadiness(
     IOptions<ProvidersOptions>? providers = null,
     ISystemSettingsProvider? settingsProvider = null)
 {
-    private readonly Lazy<bool> rendererAvailable = new(CheckRenderer);
+    private volatile bool _rendererVerified;
 
-    public virtual string? UnavailableReason
+    public virtual async ValueTask<string?> GetUnavailableReasonAsync(CancellationToken ct = default)
     {
-        get
+        var settings = ai.Value;
+        EffectiveOcrSettings? eff = null;
+        if (settingsProvider is not null)
         {
-            var settings = ai.Value;
-            EffectiveOcrSettings? eff = null;
-            if (settingsProvider is not null)
+            try
             {
-                try
-                {
-                    eff = settingsProvider.GetCurrentAsync(CancellationToken.None).AsTask().GetAwaiter().GetResult();
-                }
-                catch (Exception ex) when (ex is System.Data.Common.DbException or InvalidOperationException or TimeoutException)
-                {
-                    // Fall back to static configuration when PostgreSQL is offline so /health/ready reports 503 cleanly.
-                    eff = null;
-                }
+                eff = await settingsProvider.GetCurrentAsync(ct);
             }
-            var resolvedOcr = ResolvedChatSettings.ResolveOcr(
-                settings,
-                providers?.Value,
-                eff?.OcrProvider,
-                eff?.OcrModel);
-
-            if (ocr is MockOcrService || resolvedOcr.IsMock
-                || !new[] { "OpenAI", "Gemini", "Ollama" }.Contains(resolvedOcr.Provider, StringComparer.OrdinalIgnoreCase))
-                return "A real Vision AI provider is not configured.";
-            if (!IsValidHttpEndpoint(resolvedOcr.BaseUrl))
-                return "The Vision AI endpoint is invalid.";
-
-            var resolvedEmb = ResolvedEmbeddingSettings.Resolve(
-                settings,
-                embedding?.Value ?? new EmbeddingOptions(),
-                providers?.Value,
-                eff?.EmbeddingProvider,
-                eff?.EmbeddingModel);
-            if (!resolvedEmb.IsMock && string.IsNullOrWhiteSpace(resolvedEmb.ApiKey))
-                return $"OpenAI Embedding:ApiKey is required when OCR runs with {resolvedOcr.Provider} and Embedding uses {resolvedEmb.Provider}.";
-            if (!IsValidHttpEndpoint(resolvedEmb.BaseUrl))
-                return "The Embedding endpoint is invalid.";
-            if (detector.UnavailableReason is { } reason) return reason;
-            return rendererAvailable.Value ? null : "Poppler renderer pdftoppm is unavailable.";
+            catch (Exception ex) when (ex is System.Data.Common.DbException or InvalidOperationException or TimeoutException)
+            {
+                // Fall back to static configuration when PostgreSQL is offline so /health/ready reports 503 cleanly.
+                eff = null;
+            }
         }
+        var resolvedOcr = ResolvedChatSettings.ResolveOcr(
+            settings,
+            providers?.Value,
+            eff?.OcrProvider,
+            eff?.OcrModel);
+
+        if (ocr is MockOcrService || resolvedOcr.IsMock
+            || !new[] { "OpenAI", "Gemini", "Ollama" }.Contains(resolvedOcr.Provider, StringComparer.OrdinalIgnoreCase))
+            return "A real Vision AI provider is not configured.";
+        if (!IsValidHttpEndpoint(resolvedOcr.BaseUrl))
+            return "The Vision AI endpoint is invalid.";
+
+        var resolvedEmb = ResolvedEmbeddingSettings.Resolve(
+            settings,
+            embedding?.Value ?? new EmbeddingOptions(),
+            providers?.Value,
+            eff?.EmbeddingProvider,
+            eff?.EmbeddingModel);
+        if (!resolvedEmb.IsMock && string.IsNullOrWhiteSpace(resolvedEmb.ApiKey))
+            return $"OpenAI Embedding:ApiKey is required when OCR runs with {resolvedOcr.Provider} and Embedding uses {resolvedEmb.Provider}.";
+        if (!IsValidHttpEndpoint(resolvedEmb.BaseUrl))
+            return "The Embedding endpoint is invalid.";
+        if (detector.UnavailableReason is { } reason) return reason;
+        return await IsRendererAvailableAsync(ct) ? null : "Poppler renderer pdftoppm is unavailable.";
     }
 
     private static bool IsValidHttpEndpoint(string? url)
         => string.IsNullOrWhiteSpace(url) || (Uri.TryCreate(url, UriKind.Absolute, out var uri)
             && uri.Scheme is "https" or "http" && uri.UserInfo.Length == 0 && string.IsNullOrEmpty(uri.Fragment));
 
-    private static bool CheckRenderer()
+    private async ValueTask<bool> IsRendererAvailableAsync(CancellationToken ct)
     {
+        if (_rendererVerified) return true;
         try
         {
             using var process = Process.Start(new ProcessStartInfo("pdftoppm", "-v")
@@ -75,14 +73,23 @@ public class PdfEngineReadiness(
                 RedirectStandardOutput = true, RedirectStandardError = true
             });
             if (process is null) return false;
-            var stdout = process.StandardOutput.ReadToEndAsync();
-            var stderr = process.StandardError.ReadToEndAsync();
-            if (!process.WaitForExit(3000))
+            var stdout = process.StandardOutput.ReadToEndAsync(ct);
+            var stderr = process.StandardError.ReadToEndAsync(ct);
+            using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            timeoutCts.CancelAfter(TimeSpan.FromSeconds(3));
+            try
+            {
+                await process.WaitForExitAsync(timeoutCts.Token);
+                await Task.WhenAll(stdout, stderr).WaitAsync(TimeSpan.FromSeconds(1), timeoutCts.Token);
+            }
+            catch (OperationCanceledException) when (!ct.IsCancellationRequested)
             {
                 process.Kill(entireProcessTree: true);
                 return false;
             }
-            return process.ExitCode == 0 && Task.WhenAll(stdout, stderr).Wait(1000);
+            var ok = process.ExitCode == 0;
+            if (ok) _rendererVerified = true;
+            return ok;
         }
         catch (Exception ex) when (ex is System.ComponentModel.Win32Exception or InvalidOperationException or IOException)
         {

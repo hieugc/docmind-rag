@@ -77,8 +77,8 @@ public sealed class DemoCostCapAndAccountLifecycleTests
         var jobId = uploadBody.GetProperty("jobId").GetGuid();
         await WaitForJobReadyAsync(tester, jobId);
 
-        // Workspace soft-delete (?preserveLogs=true) hides document from user while preserving Admin OCR Inspector logs
-        var delRes = await tester.DeleteAsync($"/api/documents/{docId}?preserveLogs=true");
+        // Non-Admin DELETE without ?preserveLogs=true must still soft-delete and keep Admin OCR Inspector logs intact
+        var delRes = await tester.DeleteAsync($"/api/documents/{docId}");
         Assert.Equal(HttpStatusCode.NoContent, delRes.StatusCode);
 
         // Hidden from workspace
@@ -144,6 +144,42 @@ public sealed class DemoCostCapAndAccountLifecycleTests
 
         // Existing cookie / re-login works again cleanly
         Assert.Equal(HttpStatusCode.OK, (await tester.GetAsync("/api/notebooks")).StatusCode);
+    }
+
+    [PostgresFact]
+    public async Task AccountUpdate_PreservesConcurrentUsageCounters()
+    {
+        using var testDb = TestPostgresDatabase.Create();
+        var services = new ServiceCollection();
+        services.AddScoped<MutableTenantContext>();
+        services.AddScoped<ITenantContext>(sp => sp.GetRequiredService<MutableTenantContext>());
+        TestPostgresDatabase.AddPostgresStores(services, testDb.ConnectionString);
+        await using var sp = services.BuildServiceProvider();
+
+        var store = sp.GetRequiredService<IDocumentStore>();
+        var account = new ProvisionedAccount
+        {
+            Label = "Concurrent Quota User",
+            InviteTokenHash = AuthTokenService.HashToken("tok-conc-" + Guid.NewGuid().ToString("N")),
+            MaxRequestsPerDay = 25,
+            MaxDocuments = 5
+        };
+        await store.SaveAccountAsync(account);
+
+        var staleSnapshot = await store.GetAccountByIdAsync(account.Id);
+        Assert.NotNull(staleSnapshot);
+
+        var consumed = await store.TryConsumeAccountRequestAsync(account.Id);
+        Assert.True(consumed.Allowed);
+
+        // Simulate admin updating MaxDocuments with a stale snapshot captured before the concurrent request increment.
+        staleSnapshot!.MaxDocuments = 8;
+        await store.SaveAccountAsync(staleSnapshot);
+
+        var reloaded = await store.GetAccountByIdAsync(account.Id);
+        Assert.NotNull(reloaded);
+        Assert.Equal(8, reloaded!.MaxDocuments);
+        Assert.Equal(1, reloaded.RequestsUsedToday);
     }
 
     [Fact]
@@ -506,7 +542,7 @@ public sealed class DemoCostCapAndAccountLifecycleTests
     private sealed class ReadyPdfEngine : PdfEngineReadiness
     {
         public ReadyPdfEngine() : base(null!, null!, Options.Create(new AiOptions())) { }
-        public override string? UnavailableReason => null;
+        public override ValueTask<string?> GetUnavailableReasonAsync(CancellationToken ct = default) => ValueTask.FromResult<string?>(null);
     }
 
     private sealed class NoOpOcrPageStorage : IOcrPageStorage

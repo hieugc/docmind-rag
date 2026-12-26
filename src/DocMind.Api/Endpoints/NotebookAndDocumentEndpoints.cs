@@ -131,7 +131,7 @@ public static class NotebookAndDocumentEndpoints
                 || ext.Equals(".jpg", StringComparison.OrdinalIgnoreCase)
                 || ext.Equals(".jpeg", StringComparison.OrdinalIgnoreCase)
                 || ext.Equals(".webp", StringComparison.OrdinalIgnoreCase);
-            if (isPdf && engine.UnavailableReason is { } reason)
+            if (isPdf && await engine.GetUnavailableReasonAsync(ct) is { } reason)
                 return Results.Json(new { code = "OCR_ENGINE_UNAVAILABLE", error =
                     "Vision OCR Engine chưa sẵn sàng — vui lòng cấu hình AI Provider và Layout Model trước khi tải PDF.", reason }, statusCode: 503);
 
@@ -275,18 +275,21 @@ public static class NotebookAndDocumentEndpoints
 
         app.MapDelete("/api/documents/{id:guid}", async (Guid id, IDocumentStore store,
             IDurableIngestionStore durableStore, IOcrPageStorage pageStorage, IPdfStageStore stageStore,
-            bool preserveLogs = false, CancellationToken ct = default) =>
+            ITenantContext tenantContext, bool preserveLogs = false, CancellationToken ct = default) =>
         {
-            if (preserveLogs)
+            var existing = await store.GetAsync(id, ct);
+            if (preserveLogs || !tenantContext.IsAdmin)
             {
-                var dismissed = await store.DismissFromWorkspaceAsync(id, ct);
-                return dismissed ? Results.NoContent() : Results.NotFound();
+                if (!await store.DismissFromWorkspaceAsync(id, ct))
+                    return Results.NotFound();
+            }
+            else
+            {
+                if (!await store.DeleteAsync(id, ct))
+                    return Results.NotFound();
+                await pageStorage.DeleteDocumentPagesAsync(id, ct);
             }
 
-            var existing = await store.GetAsync(id, ct);
-            var removed = await store.DeleteAsync(id, ct);
-            if (!removed) return Results.NotFound();
-            await pageStorage.DeleteDocumentPagesAsync(id, ct);
             if (existing is not null && !await durableStore.HasContentHashReferenceAsync(existing.TenantId, existing.ContentHash, ct))
                 await stageStore.DeleteContentStagesAsync(existing.TenantId, existing.ContentHash, ct);
             return Results.NoContent();

@@ -5,6 +5,7 @@ using DocMind.Infrastructure.Auth;
 using Microsoft.AspNetCore.Http;
 using Microsoft.Extensions.AI;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
 
 namespace DocMind.Infrastructure.AI;
 
@@ -44,9 +45,10 @@ internal sealed class UsageTrackingChatClient(
             }
             yield return update;
         }
+        using var flushTimeout = new CancellationTokenSource(TimeSpan.FromSeconds(2));
         await UsageTelemetryRecorder.RecordAsync(
             scopes, httpContextAccessor, clock, AiUsageCategory.Chat,
-            inputTokens, outputTokens, CancellationToken.None);
+            inputTokens, outputTokens, flushTimeout.Token);
     }
 }
 
@@ -84,6 +86,7 @@ internal static class UsageTelemetryRecorder
         long outputTokens,
         CancellationToken ct)
     {
+        ILogger? logger = null;
         try
         {
             var httpTenant = httpContextAccessor.HttpContext?.RequestServices.GetService<ITenantContext>();
@@ -93,6 +96,7 @@ internal static class UsageTelemetryRecorder
             var accountId = OcrIngestionScope.CurrentAccountId ?? httpTenant?.AccountId;
             using var scope = scopes.CreateScope();
             var sp = scope.ServiceProvider;
+            logger = sp.GetService<ILoggerFactory>()?.CreateLogger("DocMind.UsageTelemetry");
             sp.GetRequiredService<MutableTenantContext>().Set(tenantId.Value, accountId, "System", true);
             var store = sp.GetService<IAccountUsageStore>();
             if (store is null) return;
@@ -100,9 +104,10 @@ internal static class UsageTelemetryRecorder
             var today = DateOnly.FromDateTime(clock.GetUtcNow().UtcDateTime);
             await store.RecordUsageAsync(tenantId.Value, accountId, today, category, inputTokens, outputTokens, ct);
         }
-        catch
+        catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested)
         {
             // Usage telemetry must never fail a user request or background ingestion job.
+            logger?.LogWarning(ex, "Failed to record {Category} AI usage telemetry ({FailureType}).", category, ex.GetType().Name);
         }
     }
 }

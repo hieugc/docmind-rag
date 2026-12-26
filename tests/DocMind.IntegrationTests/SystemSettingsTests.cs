@@ -165,8 +165,9 @@ public sealed class SystemSettingsTests
                 services.AddSingleton<ILayoutDetector>(new ReadyLayoutDetector());
             }));
         var readiness = missingEmbKeyFactory.Services.GetRequiredService<PdfEngineReadiness>();
-        Assert.NotNull(readiness.UnavailableReason);
-        Assert.Contains("Embedding", readiness.UnavailableReason, StringComparison.OrdinalIgnoreCase);
+        var unavailableReason = await readiness.GetUnavailableReasonAsync();
+        Assert.NotNull(unavailableReason);
+        Assert.Contains("Embedding", unavailableReason, StringComparison.OrdinalIgnoreCase);
 
         // Mock provider preserves Mock embeddings cleanly
         using var mockClient = root.CreateClient();
@@ -376,7 +377,7 @@ public sealed class SystemSettingsTests
 
     private sealed class ReadyEngine() : PdfEngineReadiness(null!, null!, Options.Create(new AiOptions()))
     {
-        public override string? UnavailableReason => null;
+        public override ValueTask<string?> GetUnavailableReasonAsync(CancellationToken ct = default) => ValueTask.FromResult<string?>(null);
     }
 
     private sealed class StubRenderer : IPdfPageRenderer

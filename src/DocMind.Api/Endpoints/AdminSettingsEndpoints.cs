@@ -56,7 +56,8 @@ public static class AdminSettingsEndpoints
             PdfEngineReadiness readiness,
             CancellationToken ct) =>
         {
-            var pdfEngine = new { ready = readiness.UnavailableReason is null, reason = readiness.UnavailableReason };
+            var pdfReason = await readiness.GetUnavailableReasonAsync(ct);
+            var pdfEngine = new { ready = pdfReason is null, reason = pdfReason };
             var ocrResult = await ProbeRoleChatAsync(router, AiRoutingRole.VisionOcr, "Vision OCR", ct);
             var chatResult = await ProbeRoleChatAsync(router, AiRoutingRole.Chat, "Chat/RAG", ct);
             var embResult = await ProbeEmbeddingAsync(sp, router, ct);

@@ -153,8 +153,11 @@ public sealed partial class PostgresDocumentStore : IDurableIngestionStore
             """, ct) == 1;
 
     public async Task<bool> HasContentHashReferenceAsync(Guid tenantId, string contentHash, CancellationToken ct = default)
-        => await db.Documents.IgnoreQueryFilters().AnyAsync(d => d.TenantId == tenantId && d.ContentHash == contentHash, ct)
-           || await db.IngestionJobs.IgnoreQueryFilters().AnyAsync(j => j.TenantId == tenantId && j.ContentHash == contentHash, ct);
+        => await db.Documents.IgnoreQueryFilters()
+               .AnyAsync(d => d.TenantId == tenantId && d.ContentHash == contentHash && d.DeletedFromWorkspaceAtUtc == null, ct)
+           || await db.IngestionJobs.IgnoreQueryFilters()
+               .AnyAsync(j => j.TenantId == tenantId && j.ContentHash == contentHash
+                   && (j.Status == IngestionJobStatus.Queued || j.Status == IngestionJobStatus.Processing || j.Status == IngestionJobStatus.Uploading), ct);
 
     public async Task<bool> FinalizeAsync(IngestionLease lease, KnowledgeDocument document, CancellationToken ct = default)
     {

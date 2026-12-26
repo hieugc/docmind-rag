@@ -60,31 +60,44 @@ public sealed partial class DocumentIngestionService(
         var parser = ResolveParser(fileName, contentType);
         var targetNotebookId = notebookId ?? (await store.EnsureDefaultNotebookAsync(ct)).Id;
 
-        await using var buffer = new MemoryStream();
-        await content.CopyToAsync(buffer, ct);
-        buffer.Position = 0;
-
-        var hash = Convert.ToHexStringLower(await SHA256.HashDataAsync(buffer, ct));
-        var existing = await store.FindByHashAsync(hash, targetNotebookId, ct);
-        if (existing is not null)
-        {
-            return new IngestionOutcome(existing, Deduplicated: true);
-        }
-
-        buffer.Position = 0;
-        var documentId = Guid.NewGuid();
+        var tempFile = Path.Combine(Path.GetTempPath(), $"docmind-ingest-{Guid.NewGuid():N}.bin");
         try
         {
-            var doc = await BuildIndexedDocumentAsync(
-                parser, buffer, fileName, contentType, fileSizeBytes, hash, targetNotebookId, tenantContext.TenantId,
-                documentId, tenantContext.AccountId, ct);
-            await store.SaveAsync(doc, ct);
-            return new IngestionOutcome(doc, Deduplicated: false);
+            string hash;
+            await using (var fs = new FileStream(tempFile, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None,
+                             81920, FileOptions.Asynchronous | FileOptions.SequentialScan))
+            {
+                await content.CopyToAsync(fs, ct);
+                fs.Position = 0;
+                hash = Convert.ToHexStringLower(await SHA256.HashDataAsync(fs, ct));
+            }
+
+            var existing = await store.FindByHashAsync(hash, targetNotebookId, ct);
+            if (existing is not null)
+            {
+                return new IngestionOutcome(existing, Deduplicated: true);
+            }
+
+            var documentId = Guid.NewGuid();
+            try
+            {
+                await using var readStream = new FileStream(tempFile, FileMode.Open, FileAccess.Read, FileShare.Read,
+                    81920, FileOptions.Asynchronous | FileOptions.SequentialScan);
+                var doc = await BuildIndexedDocumentAsync(
+                    parser, readStream, fileName, contentType, fileSizeBytes, hash, targetNotebookId, tenantContext.TenantId,
+                    documentId, tenantContext.AccountId, ct);
+                await store.SaveAsync(doc, ct);
+                return new IngestionOutcome(doc, Deduplicated: false);
+            }
+            catch
+            {
+                if (pageStorage is not null) await pageStorage.DeleteDocumentPagesAsync(documentId, CancellationToken.None);
+                throw;
+            }
         }
-        catch
+        finally
         {
-            if (pageStorage is not null) await pageStorage.DeleteDocumentPagesAsync(documentId, CancellationToken.None);
-            throw;
+            TryDeleteFile(tempFile);
         }
     }
 
