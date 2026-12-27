@@ -56,6 +56,27 @@ export function formatCitation(citation: import("./types").Citation): string {
   return page ? `PDF p.${page}${meta?.figureIndex ? ` · Figure ${meta.figureIndex}` : ""}` : citation.fileName;
 }
 
+export function formatCitationLabel(citation: Citation): string {
+  const meta = citation.sourceMeta;
+  if (meta?.sheet) {
+    return `${citation.fileName} · ${meta.sheet}${meta.rowStart ? ` · rows ${meta.rowStart}–${meta.rowEnd ?? meta.rowStart}` : ""}`;
+  }
+  if (meta?.xpath) return `${citation.fileName} · ${meta.xpath}`;
+  const page = meta?.page ?? citation.pageNumber;
+  if (page) return `${citation.fileName} · p.${page}${meta?.figureIndex ? ` · Figure ${meta.figureIndex}` : ""}`;
+
+  const section = citation.sectionTitle?.trim();
+  const baseName = citation.fileName.replace(/\.[^.]+$/, "");
+  if (
+    section
+    && section.toLowerCase() !== citation.fileName.toLowerCase()
+    && section.toLowerCase() !== baseName.toLowerCase()
+  ) {
+    return `${citation.fileName} · ${section}`;
+  }
+  return citation.fileName;
+}
+
 type IngestionJob = {
   status: string;
   errorMessage?: string;
@@ -149,6 +170,45 @@ export function partitionCitations(content: string, citations: Citation[], maxDe
   }
   const visible = prioritized.slice(0, maxDefault);
   return { visible, hiddenCount: Math.max(0, citations.length - visible.length) };
+}
+
+export interface ReferencedCitationPartition {
+  visible: Citation[];
+  uncitedCount: number;
+  citedIndices: Set<number>;
+  hasExplicitCitations: boolean;
+}
+
+export function partitionReferencedCitations(content: string, citations: Citation[]): ReferencedCitationPartition {
+  const citedIndices = new Set<number>();
+  const referenced: Citation[] = [];
+  const byIndex = new Map(citations.map((c) => [c.index, c]));
+
+  for (const match of content.matchAll(/\[(\d+)\]/g)) {
+    const idx = Number(match[1]);
+    const item = byIndex.get(idx);
+    if (item && !citedIndices.has(idx)) {
+      citedIndices.add(idx);
+      referenced.push(item);
+    }
+  }
+
+  if (referenced.length > 0) {
+    return {
+      visible: referenced,
+      uncitedCount: Math.max(0, citations.length - referenced.length),
+      citedIndices,
+      hasExplicitCitations: true,
+    };
+  }
+
+  const fallback = partitionCitations(content, citations, 8);
+  return {
+    visible: fallback.visible,
+    uncitedCount: fallback.hiddenCount,
+    citedIndices,
+    hasExplicitCitations: false,
+  };
 }
 
 export async function dismissWorkspaceDocument(documentId: string): Promise<void> {

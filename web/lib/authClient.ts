@@ -1,4 +1,5 @@
 import type { Quota } from "@/components/workspace/types";
+import { globalUploadStore } from "../components/workspace/uploadQueueStore.ts";
 import { apiJson, apiRequest, HttpError, jsonBody } from "./httpClient.ts";
 
 export interface SessionStatus {
@@ -47,26 +48,33 @@ export async function fetchSessionStatus(signal?: AbortSignal): Promise<SessionS
 }
 
 export async function loginWithPassword(email: string, password: string): Promise<{ role: string; label: string }> {
-  return apiJson<{ role: string; label: string }>("/api/auth/login", {
+  const result = await apiJson<{ role: string; label: string }>("/api/auth/login", {
     ...jsonBody({ email, password }),
     statusMessages: { 401: "Invalid email or password." },
   });
+  globalUploadStore.stopAll();
+  return result;
 }
 
 export async function loginWithAdminKey(adminKey: string): Promise<{ role: string; label: string }> {
-  return apiJson<{ role: string; label: string }>("/api/auth/admin/login", {
+  const result = await apiJson<{ role: string; label: string }>("/api/auth/admin/login", {
     ...jsonBody({ adminKey }),
     statusMessages: { 401: "Invalid admin key." },
   });
+  globalUploadStore.stopAll();
+  return result;
 }
 
 export async function redeemInviteToken(inviteToken: string): Promise<{ role: string; label: string }> {
-  return apiJson<{ role: string; label: string }>("/api/auth/redeem", {
+  const result = await apiJson<{ role: string; label: string }>("/api/auth/redeem", {
     ...jsonBody({ inviteToken }),
     statusMessages: { 401: "Invalid, expired, or revoked invite token." },
   });
+  globalUploadStore.stopAll();
+  return result;
 }
 
 export async function logoutSession(): Promise<void> {
+  globalUploadStore.stopAll();
   await apiRequest("/api/auth/logout", { method: "POST" });
 }

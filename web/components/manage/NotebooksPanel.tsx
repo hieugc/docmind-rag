@@ -3,9 +3,8 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { ShieldAlert } from "lucide-react";
 import { apiJson, apiRequest, checkEngineReadiness, jsonBody, reprocessDocument } from "../workspace/api";
-import type { EngineStatus, IngestionStageName, UploadQueueItem } from "../workspace/types";
-import { createNotebookUploadController } from "../workspace/notebookUpload";
-import type { UploadQueueController } from "../workspace/uploadQueue";
+import type { EngineStatus, IngestionStageName } from "../workspace/types";
+import { useGlobalUploadQueue } from "../workspace/useGlobalUploadQueue";
 import { ChunkEditorPane } from "./notebooks/ChunkEditorPane";
 import { DocumentQueueList } from "./notebooks/DocumentQueueList";
 import { NotebookSidebar } from "./notebooks/NotebookSidebar";
@@ -20,11 +19,8 @@ export function NotebooksPanel() {
 
   const [docs, setDocs] = useState<ManageDocItem[]>([]);
   const [activeDocId, setActiveDocId] = useState("");
-  const uploadController = useRef<UploadQueueController | null>(null);
   const notebookIdRef = useRef("");
   const docAbortRef = useRef<AbortController | null>(null);
-  const [uploadQueue, setUploadQueue] = useState<UploadQueueItem[]>([]);
-  const [uploadProgress, setUploadProgress] = useState("");
 
   const [chunks, setChunks] = useState<ManageChunkItem[]>([]);
   const [ocrPages, setOcrPages] = useState<number[]>([]);
@@ -62,6 +58,13 @@ export function NotebooksPanel() {
       setActiveChunkId("");
       setEditContent("");
     }
+  }, []);
+
+  const refreshDocs = useCallback(async (nbId: string, signal?: AbortSignal) => {
+    if (!nbId) return;
+    const list = await apiJson<ManageDocItem[]>(`/api/documents?notebookId=${nbId}`, { signal });
+    if (signal?.aborted || notebookIdRef.current !== nbId) return;
+    setDocs(list);
   }, []);
 
   const loadDocs = useCallback(async (nbId: string, signal?: AbortSignal) => {
@@ -103,8 +106,6 @@ export function NotebooksPanel() {
     return () => {
       controller.abort();
       docAbortRef.current?.abort();
-      uploadController.current?.dispose();
-      uploadController.current = null;
     };
   }, [loadDocs]);
 
@@ -112,11 +113,7 @@ export function NotebooksPanel() {
     docAbortRef.current?.abort();
     const controller = new AbortController();
     docAbortRef.current = controller;
-    uploadController.current?.dispose();
-    uploadController.current = null;
     notebookIdRef.current = nbId;
-    setUploadQueue([]);
-    setUploadProgress("");
     setActiveNotebookId(nbId);
     setStatusMsg(null);
     setError(null);
@@ -169,28 +166,24 @@ export function NotebooksPanel() {
     }
   };
 
+  const handleSettledUpload = useCallback(async (settledNotebookId: string) => {
+    if (notebookIdRef.current !== settledNotebookId) return;
+    await refreshDocs(settledNotebookId, docAbortRef.current?.signal).catch(() => {});
+  }, [refreshDocs]);
+
+  const {
+    uploadQueue,
+    uploadProgress,
+    enqueue: enqueueManageUpload,
+    dismissQueueItem,
+    clearSettledQueue,
+  } = useGlobalUploadQueue(activeNotebookId, handleSettledUpload);
+
   const handleUpload = async (files: File[]) => {
     if (!activeNotebookId || !files.length) return;
     setError(null);
     setStatusMsg(null);
-    const targetNotebookId = activeNotebookId;
-
-    if (!uploadController.current) {
-      uploadController.current = createNotebookUploadController({
-        onChange: (items) => {
-          if (notebookIdRef.current !== targetNotebookId) return;
-          setUploadQueue(items);
-          const active = items.find((item) => item.status === "processing" || item.status === "uploading");
-          setUploadProgress(active ? `${active.fileName}: ${active.detail}` : "");
-        },
-        onFileSettled: async () => {
-          if (notebookIdRef.current !== targetNotebookId) return;
-          await loadDocs(targetNotebookId).catch(() => {});
-        },
-      });
-    }
-
-    await uploadController.current.enqueue(files, targetNotebookId);
+    await enqueueManageUpload(files, activeNotebookId);
   };
 
   const handleToggleDoc = async (doc: ManageDocItem) => {
@@ -356,8 +349,8 @@ export function NotebooksPanel() {
           reprocessingDocId={reprocessingDocId}
           fileInputRef={fileInputRef}
           onUploadFiles={(files) => void handleUpload(files)}
-          onClearSettled={() => uploadController.current?.clearSettled()}
-          onDismissQueueItem={(id) => uploadController.current?.dismissOrCancel(id)}
+          onClearSettled={clearSettledQueue}
+          onDismissQueueItem={dismissQueueItem}
           onSelectDoc={(id) => {
             setActiveDocId(id);
             setStatusMsg(null);

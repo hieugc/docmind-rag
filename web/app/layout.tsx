@@ -1,4 +1,5 @@
 import type { Metadata } from "next";
+import { UploadLifecycleGuard } from "@/components/workspace/UploadLifecycleGuard";
 import "./globals.css";
 
 export const metadata: Metadata = {
@@ -17,6 +18,7 @@ export default function RootLayout({
         <meta name="color-scheme" content="dark light" />
       </head>
       <body className="bg-background text-foreground antialiased selection:bg-indigo-500/30">
+        <UploadLifecycleGuard />
         {children}
       </body>
     </html>

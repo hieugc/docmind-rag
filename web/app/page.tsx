@@ -1,9 +1,10 @@
 "use client";
 
 import Link from "next/link";
-import { useRouter } from "next/navigation";
 import { useState } from "react";
 import { Activity, BookOpen, FolderPlus, History, Layers3, LogIn, LogOut, Settings2, ShieldAlert, StickyNote, Trash2, X } from "lucide-react";
+import { SignOutConfirmModal } from "@/components/auth/SignOutConfirmModal";
+import { useGuardedSignOut } from "@/components/auth/useGuardedSignOut";
 import { AudioPlayer } from "@/components/workspace/AudioPlayer";
 import { ChatWorkspacePanel } from "@/components/workspace/ChatWorkspacePanel";
 import { NotesDrawer } from "@/components/workspace/NotesDrawer";
@@ -12,23 +13,17 @@ import { sourceScope, TreeSourcesPanel, type TreeSelections } from "@/components
 import { AppTourButton } from "@/components/tour/AppTourButton";
 import type { AudioOverview, Citation, SourceDocument } from "@/components/workspace/types";
 import { useWorkspace } from "@/components/workspace/useWorkspace";
-import { logoutSession } from "@/lib/authClient";
 
 type Workspace = ReturnType<typeof useWorkspace>;
 
 export default function Home() {
-  const router = useRouter();
   const workspace = useWorkspace();
+  const signOut = useGuardedSignOut("/login?next=/");
   const [adding, setAdding] = useState(false);
   const [title, setTitle] = useState("");
   const { notebookId, quota, failure, engineStatus } = workspace;
   const filesUsed = quota?.documentsUsed ?? workspace.docs.length;
   const maxFiles = quota?.maxDocuments ?? 10;
-
-  async function handleSignOut() {
-    await logoutSession().catch(() => {});
-    router.push("/login?next=/");
-  }
 
   return (
     <div className="flex h-dvh min-w-0 flex-col overflow-hidden bg-background text-foreground">
@@ -72,7 +67,7 @@ export default function Home() {
             <Link className="ws-button" href="/manage?tab=eval"><Activity size={13} /> Eval</Link>
           )}
           {quota && !quota.isBypass ? (
-            <button type="button" onClick={() => void handleSignOut()} className="ws-button">
+            <button type="button" onClick={signOut.requestSignOut} className="ws-button">
               <LogOut size={13} /> Sign Out
             </button>
           ) : (
@@ -97,6 +92,13 @@ export default function Home() {
         </div>
       )}
       <NotebookWorkspace key={notebookId} workspace={workspace} />
+      <SignOutConfirmModal
+        open={signOut.confirmOpen}
+        activeCount={signOut.activeUploadCount}
+        busy={signOut.signingOut}
+        onCancel={signOut.cancelSignOut}
+        onConfirm={signOut.confirmSignOut}
+      />
     </div>
   );
 }

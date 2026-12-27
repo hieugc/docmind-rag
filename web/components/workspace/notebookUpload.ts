@@ -1,10 +1,10 @@
-import { apiJson, failureFrom, waitForJob } from "./api";
+import { apiJson, failureFrom, waitForJob } from "./api.ts";
 import type { UploadQueueItem } from "./types";
 import {
   createUploadQueueController,
   type EnqueueDocumentResponse,
   type UploadQueueController,
-} from "./uploadQueue";
+} from "./uploadQueue.ts";
 
 export function createNotebookUploadController(callbacks: {
   onChange: (items: UploadQueueItem[]) => void;

@@ -441,3 +441,156 @@ test("AudioPlayer surfaces fallbackReason in WebSpeech mode and uses light-dark 
   assert.match(player, /text-tone-indigo/);
   assert.doesNotMatch(player, /text-indigo-400/);
 });
+
+test("upload queue persists across route switches, guards unload and logout formally, and formats cited-first references", async () => {
+  const fs = await import("node:fs");
+  const workspaceHook = fs.readFileSync(new URL("../components/workspace/useWorkspace.ts", import.meta.url), "utf8");
+  const notebooksPanel = fs.readFileSync(new URL("../components/manage/NotebooksPanel.tsx", import.meta.url), "utf8");
+  const layoutFile = fs.readFileSync(new URL("../app/layout.tsx", import.meta.url), "utf8");
+  const homePage = fs.readFileSync(new URL("../app/page.tsx", import.meta.url), "utf8");
+  const managePage = fs.readFileSync(new URL("../app/manage/page.tsx", import.meta.url), "utf8");
+  const chatPanel = fs.readFileSync(new URL("../components/workspace/ChatWorkspacePanel.tsx", import.meta.url), "utf8");
+
+  assert.doesNotMatch(workspaceHook, /uploadController\.current\?\.dispose\(/);
+  assert.doesNotMatch(notebooksPanel, /uploadController\.current\?\.dispose\(/);
+  assert.match(workspaceHook, /useGlobalUploadQueue/);
+  assert.match(notebooksPanel, /useGlobalUploadQueue/);
+  assert.match(layoutFile, /UploadLifecycleGuard/);
+  assert.match(homePage, /SignOutConfirmModal/);
+  assert.match(managePage, /SignOutConfirmModal/);
+  assert.match(chatPanel, /partitionReferencedCitations/);
+  assert.match(chatPanel, /formatCitationLabel/);
+
+  const { createGlobalUploadStore } = await import("../components/workspace/uploadQueueStore.ts");
+  const { createUploadQueueController } = await import("../components/workspace/uploadQueue.ts");
+  const { formatCitationLabel, partitionReferencedCitations } = await import("../components/workspace/api.ts");
+
+  let releaseFirst;
+  const firstActive = new Promise((resolve) => {
+    releaseFirst = resolve;
+  });
+  let unblockFirst;
+  const firstGate = new Promise((resolve) => {
+    unblockFirst = resolve;
+  });
+  const settledNames = [];
+  const store = createGlobalUploadStore(
+    (callbacks) => createUploadQueueController({
+      autoClearDelayMs: 10,
+      onChange: callbacks.onChange,
+      onFileSettled: callbacks.onFileSettled,
+      enqueueFile: async (file, _nbId, signal) => {
+        if (file.name === "1.pdf") {
+          releaseFirst();
+          await firstGate;
+        }
+        signal?.throwIfAborted();
+        return { id: `doc-${file.name}`, jobId: `job-${file.name}` };
+      },
+      pollJob: async (jobId) => `Ready (${jobId})`,
+    }),
+    10,
+  );
+
+  let ui1Mounted = true;
+  const unsub1 = store.subscribeState(() => {
+    if (!ui1Mounted) throw new Error("Unsubscribed view listener should not be invoked.");
+  });
+  const unsubSettled = store.subscribeSettled((_nbId, item) => {
+    settledNames.push(item.fileName);
+  });
+
+  const batch = ["1.pdf", "2.pdf", "3.pdf", "4.pdf", "5.pdf"].map(
+    (name) => new File(["x"], name, { type: "application/pdf" }),
+  );
+  const runBatch = store.enqueue("nb-a", batch);
+  await firstActive;
+
+  // Simulate navigating away from / to /manage while files #2..#5 stay queued.
+  ui1Mounted = false;
+  unsub1();
+  assert.equal(store.hasActiveUploads(), true);
+  assert.equal(store.getAllActiveCount(), 5);
+  assert.equal(store.getItems("nb-a").length, 5);
+
+  // Re-subscribe on /manage?tab=notebooks mid-flight, then finish remaining queue items.
+  const manageSnapshots = [];
+  const unsub2 = store.subscribeState(() => {
+    manageSnapshots.push(store.getItems("nb-a").map((i) => `${i.fileName}:${i.status}`));
+  });
+  unblockFirst();
+  await runBatch;
+  await new Promise((resolve) => setTimeout(resolve, 35));
+  unsub2();
+  unsubSettled();
+
+  assert.deepEqual(settledNames, ["1.pdf", "2.pdf", "3.pdf", "4.pdf", "5.pdf"]);
+  assert.equal(store.hasActiveUploads(), false);
+  assert.equal(store.getAllActiveCount(), 0);
+  assert.ok(manageSnapshots.length >= 4);
+
+  // Test stopAll() aborts active transfer and clears pending queued files.
+  let abortedObserved = false;
+  let releaseHang;
+  const hangStarted = new Promise((resolve) => {
+    releaseHang = resolve;
+  });
+  const abortableStore = createGlobalUploadStore((callbacks) => createUploadQueueController({
+    autoClearDelayMs: 50,
+    onChange: callbacks.onChange,
+    onFileSettled: callbacks.onFileSettled,
+    enqueueFile: (_file, _nbId, signal) => new Promise((_resolve, reject) => {
+      releaseHang();
+      signal?.addEventListener("abort", () => {
+        abortedObserved = true;
+        reject(new DOMException("Aborted", "AbortError"));
+      }, { once: true });
+    }),
+    pollJob: async () => "Ready",
+  }), 50);
+
+  const abortedRun = abortableStore.enqueue("nb-b", [
+    new File(["1"], "hang.pdf", { type: "application/pdf" }),
+    new File(["2"], "queued.pdf", { type: "application/pdf" }),
+  ]);
+  await hangStarted;
+  assert.equal(abortableStore.getAllActiveCount(), 2);
+  abortableStore.stopAll();
+  await abortedRun;
+  assert.equal(abortedObserved, true);
+  assert.equal(abortableStore.hasActiveUploads(), false);
+  assert.deepEqual(abortableStore.getItems("nb-b"), []);
+
+  // Test cited-first partitionReferencedCitations & filename-aware formatCitationLabel.
+  const all9 = Array.from({ length: 9 }, (_, i) => ({
+    index: i + 1,
+    chunkId: `c-${i + 1}`,
+    documentId: "doc-nd141",
+    fileName: "01_nghi-dinh-141-2026.pdf",
+    pageNumber: 1,
+    snippet: `Snippet ${i + 1}`,
+    score: 0.9 - i * 0.05,
+    sourceMeta: i === 1 ? { page: 1, figureIndex: 14 } : { page: 1 },
+  }));
+  const citedOnly = partitionReferencedCitations("Quy định tại [5] và hoàn thuế [9].", all9);
+  assert.deepEqual(citedOnly.visible.map((c) => c.index), [5, 9]);
+  assert.equal(citedOnly.uncitedCount, 7);
+  assert.equal(citedOnly.hasExplicitCitations, true);
+  assert.equal(citedOnly.citedIndices.has(5), true);
+  assert.equal(citedOnly.citedIndices.has(2), false);
+
+  const fallback = partitionReferencedCitations("SELECT SUM(Sales) = 100", all9);
+  assert.equal(fallback.visible.length, 8);
+  assert.equal(fallback.uncitedCount, 1);
+  assert.equal(fallback.hasExplicitCitations, false);
+
+  assert.equal(formatCitationLabel(all9[4]), "01_nghi-dinh-141-2026.pdf · p.1");
+  assert.equal(formatCitationLabel(all9[1]), "01_nghi-dinh-141-2026.pdf · p.1 · Figure 14");
+  assert.equal(formatCitationLabel({
+    index: 1, chunkId: "x", documentId: "d2", fileName: "sales.xlsx", snippet: "", score: 1,
+    sourceMeta: { sheet: "Sheet1", rowStart: 2, rowEnd: 10 },
+  }), "sales.xlsx · Sheet1 · rows 2–10");
+  assert.equal(formatCitationLabel({
+    index: 1, chunkId: "m", documentId: "d3", fileName: "guide.md", sectionTitle: "Remote Policy", snippet: "", score: 1,
+  }), "guide.md · Remote Policy");
+});

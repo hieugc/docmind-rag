@@ -4,6 +4,8 @@ import { Suspense } from "react";
 import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
 import { Activity, ArrowLeft, BookOpen, LogIn, LogOut, ScanSearch, Settings2, SlidersHorizontal, StickyNote, Users } from "lucide-react";
+import { SignOutConfirmModal } from "@/components/auth/SignOutConfirmModal";
+import { useGuardedSignOut } from "@/components/auth/useGuardedSignOut";
 import { NotebooksPanel } from "@/components/manage/NotebooksPanel";
 import { OcrInspectorPanel } from "@/components/manage/ocr-inspector/OcrInspectorPanel";
 import { NotesPanel } from "@/components/manage/NotesPanel";
@@ -11,7 +13,6 @@ import { AccountsPanel } from "@/components/manage/AccountsPanel";
 import { EvalPanel } from "@/components/manage/EvalPanel";
 import { SettingsPanel } from "@/components/manage/SettingsPanel";
 import { AppTourButton } from "@/components/tour/AppTourButton";
-import { logoutSession } from "@/lib/authClient";
 import { useAdminAuth } from "@/lib/useAdminAuth";
 
 type ManageTab = "notebooks" | "ocr" | "notes" | "accounts" | "eval" | "settings";
@@ -29,6 +30,7 @@ function ManageConsoleContent() {
   const router = useRouter();
   const searchParams = useSearchParams();
   const { authMode, isAdminSession } = useAdminAuth();
+  const signOut = useGuardedSignOut("/login?tab=admin");
   const rawTab = searchParams.get("tab");
   const activeTab = TABS.find((tab) => tab.id === rawTab)?.id ?? "notebooks";
   const initialDocumentId = searchParams.get("documentId") ?? undefined;
@@ -59,9 +61,7 @@ function ManageConsoleContent() {
             {isAdminSession ? (
               <button
                 type="button"
-                onClick={() => {
-                  void logoutSession().catch(() => {}).finally(() => router.push("/login?tab=admin"));
-                }}
+                onClick={signOut.requestSignOut}
                 className="dm-button"
               >
                 <LogOut className="h-3.5 w-3.5" />
@@ -111,6 +111,13 @@ function ManageConsoleContent() {
         {activeTab === "eval" && <EvalPanel />}
         {activeTab === "settings" && <SettingsPanel />}
       </main>
+      <SignOutConfirmModal
+        open={signOut.confirmOpen}
+        activeCount={signOut.activeUploadCount}
+        busy={signOut.signingOut}
+        onCancel={signOut.cancelSignOut}
+        onConfirm={signOut.confirmSignOut}
+      />
     </div>
   );
 }

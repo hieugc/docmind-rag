@@ -5,7 +5,7 @@ import { TruncatedSourceBanner } from "./TruncatedSourceBanner";
 import { Fragment, useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { ArrowUpRight, BookmarkPlus, ChevronDown, Headphones, Send, ShieldAlert, Sparkles } from "lucide-react";
-import { apiJson, formatCitation, jsonBody, partitionCitations } from "./api";
+import { apiJson, formatCitationLabel, jsonBody, partitionReferencedCitations } from "./api";
 import { Mindmap } from "./Mindmap";
 import type { AudioOverview, Citation, Message, SourceScope, StudioArtifact, WorkspaceFailure } from "./types";
 
@@ -21,7 +21,7 @@ function CitedText({ message, onCitation }: { message: Message; onCitation: (cit
   const citations = message.citations ?? [];
   return message.content.split(/(\[\d+\])/g).map((part, index) => {
     const citation = /^\[(\d+)\]$/.test(part) ? citations.find((item) => item.index === Number(part.slice(1, -1))) : undefined;
-    return citation ? <button type="button" key={index} title={formatCitation(citation)} onClick={() => onCitation(citation, citations)}
+    return citation ? <button type="button" key={index} title={formatCitationLabel(citation)} onClick={() => onCitation(citation, citations)}
       className="mx-0.5 rounded border border-indigo-500/40 bg-indigo-500/10 px-1 font-mono text-xs text-tone-indigo">{part}</button>
       : <Fragment key={index}>{part}</Fragment>;
   });
@@ -166,16 +166,29 @@ export function ChatWorkspacePanel({ notebookId, messages, scope, busy, failure,
                     </div>
                     {!!message.citations?.length && (() => {
                       const isExpanded = expandedCitations.has(message.id);
-                      const { visible, hiddenCount } = partitionCitations(message.content, message.citations);
+                      const { visible, uncitedCount, citedIndices, hasExplicitCitations } = partitionReferencedCitations(message.content, message.citations);
                       const shown = isExpanded ? message.citations : visible;
                       return (
                         <div className="mt-3 flex flex-wrap items-center gap-1.5 border-t border-ws-line pt-2">
-                          {shown.map((citation) => (
-                            <button type="button" key={citation.index} title={citation.fileName}
-                              className="max-w-full truncate rounded-md border border-ws-line bg-ws-hover px-2 py-1 font-mono text-[11px] hover:border-indigo-500"
-                              onClick={() => onCitation(citation, message.citations!)}>[{citation.index}] {formatCitation(citation)}</button>
-                          ))}
-                          {hiddenCount > 0 && (
+                          {shown.map((citation) => {
+                            const isCited = citedIndices.has(citation.index);
+                            return (
+                              <button
+                                type="button"
+                                key={citation.index}
+                                title={formatCitationLabel(citation)}
+                                className={`max-w-full truncate rounded-md border px-2 py-1 font-mono text-[11px] sm:max-w-80 ${
+                                  isCited
+                                    ? "border-indigo-500/45 bg-indigo-500/10 text-tone-indigo hover:bg-indigo-500/20"
+                                    : "border-ws-line bg-ws-hover hover:border-indigo-500"
+                                }`}
+                                onClick={() => onCitation(citation, message.citations!)}
+                              >
+                                [{citation.index}] {formatCitationLabel(citation)}
+                              </button>
+                            );
+                          })}
+                          {uncitedCount > 0 && (
                             <button
                               type="button"
                               aria-expanded={isExpanded}
@@ -185,9 +198,11 @@ export function ChatWorkspacePanel({ notebookId, messages, scope, busy, failure,
                                 else next.add(message.id);
                                 return next;
                               })}
-                              className="rounded-md border border-indigo-500/40 bg-indigo-500/10 px-2 py-1 font-mono text-[11px] tabular-nums text-tone-indigo hover:bg-indigo-500/20"
+                              className="rounded-md border border-ws-line bg-ws-rail px-2 py-1 font-mono text-[11px] tabular-nums text-ws-muted hover:border-indigo-500/60 hover:text-foreground"
                             >
-                              {isExpanded ? "Collapse sources" : `Show all ${message.citations.length} sources (+${hiddenCount})`}
+                              {hasExplicitCitations
+                                ? (isExpanded ? "Show cited only" : `All retrieved (${message.citations.length})`)
+                                : (isExpanded ? "Collapse sources" : `Show all ${message.citations.length} sources (+${uncitedCount})`)}
                             </button>
                           )}
                         </div>

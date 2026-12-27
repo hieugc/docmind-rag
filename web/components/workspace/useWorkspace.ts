@@ -3,9 +3,9 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { apiJson, apiRequest, checkEngineReadiness, dismissWorkspaceDocument, failureFrom, formatCitation, jsonBody, messagesAfterChatError } from "./api";
 import { readChatStream, type ChatEvent } from "./chatStream";
-import type { ChatSession, Citation, EngineStatus, Message, Notebook, Quota, SourceDocument, SourceScope, UploadQueueItem, WorkspaceFailure } from "./types";
-import { createNotebookUploadController } from "./notebookUpload";
-import type { UploadQueueController } from "./uploadQueue";
+import type { ChatSession, Citation, EngineStatus, Message, Notebook, Quota, SourceDocument, SourceScope, WorkspaceFailure } from "./types";
+import { useGlobalUploadQueue } from "./useGlobalUploadQueue";
+import { globalUploadStore } from "./uploadQueueStore";
 
 export function useWorkspace() {
   const [notebooks, setNotebooks] = useState<Notebook[]>([]);
@@ -18,11 +18,8 @@ export function useWorkspace() {
   const [engineStatus, setEngineStatus] = useState<EngineStatus>();
   const [failure, setFailure] = useState<WorkspaceFailure>();
   const [busy, setBusy] = useState<"upload" | "chat" | null>(null);
-  const [uploadQueue, setUploadQueue] = useState<UploadQueueItem[]>([]);
-  const [uploadProgress, setUploadProgress] = useState("");
   const [loading, setLoading] = useState(true);
   const notebookRef = useRef("");
-  const uploadController = useRef<UploadQueueController | null>(null);
   const sessionRequests = useRef<AbortController | null>(null);
   const scopeRequests = useRef<AbortController | null>(null);
   const stream = useRef<AbortController | null>(null);
@@ -72,8 +69,6 @@ export function useWorkspace() {
   }, [hasRunningJobs, notebookId, refreshQuota]);
 
   const selectNotebook = useCallback(async (id: string) => {
-    uploadController.current?.dispose();
-    uploadController.current = null;
     scopeRequests.current?.abort();
     sessionRequests.current?.abort();
     stream.current?.abort();
@@ -82,8 +77,6 @@ export function useWorkspace() {
     scopeRequests.current = request;
     notebookRef.current = id;
     setNotebookId(id);
-    setUploadQueue([]);
-    setUploadProgress("");
     setDocs([]);
     setSessions([]);
     setSessionId("");
@@ -112,8 +105,6 @@ export function useWorkspace() {
 
     return () => {
       init.abort();
-      uploadController.current?.dispose();
-      uploadController.current = null;
       scopeRequests.current?.abort();
       sessionRequests.current?.abort();
       stream.current?.abort();
@@ -163,41 +154,30 @@ export function useWorkspace() {
     void refreshQuota();
   }
 
+  const handleFileSettled = useCallback(async (settledNotebookId: string, item: { status: string; statusCode?: number; error?: string }) => {
+    if (notebookRef.current !== settledNotebookId) return;
+    if (item.status === "failed" && item.statusCode === 401) {
+      globalUploadStore.stopAll();
+      setFailure({ status: 401, message: item.error ?? "Authentication required." });
+      setQuota(undefined);
+      return;
+    }
+    await reload(settledNotebookId, scopeRequests.current?.signal).catch(() => {});
+    void refreshQuota();
+  }, [refreshQuota, reload]);
+
+  const {
+    uploadQueue,
+    uploadProgress,
+    enqueue: enqueueUpload,
+    dismissQueueItem,
+    clearSettledQueue,
+  } = useGlobalUploadQueue(notebookId, handleFileSettled);
+
   async function upload(files: File[]) {
     if (!notebookId || !files.length) return;
-    const id = notebookId;
     setFailure(undefined);
-
-    if (!uploadController.current) {
-      uploadController.current = createNotebookUploadController({
-        onChange: (items) => {
-          if (notebookRef.current !== id) return;
-          setUploadQueue(items);
-          const active = items.find((item) => item.status === "processing" || item.status === "uploading");
-          setUploadProgress(active ? `${active.fileName}: ${active.detail}` : "");
-        },
-        onFileSettled: async (item) => {
-          if (notebookRef.current !== id) return;
-          if (item.status === "failed" && item.statusCode === 401) {
-            setFailure({ status: 401, message: item.error ?? "Authentication required." });
-            setQuota(undefined);
-            return;
-          }
-          await reload(id, scopeRequests.current?.signal).catch(() => {});
-          void refreshQuota();
-        },
-      });
-    }
-
-    await uploadController.current.enqueue(files, id);
-  }
-
-  function dismissQueueItem(queueId: string) {
-    uploadController.current?.dismissOrCancel(queueId);
-  }
-
-  function clearSettledQueue() {
-    uploadController.current?.clearSettled();
+    await enqueueUpload(files, notebookId);
   }
 
   async function seedDemo() {
