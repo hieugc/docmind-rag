@@ -732,6 +732,28 @@ test("public demo isolates User vs Admin UI surfaces and surfaces 503 DEMO_OFFLI
   });
 });
 
+test("Check again refreshes demo availability without reloading the invite form or redeeming a token", async (t) => {
+  const { readFileSync } = await import("node:fs");
+  const { fetchDemoBackendStatus } = await import("../lib/authClient.ts");
+  let online = false;
+  const request = t.mock.method(globalThis, "fetch", async () => online
+    ? Response.json({ status: "ok" })
+    : Response.json({ code: "DEMO_OFFLINE" }, { status: 503 }));
+  assert.equal((await fetchDemoBackendStatus()).offline, true);
+  online = true;
+  assert.equal((await fetchDemoBackendStatus()).offline, false);
+  assert.equal(request.mock.calls.length, 2);
+  for (const { arguments: [url, options] } of request.mock.calls) {
+    assert.equal(url, origin + "/api/health");
+    assert.equal(options.body, undefined);
+    assert.equal(options.cache, "no-store");
+  }
+
+  const login = readFileSync(new URL("../app/login/page.tsx", import.meta.url), "utf8");
+  assert.doesNotMatch(login, /location\.reload\(/);
+  assert.match(login, /\bInvited\b/);
+});
+
 test("user redirects stay local and avoid management shortcuts", async () => {
   const { sanitizeUserNextPath, sanitizeNextPath } = await import("../lib/authClient.ts");
   for (const path of ["/admin?tab=accounts", "/manage#settings", "/eval", "/notebooks", "/a/../manage", "/%61dmin"]) {

@@ -74,7 +74,7 @@ export function isDemoOfflineError(err: unknown): DemoOfflineInfo {
 
 export async function fetchDemoBackendStatus(signal?: AbortSignal): Promise<DemoOfflineInfo> {
   try {
-    await apiJson<{ status: string }>("/api/health", { signal });
+    await apiJson<{ status: string }>("/api/health", { signal, cache: "no-store" });
     return { offline: false, contactEmail: PUBLIC_DEMO_EMAIL };
   } catch (err) {
     if (err instanceof DOMException && err.name === "AbortError") throw err;

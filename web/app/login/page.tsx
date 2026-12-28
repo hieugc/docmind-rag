@@ -1,11 +1,9 @@
 "use client";
 
 import { Suspense, useEffect, useState } from "react";
-import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
 import { AlertCircle, ArrowRight, BookOpen, KeyRound, Lock, Mail, ServerOff, ShieldCheck, Ticket } from "lucide-react";
 import {
-  type DemoOfflineInfo,
   accessRequestHref,
   extractErrorMessage,
   fetchDemoBackendStatus,
@@ -29,39 +27,56 @@ function UnifiedLoginContent() {
   const nextPath = searchParams.get("next");
 
   const [activeTab, setActiveTab] = useState<LoginTab>(allowAdminTab ? "admin" : "user");
-  const [useInvite, setUseInvite] = useState(Boolean(initialToken));
+  const [accessMode, setAccessMode] = useState<"request" | "invite" | "password">(
+    initialToken ? "invite" : allowAdminTab ? "password" : "request",
+  );
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [inviteToken, setInviteToken] = useState(initialToken);
   const [adminKey, setAdminKey] = useState("");
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [offlineInfo, setOfflineInfo] = useState<DemoOfflineInfo | null>(null);
+  const [availability, setAvailability] = useState<"checking" | "offline" | "online">("checking");
+  const [attempt, setAttempt] = useState(0);
+  const canSignIn = availability === "online" && !submitting;
 
   useEffect(() => {
     const controller = new AbortController();
-    void fetchDemoBackendStatus(controller.signal)
+    const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(10000)]);
+    void fetchDemoBackendStatus(signal)
       .then((status) => {
-        if (!controller.signal.aborted) {
-          setOfflineInfo(status.offline ? status : null);
-        }
+        if (!controller.signal.aborted) setAvailability(status.offline ? "offline" : "online");
       })
-      .catch(() => {});
+      .catch(() => {
+        if (!controller.signal.aborted) setAvailability("offline");
+      });
     return () => controller.abort();
-  }, []);
+  }, [attempt]);
+
+  function checkAgain() {
+    setError(null);
+    setAvailability("checking");
+    setAttempt((current) => current + 1);
+  }
+
+  function showLoginError(err: unknown, fallback: string) {
+    if (isDemoOfflineError(err).offline) {
+      setAvailability("offline");
+      return;
+    }
+    setError(extractErrorMessage(err, fallback));
+  }
 
   async function handleUserPasswordLogin(e: React.FormEvent) {
     e.preventDefault();
-    if (!email.trim() || !password) return;
+    if (!canSignIn || !email.trim() || !password) return;
     setSubmitting(true);
     setError(null);
     try {
       await loginWithPassword(email.trim(), password);
       router.push(sanitizeUserNextPath(nextPath));
     } catch (err) {
-      const offline = isDemoOfflineError(err);
-      if (offline.offline) setOfflineInfo(offline);
-      setError(extractErrorMessage(err, "Invalid email or password."));
+      showLoginError(err, "Invalid email or password.");
     } finally {
       setSubmitting(false);
     }
@@ -69,16 +84,14 @@ function UnifiedLoginContent() {
 
   async function handleInviteRedeem(e: React.FormEvent) {
     e.preventDefault();
-    if (!inviteToken.trim()) return;
+    if (!canSignIn || !inviteToken.trim()) return;
     setSubmitting(true);
     setError(null);
     try {
       await redeemInviteToken(inviteToken.trim());
       router.push(sanitizeUserNextPath(nextPath));
     } catch (err) {
-      const offline = isDemoOfflineError(err);
-      if (offline.offline) setOfflineInfo(offline);
-      setError(extractErrorMessage(err, "Invalid, expired, or revoked invite token."));
+      showLoginError(err, "Invalid, expired, or revoked invite token.");
     } finally {
       setSubmitting(false);
     }
@@ -86,23 +99,22 @@ function UnifiedLoginContent() {
 
   async function handleAdminLogin(e: React.FormEvent) {
     e.preventDefault();
-    if (!adminKey.trim()) return;
+    if (!canSignIn || !adminKey.trim()) return;
     setSubmitting(true);
     setError(null);
     try {
       await loginWithAdminKey(adminKey.trim());
       router.push(sanitizeNextPath(nextPath, "/manage"));
     } catch (err) {
-      const offline = isDemoOfflineError(err);
-      if (offline.offline) setOfflineInfo(offline);
-      setError(extractErrorMessage(err, "Invalid admin key."));
+      showLoginError(err, "Invalid admin key.");
     } finally {
       setSubmitting(false);
     }
   }
 
   const effectiveTab: LoginTab = allowAdminTab ? activeTab : "user";
-  const requestOnly = offlineInfo?.offline && !allowAdminTab;
+  const requesting = effectiveTab === "user" && accessMode === "request";
+  const useInvite = accessMode === "invite";
 
   return (
     <div className="flex min-h-dvh flex-col justify-between bg-background px-4 py-6 text-foreground">
@@ -112,24 +124,43 @@ function UnifiedLoginContent() {
             <div className="flex items-center gap-3">
               <span className="dm-brand size-9"><BookOpen className="size-4" /></span>
               <div>
-                <h1 className="text-xl font-semibold tracking-tight">{requestOnly ? "DocMind RAG" : "DocMind Sign-In"}</h1>
+                <h1 className="text-xl font-semibold tracking-tight">{allowAdminTab ? "DocMind Sign-In" : "DocMind RAG"}</h1>
                 <p className="text-xs text-ws-muted">
                   {allowAdminTab
                     ? "Sign in with your provisioned user account or admin key"
-                    : requestOnly ? "Private demo · Access by invitation" : "Sign in with your temporary account or invite token"}
+                    : "Private demo · Access by invitation"}
                 </p>
               </div>
             </div>
           </header>
 
-          {effectiveTab === "user" && (
+          {!allowAdminTab && (
+            <div role="group" aria-label="Demo access" className="grid grid-cols-[3fr_2fr] gap-1 rounded-lg border border-ws-line bg-ws-rail p-1">
+              {(["request", "invite"] as const).map((mode) => (
+                <button
+                  key={mode}
+                  type="button"
+                  aria-pressed={mode === "request" ? requesting : !requesting}
+                  className="min-h-10 rounded-md border border-transparent px-1 text-xs font-medium text-ws-muted hover:text-foreground aria-pressed:border-ws-line aria-pressed:bg-ws-card aria-pressed:text-foreground aria-pressed:shadow-sm sm:text-sm"
+                  onClick={() => {
+                    setAccessMode(mode);
+                    setError(null);
+                  }}
+                >
+                  {mode === "request" ? "Request demo access" : "Invited"}
+                </button>
+              ))}
+            </div>
+          )}
+
+          {requesting && (
             <div className="flex flex-col gap-3">
               <p className="text-sm leading-relaxed text-ws-muted">
                 Email Hieu to request a private workspace for document search and AI chat.
                 He’ll set up your account and reply with sign-in details and a demo time.
               </p>
               <a href={accessRequestHref()} className="dm-button dm-primary h-10 w-full text-sm">
-                <Mail className="size-4" /> Request demo access
+                <Mail className="size-4" /> Email Hieu
               </a>
               <p className="text-center text-xs text-ws-muted">
                 Opens your email app. You can also write to{" "}
@@ -138,10 +169,19 @@ function UnifiedLoginContent() {
             </div>
           )}
 
-          {offlineInfo?.offline && (
+          {(availability !== "online" || attempt > 0) && (
             <div role="status" className="flex items-center gap-2 rounded-md border border-ws-line bg-ws-rail px-3 py-2.5 text-xs text-ws-muted">
-              <ServerOff className="size-4 shrink-0" />
-              <p>The demo is offline. Already invited? <button type="button" className="font-medium text-tone-indigo underline" onClick={() => window.location.reload()}>Check again</button></p>
+              {availability === "online" ? <ShieldCheck className="size-4 shrink-0" /> : <ServerOff className="size-4 shrink-0" />}
+              <span className="flex-1">
+                {availability === "checking" ? "Checking availability…"
+                  : availability === "online" ? "The demo is online."
+                  : attempt > 0 ? "The demo is still offline." : "The demo is offline."}
+              </span>
+              {availability === "offline" && (
+                <button type="button" className="min-h-8 font-medium text-tone-indigo underline" onClick={checkAgain}>
+                  Check again
+                </button>
+              )}
             </div>
           )}
 
@@ -193,8 +233,8 @@ function UnifiedLoginContent() {
             </div>
           )}
 
-          {requestOnly ? null : effectiveTab === "user" ? (
-            <section role="tabpanel" aria-label="User Sign-In" className="flex flex-col gap-4">
+          {requesting ? null : effectiveTab === "user" ? (
+            <section role={allowAdminTab ? "tabpanel" : "region"} aria-label="User Sign-In" className="flex flex-col gap-4">
               {!useInvite ? (
                 <form onSubmit={(e) => void handleUserPasswordLogin(e)} className="flex flex-col gap-3.5">
                   <label className="flex flex-col gap-1.5">
@@ -231,7 +271,7 @@ function UnifiedLoginContent() {
 
                   <button
                     type="submit"
-                    disabled={submitting || !email.trim() || !password}
+                    disabled={!canSignIn || !email.trim() || !password}
                     className="dm-button dm-primary h-10 w-full justify-center text-sm"
                   >
                     {submitting ? "Signing in…" : "Sign In"}
@@ -241,13 +281,13 @@ function UnifiedLoginContent() {
               ) : (
                 <form onSubmit={(e) => void handleInviteRedeem(e)} className="flex flex-col gap-3.5">
                   <label className="flex flex-col gap-1.5">
-                    <span className="text-xs font-medium text-foreground">Single-Use Invite Token</span>
+                    <span className="text-xs font-medium text-foreground">Invite Token</span>
                     <div className="relative flex items-center">
                       <KeyRound className="pointer-events-none absolute left-3 size-4 text-ws-muted" />
                       <input
-                        type="text"
+                        type="password"
                         required
-                        autoComplete="off"
+                        autoComplete="one-time-code"
                         spellCheck={false}
                         value={inviteToken}
                         onChange={(e) => setInviteToken(e.target.value)}
@@ -259,7 +299,7 @@ function UnifiedLoginContent() {
 
                   <button
                     type="submit"
-                    disabled={submitting || !inviteToken.trim()}
+                    disabled={!canSignIn || !inviteToken.trim()}
                     className="dm-button dm-primary h-10 w-full justify-center text-sm"
                   >
                     {submitting ? "Verifying…" : "Redeem Access"}
@@ -272,7 +312,7 @@ function UnifiedLoginContent() {
                 <button
                   type="button"
                   onClick={() => {
-                    setUseInvite((cur) => !cur);
+                    setAccessMode(useInvite ? "password" : "invite");
                     setError(null);
                   }}
                   className="inline-flex items-center justify-center gap-1.5 text-xs font-medium text-tone-indigo hover:opacity-80"
@@ -306,7 +346,7 @@ function UnifiedLoginContent() {
 
                 <button
                   type="submit"
-                  disabled={submitting || !adminKey.trim()}
+                  disabled={!canSignIn || !adminKey.trim()}
                   className="dm-button dm-primary h-10 w-full justify-center text-sm"
                 >
                   {submitting ? "Verifying Admin Key…" : "Sign In as Admin"}
@@ -320,7 +360,6 @@ function UnifiedLoginContent() {
 
       <footer className="mx-auto flex w-full max-w-4xl flex-wrap items-center justify-between gap-2 border-t border-ws-line pt-4 text-[11px] text-ws-muted">
         <span>DocMind RAG · Provisioned access</span>
-        <Link href="/invite" className="text-ws-muted hover:text-foreground">Use an invite token</Link>
       </footer>
     </div>
   );
