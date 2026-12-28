@@ -11,7 +11,9 @@ Ready-to-record teleprompter script, setup checklist, copy-paste queries, and RE
 - **Pre-Opened Browser Tabs (Left to Right):**
   1. **Tab 1 — DocMind Workspace:** `http://localhost:3000/` (signed in via **Admin Sign-In** on `/login?tab=admin` with local `AdminApiKey` so all Workspace + Manage/OCR Inspector/Eval/Settings/Accounts screens run in one seamless take without switching sessions; Notebook 1 `Demo Ready (Multi-Format RAG)` selected, Chat history empty).
   2. **Tab 2 — Architecture Diagram:** Local file preview of [docmind-architecture.html](diagrams/docmind-architecture.html) (click Overview / fit-to-screen).
-  3. **Tab 3 — RAG Workflow Diagram:** Local file preview of [docmind-rag-workflow.html](diagrams/docmind-rag-workflow.html).
+  3. **Tab 3 — OCR Ingestion Diagram:** Local file preview of [docmind-pdf-ingestion.html](diagrams/docmind-pdf-ingestion.html) (Scene 3 `LayoutDecoupledVision` pipeline).
+  4. **Tab 4 — RAG Workflow Diagram:** Local file preview of [docmind-rag-workflow.html](diagrams/docmind-rag-workflow.html).
+- **Automated Silent Recording Alternative:** Run `node scripts/record_showcase.mjs` (captures all 3 HTML diagrams + 6 UI scenes into [docmind-showcase.mp4](images/docmind-showcase.mp4) and [docmind-showcase.gif](images/docmind-showcase.gif) cleanly and resets demo state afterwards).
 - **Desktop Finder Window Ready (`~/Desktop/docmind-demo-files/`):**
   - `03_upside_down_180_compliance_scan.pdf` (1-page 180° inverted scan)
   - `05_noisy_warehouse_manifest.png` (noisy raster manifest)
@@ -88,16 +90,17 @@ Ready-to-record teleprompter script, setup checklist, copy-paste queries, and RE
 ### GitHub `README.md` Embed + Chapters
 
 ```markdown
-## Product Walkthrough (3m30s)
+## Product showcase
 
-[![DocMind RAG v3.1 Demo Walkthrough](https://img.youtube.com/vi/YOUR_VIDEO_ID/maxresdefault.jpg)](https://youtu.be/YOUR_VIDEO_ID)
+![DocMind RAG v3.1 Feature Showcase](docs/images/docmind-showcase.gif)
 
+- [Full 1080p Silent Walkthrough (MP4, 86s · 7.2 MB)](docs/images/docmind-showcase.mp4)
 - `0:00` 4-Layer Architecture (.NET 10, PostgreSQL 17 + `pgvector`/`ltree`, Next.js 16)
-- `0:25` Persistent Cross-Route Upload Queue & Header Background Badge
-- `0:55` `LayoutDecoupledVision` Pipeline, 180° Rotation Recovery & OCR Inspector
-- `1:35` Adaptive 3-Tier RAG: Form 1040 Bbox Scroll, Natural-Language Tier-1 Table Math, Tier-2 XML XPath & Hard Abstention
-- `2:30` Studio Mermaid Mindmap, Audio Overview Fallback & Bidirectional Notes
-- `2:55` Calibrated Benchmark (`76%` Recall@5 · `84.56%` Citation Accuracy · `100%` Judge Coverage) & Quota Governance
+- `0:04` Cross-Route Upload Queue & Background Header Badge (`<GlobalUploadBadge />`)
+- `0:14` `LayoutDecoupledVision` Pipeline, 180° Rotation Recovery & OCR Inspector
+- `0:29` Adaptive 3-Tier RAG: Form 1040 Bbox Scroll, Natural-Language Tier-1 Table Math, Tier-2 XML XPath & Hard Abstention
+- `1:03` Studio Mermaid Mindmap, Audio Overview Fallback & Bidirectional Notes
+- `1:14` Calibrated Benchmark (`76%` Recall@5 · `84.6%` Citation Accuracy · `100%` Judge Coverage) & `\$0.85` OpenAI Demo Budget
 ```
 
 ### CV / `portfolio.hieu-phamgc.workers.dev` Concise Summary (2–3 Lines)

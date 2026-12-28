@@ -4,6 +4,19 @@
 
 DocMind is a document research workspace with scoped retrieval, verifiable citations, and tenant-isolated storage. It uses ASP.NET Core 10, PostgreSQL 17 with pgvector, and Next.js 16.
 
+## Product showcase
+
+![DocMind RAG v3.1 Feature Showcase](docs/images/docmind-showcase.gif)
+
+- **[Full 1080p Silent Walkthrough (MP4, 86s · 7.2 MB)](docs/images/docmind-showcase.mp4)** — reproducible headless Chrome CDP + FFmpeg recording via [`scripts/record_showcase.mjs`](scripts/record_showcase.mjs)
+  - `0:00` **4-Layer Architecture & Stack** ([`docmind-architecture.html`](docs/diagrams/docmind-architecture.html))
+  - `0:04` **Cross-Route Upload Queue & Header Badge** (`Live Upload Queue` 4-file upload + `<GlobalUploadBadge />` persistence across `/manage`)
+  - `0:14` **`LayoutDecoupledVision` & OCR Inspector** ([`docmind-pdf-ingestion.html`](docs/diagrams/docmind-pdf-ingestion.html), `180°` scan recovery, Form 1040 `XY-Cut` vs ONNX & HTML `<table>` trace)
+  - `0:29` **Adaptive 3-Tier RAG & Citations** ([`docmind-rag-workflow.html`](docs/diagrams/docmind-rag-workflow.html), Form 1040 bbox auto-scroll, Tier-1 natural-language SQL totals, scoped Tier-2 XML XPath, Layer-1 TEI `MinScore` Hard Abstention)
+  - `1:03` **Studio Mindmap, Audio Overview & Notes** (`Pin to Note`, Mermaid mindmap, two-host Audio script with Web Speech fallback)
+  - `1:14` **Calibrated Eval, Settings & Account Quotas** (`76.0%` Recall@5 · `84.6%` Citation Accuracy · `90.0%` Faithfulness · `100%` Judge Coverage, decoupled providers, `demo.showcase@docmind.local`)
+- **Verified Demo API Cost (`Dec 2026` OpenAI Ledger):** **`$0.85`** total spend across **`1,574,930` tokens** and **`1,091` requests** (`gpt-4.1-mini` Chat/Vision OCR + `text-embedding-3-small`, `6.8%` prompt cache hit rate; stage/text SHA-256 caching + Tier-1 SQL + Layer-1 TEI abstention + pre-Stage-1 `1..20` PDF page capping).
+
 ## Run the demo
 
 For the PostgreSQL prompt registry, see the [operator runbook](docs/prompt-operations.md).
@@ -276,6 +289,7 @@ connectivity and vector availability only. It cannot confirm schema currency.
 ## Documentation and verification
 
 - [System Architecture Diagram (HTML)](docs/diagrams/docmind-architecture.html) · [3-Tier RAG Workflow (HTML)](docs/diagrams/docmind-rag-workflow.html) · [PDF Ingestion Workflow (HTML)](docs/diagrams/docmind-pdf-ingestion.html)
+- [Product Showcase Video (1080p MP4)](docs/images/docmind-showcase.mp4) · [Highlight Preview (GIF)](docs/images/docmind-showcase.gif) · [Demo Script](docs/DEMO-SCRIPT.md)
 - [Live Feature Inventory (`docs/FEATURES.md`)](docs/FEATURES.md)
 - [Specification](docs/SPEC.md)
 - [Business Specification (v3.1 Invariants)](docs/BUSINESS-SPEC.md)
