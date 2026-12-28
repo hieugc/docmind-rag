@@ -12,6 +12,7 @@ export type AuthModeState = "loading" | "DemoBypass" | "Enforced";
 export function useAdminAuth() {
   const [authMode, setAuthMode] = useState<AuthModeState>("loading");
   const [isAdminSession, setIsAdminSession] = useState(false);
+  const [hasActiveSession, setHasActiveSession] = useState(false);
   const [sessionLabel, setSessionLabel] = useState<string | null>(null);
   const [reloadTick, setReloadTick] = useState(0);
   const [adminKey, setAdminKeyState] = useState<string>(() => {
@@ -31,15 +32,15 @@ export function useAdminAuth() {
     ])
       .then(([healthBody, session]) => {
         if (controller.signal.aborted) return;
-        if (healthBody) {
-          setAuthMode(healthBody.authMode === "Enforced" ? "Enforced" : "DemoBypass");
-        }
+        setAuthMode(healthBody?.authMode === "DemoBypass" && session?.quota.isBypass ? "DemoBypass" : "Enforced");
+        setHasActiveSession(Boolean(session));
         setIsAdminSession(session?.quota.role === "Admin" && !session.quota.isBypass);
         setSessionLabel(session?.quota.label ?? null);
       })
       .catch(() => {
         if (!controller.signal.aborted) {
           setAuthMode("Enforced");
+          setHasActiveSession(false);
           setIsAdminSession(false);
         }
       });
@@ -58,6 +59,7 @@ export function useAdminAuth() {
     authMode,
     isDemoBypass: authMode === "DemoBypass",
     isAdminSession,
+    hasActiveSession,
     sessionLabel,
     adminKey,
     setAdminKey,

@@ -21,8 +21,8 @@ type TablePreview = {
   hasMoreRows: boolean; hasMoreColumns: boolean;
 };
 
-export function SourceViewerPanel({ citation, siblings, answer, onChoose, onClose, onFailure }: {
-  citation: Citation; siblings: Citation[]; answer?: string;
+export function SourceViewerPanel({ citation, siblings, answer, isAdmin = true, onChoose, onClose, onFailure }: {
+  citation: Citation; siblings: Citation[]; answer?: string; isAdmin?: boolean;
   onChoose: (citation: Citation) => void; onClose: () => void; onFailure: (error: unknown) => void;
 }) {
   const mode = viewerKind(citation);
@@ -33,7 +33,7 @@ export function SourceViewerPanel({ citation, siblings, answer, onChoose, onClos
   const [draftEdit, setDraftEdit] = useState<{ chunkId: string; text: string } | null>(null);
   const [status, setStatus] = useState<{ chunkId: string; text: string } | null>(null);
   const [working, setWorking] = useState(false);
-  const [canReOcr, setCanReOcr] = useState(false);
+  const [ocrPagesState, setOcrPagesState] = useState<{ documentId: string; pages: number[] } | null>(null);
   const [previewError, setPreviewError] = useState<string>();
   const handlePdfError = useCallback((error: unknown) => {
     setPreviewError(error instanceof Error ? error.message : "The PDF could not be rendered.");
@@ -46,6 +46,11 @@ export function SourceViewerPanel({ citation, siblings, answer, onChoose, onClos
   };
   const displayMeta = chunk?.sourceMeta ?? meta;
   const showsFigure = chunk?.isOcr || citation.isOcr;
+  const canReOcr = isAdmin
+    && mode === "pdf"
+    && !showsFigure
+    && ocrPagesState?.documentId === citation.documentId
+    && ocrPagesState.pages.includes(page);
 
   useEffect(() => {
     const request = new AbortController();
@@ -56,13 +61,13 @@ export function SourceViewerPanel({ citation, siblings, answer, onChoose, onClos
   }, [citation.documentId, onFailure]);
 
   useEffect(() => {
-    if (mode !== "pdf" || showsFigure) return;
+    if (!isAdmin || mode !== "pdf" || showsFigure) return;
     const request = new AbortController();
     void apiJson<{ pages: number[] }>(`/api/documents/${citation.documentId}/ocr-pages`, { signal: request.signal })
-      .then((result) => setCanReOcr(result.pages.includes(page)))
+      .then((result) => setOcrPagesState({ documentId: citation.documentId, pages: result.pages }))
       .catch((error) => { if (!request.signal.aborted) onFailure(error); });
     return () => request.abort();
-  }, [citation.documentId, mode, onFailure, page, showsFigure]);
+  }, [citation.documentId, isAdmin, mode, onFailure, page, showsFigure]);
 
   async function reOcr() {
     setWorking(true);
@@ -129,13 +134,13 @@ export function SourceViewerPanel({ citation, siblings, answer, onChoose, onClos
         {mode === "pdf" && <>
           <PdfCanvas path={path} page={page} bbox={displayMeta?.bbox} onError={handlePdfError} />
           {previewError && <p role="alert" className="text-xs text-tone-amber">{previewError}</p>}
-          {canReOcr && !showsFigure && <button type="button" className="ws-button" disabled={working} onClick={() => void reOcr()}>
+          {isAdmin && canReOcr && !showsFigure && <button type="button" className="ws-button" disabled={working} onClick={() => void reOcr()}>
             <RefreshCw size={13} /> Re-OCR Page (Bypass Cache)
           </button>}
         </>}
         {mode === "sheet" && <SheetEvidence key={`${citation.documentId}-${meta?.sheet}-${meta?.rowStart}`} citation={citation} answer={answer} onFailure={onFailure} />}
         {mode === "xml" && <XmlEvidence path={path} xpath={meta?.xpath} onFailure={onFailure} />}
-        {mode === "text" && !chunk && <p className="ws-card whitespace-pre-wrap break-words p-3 text-sm">{citation.snippet || "Open the original source to inspect it."}</p>}
+        {mode === "text" && (!chunk || !isAdmin) && <p className="ws-card whitespace-pre-wrap break-words p-3 text-sm">{chunk?.content || citation.snippet || "Open the original source to inspect it."}</p>}
 
         {mode === "pdf" && showsFigure && (
           <div className="ws-card space-y-2 p-3">
@@ -146,14 +151,17 @@ export function SourceViewerPanel({ citation, siblings, answer, onChoose, onClos
             </h3>
             {displayMeta?.figureUrl && <ProtectedFigure route={displayMeta.figureUrl} />}
             <textarea aria-label="Extracted Figure OCR" rows={5} className="ws-field w-full resize-y font-mono text-xs"
-              value={chunk ? draft : citation.snippet} readOnly={!chunk} onChange={(event) => setDraft(event.target.value)} />
-            <div className="flex flex-wrap justify-end gap-2">
-              <button type="button" className="ws-button" disabled={working} onClick={() => void reOcr()}><RefreshCw size={13} /> Re-OCR Page (Bypass Cache)</button>
-              <button type="button" className="ws-button ws-primary" disabled={working || !chunk || !draft.trim()} onClick={() => void save()}>Save &amp; Re-embed</button>
-            </div>
+              value={chunk ? draft : citation.snippet} readOnly={!isAdmin || !chunk}
+              onChange={isAdmin ? (event) => setDraft(event.target.value) : undefined} />
+            {isAdmin && (
+              <div className="flex flex-wrap justify-end gap-2">
+                <button type="button" className="ws-button" disabled={working} onClick={() => void reOcr()}><RefreshCw size={13} /> Re-OCR Page (Bypass Cache)</button>
+                <button type="button" className="ws-button ws-primary" disabled={working || !chunk || !draft.trim()} onClick={() => void save()}>Save &amp; Re-embed</button>
+              </div>
+            )}
           </div>
         )}
-        {mode === "text" && chunk && (
+        {mode === "text" && isAdmin && chunk && (
           <div className="ws-card p-3">
             <textarea aria-label="Chunk content" rows={8} className="ws-field w-full resize-y font-mono text-xs" value={draft}
               onChange={(event) => setDraft(event.target.value)} />

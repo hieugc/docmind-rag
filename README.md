@@ -57,6 +57,84 @@ pnpm install --frozen-lockfile
 pnpm dev
 ```
 
+## Public demo on Cloudflare
+
+The Worker serves the static Next.js export and proxies same-origin `/api/*` and
+`/health*` requests to DocMind.Api. The browser sends its session cookie to the
+Worker. With no configured origin or an unreachable tunnel, the UI offers email
+contact and API requests return `503 DEMO_OFFLINE`. A live API can still report
+`503 OCR_ENGINE_UNAVAILABLE` independently.
+
+### Build and check locally
+
+Use Node 22.13+ and pnpm 12.4.2 from the repository root.
+
+```bash
+pnpm --dir web install --frozen-lockfile
+pnpm --dir cloudflare install --frozen-lockfile
+pnpm --dir web build:cloudflare
+pnpm --dir cloudflare typegen
+pnpm --dir cloudflare typecheck
+pnpm --dir cloudflare test
+pnpm --dir cloudflare build:check
+pnpm --dir cloudflare exec wrangler dev --local --port 3000
+```
+
+Open `http://localhost:3000/login`. To use a local API, copy
+[`.dev.vars.example`](cloudflare/.dev.vars.example) to `cloudflare/.dev.vars` and
+restart Wrangler. Keep that local file untracked. The export clears
+`NEXT_PUBLIC_API_URL` and `NEXT_PUBLIC_DEV_ADMIN_KEY` for this build only.
+The default Next.js build keeps its existing API configuration.
+
+### Publish and operate a demo
+
+1. Use a dedicated demo database and storage root. Apply the
+   [migrations](#postgresql-migrations) and configure [PDF processing](#pdf-processing-and-recovery).
+   Set `ASPNETCORE_ENVIRONMENT=Production`, `Auth__Mode=Enforced`,
+   `Api__TrustCloudflareHeaders=true` and `Api__MaxUploadBytes=52428800`.
+   Inject unique `Auth__SigningKey` and `Auth__AdminApiKey` values at runtime.
+   Bind the API to `http://127.0.0.1:5080`. Keep account file limits below the
+   request limit to allow multipart overhead. The ingestion limit also applies.
+2. Use a [named Cloudflare Tunnel](https://developers.cloudflare.com/tunnel/)
+   pointing to that API. Export `DOCMIND_PUBLIC_TUNNEL_URL=https://your-tunnel.example.com`
+   with the actual HTTPS hostname and no trailing slash. Without this variable
+   the launcher starts a temporary `cloudflared` child, suitable for non-streaming
+   checks only. [Quick Tunnels do not support SSE chat](https://developers.cloudflare.com/tunnel/get-started/quick-tunnels/).
+3. Run `bash scripts/start_public_demo.sh --check` before publishing. It checks
+   Compose PostgreSQL (or `pg_isready` with `PGHOST` and `PGPORT`), local
+   production settings, anonymous rejection and readiness without opening a tunnel.
+4. **Remote changes require explicit approval.** Authenticate Wrangler against the
+   intended account and deploy with `pnpm --dir cloudflare exec wrangler deploy`.
+   Run `bash scripts/start_public_demo.sh` to verify the tunnel and set
+   `TUNNEL_ORIGIN_URL`. Both start and stop use [Wrangler secret updates](https://developers.cloudflare.com/workers/configuration/secrets/),
+   which publish a Worker version. Check the deployed URL with an upload and a
+   streamed answer. Keep the API and tunnel running throughout the session.
+5. Run `bash scripts/stop_public_demo.sh` to replace the origin with the disabled
+   value `offline`. The Quick Tunnel launcher terminates its own child.
+   Stop a separately managed named connector separately if its hostname should
+   also go offline. Confirm the Worker returns `503 DEMO_OFFLINE`.
+
+### Temporary accounts and retention
+
+Use `/login?tab=admin&next=/manage?tab=accounts` to provision a Recruiter.
+Users sign in at `/login` or redeem a token at `/invite`. They can upload,
+chat, use Studio and notes, and read citations. Management, evaluation, chunk
+editing and page OCR controls require Admin privileges in Enforced mode.
+
+**Purge Data permanently deletes workspace contents and files.** The Admin
+endpoint `DELETE /api/admin/accounts/{id}/data` retains the account, its current
+access state and numeric usage totals. Append `?revoke=true` to revoke access too.
+Quiesce uploads and writes before a manual reset. Admin and demo tenants are protected.
+
+In Enforced mode, expired accounts lose access immediately. Cleanup runs at
+startup and every `Auth__ExpiredAccountCleanupIntervalMinutes` (default 60).
+The default `Auth__ExpiredAccountPurgeGraceHours=24` allows renewal before
+purge. Set it to 0 for deletion on the first eligible pass. This applies to
+existing expired Recruiters as soon as the updated API starts. Review their
+expiration dates before rollout. Storage failures after the database commit
+can leave pending files. Check cleanup logs and retry failed manual resets
+before reopening an account.
+
 ## PDF processing and recovery
 
 PDF ingestion uses a single fail-fast `LayoutDecoupledVision` pipeline:

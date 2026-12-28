@@ -13,6 +13,7 @@ const {
   listProvisionedAccounts,
   patchProvisionedAccount,
   provisionAccount,
+  purgeAccountData,
   resetAdminSettings,
   testAdminAiConfig,
   updateAdminSettings,
@@ -330,4 +331,31 @@ test("frontend modules route all HTTP calls through web/lib/httpClient.ts and Pd
   assert.equal(workspaceApi.apiRequest, httpCore.apiRequest);
   assert.equal(workspaceApi.apiJson, httpCore.apiJson);
   assert.equal(adminRequest, httpCore.adminRequest);
+});
+
+test("purgeAccountData sends DELETE /api/admin/accounts/{id}/data with X-Admin-Key", async (t) => {
+  const fetchMock = t.mock.method(globalThis, "fetch", async () => Response.json({
+    accountId: "acct-1",
+    tenantId: "ten-1",
+    deletedDocuments: 3,
+    deletedNotebooks: 1,
+    deletedSessions: 2,
+    revoked: false,
+  }));
+
+  const res = await purgeAccountData("adm-secret", "acct-1");
+  assert.equal(res.deletedDocuments, 3);
+  const [url, init] = fetchMock.mock.calls[0].arguments;
+  assert.equal(url, origin + "/api/admin/accounts/acct-1/data");
+  assert.equal(init.method, "DELETE");
+  assert.equal(init.credentials, "include");
+  assert.equal(new Headers(init.headers).get("X-Admin-Key"), "adm-secret");
+});
+
+test("account reset requires explicit confirmation of permanent file and workspace deletion", async () => {
+  const fs = await import("node:fs");
+  const path = await import("node:path");
+  const panel = fs.readFileSync(path.resolve("components/manage/AccountsPanel.tsx"), "utf8");
+  assert.match(panel, /window\.confirm\([^]*permanently delete[^]*vectors[^]*uploaded files/i);
+  assert.ok(panel.indexOf("window.confirm(") < panel.indexOf("await purgeAccountData("));
 });

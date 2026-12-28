@@ -12,6 +12,15 @@ web/.next/
 web/out/
 web/.env*.local
 
+# Cloudflare Worker
+cloudflare/node_modules/
+cloudflare/dist/
+cloudflare/.wrangler/
+cloudflare/.dev.vars
+cloudflare/.dev.vars.*
+!cloudflare/.dev.vars.example
+cloudflare/worker-configuration.d.ts
+
 # Environment & local DB
 .env
 .env.local

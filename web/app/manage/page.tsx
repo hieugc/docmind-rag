@@ -1,6 +1,6 @@
 "use client";
 
-import { Suspense, useState } from "react";
+import { Suspense, useEffect, useState } from "react";
 import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
 import { Activity, ArrowLeft, BookOpen, LogIn, LogOut, ScanSearch, Settings2, SlidersHorizontal, StickyNote, Users } from "lucide-react";
@@ -30,7 +30,7 @@ const TABS: { id: ManageTab; label: string; icon: typeof BookOpen }[] = [
 function ManageConsoleContent() {
   const router = useRouter();
   const searchParams = useSearchParams();
-  const { authMode, isAdminSession } = useAdminAuth();
+  const { authMode, isAdminSession, hasActiveSession } = useAdminAuth();
   const signOut = useGuardedSignOut("/login?tab=admin");
   const rawTab = searchParams.get("tab");
   const activeTab = TABS.find((tab) => tab.id === rawTab)?.id ?? "notebooks";
@@ -40,6 +40,12 @@ function ManageConsoleContent() {
   const initialDocumentId = searchParams.get("documentId") ?? undefined;
   const rawPage = Number(searchParams.get("page") ?? "1");
   const initialPage = Number.isFinite(rawPage) && rawPage >= 1 ? rawPage : 1;
+  const canAccessManage = authMode === "DemoBypass" || (authMode === "Enforced" && isAdminSession);
+
+  useEffect(() => {
+    if (authMode !== "Enforced" || isAdminSession) return;
+    router.replace(hasActiveSession ? "/" : "/login?tab=admin&next=/manage");
+  }, [authMode, hasActiveSession, isAdminSession, router]);
 
   function selectTab(tabId: ManageTab) {
     if (tabId === activeTab) return;
@@ -55,6 +61,22 @@ function ManageConsoleContent() {
     params.set("tab", "notebooks");
     params.set("notebookId", targetNotebookId);
     router.push(`/manage?${params}${window.location.hash}`, { scroll: false });
+  }
+
+  if (!canAccessManage) {
+    return (
+      <div className="flex min-h-dvh flex-col items-center justify-center gap-3 bg-background px-4 text-center text-foreground">
+        <p className="text-sm font-medium">
+          {authMode === "loading" ? "Verifying management permissions…" : "Admin permissions required for the management console."}
+        </p>
+        <div className="flex flex-wrap justify-center gap-2">
+          <Link href="/" className="dm-button">Return to Workspace</Link>
+          {authMode === "Enforced" && !hasActiveSession && (
+            <Link href="/login?tab=admin&next=/manage" className="dm-button dm-primary">Admin Sign-In</Link>
+          )}
+        </div>
+      </div>
+    );
   }
 
   return (

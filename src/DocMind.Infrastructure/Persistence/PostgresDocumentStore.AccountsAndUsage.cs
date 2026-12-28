@@ -294,4 +294,137 @@ public sealed partial class PostgresDocumentStore
             ResetAtUtc: acct.QuotaResetAtUtc,
             ExpiresAtUtc: acct.ExpiresAtUtc);
     }
+
+    public async Task<IReadOnlyList<Guid>> ListExpiredRecruiterAccountIdsForPurgeAsync(
+        DateTimeOffset expiredBeforeUtc,
+        Guid protectedDemoTenantId,
+        CancellationToken ct = default)
+        => await db.ProvisionedAccounts
+            .IgnoreQueryFilters()
+            .AsNoTracking()
+            .Where(a => a.Role == AccountRole.Recruiter
+                && a.TenantId != protectedDemoTenantId
+                && a.ExpiresAtUtc <= expiredBeforeUtc
+                && (!a.IsRevoked
+                    || db.Notebooks.Any(n => n.TenantId == a.TenantId)
+                    || db.Documents.Any(d => d.TenantId == a.TenantId)
+                    || db.Notes.Any(n => n.TenantId == a.TenantId)
+                    || db.StudioArtifacts.Any(s => s.TenantId == a.TenantId)
+                    || db.ChatSessions.Any(s => s.TenantId == a.TenantId)
+                    || db.ChatMessages.Any(m => m.TenantId == a.TenantId)
+                    || db.EvalRuns.Any(e => e.TenantId == a.TenantId)
+                    || db.IngestionJobs.Any(j => j.TenantId == a.TenantId)
+                    || db.Set<ObjectDeletionIntent>().Any(o => o.TenantId == a.TenantId)
+                    || db.OcrCacheEntries.Any(c => c.TenantId == a.TenantId)
+                    || db.EmbeddingCacheEntries.Any(c => c.TenantId == a.TenantId)))
+            .OrderBy(a => a.ExpiresAtUtc)
+            .Take(MaxListResults)
+            .Select(a => a.Id)
+            .ToListAsync(ct);
+
+    public async Task CompletePurgeStorageAsync(AccountDataPurgeResult purge, CancellationToken ct = default)
+    {
+        var ids = purge.PurgedDocumentIds.Append(Guid.Empty).ToArray();
+        await db.Set<ObjectDeletionIntent>().IgnoreQueryFilters()
+            .Where(i => i.TenantId == purge.TenantId && ids.Contains(i.DocumentId))
+            .ExecuteDeleteAsync(ct);
+    }
+
+    public async Task<AccountDataPurgeResult?> PurgeRecruiterTenantDataAsync(
+        Guid accountId,
+        Guid protectedDemoTenantId,
+        bool revokeAccount,
+        DateTimeOffset? expiredBeforeUtc = null,
+        CancellationToken ct = default)
+    {
+        await using var tx = await db.Database.BeginTransactionAsync(ct);
+        // Serialize against +TTL and recheck the same cutoff used by the scan.
+        var account = await db.ProvisionedAccounts
+            .FromSql($"SELECT * FROM provisioned_accounts WHERE \"Id\" = {accountId} FOR UPDATE")
+            .AsNoTracking()
+            .SingleOrDefaultAsync(ct);
+        if (account is null || account.ExpiresAtUtc > expiredBeforeUtc) return null;
+
+        if (account.Role != AccountRole.Recruiter || account.TenantId == protectedDemoTenantId)
+            throw new ProtectedAccountPurgeException(accountId);
+
+        var tenantId = account.TenantId;
+        // Persist retry work in the same transaction as the rows it protects.
+        await db.Database.ExecuteSqlInterpolatedAsync($"""
+            INSERT INTO object_deletion_intents ("TenantId", "DocumentId", "CreatedAtUtc")
+            SELECT "TenantId", "Id", clock_timestamp() FROM documents WHERE "TenantId" = {tenantId}
+            ON CONFLICT ("TenantId", "DocumentId") DO NOTHING
+            """, ct);
+        if (expiredBeforeUtc.HasValue)
+        {
+            // Only an expired account may retry a tenant-wide delete (including PDF stages).
+            await db.Database.ExecuteSqlInterpolatedAsync($"""
+                INSERT INTO object_deletion_intents ("TenantId", "DocumentId", "CreatedAtUtc")
+                VALUES ({tenantId}, {Guid.Empty}, clock_timestamp())
+                ON CONFLICT ("TenantId", "DocumentId") DO NOTHING
+                """, ct);
+        }
+        var purgedDocumentIds = await db.Set<ObjectDeletionIntent>().IgnoreQueryFilters()
+            .Where(i => i.TenantId == tenantId && i.DocumentId != Guid.Empty)
+            .Select(i => i.DocumentId)
+            .ToListAsync(ct);
+
+        // Delete child/FK-constrained rows in deterministic bottom-up order while keeping
+        // the ProvisionedAccount row and numeric daily usage counters for Admin spend tracking.
+        await db.Chunks.IgnoreQueryFilters()
+            .Where(c => c.Document != null && c.Document.TenantId == tenantId)
+            .ExecuteDeleteAsync(ct);
+
+        await db.Nodes.IgnoreQueryFilters()
+            .Where(n => n.TenantId == tenantId && n.ParentId != null)
+            .ExecuteUpdateAsync(s => s.SetProperty(n => n.ParentId, (Guid?)null), ct);
+        await db.Nodes.IgnoreQueryFilters()
+            .Where(n => n.TenantId == tenantId)
+            .ExecuteDeleteAsync(ct);
+
+        await db.SheetRows.IgnoreQueryFilters()
+            .Where(r => db.Sheets.IgnoreQueryFilters().Any(sh => sh.Id == r.SheetId && sh.TenantId == tenantId))
+            .ExecuteDeleteAsync(ct);
+        await db.Sheets.IgnoreQueryFilters()
+            .Where(sh => sh.TenantId == tenantId)
+            .ExecuteDeleteAsync(ct);
+
+        var deletedDocuments = await db.Documents.IgnoreQueryFilters()
+            .Where(d => d.TenantId == tenantId)
+            .ExecuteDeleteAsync(ct);
+        var deletedNotebooks = await db.Notebooks.IgnoreQueryFilters()
+            .Where(n => n.TenantId == tenantId)
+            .ExecuteDeleteAsync(ct);
+
+        await db.StudioArtifacts.IgnoreQueryFilters().Where(x => x.TenantId == tenantId).ExecuteDeleteAsync(ct);
+        await db.Notes.IgnoreQueryFilters().Where(x => x.TenantId == tenantId).ExecuteDeleteAsync(ct);
+        await db.IngestionJobs.IgnoreQueryFilters().Where(x => x.TenantId == tenantId).ExecuteDeleteAsync(ct);
+        await db.ChatMessages.IgnoreQueryFilters().Where(x => x.TenantId == tenantId).ExecuteDeleteAsync(ct);
+        var deletedSessions = await db.ChatSessions.IgnoreQueryFilters()
+            .Where(x => x.TenantId == tenantId)
+            .ExecuteDeleteAsync(ct);
+        await db.EvalRuns.IgnoreQueryFilters().Where(x => x.TenantId == tenantId).ExecuteDeleteAsync(ct);
+        await db.OcrCacheEntries.IgnoreQueryFilters().Where(x => x.TenantId == tenantId).ExecuteDeleteAsync(ct);
+        await db.EmbeddingCacheEntries.IgnoreQueryFilters().Where(x => x.TenantId == tenantId).ExecuteDeleteAsync(ct);
+
+        var revokedNow = account.IsRevoked;
+        if (revokeAccount && !account.IsRevoked)
+        {
+            await db.ProvisionedAccounts
+                .Where(a => a.Id == accountId)
+                .ExecuteUpdateAsync(s => s.SetProperty(a => a.IsRevoked, true), ct);
+            revokedNow = true;
+        }
+
+        await tx.CommitAsync(ct);
+
+        return new AccountDataPurgeResult(
+            account.Id,
+            tenantId,
+            deletedDocuments,
+            deletedNotebooks,
+            deletedSessions,
+            purgedDocumentIds,
+            revokedNow);
+    }
 }

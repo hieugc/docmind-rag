@@ -42,7 +42,7 @@ export function ChatWorkspacePanel({ notebookId, messages, scope, busy, failure,
   const generation = useRef<AbortController | null>(null);
   const selected = STUDIO.find((entry) => entry.type === tab);
   const artifact = artifacts.find((entry) => entry.type === selected?.serverType);
-  const locked = !authReady || failure?.status === 429 || failure?.status === 403;
+  const locked = !authReady || failure?.status === 429 || failure?.status === 403 || failure?.code === "DEMO_OFFLINE";
 
   useEffect(() => {
     if (tab === null) end.current?.scrollIntoView({ block: "end" });
@@ -97,7 +97,7 @@ export function ChatWorkspacePanel({ notebookId, messages, scope, busy, failure,
             onClick={() => void generate(true)}><Headphones size={13} /> Audio Overview</button>
         </nav>
       </div>
-      {failure && (
+      {failure && failure.code !== "DEMO_OFFLINE" && (
         <div role="alert" className="mx-3 mt-3 flex flex-wrap items-start gap-2 rounded-xl border border-rose-500/60 bg-rose-500/10 p-3 text-xs text-tone-rose sm:mx-5">
           <ShieldAlert size={16} className="shrink-0" />
           <span className="min-w-0 flex-1 break-words">

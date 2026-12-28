@@ -61,6 +61,8 @@ internal sealed class DurableIngestionWorker(IServiceScopeFactory scopes, IInges
                     if (deletion.CreatedAtUtc > clock.GetUtcNow().AddMinutes(-2)) continue;
                     using var scope = TenantScope(deletion.TenantId);
                     await objects.DeletePrefixAsync(DocumentObjectKeys.Prefix(deletion.TenantId, deletion.DocumentId), ct);
+                    await scope.ServiceProvider.GetRequiredService<IOcrPageStorage>()
+                        .DeleteDocumentPagesAsync(deletion.DocumentId, ct);
                     await scope.ServiceProvider.GetRequiredService<IDurableIngestionStore>()
                         .MarkObjectDeletionCompleteAsync(deletion.DocumentId, ct);
                 }

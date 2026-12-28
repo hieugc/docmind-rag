@@ -196,3 +196,32 @@ public interface IDocumentStore
         int maxTokens,
         CancellationToken ct = default);
 }
+
+public sealed record AccountDataPurgeResult(
+    Guid AccountId,
+    Guid TenantId,
+    int DeletedDocuments,
+    int DeletedNotebooks,
+    int DeletedSessions,
+    IReadOnlyList<Guid> PurgedDocumentIds,
+    bool Revoked);
+
+public sealed class ProtectedAccountPurgeException(Guid accountId)
+    : InvalidOperationException($"Account {accountId} is protected and cannot be purged.");
+
+public interface IAccountLifecycleStore
+{
+    Task CompletePurgeStorageAsync(AccountDataPurgeResult purge, CancellationToken ct = default);
+
+    Task<AccountDataPurgeResult?> PurgeRecruiterTenantDataAsync(
+        Guid accountId,
+        Guid protectedDemoTenantId,
+        bool revokeAccount,
+        DateTimeOffset? expiredBeforeUtc = null,
+        CancellationToken ct = default);
+
+    Task<IReadOnlyList<Guid>> ListExpiredRecruiterAccountIdsForPurgeAsync(
+        DateTimeOffset expiredBeforeUtc,
+        Guid protectedDemoTenantId,
+        CancellationToken ct = default);
+}

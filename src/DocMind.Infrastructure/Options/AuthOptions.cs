@@ -11,4 +11,6 @@ public sealed class AuthOptions
     public string SigningKey { get; set; } = "docmind-dev-signing-key-change-in-production-32bytes!";
     public string AdminApiKey { get; set; } = "docmind-admin-dev-key";
     public Guid DemoTenantId { get; set; } = Guid.Parse("11111111-1111-1111-1111-111111111111");
+    public int ExpiredAccountPurgeGraceHours { get; set; } = 24;
+    public int ExpiredAccountCleanupIntervalMinutes { get; set; } = 60;
 }

@@ -18,6 +18,8 @@ public static class AuthAndAdminEndpoints
         app.MapGet("/api/health", async (
             AiModelRouter router,
             IOptions<AuthOptions> auth,
+            IOptions<ApiOptions> api,
+            IWebHostEnvironment environment,
             IReranker reranker,
             CancellationToken ct) =>
         {
@@ -36,6 +38,10 @@ public static class AuthAndAdminEndpoints
                 embeddingModel = resolvedEmb.Model,
                 store = storeType,
                 authMode = auth.Value.Mode,
+                publicDemoReady = environment.IsProduction()
+                    && auth.Value.Mode.Equals("Enforced", StringComparison.OrdinalIgnoreCase)
+                    && api.Value.TrustCloudflareHeaders
+                    && api.Value.MaxUploadBytes is > 0 and <= 50L * 1024 * 1024,
                 rerankEnabled = reranker.IsEnabled
             });
         });
@@ -74,13 +80,7 @@ public static class AuthAndAdminEndpoints
             var claims = new AuthClaimPayload(account.Id, account.TenantId, account.Role.ToString(), account.Label, account.ExpiresAtUtc);
             var jwt = tokenSvc.CreateSignedToken(claims);
 
-            httpContext.Response.Cookies.Append(AuthItemKeys.CookieName, jwt, new CookieOptions
-            {
-                HttpOnly = true,
-                Secure = !env.IsDevelopment() || httpContext.Request.IsHttps,
-                SameSite = SameSiteMode.Lax,
-                Expires = account.ExpiresAtUtc
-            });
+            httpContext.Response.Cookies.Append(AuthItemKeys.CookieName, jwt, BuildSessionCookieOptions(httpContext, env, account.ExpiresAtUtc));
 
             return Results.Ok(new
             {
@@ -412,6 +412,42 @@ public static class AuthAndAdminEndpoints
             var account = await store.PatchAccountAsync(id, new AccountPatch(IsRevoked: true), ct);
             if (account is null) return Results.NotFound();
             return Results.Ok(new { account.Id, account.IsRevoked });
+        });
+
+        app.MapDelete("/api/admin/accounts/{id:guid}/data", async (
+            Guid id,
+            IAccountLifecycleStore lifecycleStore,
+            IObjectStorage objects,
+            IOcrPageStorage pageStorage,
+            IOptions<AuthOptions> auth,
+            bool revoke = false,
+            CancellationToken ct = default) =>
+        {
+            try
+            {
+                var result = await lifecycleStore.PurgeRecruiterTenantDataAsync(
+                    id,
+                    auth.Value.DemoTenantId,
+                    revokeAccount: revoke,
+                    ct: ct);
+                if (result is null) return Results.NotFound();
+
+                await AccountPurgeStorage.DeleteAsync(result, objects, pageStorage, lifecycleStore, ct);
+
+                return Results.Ok(new
+                {
+                    accountId = result.AccountId,
+                    tenantId = result.TenantId,
+                    deletedDocuments = result.DeletedDocuments,
+                    deletedNotebooks = result.DeletedNotebooks,
+                    deletedSessions = result.DeletedSessions,
+                    revoked = result.Revoked
+                });
+            }
+            catch (ProtectedAccountPurgeException ex)
+            {
+                return Results.Conflict(new { error = ex.Message, code = "cannot_purge_protected_account" });
+            }
         });
     }
 

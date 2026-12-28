@@ -1,13 +1,17 @@
 "use client";
 
-import { Suspense, useState } from "react";
+import { Suspense, useEffect, useState } from "react";
 import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
-import { AlertCircle, ArrowRight, BookOpen, KeyRound, Lock, Mail, ShieldCheck, Ticket } from "lucide-react";
+import { AlertCircle, ArrowRight, BookOpen, KeyRound, Lock, Mail, ServerOff, ShieldCheck, Ticket } from "lucide-react";
 import {
+  type DemoOfflineInfo,
   extractErrorMessage,
+  fetchDemoBackendStatus,
+  isDemoOfflineError,
   loginWithAdminKey,
   loginWithPassword,
+  PUBLIC_DEMO_EMAIL,
   redeemInviteToken,
   sanitizeNextPath,
   sanitizeUserNextPath,
@@ -19,10 +23,11 @@ function UnifiedLoginContent() {
   const router = useRouter();
   const searchParams = useSearchParams();
   const rawTab = searchParams.get("tab");
+  const allowAdminTab = rawTab === "admin";
   const initialToken = searchParams.get("token") ?? "";
   const nextPath = searchParams.get("next");
 
-  const [activeTab, setActiveTab] = useState<LoginTab>(rawTab === "admin" ? "admin" : "user");
+  const [activeTab, setActiveTab] = useState<LoginTab>(allowAdminTab ? "admin" : "user");
   const [useInvite, setUseInvite] = useState(Boolean(initialToken));
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
@@ -30,6 +35,19 @@ function UnifiedLoginContent() {
   const [adminKey, setAdminKey] = useState("");
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [offlineInfo, setOfflineInfo] = useState<DemoOfflineInfo | null>(null);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    void fetchDemoBackendStatus(controller.signal)
+      .then((status) => {
+        if (!controller.signal.aborted) {
+          setOfflineInfo(status.offline ? status : null);
+        }
+      })
+      .catch(() => {});
+    return () => controller.abort();
+  }, []);
 
   async function handleUserPasswordLogin(e: React.FormEvent) {
     e.preventDefault();
@@ -40,6 +58,8 @@ function UnifiedLoginContent() {
       await loginWithPassword(email.trim(), password);
       router.push(sanitizeUserNextPath(nextPath));
     } catch (err) {
+      const offline = isDemoOfflineError(err);
+      if (offline.offline) setOfflineInfo(offline);
       setError(extractErrorMessage(err, "Invalid email or password."));
     } finally {
       setSubmitting(false);
@@ -55,6 +75,8 @@ function UnifiedLoginContent() {
       await redeemInviteToken(inviteToken.trim());
       router.push(sanitizeUserNextPath(nextPath));
     } catch (err) {
+      const offline = isDemoOfflineError(err);
+      if (offline.offline) setOfflineInfo(offline);
       setError(extractErrorMessage(err, "Invalid, expired, or revoked invite token."));
     } finally {
       setSubmitting(false);
@@ -70,11 +92,16 @@ function UnifiedLoginContent() {
       await loginWithAdminKey(adminKey.trim());
       router.push(sanitizeNextPath(nextPath, "/manage"));
     } catch (err) {
+      const offline = isDemoOfflineError(err);
+      if (offline.offline) setOfflineInfo(offline);
       setError(extractErrorMessage(err, "Invalid admin key."));
     } finally {
       setSubmitting(false);
     }
   }
+
+  const effectiveTab: LoginTab = allowAdminTab ? activeTab : "user";
+  const demoContactEmail = offlineInfo?.contactEmail ?? PUBLIC_DEMO_EMAIL;
 
   return (
     <div className="flex min-h-dvh flex-col justify-between bg-background px-4 py-6 text-foreground">
@@ -85,49 +112,76 @@ function UnifiedLoginContent() {
               <span className="dm-brand size-9"><BookOpen className="size-4" /></span>
               <div>
                 <h1 className="text-xl font-semibold tracking-tight">DocMind Sign-In</h1>
-                <p className="text-xs text-ws-muted">Sign in with your provisioned account or admin key</p>
+                <p className="text-xs text-ws-muted">
+                  {allowAdminTab
+                    ? "Sign in with your provisioned user account or admin key"
+                    : "Sign in with your temporary demo account or invite token"}
+                </p>
               </div>
             </div>
           </header>
 
-          <div
-            role="tablist"
-            aria-label="Authentication mode"
-            className="grid grid-cols-2 gap-1 rounded-md border border-ws-line bg-ws-rail p-1"
-          >
-            <button
-              type="button"
-              role="tab"
-              aria-selected={activeTab === "user"}
-              onClick={() => {
-                setActiveTab("user");
-                setError(null);
-              }}
-              className={`min-h-9 rounded px-3 text-xs font-medium transition-colors ${
-                activeTab === "user"
-                  ? "border border-ws-line bg-ws-hover text-foreground"
-                  : "border border-transparent text-ws-muted hover:text-foreground"
-              }`}
+          {offlineInfo?.offline && (
+            <div role="status" className="flex flex-col gap-2 rounded-md border border-amber-500/40 bg-amber-500/10 px-3 py-2.5 text-xs text-tone-amber">
+              <div className="flex items-start gap-2">
+                <ServerOff className="mt-0.5 size-4 shrink-0 text-amber-500" />
+                <div className="min-w-0 flex-1 space-y-1">
+                  <p className="font-medium">Live AI Backend Offline — Request Access by Email</p>
+                  <p className="break-words text-ws-muted">
+                    The local inference backend is currently offline. Email{" "}
+                    <a
+                      href={`mailto:${demoContactEmail}?subject=${encodeURIComponent("DocMind RAG Live Demo Request")}`}
+                      className="font-medium text-tone-amber underline"
+                    >
+                      {demoContactEmail}
+                    </a>{" "}
+                    to start a live test session.
+                  </p>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {allowAdminTab && (
+            <div
+              role="tablist"
+              aria-label="Authentication mode"
+              className="grid grid-cols-2 gap-1 rounded-md border border-ws-line bg-ws-rail p-1"
             >
-              User Sign-In
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={activeTab === "admin"}
-              onClick={() => {
-                setActiveTab("admin");
-                setError(null);
-              }}
-              className={`min-h-9 rounded px-3 text-xs font-medium transition-colors ${
-                activeTab === "admin"
-                  ? "border border-ws-line bg-ws-hover text-foreground"
-                  : "border border-transparent text-ws-muted hover:text-foreground"
-              }`}
-            >
-              Admin Sign-In
-            </button>
-          </div>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={effectiveTab === "user"}
+                onClick={() => {
+                  setActiveTab("user");
+                  setError(null);
+                }}
+                className={`min-h-9 rounded px-3 text-xs font-medium transition-colors ${
+                  effectiveTab === "user"
+                    ? "border border-ws-line bg-ws-hover text-foreground"
+                    : "border border-transparent text-ws-muted hover:text-foreground"
+                }`}
+              >
+                User Sign-In
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={effectiveTab === "admin"}
+                onClick={() => {
+                  setActiveTab("admin");
+                  setError(null);
+                }}
+                className={`min-h-9 rounded px-3 text-xs font-medium transition-colors ${
+                  effectiveTab === "admin"
+                    ? "border border-ws-line bg-ws-hover text-foreground"
+                    : "border border-transparent text-ws-muted hover:text-foreground"
+                }`}
+              >
+                Admin Sign-In
+              </button>
+            </div>
+          )}
 
           {error && (
             <div role="alert" className="flex items-start gap-2 rounded-md border border-rose-500/40 bg-rose-500/10 px-3 py-2.5 text-xs text-tone-rose">
@@ -136,7 +190,7 @@ function UnifiedLoginContent() {
             </div>
           )}
 
-          {activeTab === "user" ? (
+          {effectiveTab === "user" ? (
             <section role="tabpanel" aria-label="User Sign-In" className="flex flex-col gap-4">
               {!useInvite ? (
                 <form onSubmit={(e) => void handleUserPasswordLogin(e)} className="flex flex-col gap-3.5">
@@ -224,7 +278,14 @@ function UnifiedLoginContent() {
                   {useInvite ? "Sign in with Email & Password instead" : "Use Invite Token instead"}
                 </button>
                 <p className="text-center text-[11px] text-ws-muted">
-                  Accounts are provisioned by an administrator. Self-signup is disabled.
+                  Need a temporary evaluation account? Contact{" "}
+                  <a
+                    href={`mailto:${demoContactEmail}?subject=${encodeURIComponent("DocMind RAG Demo Access Request")}`}
+                    className="font-medium text-tone-indigo underline hover:opacity-80"
+                  >
+                    {demoContactEmail}
+                  </a>
+                  . Self-signup is disabled.
                 </p>
               </div>
             </section>
@@ -265,7 +326,7 @@ function UnifiedLoginContent() {
       </div>
 
       <footer className="mx-auto flex w-full max-w-4xl flex-wrap items-center justify-between gap-2 border-t border-ws-line pt-4 text-[11px] text-ws-muted">
-        <span>DocMind RAG · Provisioned access &amp; admin console</span>
+        <span>DocMind RAG · Provisioned access</span>
         <Link href="/" className="text-ws-muted hover:text-foreground">Return to Workspace</Link>
       </footer>
     </div>

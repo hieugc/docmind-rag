@@ -210,7 +210,9 @@ public sealed partial class PostgresDocumentStore : IDurableIngestionStore
     }
 
     public async Task<IReadOnlyList<ObjectDeletionIntent>> ListObjectDeletionsAsync(CancellationToken ct = default)
-        => await db.Set<ObjectDeletionIntent>().IgnoreQueryFilters().AsNoTracking().OrderBy(item => item.CreatedAtUtc)
+        => await db.Set<ObjectDeletionIntent>().IgnoreQueryFilters().AsNoTracking()
+            .Where(item => item.DocumentId != Guid.Empty)
+            .OrderBy(item => item.CreatedAtUtc)
             .Take(32).ToListAsync(ct);
 
     public async Task MarkObjectDeletionCompleteAsync(Guid documentId, CancellationToken ct = default)

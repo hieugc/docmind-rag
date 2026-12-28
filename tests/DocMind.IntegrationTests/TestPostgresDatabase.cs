@@ -79,6 +79,7 @@ internal sealed class TestPostgresDatabase : IDisposable
         services.AddScoped<IEmbeddingCacheStore>(sp => sp.GetRequiredService<PostgresDocumentStore>());
         services.AddScoped<IOcrUsageStore>(sp => sp.GetRequiredService<PostgresDocumentStore>());
         services.AddScoped<IAccountUsageStore>(sp => sp.GetRequiredService<PostgresDocumentStore>());
+        services.AddScoped<IAccountLifecycleStore>(sp => sp.GetRequiredService<PostgresDocumentStore>());
         services.AddScoped<IPageChunkStore>(sp => sp.GetRequiredService<PostgresDocumentStore>());
         services.AddScoped<IDocumentTreeStore>(sp => sp.GetRequiredService<PostgresDocumentStore>());
         if (includeDurableStore)

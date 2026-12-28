@@ -1,0 +1,3 @@
+# Copy to .dev.vars for local `wrangler dev` testing against local DocMind.Api.
+# Leave blank to simulate sleeping origin (`503 DEMO_OFFLINE`).
+TUNNEL_ORIGIN_URL=http://127.0.0.1:5080

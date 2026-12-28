@@ -7,13 +7,22 @@ export class HttpError extends Error {
   readonly resetAtUtc?: string;
   readonly code?: string;
   readonly reason?: string;
+  readonly contactEmail?: string;
 
-  constructor(status: number, message: string, resetAtUtc?: string, code?: string, reason?: string) {
+  constructor(
+    status: number,
+    message: string,
+    resetAtUtc?: string,
+    code?: string,
+    reason?: string,
+    contactEmail?: string,
+  ) {
     super(message);
     this.status = status;
     this.resetAtUtc = resetAtUtc;
     this.code = code;
     this.reason = reason;
+    this.contactEmail = contactEmail;
   }
 }
 
@@ -88,6 +97,7 @@ export async function httpRequest(path: string, options: HttpRequestOptions = {}
     detail?.resetAtUtc,
     typeof detail?.code === "string" ? detail.code : undefined,
     typeof detail?.reason === "string" ? detail.reason : undefined,
+    typeof detail?.contactEmail === "string" ? detail.contactEmail : undefined,
   );
 }
 

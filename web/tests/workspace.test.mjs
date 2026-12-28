@@ -697,3 +697,55 @@ test("global upload store tracks per-notebook active summaries and headers mount
   const emptyRef = store.getActiveUploadSummaries();
   assert.equal(store.getActiveUploadSummaries(), emptyRef);
 });
+
+test("public demo isolates User vs Admin UI surfaces and surfaces 503 DEMO_OFFLINE cleanly", async (t) => {
+  const fs = await import("node:fs");
+  const homePage = fs.readFileSync(new URL("../app/page.tsx", import.meta.url), "utf8");
+  const managePage = fs.readFileSync(new URL("../app/manage/page.tsx", import.meta.url), "utf8");
+  const loginPage = fs.readFileSync(new URL("../app/login/page.tsx", import.meta.url), "utf8");
+  const viewerPanel = fs.readFileSync(new URL("../components/workspace/SourceViewerPanel.tsx", import.meta.url), "utf8");
+
+  assert.match(homePage, /const isAdminUser = Boolean\(quota && \(quota\.isBypass \|\| quota\.role === "Admin"\)\)/);
+  assert.match(homePage, /<SourceViewerPanel\s+key=\{citation\.documentId\}[^]*isAdmin=\{isAdminUser\}/);
+  assert.match(managePage, /if \(!canAccessManage\)/);
+  assert.match(loginPage, /allowAdminTab/);
+  assert.match(viewerPanel, /isAdmin = true/);
+  assert.match(viewerPanel, /if \(!isAdmin \|\| mode !== "pdf" \|\| showsFigure\)/);
+
+  const { isDemoOfflineError, fetchDemoBackendStatus } = await import("../lib/authClient.ts");
+  t.mock.method(globalThis, "fetch", async () => Response.json(
+    { code: "DEMO_OFFLINE", error: "Origin sleeping", contactEmail: "owner@example.com" },
+    { status: 503 },
+  ));
+
+  const status = await fetchDemoBackendStatus();
+  assert.equal(status.offline, true);
+  assert.equal(status.contactEmail, "owner@example.com");
+
+  await assert.rejects(apiRequest("/api/auth/login"), (err) => {
+    const info = isDemoOfflineError(err);
+    assert.equal(info.offline, true);
+    assert.equal(info.contactEmail, "owner@example.com");
+    assert.equal(failureFrom(err).code, "DEMO_OFFLINE");
+    assert.equal(failureFrom(err).contactEmail, "owner@example.com");
+    return true;
+  });
+});
+
+test("user redirects stay local and avoid management shortcuts", async () => {
+  const { sanitizeUserNextPath, sanitizeNextPath } = await import("../lib/authClient.ts");
+  for (const path of ["/admin?tab=accounts", "/manage#settings", "/eval", "/notebooks", "/a/../manage", "/%61dmin"]) {
+    assert.equal(sanitizeUserNextPath(path), "/", path);
+  }
+  assert.equal(sanitizeNextPath("/\\example.org"), "/");
+  assert.equal(sanitizeUserNextPath("/?notebookId=123"), "/?notebookId=123");
+});
+
+test("a live origin with an unavailable OCR engine is not a sleeping demo", async (t) => {
+  const { fetchDemoBackendStatus, fetchSessionStatus } = await import("../lib/authClient.ts");
+  t.mock.method(globalThis, "fetch", async () => Response.json(
+    { code: "OCR_ENGINE_UNAVAILABLE", error: "Missing engine" }, { status: 503 },
+  ));
+  await assert.rejects(fetchSessionStatus(), { code: "OCR_ENGINE_UNAVAILABLE" });
+  assert.equal((await fetchDemoBackendStatus()).offline, false);
+});

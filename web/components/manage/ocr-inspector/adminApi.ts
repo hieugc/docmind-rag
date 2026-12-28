@@ -207,6 +207,23 @@ export async function patchProvisionedAccount(
   return res.json();
 }
 
+export async function purgeAccountData(
+  adminKey: string,
+  id: string,
+): Promise<{
+  accountId: string;
+  tenantId: string;
+  deletedDocuments: number;
+  deletedNotebooks: number;
+  deletedSessions: number;
+  revoked: boolean;
+}> {
+  const res = await adminRequest(`/api/admin/accounts/${id}/data`, adminKey, {
+    method: "DELETE",
+  });
+  return res.json();
+}
+
 export function buildOverlayBoxes(
   diagnostics: OcrPageDiagnostics,
   options: { showAbandon: boolean; orderMode: "xycut" | "onnx" },

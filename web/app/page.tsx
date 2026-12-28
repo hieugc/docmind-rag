@@ -2,7 +2,7 @@
 
 import Link from "next/link";
 import { useState } from "react";
-import { Activity, BookOpen, FolderPlus, History, Layers3, LogIn, LogOut, Settings2, ShieldAlert, StickyNote, Trash2, X } from "lucide-react";
+import { Activity, BookOpen, FolderPlus, History, Layers3, LogIn, LogOut, Mail, Settings2, ShieldAlert, StickyNote, Trash2, X } from "lucide-react";
 import { SignOutConfirmModal } from "@/components/auth/SignOutConfirmModal";
 import { useGuardedSignOut } from "@/components/auth/useGuardedSignOut";
 import { AudioPlayer } from "@/components/workspace/AudioPlayer";
@@ -12,6 +12,7 @@ import { NotesDrawer } from "@/components/workspace/NotesDrawer";
 import { SourceViewerPanel } from "@/components/workspace/SourceViewerPanel";
 import { sourceScope, TreeSourcesPanel, type TreeSelections } from "@/components/workspace/TreeSourcesPanel";
 import { AppTourButton } from "@/components/tour/AppTourButton";
+import { PUBLIC_DEMO_EMAIL } from "@/lib/authClient";
 import type { AudioOverview, Citation, SourceDocument } from "@/components/workspace/types";
 import { useWorkspace } from "@/components/workspace/useWorkspace";
 
@@ -25,6 +26,7 @@ export default function Home() {
   const { notebookId, quota, failure, engineStatus } = workspace;
   const filesUsed = quota?.documentsUsed ?? workspace.docs.length;
   const maxFiles = quota?.maxDocuments ?? 10;
+  const isAdminUser = Boolean(quota && (quota.isBypass || quota.role === "Admin"));
 
   return (
     <div className="flex h-dvh min-w-0 flex-col overflow-hidden bg-background text-foreground">
@@ -69,9 +71,11 @@ export default function Home() {
             buttonClassName="ws-button"
             onSelectNotebook={(id) => void workspace.selectNotebook(id)}
           />
-          <Link className="ws-button" href={notebookId ? `/manage?notebookId=${encodeURIComponent(notebookId)}` : "/manage"}><Settings2 size={13} /> Manage</Link>
-          {(!quota || quota.isBypass || quota.role === "Admin") && (
-            <Link className="ws-button" href="/manage?tab=eval"><Activity size={13} /> Eval</Link>
+          {isAdminUser && (
+            <>
+              <Link className="ws-button" href={notebookId ? `/manage?notebookId=${encodeURIComponent(notebookId)}` : "/manage"}><Settings2 size={13} /> Manage</Link>
+              <Link className="ws-button" href="/manage?tab=eval"><Activity size={13} /> Eval</Link>
+            </>
           )}
           {quota && !quota.isBypass ? (
             <button type="button" onClick={signOut.requestSignOut} className="ws-button">
@@ -83,9 +87,22 @@ export default function Home() {
           <AppTourButton surface="workspace" />
         </div>
       </header>
+      {failure?.code === "DEMO_OFFLINE" && (
+        <div role="status" className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-tone-amber sm:px-6">
+          <span className="min-w-0 flex-1 break-words">
+            <strong>Live AI origin is currently sleeping.</strong> Documents and AI chat run on-demand via private host. Request a live demo window anytime by email.
+          </span>
+          <a
+            href={`mailto:${failure.contactEmail ?? PUBLIC_DEMO_EMAIL}?subject=${encodeURIComponent("DocMind RAG Demo Access Request")}`}
+            className="ws-button ws-primary"
+          >
+            <Mail size={13} /> Request Live Access ({failure.contactEmail ?? PUBLIC_DEMO_EMAIL})
+          </a>
+        </div>
+      )}
       {failure?.status === 401 && (
         <div role="alert" className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-tone-amber sm:px-6">
-          <span>Authentication required — sign in with your provisioned User account, Invite Token, or Admin Key.</span>
+          <span>Authentication required — sign in with your provisioned User account or Invite Token.</span>
           <Link href="/login?next=/" className="ws-button ws-primary">Go to Sign In</Link>
         </div>
       )}
@@ -98,7 +115,7 @@ export default function Home() {
           </span>
         </div>
       )}
-      <NotebookWorkspace key={notebookId} workspace={workspace} />
+      <NotebookWorkspace key={notebookId} workspace={workspace} isAdminUser={isAdminUser} />
       <SignOutConfirmModal
         open={signOut.confirmOpen}
         activeCount={signOut.activeUploadCount}
@@ -110,7 +127,7 @@ export default function Home() {
   );
 }
 
-function NotebookWorkspace({ workspace }: { workspace: Workspace }) {
+function NotebookWorkspace({ workspace, isAdminUser }: { workspace: Workspace; isAdminUser: boolean }) {
   const [choices, setChoices] = useState<TreeSelections>({});
   const [citation, setCitation] = useState<Citation | null>(null);
   const [siblings, setSiblings] = useState<Citation[]>([]);
@@ -179,7 +196,7 @@ function NotebookWorkspace({ workspace }: { workspace: Workspace }) {
                 onChoice={(id, selection) => setChoices((current) => ({ ...current, [id]: selection }))}
                 onFailure={report} onUpload={(files) => void workspace.upload(files)}
                 onSeed={() => void workspace.seedDemo()}
-                canSeedDemo={!workspace.quota || workspace.quota.isBypass || workspace.quota.role === "Admin"}
+                canSeedDemo={isAdminUser}
                 onDismissDocument={async (doc) => {
                   await workspace.dismissDocument(doc.id);
                   if (citation?.documentId === doc.id) {
@@ -199,14 +216,14 @@ function NotebookWorkspace({ workspace }: { workspace: Workspace }) {
         </div>
 
         <ChatWorkspacePanel notebookId={notebookId} messages={messages} scope={scope} busy={busy === "chat"}
-          authReady={!loading && failure?.status !== 401} failure={failure}
+          authReady={!loading && failure?.status !== 401 && failure?.code !== "DEMO_OFFLINE"} failure={failure}
           onSend={(text) => void workspace.send(text, scope)} onCitation={openCitation}
           onPin={async (content, cites) => { await workspace.noteFromAnswer(content, cites); setNotesRevision((value) => value + 1); setRight("notes"); }}
           onAudio={(overview) => { setAudio(overview); setRight("audio"); }} onFailure={report} />
 
         <div className={`${right ? "absolute inset-y-0 right-0 z-20 w-[min(440px,100%)] shadow-xl" : "hidden"} min-h-0 min-w-0 overflow-hidden border-l border-ws-line bg-ws-rail lg:static lg:block lg:w-auto`}>
           {right === "source" && citation ? (
-            <SourceViewerPanel key={citation.documentId} citation={citation} siblings={siblings}
+            <SourceViewerPanel key={citation.documentId} citation={citation} siblings={siblings} isAdmin={isAdminUser}
               answer={answer} onChoose={(selected) => setCitation(selected)} onClose={() => setRight(null)} onFailure={report} />
           ) : (
             <aside className="h-full min-w-0 space-y-4 overflow-y-auto p-3 sm:p-4" aria-label="Notebook notes and audio">

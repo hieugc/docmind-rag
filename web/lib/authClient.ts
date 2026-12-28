@@ -2,6 +2,14 @@ import type { Quota } from "@/components/workspace/types";
 import { globalUploadStore } from "../components/workspace/uploadQueueStore.ts";
 import { apiJson, apiRequest, HttpError, jsonBody } from "./httpClient.ts";
 
+export const PUBLIC_DEMO_EMAIL = "hieu.phamgc@gmail.com";
+
+export interface DemoOfflineInfo {
+  offline: boolean;
+  contactEmail: string;
+  message?: string;
+}
+
 export interface SessionStatus {
   authMode: "DemoBypass" | "Enforced";
   quota: Quota;
@@ -16,13 +24,16 @@ export interface AuthActionError {
 export function sanitizeNextPath(raw: string | null | undefined, fallback = "/"): string {
   if (!raw) return fallback;
   const trimmed = raw.trim();
-  if (!trimmed.startsWith("/") || trimmed.startsWith("//")) return fallback;
+  if (!trimmed.startsWith("/") || trimmed.startsWith("//") || trimmed.includes("\\") || /[\r\n\t]/.test(trimmed)) return fallback;
   return trimmed;
 }
 
 export function sanitizeUserNextPath(raw: string | null | undefined): string {
   const path = sanitizeNextPath(raw, "/");
-  if (path === "/manage" || path.startsWith("/manage?") || path.startsWith("/manage/") || path === "/admin" || path.startsWith("/admin/")) {
+  try {
+    const pathname = decodeURIComponent(new URL(path, "https://docmind.invalid").pathname);
+    if (/^\/(manage|admin|eval|notebooks)(?:\/|$)/i.test(pathname)) return "/";
+  } catch {
     return "/";
   }
   return path;
@@ -34,6 +45,33 @@ export function extractErrorMessage(err: unknown, fallback: string): string {
     return err.message;
   }
   return fallback;
+}
+
+export function isDemoOfflineError(err: unknown): DemoOfflineInfo {
+  if (err instanceof HttpError && err.status === 503 && err.code === "DEMO_OFFLINE") {
+    return {
+      offline: true,
+      contactEmail: err.contactEmail?.trim() || PUBLIC_DEMO_EMAIL,
+      message: err.message,
+    };
+  }
+  return { offline: false, contactEmail: PUBLIC_DEMO_EMAIL };
+}
+
+export async function fetchDemoBackendStatus(signal?: AbortSignal): Promise<DemoOfflineInfo> {
+  try {
+    await apiJson<{ status: string }>("/api/health", { signal });
+    return { offline: false, contactEmail: PUBLIC_DEMO_EMAIL };
+  } catch (err) {
+    if (err instanceof DOMException && err.name === "AbortError") throw err;
+    const offline = isDemoOfflineError(err);
+    if (err instanceof HttpError) return offline;
+    return {
+      offline: true,
+      contactEmail: PUBLIC_DEMO_EMAIL,
+      message: extractErrorMessage(err, "The live AI backend is currently unreachable."),
+    };
+  }
 }
 
 export async function fetchSessionStatus(signal?: AbortSignal): Promise<SessionStatus | null> {

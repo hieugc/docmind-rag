@@ -75,6 +75,7 @@ public static class DependencyInjection
         services.AddScoped<IPageChunkStore>(sp => (PostgresDocumentStore)sp.GetRequiredService<IDocumentStore>());
         services.AddScoped<IOcrUsageStore>(sp => (PostgresDocumentStore)sp.GetRequiredService<IDocumentStore>());
         services.AddScoped<IAccountUsageStore>(sp => (PostgresDocumentStore)sp.GetRequiredService<IDocumentStore>());
+        services.AddScoped<IAccountLifecycleStore>(sp => (PostgresDocumentStore)sp.GetRequiredService<IDocumentStore>());
         services.AddScoped<IDocumentTreeStore>(sp => (PostgresDocumentStore)sp.GetRequiredService<IDocumentStore>());
         services.AddScoped<IDurableIngestionStore>(sp => (PostgresDocumentStore)sp.GetRequiredService<IDocumentStore>());
         services.AddScoped<IStructuredTableStore>(sp => (PostgresDocumentStore)sp.GetRequiredService<IDocumentStore>());
@@ -118,6 +119,7 @@ public static class DependencyInjection
         services.AddSingleton(new IngestionQueue(ingestionOptions.ChannelCapacity));
         services.AddHostedService<DurableIngestionWorker>();
         services.AddHostedService<DocumentTreeSummaryWorker>();
+        services.AddHostedService<ExpiredAccountCleanupWorker>();
 
         services.AddSingleton<IDocumentParser, MarkdownAndTextParser>();
         services.AddSingleton<ILayoutDetector, OnnxDocLayoutDetector>();

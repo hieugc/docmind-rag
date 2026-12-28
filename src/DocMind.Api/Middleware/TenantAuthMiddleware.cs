@@ -13,7 +13,7 @@ public static class TenantAuthMiddlewareExtensions
     {
         return app.Use(async (context, next) =>
         {
-            var path = context.Request.Path.Value ?? string.Empty;
+            var path = context.Request.Path.Value?.TrimEnd('/') ?? string.Empty;
             if (path.Equals("/health/live", StringComparison.OrdinalIgnoreCase)
                 || path.Equals("/health/ready", StringComparison.OrdinalIgnoreCase))
             {
@@ -87,9 +87,17 @@ public static class TenantAuthMiddlewareExtensions
                 return;
             }
 
+            var isChunkEdit = HttpMethods.IsPatch(context.Request.Method)
+                && path.StartsWith("/api/chunks/", StringComparison.OrdinalIgnoreCase);
+            var isDocPageReOcr = path.StartsWith("/api/documents/", StringComparison.OrdinalIgnoreCase)
+                && (path.EndsWith("/ocr-pages", StringComparison.OrdinalIgnoreCase)
+                    || path.EndsWith("/re-ocr", StringComparison.OrdinalIgnoreCase));
+
             var requiresAdmin = path.StartsWith("/api/admin/", StringComparison.OrdinalIgnoreCase)
                 || path.StartsWith("/api/eval/", StringComparison.OrdinalIgnoreCase)
-                || path.Equals("/api/demo/seed", StringComparison.OrdinalIgnoreCase);
+                || path.Equals("/api/demo/seed", StringComparison.OrdinalIgnoreCase)
+                || isChunkEdit
+                || isDocPageReOcr;
 
             if (requiresAdmin && isEnforced && claims?.Role != "Admin")
             {

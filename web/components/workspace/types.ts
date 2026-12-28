@@ -191,4 +191,4 @@ export interface AudioOverview {
 }
 
 export type SourceScope = { documentIds: string[]; selectedNodeIds?: string[] };
-export type WorkspaceFailure = { status?: number; message: string; resetAtUtc?: string };
+export type WorkspaceFailure = { status?: number; message: string; resetAtUtc?: string; code?: string; contactEmail?: string };

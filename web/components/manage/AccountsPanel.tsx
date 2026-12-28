@@ -2,13 +2,14 @@
 
 import Link from "next/link";
 import { useCallback, useEffect, useRef, useState } from "react";
-import { Ban, CheckCircle2, Clock, Copy, KeyRound, RotateCcw, ShieldAlert, UserPlus } from "lucide-react";
+import { Ban, CheckCircle2, Clock, Copy, KeyRound, RotateCcw, ShieldAlert, Trash2, UserPlus } from "lucide-react";
 import { useAdminAuth } from "@/lib/useAdminAuth";
 import { summarizeAccountTelemetry, type UpdateAccountPatch } from "./accountUsage";
 import {
   listProvisionedAccounts,
   patchProvisionedAccount,
   provisionAccount,
+  purgeAccountData,
   type AdminProvisionedAccount,
 } from "./ocr-inspector/adminApi";
 
@@ -28,6 +29,8 @@ export function AccountsPanel() {
   const [seedSampleDocs, setSeedSampleDocs] = useState(true);
   const [lastToken, setLastToken] = useState<string | null>(null);
   const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [purgingId, setPurgingId] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [isLoading, setIsLoading] = useState(false);
   const [nowMs, setNowMs] = useState(0);
@@ -100,11 +103,32 @@ export function AccountsPanel() {
 
   const handleUpdateAccount = async (id: string, patch: UpdateAccountPatch) => {
     setError(null);
+    setNotice(null);
     try {
       await patchProvisionedAccount(adminKey, id, patch);
       await loadAccounts();
     } catch (e) {
       setError(e instanceof Error ? e.message : "Failed to update account");
+    }
+  };
+
+  const handlePurgeAccountData = async (account: AdminProvisionedAccount) => {
+    if (!window.confirm(
+      `Permanently delete all notebooks, documents, vectors, chats, notes, Studio artifacts and uploaded files for ${account.label} (${account.email ?? account.id})? This cannot be undone. The account and usage totals will remain.`,
+    )) return;
+    setError(null);
+    setNotice(null);
+    setPurgingId(account.id);
+    try {
+      const result = await purgeAccountData(adminKey, account.id);
+      setNotice(
+        `Purged workspace data for ${account.label}: ${result.deletedDocuments} docs, ${result.deletedNotebooks} notebooks, ${result.deletedSessions} sessions.`,
+      );
+      await loadAccounts();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Failed to purge account data");
+    } finally {
+      setPurgingId(null);
     }
   };
 
@@ -161,6 +185,12 @@ export function AccountsPanel() {
       {error && (
         <div role="alert" className="rounded-lg border border-rose-500/35 bg-rose-500/10 px-4 py-2.5 text-xs text-tone-rose">
           {error}
+        </div>
+      )}
+
+      {notice && (
+        <div role="status" className="rounded-lg border border-emerald-500/35 bg-emerald-500/10 px-4 py-2.5 text-xs text-tone-emerald">
+          {notice}
         </div>
       )}
 
@@ -407,6 +437,16 @@ export function AccountsPanel() {
                           {a.isRevoked ? <RotateCcw className="h-3 w-3" /> : <Ban className="h-3 w-3" />}
                           {a.isRevoked ? "Re-enable" : "Disable"}
                         </button>
+                        {a.role === "Recruiter" && (
+                          <button
+                            type="button"
+                            disabled={purgingId !== null}
+                            onClick={() => void handlePurgeAccountData(a)}
+                            className="inline-flex items-center gap-1 rounded border border-ws-line bg-ws-hover px-2.5 py-1 text-[11px] text-ws-muted hover:border-rose-500/40 hover:text-tone-rose disabled:opacity-50"
+                          >
+                            <Trash2 className="h-3 w-3" /> {purgingId === a.id ? "Purging…" : "Purge Data"}
+                          </button>
+                        )}
                       </div>
                     </td>
                   </tr>

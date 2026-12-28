@@ -37,7 +37,14 @@ export async function checkEngineReadiness(signal?: AbortSignal): Promise<Engine
 }
 
 export function failureFrom(error: unknown): WorkspaceFailure {
-  return error instanceof ApiError ? { status: error.status, message: error.message, resetAtUtc: error.resetAtUtc }
+  return error instanceof ApiError
+    ? {
+        status: error.status,
+        message: error.message,
+        resetAtUtc: error.resetAtUtc,
+        code: error.code,
+        contactEmail: error.contactEmail,
+      }
     : { message: error instanceof Error ? error.message : "The request could not be completed." };
 }
 

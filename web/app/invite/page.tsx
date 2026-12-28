@@ -1,16 +1,36 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { useRouter } from "next/navigation";
 import Link from "next/link";
-import { ArrowRight, Gauge, KeyRound, Lock, ShieldCheck, Timer } from "lucide-react";
-import { extractErrorMessage, redeemInviteToken } from "@/lib/authClient";
+import { ArrowRight, Gauge, KeyRound, Lock, ServerOff, ShieldCheck, Timer } from "lucide-react";
+import {
+  type DemoOfflineInfo,
+  extractErrorMessage,
+  fetchDemoBackendStatus,
+  isDemoOfflineError,
+  PUBLIC_DEMO_EMAIL,
+  redeemInviteToken,
+} from "@/lib/authClient";
 
 export default function RecruiterInvitePage() {
   const router = useRouter();
   const [token, setToken] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [isSubmitting, setIsSubmitting] = useState(false);
+  const [offlineInfo, setOfflineInfo] = useState<DemoOfflineInfo | null>(null);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    void fetchDemoBackendStatus(controller.signal)
+      .then((status) => {
+        if (!controller.signal.aborted) {
+          setOfflineInfo(status.offline ? status : null);
+        }
+      })
+      .catch(() => {});
+    return () => controller.abort();
+  }, []);
 
   const handleRedeem = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -21,11 +41,15 @@ export default function RecruiterInvitePage() {
       await redeemInviteToken(token.trim());
       router.push("/");
     } catch (err) {
+      const offline = isDemoOfflineError(err);
+      if (offline.offline) setOfflineInfo(offline);
       setError(extractErrorMessage(err, "Invalid, expired, or revoked invite token."));
     } finally {
       setIsSubmitting(false);
     }
   };
+
+  const contactEmail = offlineInfo?.contactEmail ?? PUBLIC_DEMO_EMAIL;
 
   return (
     <div className="flex min-h-dvh flex-col bg-background text-foreground">
@@ -55,6 +79,19 @@ export default function RecruiterInvitePage() {
               Enter your admin-issued invite token to open an isolated evaluation workspace.
             </p>
           </header>
+
+          {offlineInfo?.offline && (
+            <div role="status" className="flex items-start gap-2 rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2.5 text-xs text-tone-amber">
+              <ServerOff className="mt-0.5 h-4 w-4 shrink-0 text-amber-500" />
+              <span className="min-w-0 flex-1 break-words">
+                Live AI Backend Offline — Request Access by Email{" "}
+                <a href={`mailto:${contactEmail}?subject=${encodeURIComponent("DocMind RAG Live Demo Request")}`} className="font-medium underline">
+                  {contactEmail}
+                </a>{" "}
+                before redeeming your token.
+              </span>
+            </div>
+          )}
 
           {error && (
             <div role="alert" className="rounded-lg border border-rose-500/35 bg-rose-500/10 px-3 py-2 text-xs text-tone-rose">
@@ -128,8 +165,13 @@ export default function RecruiterInvitePage() {
       </main>
 
       <footer className="flex w-full flex-wrap items-center justify-center gap-3 border-t border-ws-line px-4 py-4 text-center text-xs text-ws-muted">
-        <span>Need a new token? Contact your workspace admin.</span>
-        <Link href="/login" className="text-tone-indigo underline hover:opacity-80">Sign in with Email &amp; Password or Admin Key</Link>
+        <span>
+          Need a temporary token? Email{" "}
+          <a href={`mailto:${contactEmail}?subject=${encodeURIComponent("DocMind RAG Invite Request")}`} className="text-tone-indigo underline hover:opacity-80">
+            {contactEmail}
+          </a>.
+        </span>
+        <Link href="/login" className="text-tone-indigo underline hover:opacity-80">Sign in with Email &amp; Password</Link>
       </footer>
     </div>
   );
