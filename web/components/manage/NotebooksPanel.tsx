@@ -10,7 +10,12 @@ import { DocumentQueueList } from "./notebooks/DocumentQueueList";
 import { NotebookSidebar } from "./notebooks/NotebookSidebar";
 import type { ManageChunkItem, ManageDocItem, ManageNotebook } from "./notebooks/types";
 
-export function NotebooksPanel() {
+interface NotebooksPanelProps {
+  initialNotebookId?: string;
+  onNotebookChange?: (notebook: { id: string; title: string }) => void;
+}
+
+export function NotebooksPanel({ initialNotebookId, onNotebookChange }: NotebooksPanelProps = {}) {
   const [notebooks, setNotebooks] = useState<ManageNotebook[]>([]);
   const [activeNotebookId, setActiveNotebookId] = useState("");
   const [showCreateNb, setShowCreateNb] = useState(false);
@@ -21,6 +26,8 @@ export function NotebooksPanel() {
   const [activeDocId, setActiveDocId] = useState("");
   const notebookIdRef = useRef("");
   const docAbortRef = useRef<AbortController | null>(null);
+  const initialNotebookRef = useRef(initialNotebookId);
+  const onNotebookChangeRef = useRef(onNotebookChange);
 
   const [chunks, setChunks] = useState<ManageChunkItem[]>([]);
   const [ocrPages, setOcrPages] = useState<number[]>([]);
@@ -92,9 +99,12 @@ export function NotebooksPanel() {
         if (controller.signal.aborted) return;
         setNotebooks(list);
         if (list.length > 0) {
-          notebookIdRef.current = list[0].id;
-          setActiveNotebookId(list[0].id);
-          await loadDocs(list[0].id, controller.signal);
+          const preferredId = initialNotebookRef.current;
+          const target = list.find((item) => item.id === preferredId) ?? list[0];
+          notebookIdRef.current = target.id;
+          setActiveNotebookId(target.id);
+          onNotebookChangeRef.current?.({ id: target.id, title: target.title });
+          await loadDocs(target.id, controller.signal);
         }
       })
       .catch((e: unknown) => {
@@ -109,6 +119,42 @@ export function NotebooksPanel() {
     };
   }, [loadDocs]);
 
+  useEffect(() => {
+    onNotebookChangeRef.current = onNotebookChange;
+  }, [onNotebookChange]);
+
+  useEffect(() => {
+    initialNotebookRef.current = initialNotebookId;
+    if (!initialNotebookId || notebooks.length === 0) return;
+    if (notebookIdRef.current === initialNotebookId) return;
+    const target = notebooks.find((item) => item.id === initialNotebookId);
+    if (!target) return;
+
+    let cancelled = false;
+    docAbortRef.current?.abort();
+    const controller = new AbortController();
+    docAbortRef.current = controller;
+    notebookIdRef.current = target.id;
+
+    void Promise.resolve().then(async () => {
+      if (cancelled || controller.signal.aborted) return;
+      setActiveNotebookId(target.id);
+      setStatusMsg(null);
+      setError(null);
+      onNotebookChangeRef.current?.({ id: target.id, title: target.title });
+      await loadDocs(target.id, controller.signal);
+    }).catch((e: unknown) => {
+      if (!cancelled && !controller.signal.aborted) {
+        setError(e instanceof Error ? e.message : "Failed to load documents");
+      }
+    });
+
+    return () => {
+      cancelled = true;
+      controller.abort();
+    };
+  }, [initialNotebookId, notebooks, loadDocs]);
+
   const handleSelectNotebook = async (nbId: string) => {
     docAbortRef.current?.abort();
     const controller = new AbortController();
@@ -117,6 +163,8 @@ export function NotebooksPanel() {
     setActiveNotebookId(nbId);
     setStatusMsg(null);
     setError(null);
+    const matched = notebooks.find((item) => item.id === nbId);
+    if (matched) onNotebookChangeRef.current?.({ id: matched.id, title: matched.title });
     try {
       await loadDocs(nbId, controller.signal);
     } catch (e) {
@@ -139,6 +187,7 @@ export function NotebooksPanel() {
       setNewTitle("");
       setNewDesc("");
       setShowCreateNb(false);
+      onNotebookChangeRef.current?.({ id: created.id, title: created.title });
       await handleSelectNotebook(created.id);
     } catch (e) {
       setError(e instanceof Error ? e.message : "Failed to create notebook");
@@ -171,19 +220,21 @@ export function NotebooksPanel() {
     await refreshDocs(settledNotebookId, docAbortRef.current?.signal).catch(() => {});
   }, [refreshDocs]);
 
+  const activeNotebookTitle = notebooks.find((item) => item.id === activeNotebookId)?.title;
+
   const {
     uploadQueue,
     uploadProgress,
     enqueue: enqueueManageUpload,
     dismissQueueItem,
     clearSettledQueue,
-  } = useGlobalUploadQueue(activeNotebookId, handleSettledUpload);
+  } = useGlobalUploadQueue(activeNotebookId, handleSettledUpload, activeNotebookTitle);
 
   const handleUpload = async (files: File[]) => {
     if (!activeNotebookId || !files.length) return;
     setError(null);
     setStatusMsg(null);
-    await enqueueManageUpload(files, activeNotebookId);
+    await enqueueManageUpload(files, activeNotebookId, activeNotebookTitle);
   };
 
   const handleToggleDoc = async (doc: ManageDocItem) => {

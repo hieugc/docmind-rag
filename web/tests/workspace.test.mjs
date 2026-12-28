@@ -594,3 +594,106 @@ test("upload queue persists across route switches, guards unload and logout form
     index: 1, chunkId: "m", documentId: "d3", fileName: "guide.md", sectionTitle: "Remote Policy", snippet: "", score: 1,
   }), "guide.md · Remote Policy");
 });
+
+test("global upload store tracks per-notebook active summaries and headers mount GlobalUploadBadge", async () => {
+  const fs = await import("node:fs");
+  const homePage = fs.readFileSync(new URL("../app/page.tsx", import.meta.url), "utf8");
+  const managePage = fs.readFileSync(new URL("../app/manage/page.tsx", import.meta.url), "utf8");
+  const queueHook = fs.readFileSync(new URL("../components/workspace/useGlobalUploadQueue.ts", import.meta.url), "utf8");
+  const workspaceHook = fs.readFileSync(new URL("../components/workspace/useWorkspace.ts", import.meta.url), "utf8");
+  const notebooksPanel = fs.readFileSync(new URL("../components/manage/NotebooksPanel.tsx", import.meta.url), "utf8");
+
+  assert.match(homePage, /<GlobalUploadBadge\b/);
+  assert.match(managePage, /<GlobalUploadBadge\b/);
+  assert.match(queueHook, /export function useActiveUploadSummaries/);
+  assert.match(workspaceHook, /new URLSearchParams\(window\.location\.search\)\.get\("notebookId"\)/);
+  assert.match(notebooksPanel, /initialNotebookId/);
+
+  const { createGlobalUploadStore } = await import("../components/workspace/uploadQueueStore.ts");
+  const { createUploadQueueController } = await import("../components/workspace/uploadQueue.ts");
+
+  let releaseAlpha;
+  const alphaGate = new Promise((resolve) => {
+    releaseAlpha = resolve;
+  });
+  let releaseAlphaStarted;
+  const alphaStarted = new Promise((resolve) => {
+    releaseAlphaStarted = resolve;
+  });
+  let releaseBeta;
+  const betaGate = new Promise((resolve) => {
+    releaseBeta = resolve;
+  });
+  let releaseBetaStarted;
+  const betaStarted = new Promise((resolve) => {
+    releaseBetaStarted = resolve;
+  });
+
+  const store = createGlobalUploadStore(
+    (callbacks) => createUploadQueueController({
+      autoClearDelayMs: 5,
+      onChange: callbacks.onChange,
+      onFileSettled: callbacks.onFileSettled,
+      enqueueFile: async (file, nbId, signal) => {
+        if (nbId === "nb-alpha" && file.name === "a1.pdf") {
+          releaseAlphaStarted();
+          await alphaGate;
+        }
+        if (nbId === "nb-beta" && file.name === "b1.pdf") {
+          releaseBetaStarted();
+          await betaGate;
+        }
+        signal?.throwIfAborted();
+        return { id: `doc-${file.name}`, jobId: `job-${file.name}` };
+      },
+      pollJob: async () => "Ready",
+    }),
+    5,
+  );
+
+  assert.equal(
+    typeof store.getActiveUploadSummaries,
+    "function",
+    "uploadQueueStore must expose getActiveUploadSummaries()",
+  );
+  assert.deepEqual(store.getActiveUploadSummaries(), []);
+  assert.equal(store.getActiveUploadSummaries(), store.getActiveUploadSummaries());
+
+  const runAlpha = store.enqueue(
+    "nb-alpha",
+    [
+      new File(["1"], "a1.pdf", { type: "application/pdf" }),
+      new File(["2"], "a2.pdf", { type: "application/pdf" }),
+    ],
+    "Research Alpha",
+  );
+  const runBeta = store.enqueue(
+    "nb-beta",
+    [new File(["3"], "b1.pdf", { type: "application/pdf" })],
+    "Beta Docs",
+  );
+
+  await Promise.all([alphaStarted, betaStarted]);
+
+  const active = store.getActiveUploadSummaries();
+  assert.equal(active.length, 2);
+  assert.equal(store.getActiveUploadSummaries(), active);
+  assert.equal(active[0].notebookId, "nb-alpha");
+  assert.equal(active[0].notebookTitle, "Research Alpha");
+  assert.equal(active[0].totalPending, 2);
+  assert.equal(active[0].activeCount, 1);
+  assert.equal(active[0].queuedCount, 1);
+  assert.equal(active[0].currentFileName, "a1.pdf");
+  assert.equal(active[1].notebookId, "nb-beta");
+  assert.equal(active[1].notebookTitle, "Beta Docs");
+  assert.equal(active[1].totalPending, 1);
+
+  releaseAlpha();
+  releaseBeta();
+  await Promise.all([runAlpha, runBeta]);
+  await new Promise((resolve) => setTimeout(resolve, 25));
+
+  assert.deepEqual(store.getActiveUploadSummaries(), []);
+  const emptyRef = store.getActiveUploadSummaries();
+  assert.equal(store.getActiveUploadSummaries(), emptyRef);
+});

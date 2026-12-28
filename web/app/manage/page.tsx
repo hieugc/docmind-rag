@@ -1,11 +1,12 @@
 "use client";
 
-import { Suspense } from "react";
+import { Suspense, useState } from "react";
 import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
 import { Activity, ArrowLeft, BookOpen, LogIn, LogOut, ScanSearch, Settings2, SlidersHorizontal, StickyNote, Users } from "lucide-react";
 import { SignOutConfirmModal } from "@/components/auth/SignOutConfirmModal";
 import { useGuardedSignOut } from "@/components/auth/useGuardedSignOut";
+import { GlobalUploadBadge } from "@/components/workspace/GlobalUploadBadge";
 import { NotebooksPanel } from "@/components/manage/NotebooksPanel";
 import { OcrInspectorPanel } from "@/components/manage/ocr-inspector/OcrInspectorPanel";
 import { NotesPanel } from "@/components/manage/NotesPanel";
@@ -33,6 +34,9 @@ function ManageConsoleContent() {
   const signOut = useGuardedSignOut("/login?tab=admin");
   const rawTab = searchParams.get("tab");
   const activeTab = TABS.find((tab) => tab.id === rawTab)?.id ?? "notebooks";
+  const urlNotebookId = searchParams.get("notebookId") ?? undefined;
+  const [selectedNotebookId, setSelectedNotebookId] = useState<string | undefined>(undefined);
+  const currentNotebookId = selectedNotebookId ?? urlNotebookId;
   const initialDocumentId = searchParams.get("documentId") ?? undefined;
   const rawPage = Number(searchParams.get("page") ?? "1");
   const initialPage = Number.isFinite(rawPage) && rawPage >= 1 ? rawPage : 1;
@@ -45,6 +49,14 @@ function ManageConsoleContent() {
     router.push(`/manage?${params}${window.location.hash}`, { scroll: false });
   }
 
+  function jumpToUploadingNotebook(targetNotebookId: string) {
+    setSelectedNotebookId(targetNotebookId);
+    const params = new URLSearchParams(searchParams);
+    params.set("tab", "notebooks");
+    params.set("notebookId", targetNotebookId);
+    router.push(`/manage?${params}${window.location.hash}`, { scroll: false });
+  }
+
   return (
     <div className="flex min-h-dvh flex-col bg-background text-foreground lg:h-dvh">
       <header className="shrink-0 bg-ws-rail">
@@ -54,7 +66,15 @@ function ManageConsoleContent() {
             <h1 className="text-sm font-semibold sm:text-base">DocMind Management</h1>
           </div>
           <div className="flex flex-wrap items-center gap-2">
-            <Link href="/" className="dm-button">
+            <GlobalUploadBadge
+              activeNotebookId={activeTab === "notebooks" ? currentNotebookId : undefined}
+              buttonClassName="dm-button"
+              onSelectNotebook={jumpToUploadingNotebook}
+            />
+            <Link
+              href={currentNotebookId ? `/?notebookId=${encodeURIComponent(currentNotebookId)}` : "/"}
+              className="dm-button"
+            >
               <ArrowLeft className="h-3.5 w-3.5" />
               Back to Chat
             </Link>
@@ -104,7 +124,12 @@ function ManageConsoleContent() {
       </header>
 
       <main className="flex min-h-0 min-w-0 flex-1 flex-col lg:overflow-y-auto">
-        {activeTab === "notebooks" && <NotebooksPanel />}
+        {activeTab === "notebooks" && (
+          <NotebooksPanel
+            initialNotebookId={urlNotebookId}
+            onNotebookChange={(nb) => setSelectedNotebookId(nb.id)}
+          />
+        )}
         {activeTab === "ocr" && <OcrInspectorPanel initialDocumentId={initialDocumentId} initialPage={initialPage} />}
         {activeTab === "notes" && <NotesPanel />}
         {activeTab === "accounts" && <AccountsPanel />}

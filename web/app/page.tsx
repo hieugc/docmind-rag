@@ -7,6 +7,7 @@ import { SignOutConfirmModal } from "@/components/auth/SignOutConfirmModal";
 import { useGuardedSignOut } from "@/components/auth/useGuardedSignOut";
 import { AudioPlayer } from "@/components/workspace/AudioPlayer";
 import { ChatWorkspacePanel } from "@/components/workspace/ChatWorkspacePanel";
+import { GlobalUploadBadge } from "@/components/workspace/GlobalUploadBadge";
 import { NotesDrawer } from "@/components/workspace/NotesDrawer";
 import { SourceViewerPanel } from "@/components/workspace/SourceViewerPanel";
 import { sourceScope, TreeSourcesPanel, type TreeSelections } from "@/components/workspace/TreeSourcesPanel";
@@ -62,7 +63,13 @@ export default function Home() {
                 ? `Admin · ${filesUsed}/${maxFiles} files`
                 : `${quota.role} · ${filesUsed}/${maxFiles} files · ${Math.max(0, quota.maxRequestsPerDay - quota.requestsUsedToday)}/${quota.maxRequestsPerDay} left${quota.maxTotalOcrPages != null ? ` · ${quota.totalOcrPagesUsed ?? 0}/${quota.maxTotalOcrPages}p OCR` : ""}`}
           </span>}
-          <Link className="ws-button" href="/manage"><Settings2 size={13} /> Manage</Link>
+          <GlobalUploadBadge
+            activeNotebookId={notebookId}
+            notebooks={workspace.notebooks}
+            buttonClassName="ws-button"
+            onSelectNotebook={(id) => void workspace.selectNotebook(id)}
+          />
+          <Link className="ws-button" href={notebookId ? `/manage?notebookId=${encodeURIComponent(notebookId)}` : "/manage"}><Settings2 size={13} /> Manage</Link>
           {(!quota || quota.isBypass || quota.role === "Admin") && (
             <Link className="ws-button" href="/manage?tab=eval"><Activity size={13} /> Eval</Link>
           )}

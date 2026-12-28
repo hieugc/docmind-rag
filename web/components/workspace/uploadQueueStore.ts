@@ -10,11 +10,22 @@ export type UploadControllerFactory = (callbacks: {
 
 export type UploadSettledListener = (notebookId: string, item: UploadQueueItem) => void | Promise<void>;
 
+export interface ActiveNotebookUploadSummary {
+  notebookId: string;
+  notebookTitle?: string;
+  activeCount: number;
+  queuedCount: number;
+  totalPending: number;
+  currentFileName?: string;
+  currentDetail?: string;
+}
+
 export interface GlobalUploadStore {
-  enqueue: (notebookId: string, files: File[]) => Promise<void>;
+  enqueue: (notebookId: string, files: File[], notebookTitle?: string) => Promise<void>;
   dismissOrCancel: (notebookId: string, itemId: string) => void;
   clearSettled: (notebookId: string) => void;
   getItems: (notebookId: string) => UploadQueueItem[];
+  getActiveUploadSummaries: () => ActiveNotebookUploadSummary[];
   getAllActiveCount: () => number;
   hasActiveUploads: () => boolean;
   stopAll: () => void;
@@ -25,9 +36,11 @@ export interface GlobalUploadStore {
 interface NotebookQueueEntry {
   controller: UploadQueueController;
   items: UploadQueueItem[];
+  notebookTitle?: string;
 }
 
 export const EMPTY_UPLOAD_QUEUE: UploadQueueItem[] = [];
+export const EMPTY_ACTIVE_UPLOAD_SUMMARIES: ActiveNotebookUploadSummary[] = [];
 
 export function isActiveUploadStatus(status: UploadQueueItem["status"]): boolean {
   return status === "queued" || status === "uploading" || status === "processing";
@@ -40,8 +53,46 @@ export function createGlobalUploadStore(
   const entries = new Map<string, NotebookQueueEntry>();
   const stateListeners = new Set<() => void>();
   const settledListeners = new Set<UploadSettledListener>();
+  let activeSummaries = EMPTY_ACTIVE_UPLOAD_SUMMARIES;
+
+  const rebuildActiveSummaries = () => {
+    const next: ActiveNotebookUploadSummary[] = [];
+    for (const [notebookId, entry] of entries.entries()) {
+      let activeCount = 0;
+      let queuedCount = 0;
+      let currentRunning: UploadQueueItem | undefined;
+      let firstQueued: UploadQueueItem | undefined;
+
+      for (const item of entry.items) {
+        if (item.status === "uploading" || item.status === "processing") {
+          activeCount++;
+          currentRunning ??= item;
+        } else if (item.status === "queued") {
+          queuedCount++;
+          firstQueued ??= item;
+        }
+      }
+
+      const totalPending = activeCount + queuedCount;
+      if (totalPending === 0) continue;
+
+      const focus = currentRunning ?? firstQueued;
+      next.push({
+        notebookId,
+        notebookTitle: entry.notebookTitle,
+        activeCount,
+        queuedCount,
+        totalPending,
+        currentFileName: focus?.fileName,
+        currentDetail: focus?.detail,
+      });
+    }
+
+    activeSummaries = next.length ? next : EMPTY_ACTIVE_UPLOAD_SUMMARIES;
+  };
 
   const notifyState = () => {
+    rebuildActiveSummaries();
     for (const listener of [...stateListeners]) {
       listener();
     }
@@ -99,9 +150,13 @@ export function createGlobalUploadStore(
   };
 
   return {
-    enqueue: (notebookId, files) => {
+    enqueue: (notebookId, files, notebookTitle) => {
       if (!notebookId || !files.length) return Promise.resolve();
       const entry = getOrCreateEntry(notebookId);
+      const trimmedTitle = notebookTitle?.trim();
+      if (trimmedTitle && entry.notebookTitle !== trimmedTitle) {
+        entry.notebookTitle = trimmedTitle;
+      }
       return entry.controller.enqueue(files, notebookId);
     },
     dismissOrCancel: (notebookId, itemId) => {
@@ -114,6 +169,7 @@ export function createGlobalUploadStore(
       if (!notebookId) return EMPTY_UPLOAD_QUEUE;
       return entries.get(notebookId)?.items ?? EMPTY_UPLOAD_QUEUE;
     },
+    getActiveUploadSummaries: () => activeSummaries,
     getAllActiveCount,
     hasActiveUploads: () => getAllActiveCount() > 0,
     stopAll,

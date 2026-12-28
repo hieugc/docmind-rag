@@ -97,7 +97,13 @@ export function useWorkspace() {
     }).catch(() => {});
     void apiJson<Notebook[]>("/api/notebooks", { signal: init.signal }).then(async (items) => {
       setNotebooks(items);
-      if (items.length) await selectNotebook(items[0].id);
+      if (items.length) {
+        const requestedId = typeof window !== "undefined"
+          ? new URLSearchParams(window.location.search).get("notebookId")
+          : null;
+        const initial = items.find((item) => item.id === requestedId) ?? items[0];
+        await selectNotebook(initial.id);
+      }
       await refreshQuota();
     }).catch(report).finally(() => {
       if (!init.signal.aborted) setLoading(false);
@@ -166,18 +172,20 @@ export function useWorkspace() {
     void refreshQuota();
   }, [refreshQuota, reload]);
 
+  const activeNotebookTitle = notebooks.find((item) => item.id === notebookId)?.title;
+
   const {
     uploadQueue,
     uploadProgress,
     enqueue: enqueueUpload,
     dismissQueueItem,
     clearSettledQueue,
-  } = useGlobalUploadQueue(notebookId, handleFileSettled);
+  } = useGlobalUploadQueue(notebookId, handleFileSettled, activeNotebookTitle);
 
   async function upload(files: File[]) {
     if (!notebookId || !files.length) return;
     setFailure(undefined);
-    await enqueueUpload(files, notebookId);
+    await enqueueUpload(files, notebookId, activeNotebookTitle);
   }
 
   async function seedDemo() {
