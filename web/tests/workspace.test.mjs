@@ -749,3 +749,23 @@ test("a live origin with an unavailable OCR engine is not a sleeping demo", asyn
   await assert.rejects(fetchSessionStatus(), { code: "OCR_ENGINE_UNAVAILABLE" });
   assert.equal((await fetchDemoBackendStatus()).offline, false);
 });
+
+test("public entry checks the session before mounting workspace and offers manual access by email", async (t) => {
+  const { readFileSync } = await import("node:fs");
+  const home = readFileSync(new URL("../app/page.tsx", import.meta.url), "utf8");
+  const login = readFileSync(new URL("../app/login/page.tsx", import.meta.url), "utf8");
+  const { fetchSessionStatus, accessRequestHref } = await import("../lib/authClient.ts");
+  const request = t.mock.method(globalThis, "fetch", async () => new Response(null, { status: 401 }));
+  assert.equal(await fetchSessionStatus(), null);
+  assert.match(home, /fetchSessionStatus\(.*\.signal\)/);
+  assert.match(home, /router\.replace\(.*login/);
+  assert.match(home, /authorized \? <AuthorizedWorkspace \/> : null/);
+  assert.match(login, /href=\{accessRequestHref\(\)\}/);
+  assert.match(login, /Request demo access/i);
+  const mail = new URL(accessRequestHref());
+  assert.equal(mail.protocol, "mailto:");
+  assert.equal(mail.pathname, "hieu.phamgc@gmail.com");
+  assert.match(mail.searchParams.get("subject"), /DocMind/);
+  assert.match(mail.searchParams.get("body"), /preferred time/i);
+  assert.equal(request.mock.calls.length, 1);
+});

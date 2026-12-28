@@ -1,7 +1,8 @@
 "use client";
 
 import Link from "next/link";
-import { useState } from "react";
+import { useEffect, useState } from "react";
+import { useRouter } from "next/navigation";
 import { Activity, BookOpen, FolderPlus, History, Layers3, LogIn, LogOut, Mail, Settings2, ShieldAlert, StickyNote, Trash2, X } from "lucide-react";
 import { SignOutConfirmModal } from "@/components/auth/SignOutConfirmModal";
 import { useGuardedSignOut } from "@/components/auth/useGuardedSignOut";
@@ -12,13 +13,34 @@ import { NotesDrawer } from "@/components/workspace/NotesDrawer";
 import { SourceViewerPanel } from "@/components/workspace/SourceViewerPanel";
 import { sourceScope, TreeSourcesPanel, type TreeSelections } from "@/components/workspace/TreeSourcesPanel";
 import { AppTourButton } from "@/components/tour/AppTourButton";
-import { PUBLIC_DEMO_EMAIL } from "@/lib/authClient";
+import { fetchSessionStatus, PUBLIC_DEMO_EMAIL } from "@/lib/authClient";
 import type { AudioOverview, Citation, SourceDocument } from "@/components/workspace/types";
 import { useWorkspace } from "@/components/workspace/useWorkspace";
 
 type Workspace = ReturnType<typeof useWorkspace>;
 
 export default function Home() {
+  const router = useRouter();
+  const [authorized, setAuthorized] = useState(false);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    void fetchSessionStatus(controller.signal).catch(() => null).then((session) => {
+      if (controller.signal.aborted) return;
+      if (session?.quota && (session.authMode === "Enforced" || process.env.NEXT_PUBLIC_API_URL !== "")) {
+        setAuthorized(true);
+        return;
+      }
+      const next = window.location.pathname + window.location.search;
+      router.replace(`/login?next=${encodeURIComponent(next)}`);
+    });
+    return () => controller.abort();
+  }, [router]);
+
+  return authorized ? <AuthorizedWorkspace /> : null;
+}
+
+function AuthorizedWorkspace() {
   const workspace = useWorkspace();
   const signOut = useGuardedSignOut("/login?next=/");
   const [adding, setAdding] = useState(false);

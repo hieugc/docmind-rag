@@ -6,6 +6,7 @@ import { useRouter, useSearchParams } from "next/navigation";
 import { AlertCircle, ArrowRight, BookOpen, KeyRound, Lock, Mail, ServerOff, ShieldCheck, Ticket } from "lucide-react";
 import {
   type DemoOfflineInfo,
+  accessRequestHref,
   extractErrorMessage,
   fetchDemoBackendStatus,
   isDemoOfflineError,
@@ -101,7 +102,7 @@ function UnifiedLoginContent() {
   }
 
   const effectiveTab: LoginTab = allowAdminTab ? activeTab : "user";
-  const demoContactEmail = offlineInfo?.contactEmail ?? PUBLIC_DEMO_EMAIL;
+  const requestOnly = offlineInfo?.offline && !allowAdminTab;
 
   return (
     <div className="flex min-h-dvh flex-col justify-between bg-background px-4 py-6 text-foreground">
@@ -111,34 +112,36 @@ function UnifiedLoginContent() {
             <div className="flex items-center gap-3">
               <span className="dm-brand size-9"><BookOpen className="size-4" /></span>
               <div>
-                <h1 className="text-xl font-semibold tracking-tight">DocMind Sign-In</h1>
+                <h1 className="text-xl font-semibold tracking-tight">{requestOnly ? "DocMind RAG" : "DocMind Sign-In"}</h1>
                 <p className="text-xs text-ws-muted">
                   {allowAdminTab
                     ? "Sign in with your provisioned user account or admin key"
-                    : "Sign in with your temporary demo account or invite token"}
+                    : requestOnly ? "Private demo · Access by invitation" : "Sign in with your temporary account or invite token"}
                 </p>
               </div>
             </div>
           </header>
 
+          {effectiveTab === "user" && (
+            <div className="flex flex-col gap-3">
+              <p className="text-sm leading-relaxed text-ws-muted">
+                Email Hieu to request a private workspace for document search and AI chat.
+                He’ll set up your account and reply with sign-in details and a demo time.
+              </p>
+              <a href={accessRequestHref()} className="dm-button dm-primary h-10 w-full text-sm">
+                <Mail className="size-4" /> Request demo access
+              </a>
+              <p className="text-center text-xs text-ws-muted">
+                Opens your email app. You can also write to{" "}
+                <a href={accessRequestHref()} className="font-medium text-tone-indigo underline">{PUBLIC_DEMO_EMAIL}</a>.
+              </p>
+            </div>
+          )}
+
           {offlineInfo?.offline && (
-            <div role="status" className="flex flex-col gap-2 rounded-md border border-amber-500/40 bg-amber-500/10 px-3 py-2.5 text-xs text-tone-amber">
-              <div className="flex items-start gap-2">
-                <ServerOff className="mt-0.5 size-4 shrink-0 text-amber-500" />
-                <div className="min-w-0 flex-1 space-y-1">
-                  <p className="font-medium">Live AI Backend Offline — Request Access by Email</p>
-                  <p className="break-words text-ws-muted">
-                    The local inference backend is currently offline. Email{" "}
-                    <a
-                      href={`mailto:${demoContactEmail}?subject=${encodeURIComponent("DocMind RAG Live Demo Request")}`}
-                      className="font-medium text-tone-amber underline"
-                    >
-                      {demoContactEmail}
-                    </a>{" "}
-                    to start a live test session.
-                  </p>
-                </div>
-              </div>
+            <div role="status" className="flex items-center gap-2 rounded-md border border-ws-line bg-ws-rail px-3 py-2.5 text-xs text-ws-muted">
+              <ServerOff className="size-4 shrink-0" />
+              <p>The demo is offline. Already invited? <button type="button" className="font-medium text-tone-indigo underline" onClick={() => window.location.reload()}>Check again</button></p>
             </div>
           )}
 
@@ -190,7 +193,7 @@ function UnifiedLoginContent() {
             </div>
           )}
 
-          {effectiveTab === "user" ? (
+          {requestOnly ? null : effectiveTab === "user" ? (
             <section role="tabpanel" aria-label="User Sign-In" className="flex flex-col gap-4">
               {!useInvite ? (
                 <form onSubmit={(e) => void handleUserPasswordLogin(e)} className="flex flex-col gap-3.5">
@@ -277,16 +280,6 @@ function UnifiedLoginContent() {
                   <Ticket className="size-3.5" />
                   {useInvite ? "Sign in with Email & Password instead" : "Use Invite Token instead"}
                 </button>
-                <p className="text-center text-[11px] text-ws-muted">
-                  Need a temporary evaluation account? Contact{" "}
-                  <a
-                    href={`mailto:${demoContactEmail}?subject=${encodeURIComponent("DocMind RAG Demo Access Request")}`}
-                    className="font-medium text-tone-indigo underline hover:opacity-80"
-                  >
-                    {demoContactEmail}
-                  </a>
-                  . Self-signup is disabled.
-                </p>
               </div>
             </section>
           ) : (
@@ -327,7 +320,7 @@ function UnifiedLoginContent() {
 
       <footer className="mx-auto flex w-full max-w-4xl flex-wrap items-center justify-between gap-2 border-t border-ws-line pt-4 text-[11px] text-ws-muted">
         <span>DocMind RAG · Provisioned access</span>
-        <Link href="/" className="text-ws-muted hover:text-foreground">Return to Workspace</Link>
+        <Link href="/invite" className="text-ws-muted hover:text-foreground">Use an invite token</Link>
       </footer>
     </div>
   );

@@ -4,6 +4,20 @@ import { apiJson, apiRequest, HttpError, jsonBody } from "./httpClient.ts";
 
 export const PUBLIC_DEMO_EMAIL = "hieu.phamgc@gmail.com";
 
+export function accessRequestHref(): string {
+  const subject = encodeURIComponent("DocMind RAG demo access request");
+  const body = encodeURIComponent([
+    "Hi Hieu,",
+    "",
+    "I'd like to try DocMind RAG. Could you set up a temporary account for me?",
+    "",
+    "Name: ",
+    "Preferred time and time zone: ",
+    "What I'd like to try: ",
+  ].join("\r\n"));
+  return `mailto:${PUBLIC_DEMO_EMAIL}?subject=${subject}&body=${body}`;
+}
+
 export interface DemoOfflineInfo {
   offline: boolean;
   contactEmail: string;
