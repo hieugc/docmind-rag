@@ -888,6 +888,45 @@ public sealed class RetrievalQualityTests
         var invalidSql = await service.TryAnswerAsync("SUM(MissingCol) FROM Orders", scopeFilter);
         Assert.NotNull(invalidSql);
         Assert.Contains("missing", invalidSql!.Text, StringComparison.OrdinalIgnoreCase);
+
+        using var api = factory.CreateClient();
+        var (nlEvents, nlAnswer) = await ChatAsync(api, new ChatRequest("What is the total Amount by Region?", NotebookId: doc.NotebookId, DocumentIds: [doc.Id]));
+        Assert.Contains("North: SUM(Amount) = 10", nlAnswer);
+        Assert.Contains("South: SUM(Amount) = 20", nlAnswer);
+        Assert.Equal(0, nlEvents.GetProperty("metrics").GetProperty("embeddingMs").GetInt32());
+
+        var schemaChat = new StubTranslatorChat("""{"isTableQuery":true,"operation":"sum","column":"Amount","sheet":"Orders","groupBy":"Region"}""");
+        var mockTranslator = new TableQueryTranslator(schemaChat, NullLogger<TableQueryTranslator>.Instance, useMock: true);
+        var store = services.GetRequiredService<IStructuredTableStore>();
+        var selection = await store.ReadTablesAsync(scopeFilter, 1000);
+        Assert.Null(await mockTranslator.TranslateAsync("What is total revenue by region?", selection.Sheets));
+        Assert.Empty(schemaChat.Prompts);
+
+        var liveTranslator = new TableQueryTranslator(schemaChat, NullLogger<TableQueryTranslator>.Instance, useMock: false);
+        var translatedService = new StructuredTableQueryService(store, liveTranslator);
+        var synAnswer = await translatedService.TryAnswerAsync("What is total revenue by region?", scopeFilter);
+        Assert.NotNull(synAnswer);
+        Assert.Contains("South: SUM(Amount) = 20", synAnswer!.Text);
+        Assert.Single(schemaChat.Prompts);
+
+        var rejectChat = new StubTranslatorChat("""{"isTableQuery":false}""");
+        var rejectService = new StructuredTableQueryService(store,
+            new TableQueryTranslator(rejectChat, NullLogger<TableQueryTranslator>.Instance, useMock: false));
+        Assert.Null(await rejectService.TryAnswerAsync("What is the maximum clock frequency?", scopeFilter));
+    }
+
+    private sealed class StubTranslatorChat(string replyJson) : DelegatingChatClient(new MockChatClient())
+    {
+        public List<ChatMessage[]> Prompts { get; } = [];
+
+        public override Task<ChatResponse> GetResponseAsync(
+            IEnumerable<ChatMessage> messages,
+            ChatOptions? options = null,
+            CancellationToken cancellationToken = default)
+        {
+            Prompts.Add(messages.ToArray());
+            return Task.FromResult(new ChatResponse(new ChatMessage(ChatRole.Assistant, replyJson)));
+        }
     }
 
     [PostgresFact]

@@ -179,6 +179,16 @@ public static class DependencyInjection
                 sp.GetService<RagContextPolicy>(),
                 async ct => (await router.ResolveRoleSettingsAsync(AiRoutingRole.Chat, ct)).IsMock);
         });
+        services.AddScoped<ITableQueryTranslator>(sp =>
+        {
+            var router = sp.GetRequiredService<AiModelRouter>();
+            return new TableQueryTranslator(
+                sp.GetRequiredKeyedService<IChatClient>("bounded-retry"),
+                sp.GetRequiredService<Microsoft.Extensions.Logging.ILogger<TableQueryTranslator>>(),
+                isMockChat,
+                sp.GetService<RagContextPolicy>(),
+                async ct => (await router.ResolveRoleSettingsAsync(AiRoutingRole.Chat, ct)).IsMock);
+        });
         services.AddScoped<IGroundingJudge>(sp =>
         {
             var router = sp.GetRequiredService<AiModelRouter>();

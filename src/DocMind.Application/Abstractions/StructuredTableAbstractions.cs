@@ -45,6 +45,23 @@ public interface IStructuredTableStore
     Task<TableSelection> ReadTablesAsync(RetrievalScope scope, int rowBudget, CancellationToken ct = default);
 }
 
+public sealed record TableFilterPlan(string Column, string Operator, string Value);
+
+public sealed record TableQueryPlan(
+    string Operation,
+    string Column,
+    string? Sheet = null,
+    string? GroupBy = null,
+    IReadOnlyList<TableFilterPlan>? Filters = null);
+
+public interface ITableQueryTranslator
+{
+    Task<TableQueryPlan?> TranslateAsync(
+        string query,
+        IReadOnlyList<TableSheetEvidence> sheets,
+        CancellationToken ct = default);
+}
+
 public sealed record StructuredTableAnswer(string Text, IReadOnlyList<RetrievalResult> Evidence);
 public interface IStructuredTableQueryService
 {

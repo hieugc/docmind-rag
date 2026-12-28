@@ -6,11 +6,35 @@ using DocMind.Domain.Entities;
 
 namespace DocMind.Application.Services;
 
-public sealed partial class StructuredTableQueryService(IStructuredTableStore tables) : IStructuredTableQueryService
+public sealed partial class StructuredTableQueryService(
+    IStructuredTableStore tables,
+    ITableQueryTranslator? translator = null) : IStructuredTableQueryService
 {
     private const int RowBudget = 100_000;
     private const int MaxResultRows = 100;
     private const int MaxCitationRanges = 120;
+    private const int MaxTranslatedFilters = 10;
+
+    private static readonly HashSet<string> AllowedOperators = new(StringComparer.Ordinal)
+    {
+        "=", "!=", "<>", ">", ">=", "<", "<="
+    };
+
+    private static readonly HashSet<string> GroupPrepositions = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "by", "per", "each", "theo", "tung"
+    };
+
+    private static readonly HashSet<string> FilterPrepositions = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "in", "for", "from", "of", "tai", "o", "cua"
+    };
+
+    private static readonly HashSet<string> IgnoredFilterTargets = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "the", "a", "an", "this", "that", "all", "each", "every", "sheet", "table", "file",
+        "spreadsheet", "workbook", "excel", "csv", "dataset", "bang", "file", "tep"
+    };
 
     public async Task<StructuredTableAnswer?> TryAnswerAsync(string query, RetrievalScope scope, CancellationToken ct = default)
     {
@@ -22,12 +46,44 @@ public sealed partial class StructuredTableQueryService(IStructuredTableStore ta
         if (selection.ExceedsBudget) return Unavailable("The selection exceeds the exact calculation limit. Select a sheet or row batch.");
         if (selection.Sheets.Count == 0) return Unavailable("Rebuild or re-upload the spreadsheet to enable exact calculations.");
 
+        if (!hasExplicitSyntax)
+        {
+            if (TryMatchNaturalLanguage(query, selection.Sheets, out var matchedSheet, out var nlRequest))
+            {
+                try
+                {
+                    return Execute(nlRequest, matchedSheet, ct);
+                }
+                catch (OverflowException)
+                {
+                    return Unavailable("This calculation exceeds the supported decimal range.");
+                }
+            }
+
+            if (translator is not null)
+            {
+                var plan = await translator.TranslateAsync(query, selection.Sheets, ct);
+                if (plan is not null && TryBuildFromPlan(plan, selection.Sheets, out var targetSheet, out var planRequest))
+                {
+                    try
+                    {
+                        return Execute(planRequest, targetSheet, ct);
+                    }
+                    catch (OverflowException)
+                    {
+                        return Unavailable("This calculation exceeds the supported decimal range.");
+                    }
+                }
+            }
+
+            return null;
+        }
+
         try
         {
             var request = Parse(query);
             var sheets = selection.Sheets.Where(sheet => request.Sheet is null
                 || MatchName(request.Sheet, sheet.Profile.Name) || MatchName(request.Sheet, sheet.FileName)).ToArray();
-            if (!hasExplicitSyntax && request.Sheet is not null && sheets.Length == 0) return null;
             if (request.Sheet is null && sheets.Length > 1)
             {
                 var named = sheets.Where(sheet => query.Contains(sheet.Profile.Name, StringComparison.OrdinalIgnoreCase)).ToArray();
@@ -35,14 +91,12 @@ public sealed partial class StructuredTableQueryService(IStructuredTableStore ta
             }
 
             if (sheets.Length != 1)
-                return hasExplicitSyntax ? Unavailable("Specify one selected sheet using FROM and its sheet name.") : null;
+                return Unavailable("Specify one selected sheet using FROM and its sheet name.");
             return Execute(request, sheets[0], ct);
         }
         catch (InvalidDataException ex)
         {
-            // Natural language questions containing words like "maximum" or "total" should fall through
-            // to semantic/hybrid RAG instead of failing on unmatched spreadsheet columns.
-            return hasExplicitSyntax ? Unavailable(ex.Message) : null;
+            return Unavailable(ex.Message);
         }
         catch (OverflowException)
         {
@@ -215,21 +269,291 @@ public sealed partial class StructuredTableQueryService(IStructuredTableStore ta
         => AccentInsensitiveText.Terms(left).SequenceEqual(AccentInsensitiveText.Terms(right))
             && (!string.IsNullOrWhiteSpace(left) && !string.IsNullOrWhiteSpace(right));
 
+    private static bool TryMatchNaturalLanguage(
+        string query,
+        IReadOnlyList<TableSheetEvidence> allSheets,
+        out TableSheetEvidence matchedSheet,
+        out TableRequest request)
+    {
+        matchedSheet = default!;
+        request = default!;
+
+        if (FilterClauseHint().IsMatch(query) || query.IndexOfAny(['=', '<', '>']) >= 0)
+            return false;
+
+        var opMatch = NaturalAggregateOperation().Match(query);
+        if (!opMatch.Success)
+            return false;
+
+        var operation = ParseOperation(opMatch.Groups["op"].Value);
+        if (operation == Operation.Rows)
+            return false;
+
+        var queryTerms = AccentInsensitiveText.Terms(query).ToArray();
+        if (queryTerms.Length == 0)
+            return false;
+
+        var namedSheets = allSheets
+            .Where(s => SheetMatchesQueryTerms(s, queryTerms))
+            .ToArray();
+        var candidates = namedSheets.Length > 0 ? namedSheets : allSheets;
+
+        var resolved = new List<(TableSheetEvidence Sheet, TableRequest Request)>();
+        foreach (var sheet in candidates)
+        {
+            var columns = SpreadsheetProfiles.ReadColumns(sheet.Profile);
+            var matches = FindColumnMatches(queryTerms, columns);
+            if (HasUnmatchedFilterPreposition(queryTerms, matches, sheet))
+                continue;
+
+            if (!TryBuildNaturalRequest(operation, sheet, queryTerms, matches, out var built))
+                continue;
+
+            resolved.Add((sheet, built));
+        }
+
+        if (resolved.Count != 1)
+            return false;
+
+        matchedSheet = resolved[0].Sheet;
+        request = resolved[0].Request;
+        return true;
+    }
+
+    private static bool TryBuildNaturalRequest(
+        Operation operation,
+        TableSheetEvidence sheet,
+        IReadOnlyList<string> queryTerms,
+        IReadOnlyList<(SpreadsheetColumn Column, int Start, int Length)> matches,
+        out TableRequest request)
+    {
+        request = default!;
+
+        var groupMatches = matches
+            .Where(m => m.Start > 0 && GroupPrepositions.Contains(queryTerms[m.Start - 1]))
+            .ToArray();
+        if (groupMatches.Length > 1)
+            return false;
+
+        var groupCol = groupMatches.Length == 1 ? groupMatches[0] : default;
+        var valueMatches = matches
+            .Where(m => groupMatches.Length == 0 || m.Start != groupCol.Start)
+            .ToArray();
+
+        if (operation == Operation.Count)
+        {
+            if (valueMatches.Length > 1) return false;
+            var countCol = valueMatches.Length == 1 ? valueMatches[0].Column.Name : "*";
+            if (countCol == "*" && !CountRowHint().IsMatch(string.Join(' ', queryTerms)))
+                return false;
+
+            request = new TableRequest(operation, countCol, sheet.Profile.Name,
+                groupMatches.Length == 1 ? groupCol.Column.Name : null, []);
+            return true;
+        }
+
+        var numericValues = valueMatches
+            .Where(m => m.Column.Type is SpreadsheetValueType.Number or SpreadsheetValueType.Mixed)
+            .ToArray();
+        if (numericValues.Length != 1 || valueMatches.Length != 1)
+            return false;
+
+        request = new TableRequest(operation, numericValues[0].Column.Name, sheet.Profile.Name,
+            groupMatches.Length == 1 ? groupCol.Column.Name : null, []);
+        return true;
+    }
+
+    private static bool HasUnmatchedFilterPreposition(
+        IReadOnlyList<string> queryTerms,
+        IReadOnlyList<(SpreadsheetColumn Column, int Start, int Length)> matches,
+        TableSheetEvidence sheet)
+    {
+        var sheetTerms = AccentInsensitiveText.Terms(sheet.Profile.Name).ToArray();
+        var fileTerms = AccentInsensitiveText.Terms(Path.GetFileNameWithoutExtension(sheet.FileName)).ToArray();
+        for (var i = 0; i < queryTerms.Count - 1; i++)
+        {
+            if (!FilterPrepositions.Contains(queryTerms[i])) continue;
+            var next = queryTerms[i + 1];
+            if (IgnoredFilterTargets.Contains(next) || GroupPrepositions.Contains(next)) continue;
+            if (matches.Any(m => m.Start == i + 1)) continue;
+            if (ContainsSequenceAt(queryTerms, i + 1, sheetTerms) || ContainsSequenceAt(queryTerms, i + 1, fileTerms)) continue;
+            return true;
+        }
+        return false;
+    }
+
+    private static List<(SpreadsheetColumn Column, int Start, int Length)> FindColumnMatches(
+        IReadOnlyList<string> queryTerms,
+        SpreadsheetColumn[] columns)
+    {
+        var candidates = new List<(SpreadsheetColumn Column, string[] Terms)>();
+        foreach (var col in columns)
+        {
+            var terms = AccentInsensitiveText.Terms(col.Name).ToArray();
+            if (terms.Length > 0) candidates.Add((col, terms));
+        }
+
+        // Longest column names win so multi-word columns take precedence over single-word overlaps.
+        var used = new bool[queryTerms.Count];
+        var found = new List<(SpreadsheetColumn Column, int Start, int Length)>();
+        foreach (var (col, terms) in candidates.OrderByDescending(c => c.Terms.Length))
+        {
+            for (var start = 0; start <= queryTerms.Count - terms.Length; start++)
+            {
+                if (!ContainsSequenceAt(queryTerms, start, terms)) continue;
+                var overlaps = false;
+                for (var k = start; k < start + terms.Length; k++)
+                {
+                    if (used[k]) { overlaps = true; break; }
+                }
+                if (overlaps) continue;
+                for (var k = start; k < start + terms.Length; k++) used[k] = true;
+                found.Add((col, start, terms.Length));
+            }
+        }
+        found.Sort((a, b) => a.Start.CompareTo(b.Start));
+        return found;
+    }
+
+    private static bool SheetMatchesQueryTerms(TableSheetEvidence sheet, IReadOnlyList<string> queryTerms)
+    {
+        var sheetTerms = AccentInsensitiveText.Terms(sheet.Profile.Name).ToArray();
+        var fileTerms = AccentInsensitiveText.Terms(Path.GetFileNameWithoutExtension(sheet.FileName)).ToArray();
+        for (var i = 0; i < queryTerms.Count; i++)
+        {
+            if (ContainsSequenceAt(queryTerms, i, sheetTerms) || ContainsSequenceAt(queryTerms, i, fileTerms))
+                return true;
+        }
+        return false;
+    }
+
+    private static bool ContainsSequenceAt(IReadOnlyList<string> haystack, int offset, IReadOnlyList<string> needle)
+    {
+        if (needle.Count == 0 || offset + needle.Count > haystack.Count) return false;
+        for (var i = 0; i < needle.Count; i++)
+        {
+            if (!string.Equals(haystack[offset + i], needle[i], StringComparison.OrdinalIgnoreCase))
+                return false;
+        }
+        return true;
+    }
+
+    private static bool TryBuildFromPlan(
+        TableQueryPlan plan,
+        IReadOnlyList<TableSheetEvidence> allSheets,
+        out TableSheetEvidence targetSheet,
+        out TableRequest request)
+    {
+        targetSheet = default!;
+        request = default!;
+
+        if (string.IsNullOrWhiteSpace(plan.Operation) || string.IsNullOrWhiteSpace(plan.Column))
+            return false;
+
+        if (!TryParseOperation(plan.Operation.Trim(), out var op))
+            return false;
+        if (op == Operation.Rows && !plan.Column.Trim().Equals("*", StringComparison.Ordinal))
+            return false;
+
+        var matchingSheets = string.IsNullOrWhiteSpace(plan.Sheet)
+            ? allSheets
+            : allSheets.Where(s => MatchName(plan.Sheet, s.Profile.Name) || MatchName(plan.Sheet, s.FileName)).ToArray();
+        if (matchingSheets.Count != 1)
+            return false;
+
+        var sheet = matchingSheets[0];
+        var columns = SpreadsheetProfiles.ReadColumns(sheet.Profile);
+
+        var colName = plan.Column.Trim();
+        if (colName == "*")
+        {
+            if (op is not (Operation.Count or Operation.Rows)) return false;
+        }
+        else if (!TryResolveColumnName(columns, colName, out colName))
+        {
+            return false;
+        }
+
+        string? groupBy = null;
+        if (!string.IsNullOrWhiteSpace(plan.GroupBy))
+        {
+            if (op == Operation.Rows || !TryResolveColumnName(columns, plan.GroupBy.Trim(), out groupBy))
+                return false;
+        }
+
+        var filters = new List<Filter>();
+        if (plan.Filters is { Count: > 0 })
+        {
+            if (plan.Filters.Count > MaxTranslatedFilters) return false;
+            foreach (var f in plan.Filters)
+            {
+                if (string.IsNullOrWhiteSpace(f.Column) || string.IsNullOrWhiteSpace(f.Operator) || f.Value is null)
+                    return false;
+                var opToken = f.Operator.Trim();
+                if (!AllowedOperators.Contains(opToken) || !TryResolveColumnName(columns, f.Column.Trim(), out var filterCol))
+                    return false;
+                filters.Add(new Filter(filterCol, opToken, f.Value.Trim()));
+            }
+        }
+
+        targetSheet = sheet;
+        request = new TableRequest(op, colName, sheet.Profile.Name, groupBy, filters);
+        return true;
+    }
+
+    private static bool TryResolveColumnName(SpreadsheetColumn[] columns, string name, out string canonicalName)
+    {
+        canonicalName = name;
+        try
+        {
+            var index = ResolveColumn(columns, name);
+            canonicalName = columns[index].Name;
+            return true;
+        }
+        catch (InvalidDataException)
+        {
+            return false;
+        }
+    }
+
+    private static bool TryParseOperation(string token, out Operation operation)
+    {
+        switch (token.ToLowerInvariant())
+        {
+            case "sum" or "total" or "tổng":
+                operation = Operation.Sum;
+                return true;
+            case "count" or "how many" or "đếm":
+                operation = Operation.Count;
+                return true;
+            case "avg" or "average" or "trung bình":
+                operation = Operation.Average;
+                return true;
+            case "min" or "minimum" or "nhỏ nhất":
+                operation = Operation.Minimum;
+                return true;
+            case "max" or "maximum" or "lớn nhất":
+                operation = Operation.Maximum;
+                return true;
+            case "rows":
+                operation = Operation.Rows;
+                return true;
+            default:
+                operation = Operation.Rows;
+                return false;
+        }
+    }
+
+    private static Operation ParseOperation(string token)
+        => TryParseOperation(token, out var op) ? op : Operation.Rows;
+
     private static TableRequest Parse(string query)
     {
         var (expression, fields) = SplitClauses(query.Trim().TrimEnd('?', ';'));
 
         var match = AggregateExpression().Match(expression);
         var term = match.Success ? match.Groups["operation"].Value.ToLowerInvariant() : "";
-        var operation = term switch
-        {
-            "sum" or "total" or "tổng" => Operation.Sum,
-            "count" or "how many" or "đếm" => Operation.Count,
-            "avg" or "average" or "trung bình" => Operation.Average,
-            "min" or "minimum" or "nhỏ nhất" => Operation.Minimum,
-            "max" or "maximum" or "lớn nhất" => Operation.Maximum,
-            _ => Operation.Rows
-        };
+        var operation = match.Success ? ParseOperation(term) : Operation.Rows;
         var column = match.Success ? match.Groups["column"].Value : "*";
         if (string.IsNullOrWhiteSpace(column) || operation == Operation.Count && column.Trim().Equals("rows", StringComparison.OrdinalIgnoreCase))
             column = "*";
@@ -282,9 +606,21 @@ public sealed partial class StructuredTableQueryService(IStructuredTableStore ta
 
     private static StructuredTableAnswer Unavailable(string message) => new(message, []);
 
-    [GeneratedRegex(@"\b(sum|total|count|how many|avg|average|min|minimum|max|maximum|group by|tổng|đếm|trung bình|nhỏ nhất|lớn nhất)\b",
+    [GeneratedRegex(@"\b(sum|total|count|how many|avg|average|min|minimum|max|maximum|group by|break\s*down|tổng|đếm|trung bình|nhỏ nhất|lớn nhất)\b",
         RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
     private static partial Regex AnalyticalIntent();
+
+    [GeneratedRegex(@"\b(?<op>sum|total|count|how\s+many|avg|average|min|minimum|max|maximum|tổng|đếm|trung\s+bình|nhỏ\s+nhất|lớn\s+nhất)\b",
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex NaturalAggregateOperation();
+
+    [GeneratedRegex(@"\b(where|when|only|if)\b",
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex FilterClauseHint();
+
+    [GeneratedRegex(@"\b(rows?|records?|entries|items|dong|ban ghi)\b",
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex CountRowHint();
 
     [GeneratedRegex("""'[^']*'|"[^"]*"|`[^`]*`|\[[^\]]*\]|(?<=\s)(?<clause>GROUP BY|WHERE|FROM)(?=\s|$)""",
         RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
