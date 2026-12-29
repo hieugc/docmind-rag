@@ -199,7 +199,7 @@ public sealed partial class RagChatService(
                 SessionId = session.Id,
                 Role = "assistant",
                 Content = fullAnswer,
-                CitationsJson = JsonSerializer.Serialize(citations, JsonOpts),
+                CitationsJson = JsonSerializer.Serialize(citations.Take(24), JsonOpts),
                 MetricsJson = JsonSerializer.Serialize(metrics, JsonOpts),
                 TokenEstimate = EstimateTokens(fullAnswer)
             }, ct);
@@ -441,5 +441,5 @@ public sealed partial class RagChatService(
     }
 
     private static int EstimateTokens(string text)
-        => Math.Max(1, (text?.Length ?? 0) / 4);
+        => EmbeddingBatchExecutor.EstimateTokens(text ?? string.Empty);
 }

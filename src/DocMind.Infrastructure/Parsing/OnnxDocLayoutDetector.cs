@@ -12,6 +12,7 @@ public sealed class OnnxDocLayoutDetector : ILayoutDetector, IRawLayoutDetector,
     private static readonly string[] Classes = ["title", "plain_text", "abandon", "figure", "figure_caption",
         "table", "table_caption", "table_footnote", "isolate_formula", "formula_caption"];
     private readonly InferenceSession? session;
+    private readonly SemaphoreSlim runGate = new(Math.Clamp(Environment.ProcessorCount >= 4 ? 2 : 1, 1, 2));
     private readonly string inputName = "images";
     private readonly int width = 1024;
     private readonly int height = 1024;
@@ -31,7 +32,13 @@ public sealed class OnnxDocLayoutDetector : ILayoutDetector, IRawLayoutDetector,
         }
         try
         {
-            session = new InferenceSession(path);
+            using var sessionOpts = new Microsoft.ML.OnnxRuntime.SessionOptions
+            {
+                IntraOpNumThreads = Math.Clamp(Environment.ProcessorCount / 2, 1, 4),
+                InterOpNumThreads = 1,
+                GraphOptimizationLevel = GraphOptimizationLevel.ORT_ENABLE_ALL
+            };
+            session = new InferenceSession(path, sessionOpts);
             var input = session.InputMetadata.Single();
             inputName = input.Key;
             var dimensions = input.Value.Dimensions;
@@ -69,21 +76,36 @@ public sealed class OnnxDocLayoutDetector : ILayoutDetector, IRawLayoutDetector,
         var resizedHeight = (int)Math.Round(image.Height * gain);
         var left = (width - resizedWidth) / 2;
         var top = (height - resizedHeight) / 2;
-        using var resized = image.Resize(new SKImageInfo(resizedWidth, resizedHeight),
+        using var resized = image.Resize(new SKImageInfo(resizedWidth, resizedHeight, SKColorType.Rgba8888, SKAlphaType.Unpremul),
             new SKSamplingOptions(SKFilterMode.Linear)) ?? throw new InvalidDataException("Cannot resize layout image.");
         var tensor = new DenseTensor<float>(new[] { 1, 3, height, width });
         tensor.Fill(114f / 255);
+        var pixels = resized.GetPixelSpan();
         for (var y = 0; y < resizedHeight; y++)
+        {
+            var rowOffset = y * resizedWidth * 4;
             for (var x = 0; x < resizedWidth; x++)
             {
-                var pixel = resized.GetPixel(x, y);
-                tensor[0, 0, y + top, x + left] = pixel.Red / 255f;
-                tensor[0, 1, y + top, x + left] = pixel.Green / 255f;
-                tensor[0, 2, y + top, x + left] = pixel.Blue / 255f;
+                var p = rowOffset + x * 4;
+                tensor[0, 0, y + top, x + left] = pixels[p] / 255f;
+                tensor[0, 1, y + top, x + left] = pixels[p + 1] / 255f;
+                tensor[0, 2, y + top, x + left] = pixels[p + 2] / 255f;
             }
+        }
         using var run = new RunOptions();
         using var cancellation = ct.Register(() => run.Terminate = true);
-        using var outputs = session.Run([NamedOnnxValue.CreateFromTensor(inputName, tensor)], session.OutputMetadata.Keys.ToArray(), run);
+        await runGate.WaitAsync(ct);
+        using var outputs = await Task.Run(() =>
+        {
+            try
+            {
+                return session.Run([NamedOnnxValue.CreateFromTensor(inputName, tensor)], session.OutputMetadata.Keys.ToArray(), run);
+            }
+            finally
+            {
+                runGate.Release();
+            }
+        }, ct);
         var predictions = outputs.First().AsTensor<float>();
         if (predictions.Dimensions.Length != 3 || predictions.Dimensions[0] < 1 || predictions.Dimensions[2] != 6)
             throw new InvalidDataException("Expected YOLOv10 output [1,N,6].");
@@ -105,5 +127,9 @@ public sealed class OnnxDocLayoutDetector : ILayoutDetector, IRawLayoutDetector,
         return regions.ToArray();
     }
 
-    public void Dispose() => session?.Dispose();
+    public void Dispose()
+    {
+        session?.Dispose();
+        runGate.Dispose();
+    }
 }

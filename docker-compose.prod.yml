@@ -21,8 +21,7 @@ services:
       Api__ForwardLimit: ${DOCMIND_FORWARD_LIMIT:-1}
       Api__TrustedProxies__0: ${DOCMIND_TRUSTED_PROXY_IP:-127.0.0.1}
       Api__TrustedNetworks__0: ${DOCMIND_CLOUDFLARED_CIDR:-172.30.0.0/28}
-      Cors__AllowedOrigins__0: ${DOCMIND_PUBLIC_WEB_URL:-http://localhost:3000}
-      Cors__AllowedOrigins__1: ${DOCMIND_PUBLIC_WEB_URL_ALT:-http://127.0.0.1:3000}
+      Cors__AllowedOrigins__0: ${DOCMIND_PUBLIC_WEB_URL:-}
     healthcheck:
       test: ["CMD", "curl", "--fail", "--silent", "http://localhost:8080/health/ready"]
       interval: 10s

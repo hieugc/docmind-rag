@@ -30,15 +30,11 @@ public static class NotebookAndDocumentEndpoints
                 return Results.BadRequest(new { error = "Notebook title is required." });
 
             var quota = await quotaService.GetCurrentQuotaAsync(ct);
-            if (quota is not null && !quota.IsBypass)
-            {
-                var existing = await store.ListNotebooksAsync(ct);
-                if (existing.Count >= quota.MaxNotebooks)
-                    return Results.Json(new { error = $"Notebook limit ({quota.MaxNotebooks}) reached.", code = "notebook_limit_exceeded" }, statusCode: 429);
-            }
-
+            int? maxNotebooks = quota is not null && !quota.IsBypass ? quota.MaxNotebooks : null;
             var notebook = new Notebook { Title = req.Title.Trim(), Description = req.Description?.Trim() };
-            await store.SaveNotebookAsync(notebook, ct);
+            if (!await store.TryCreateNotebookAsync(notebook, maxNotebooks, ct))
+                return Results.Json(new { error = $"Notebook limit ({maxNotebooks}) reached.", code = "notebook_limit_exceeded" }, statusCode: 429);
+
             return Results.Created($"/api/notebooks/{notebook.Id}", notebook);
         });
 

@@ -17,6 +17,8 @@ public sealed class SpreadsheetDocumentParser(IOptions<IngestionOptions>? option
     private const int RowsPerBatch = 20;
     private const string XlsxMime = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
 
+    private const int MaxSpreadsheetRows = 25_000;
+
     public bool CanParse(string fileName, string contentType)
     {
         var ext = Path.GetExtension(fileName);
@@ -81,6 +83,8 @@ public sealed class SpreadsheetDocumentParser(IOptions<IngestionOptions>? option
             var rowNumber = 0;
             foreach (var row in sheetData.Elements<Row>())
             {
+                if (rows.Count >= MaxSpreadsheetRows)
+                    throw new InvalidDataException($"Spreadsheet exceeds the maximum row limit ({MaxSpreadsheetRows}).");
                 var index = row.RowIndex is { Value: var savedIndex } ? checked((int)savedIndex) : rowNumber + 1;
                 if (index <= rowNumber || index > 1_048_576)
                     throw new InvalidDataException("The worksheet has invalid source row indices.");

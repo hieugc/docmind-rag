@@ -27,8 +27,16 @@ public sealed record EffectiveOcrSettings(
 {
     public int OcrParallelism => Math.Clamp(MaxOcrParallelism, 1, 4);
 
-    public int EffectiveFullContextMaxTokens => ChatContextWindowTokens > 0
-        ? Math.Min(FullContextMaxTokens, Math.Max(0, (int)(ChatContextWindowTokens * 0.60)))
+    public int EffectiveContextWindowTokens => ChatContextWindowTokens > 0
+        ? ChatContextWindowTokens
+        : ChatProvider.Equals("Ollama", StringComparison.OrdinalIgnoreCase)
+            ? 8192
+            : ChatProvider.Equals("Mock", StringComparison.OrdinalIgnoreCase)
+                ? 0
+                : 128_000;
+
+    public int EffectiveFullContextMaxTokens => EffectiveContextWindowTokens > 0
+        ? Math.Min(FullContextMaxTokens, Math.Max(0, (int)(EffectiveContextWindowTokens * 0.60)))
         : FullContextMaxTokens;
 }
 

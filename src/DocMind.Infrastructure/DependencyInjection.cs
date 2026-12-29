@@ -241,8 +241,9 @@ public static class DependencyInjection
 
         var resolvedEmb = ResolvedEmbeddingSettings.Resolve(aiOptions, embeddingOptions, providersOptions);
         var modelSig = $"{resolvedEmb.Provider}:{resolvedEmb.Model}:{resolvedEmb.Dimensions}";
-        var maxBatchInputs = Math.Clamp(embeddingOptions.MaxBatchInputs, 1, EmbeddingBatchExecutor.ApiMaxBatchInputs);
-        var maxInputTokens = Math.Clamp(embeddingOptions.MaxInputTokens, 256, EmbeddingBatchExecutor.ApiMaxInputTokens);
+        var isGeminiEmb = resolvedEmb.Provider.Equals("Gemini", StringComparison.OrdinalIgnoreCase);
+        var maxBatchInputs = Math.Clamp(embeddingOptions.MaxBatchInputs, 1, isGeminiEmb ? 100 : EmbeddingBatchExecutor.ApiMaxBatchInputs);
+        var maxInputTokens = Math.Clamp(embeddingOptions.MaxInputTokens, 256, isGeminiEmb ? 2_000 : EmbeddingBatchExecutor.ApiMaxInputTokens);
         var maxBatchTokens = Math.Max(
             maxInputTokens,
             Math.Clamp(embeddingOptions.MaxBatchTokens, 1_000, EmbeddingBatchExecutor.ApiMaxBatchTokens));

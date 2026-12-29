@@ -133,4 +133,27 @@ public sealed class LayoutVisionChunkerTests
         Assert.Equal("Page 1 — table", linked[0].SectionTitle);
         Assert.Equal("Page 2 — table", linked[1].SectionTitle);
     }
+
+    [Fact]
+    public void OversizedFencedCodeBlock_SplitsIntoBoundedChunks()
+    {
+        var chunker = new MarkdownAwareTextChunker();
+        var codeBody = string.Join('\n', Enumerable.Range(1, 80).Select(i => $"var line{i} = \"value_{i}_padding_text\";"));
+        var md = $"# Spec\n\n```csharp\n{codeBody}\n```";
+        var chunks = chunker.Chunk([new ParsedSegment(md, PageNumber: 1, SectionTitle: "Spec")], maxChars: 300, overlapChars: 50);
+
+        Assert.True(chunks.Count > 1, $"Expected oversized code block to split, got {chunks.Count} chunk(s).");
+        Assert.All(chunks, c => Assert.True(c.Content.Length <= 400, $"Chunk too large: {c.Content.Length}"));
+    }
+
+    [Fact]
+    public void OversizedHtmlCellWithSurrogatePairs_CompletesWithoutHanging()
+    {
+        var chunker = new MarkdownAwareTextChunker();
+        var emojis = string.Concat(Enumerable.Repeat("😀🎉", 40));
+        var html = $"<table><thead><tr><th>ColA</th><th>ColB</th></tr></thead><tbody><tr><td>{emojis}</td><td>LongColBTextForBudgetPressure</td></tr></tbody></table>";
+        var chunks = chunker.Chunk([new ParsedSegment(html, PageNumber: 1, SectionTitle: null)], maxChars: 80, overlapChars: 10);
+
+        Assert.NotEmpty(chunks);
+    }
 }

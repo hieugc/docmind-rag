@@ -489,6 +489,68 @@ public sealed class DurableStorageTests
         throw new TimeoutException($"Timed out waiting for ingestion job {id}.");
     }
 
+    [PostgresFact]
+    public async Task ClaimAsync_DeadLettersExpiredJobsAtMaxAttempts_SoPoisonPillCannotLoopForever()
+    {
+        using var testDb = TestPostgresDatabase.Create();
+        var tenantId = Guid.NewGuid();
+        var services = new ServiceCollection();
+        services.AddScoped<MutableTenantContext>();
+        services.AddScoped<ITenantContext>(sp => sp.GetRequiredService<MutableTenantContext>());
+        TestPostgresDatabase.AddPostgresStores(services, testDb.ConnectionString);
+        await using var sp = services.BuildServiceProvider();
+
+        Guid jobId;
+        using (var scope = sp.CreateScope())
+        {
+            scope.ServiceProvider.GetRequiredService<MutableTenantContext>().Set(tenantId, null, "Admin", true);
+            var store = scope.ServiceProvider.GetRequiredService<IDocumentStore>();
+            var durable = scope.ServiceProvider.GetRequiredService<IDurableIngestionStore>();
+            var nb = new Notebook { Id = Guid.NewGuid(), TenantId = tenantId, Title = "DeadLetter" };
+            await store.SaveNotebookAsync(nb);
+            var doc = new KnowledgeDocument
+            {
+                Id = Guid.NewGuid(),
+                TenantId = tenantId,
+                NotebookId = nb.Id,
+                FileName = "poison.pdf",
+                ContentType = "application/pdf",
+                ContentHash = "poison-hash",
+                Status = DocumentStatus.Processing
+            };
+            await store.SaveAsync(doc);
+            var job = new IngestionJob
+            {
+                Id = Guid.NewGuid(),
+                TenantId = tenantId,
+                NotebookId = nb.Id,
+                DocumentId = doc.Id,
+                FileName = "poison.pdf",
+                ContentType = "application/pdf",
+                ContentHash = "poison-hash",
+                StagingPath = string.Empty,
+                FileSizeBytes = 10,
+                Status = IngestionJobStatus.Queued
+            };
+            await store.SaveJobAsync(job);
+            jobId = job.Id;
+
+            for (var attempt = 0; attempt < 5; attempt++)
+            {
+                var lease = await durable.ClaimAsync(TimeSpan.FromMilliseconds(1), jobId);
+                Assert.NotNull(lease);
+                await Task.Delay(15);
+            }
+
+            // 6th claim must dead-letter the poison job and return null.
+            var sixth = await durable.ClaimAsync(TimeSpan.FromSeconds(30), jobId);
+            Assert.Null(sixth);
+            var dead = await store.GetJobAsync(jobId);
+            Assert.NotNull(dead);
+            Assert.Equal(IngestionJobStatus.Failed, dead!.Status);
+        }
+    }
+
     private sealed class ControlledTime(DateTimeOffset now) : TimeProvider
     {
         public DateTimeOffset Now { get; set; } = now;

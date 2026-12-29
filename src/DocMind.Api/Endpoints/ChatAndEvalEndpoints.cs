@@ -173,7 +173,7 @@ public static class ChatAndEvalEndpoints
             }
 
             return Results.Ok(new { notebookId = targetNotebookId, seeded });
-        });
+        }).RequireRateLimiting("rag-api");
 
         app.MapGet("/api/eval/runs", async (IDocumentStore store, CancellationToken ct) =>
         {
@@ -202,7 +202,8 @@ public static class ChatAndEvalEndpoints
             CancellationToken ct, EvaluationPipeline pipeline = EvaluationPipeline.Default,
             Guid? notebookId = null, int topK = 5, bool persist = true) =>
             RunEvaluationAsync(evaluator, store, reranker, quotaService, router, queries, ct,
-                pipeline, notebookId, topK, persist));
+                pipeline, notebookId, topK, persist))
+            .RequireRateLimiting("rag-api");
     }
 
     internal static async Task<IResult> RunEvaluationAsync(

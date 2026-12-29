@@ -83,6 +83,9 @@ export async function handleProxyRequest(request: Request, env: DemoEnv): Promis
 
   const responseHeaders = endToEndHeaders(upstream.headers);
   responseHeaders.set("Cache-Control", "no-store");
+  responseHeaders.set("X-Frame-Options", "DENY");
+  responseHeaders.set("X-Content-Type-Options", "nosniff");
+  responseHeaders.set("Referrer-Policy", "no-referrer");
   return new Response(upstream.body, {
     status: upstream.status,
     statusText: upstream.statusText,

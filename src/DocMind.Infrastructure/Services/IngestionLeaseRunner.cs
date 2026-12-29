@@ -35,25 +35,39 @@ internal sealed class IngestionLeaseRunner(
     private async Task RenewWhileRunningAsync(IngestionLease lease, CancellationTokenSource processing)
     {
         var lifetime = DocumentIngestionService.DefaultLeaseDuration;
-        using var timer = new PeriodicTimer(lifetime / 3);
-        try
+        var leaseExpiry = DateTimeOffset.UtcNow + lifetime;
+        var interval = lifetime / 3;
+        while (!processing.IsCancellationRequested)
         {
-            while (await timer.WaitForNextTickAsync(processing.Token))
+            try
             {
+                await Task.Delay(interval, processing.Token);
                 using var scope = CreateTenantScope(lease.TenantId);
                 var store = scope.ServiceProvider.GetRequiredService<IDurableIngestionStore>();
-                if (await store.RenewAsync(lease, lifetime, processing.Token)) continue;
+                if (await store.RenewAsync(lease, lifetime, processing.Token))
+                {
+                    leaseExpiry = DateTimeOffset.UtcNow + lifetime;
+                    interval = lifetime / 3;
+                    continue;
+                }
                 await processing.CancelAsync();
                 break;
             }
-        }
-        catch (OperationCanceledException) when (processing.IsCancellationRequested)
-        {
-        }
-        catch (Exception ex)
-        {
-            logger.LogWarning(ex, "Could not renew ingestion lease for {JobId}.", lease.JobId);
-            await processing.CancelAsync();
+            catch (OperationCanceledException) when (processing.IsCancellationRequested)
+            {
+                break;
+            }
+            catch (Exception ex)
+            {
+                if (DateTimeOffset.UtcNow + TimeSpan.FromSeconds(5) >= leaseExpiry)
+                {
+                    logger.LogWarning(ex, "Could not renew ingestion lease for {JobId} before expiry; cancelling.", lease.JobId);
+                    await processing.CancelAsync();
+                    break;
+                }
+                logger.LogWarning(ex, "Transient failure renewing ingestion lease for {JobId}; retrying.", lease.JobId);
+                interval = TimeSpan.FromSeconds(2);
+            }
         }
     }
 

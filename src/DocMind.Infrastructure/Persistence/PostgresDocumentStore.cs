@@ -43,6 +43,28 @@ public sealed partial class PostgresDocumentStore(
         await db.SaveChangesAsync(ct);
     }
 
+    public async Task<bool> TryCreateNotebookAsync(Notebook notebook, int? maxNotebooks, CancellationToken ct = default)
+    {
+        if (maxNotebooks is not int limit)
+        {
+            await SaveNotebookAsync(notebook, ct);
+            return true;
+        }
+
+        await using var tx = await db.Database.BeginTransactionAsync(ct);
+        var lockKey = $"nb:{tenantContext.TenantId:N}";
+        await db.Database.ExecuteSqlInterpolatedAsync($"SELECT pg_advisory_xact_lock(hashtext({lockKey}))", ct);
+        var existingCount = await db.Notebooks.CountAsync(ct);
+        if (existingCount >= limit)
+            return false;
+
+        notebook.TenantId = tenantContext.TenantId;
+        db.Notebooks.Add(notebook);
+        await db.SaveChangesAsync(ct);
+        await tx.CommitAsync(ct);
+        return true;
+    }
+
     public async Task<bool> DeleteNotebookAsync(Guid id, CancellationToken ct = default)
     {
         await using var transaction = await db.Database.BeginTransactionAsync(ct);

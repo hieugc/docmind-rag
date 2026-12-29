@@ -26,12 +26,13 @@ public static class TenantAuthMiddlewareExtensions
             var store = context.RequestServices.GetRequiredService<IDocumentStore>();
 
             AuthClaimPayload? claims = null;
+            var usedCookieAuth = false;
 
             if (context.Request.Headers.TryGetValue("X-Admin-Key", out var adminKeyHeader)
                 && !string.IsNullOrWhiteSpace(authOpts.AdminApiKey)
                 && CryptographicOperations.FixedTimeEquals(
-                    Encoding.UTF8.GetBytes(adminKeyHeader.ToString()),
-                    Encoding.UTF8.GetBytes(authOpts.AdminApiKey)))
+                    SHA256.HashData(Encoding.UTF8.GetBytes(adminKeyHeader.ToString())),
+                    SHA256.HashData(Encoding.UTF8.GetBytes(authOpts.AdminApiKey))))
             {
                 claims = new AuthClaimPayload(null, authOpts.DemoTenantId, "Admin", "Admin", DateTimeOffset.UtcNow.AddDays(1));
             }
@@ -46,6 +47,7 @@ public static class TenantAuthMiddlewareExtensions
                 else if (context.Request.Cookies.TryGetValue(AuthItemKeys.CookieName, out var cookieToken))
                 {
                     rawToken = cookieToken;
+                    usedCookieAuth = true;
                 }
 
                 if (!string.IsNullOrWhiteSpace(rawToken))
@@ -87,6 +89,32 @@ public static class TenantAuthMiddlewareExtensions
                 return;
             }
 
+            if (isEnforced && usedCookieAuth && IsStateChangingMethod(context.Request.Method))
+            {
+                var secFetchSite = context.Request.Headers["Sec-Fetch-Site"].ToString();
+                if (secFetchSite.Equals("cross-site", StringComparison.OrdinalIgnoreCase))
+                {
+                    context.Response.StatusCode = StatusCodes.Status403Forbidden;
+                    await context.Response.WriteAsJsonAsync(new { error = "Cross-site state-changing request rejected.", code = "csrf_rejected" });
+                    return;
+                }
+
+                if (context.Request.Headers.TryGetValue("Origin", out var originHeader) && !string.IsNullOrWhiteSpace(originHeader))
+                {
+                    var config = context.RequestServices.GetRequiredService<IConfiguration>();
+                    var allowed = config.GetSection("Cors:AllowedOrigins").Get<string[]>() ?? [];
+                    var originVal = originHeader.ToString().TrimEnd('/');
+                    var hostOrigin = $"{context.Request.Scheme}://{context.Request.Host}";
+                    if (!originVal.Equals(hostOrigin, StringComparison.OrdinalIgnoreCase)
+                        && !allowed.Any(a => a.TrimEnd('/').Equals(originVal, StringComparison.OrdinalIgnoreCase)))
+                    {
+                        context.Response.StatusCode = StatusCodes.Status403Forbidden;
+                        await context.Response.WriteAsJsonAsync(new { error = "Untrusted request origin.", code = "csrf_rejected" });
+                        return;
+                    }
+                }
+            }
+
             var isChunkEdit = HttpMethods.IsPatch(context.Request.Method)
                 && path.StartsWith("/api/chunks/", StringComparison.OrdinalIgnoreCase);
             var isDocPageReOcr = path.StartsWith("/api/documents/", StringComparison.OrdinalIgnoreCase)
@@ -109,4 +137,7 @@ public static class TenantAuthMiddlewareExtensions
             await next();
         });
     }
+
+    private static bool IsStateChangingMethod(string method)
+        => HttpMethods.IsPost(method) || HttpMethods.IsPut(method) || HttpMethods.IsPatch(method) || HttpMethods.IsDelete(method);
 }

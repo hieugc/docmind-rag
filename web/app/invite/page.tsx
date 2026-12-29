@@ -105,7 +105,7 @@ export default function RecruiterInvitePage() {
               <div className="relative flex items-center">
                 <KeyRound className="pointer-events-none absolute left-3 h-4 w-4 text-ws-muted" />
                 <input
-                  type="text"
+                  type="password"
                   value={token}
                   onChange={(e) => setToken(e.target.value)}
                   placeholder="Paste your invite token"

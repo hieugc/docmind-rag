@@ -1,34 +1,69 @@
 using DocMind.Application.Abstractions;
 using DocMind.Application.Services;
 using DocMind.Infrastructure.Auth;
+using DocMind.Infrastructure.Options;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Options;
 
 namespace DocMind.Infrastructure.Services;
 
 internal sealed class DurableIngestionWorker(IServiceScopeFactory scopes, IIngestionLeaseRunner runner,
-    IObjectStorage objects, TimeProvider clock, ILogger<DurableIngestionWorker> logger) : BackgroundService
+    IObjectStorage objects, TimeProvider clock, IOptions<IngestionOptions> options, ILogger<DurableIngestionWorker> logger) : BackgroundService
 {
     protected override Task ExecuteAsync(CancellationToken stoppingToken)
         => Task.WhenAll(ProcessQueueAsync(stoppingToken), ReconcileAsync(stoppingToken));
 
     private async Task ProcessQueueAsync(CancellationToken ct)
     {
+        var concurrency = Math.Clamp(options.Value.WorkerConcurrency, 1, 4);
+        using var gate = new SemaphoreSlim(concurrency, concurrency);
+        var inFlight = new List<Task>();
         using var timer = new PeriodicTimer(TimeSpan.FromMilliseconds(600));
         do
         {
             try
             {
-                IngestionLease? lease;
-                do
+                inFlight.RemoveAll(t => t.IsCompleted);
+                while (!ct.IsCancellationRequested && await gate.WaitAsync(0, ct))
                 {
-                    using var scan = scopes.CreateScope();
-                    lease = await scan.ServiceProvider.GetRequiredService<IDurableIngestionStore>()
-                        .ClaimAsync(DocumentIngestionService.DefaultLeaseDuration, ct: ct);
-                    if (lease is not null) await runner.RunAsync(lease, ct);
+                    IngestionLease? lease;
+                    try
+                    {
+                        using var scan = scopes.CreateScope();
+                        lease = await scan.ServiceProvider.GetRequiredService<IDurableIngestionStore>()
+                            .ClaimAsync(DocumentIngestionService.DefaultLeaseDuration, ct: ct);
+                    }
+                    catch
+                    {
+                        gate.Release();
+                        throw;
+                    }
+
+                    if (lease is null)
+                    {
+                        gate.Release();
+                        break;
+                    }
+
+                    var task = Task.Run(async () =>
+                    {
+                        try
+                        {
+                            await runner.RunAsync(lease, ct);
+                        }
+                        catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested)
+                        {
+                            logger.LogWarning(ex, "Durable ingestion job {JobId} failed unexpectedly.", lease.JobId);
+                        }
+                        finally
+                        {
+                            gate.Release();
+                        }
+                    }, ct);
+                    inFlight.Add(task);
                 }
-                while (lease is not null && !ct.IsCancellationRequested);
             }
             catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested)
             {
@@ -36,6 +71,8 @@ internal sealed class DurableIngestionWorker(IServiceScopeFactory scopes, IInges
             }
         }
         while (await timer.WaitForNextTickAsync(ct));
+
+        await Task.WhenAll(inFlight);
     }
 
     private async Task ReconcileAsync(CancellationToken ct)

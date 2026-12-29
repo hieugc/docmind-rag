@@ -82,7 +82,21 @@ public sealed class CachingEmbeddingGenerator(
         UsageDetails? upstreamUsage = null;
         if (missTexts.Count > 0)
         {
-            var upstream = await base.GenerateAsync(missTexts, options, cancellationToken);
+            GeneratedEmbeddings<Embedding<float>> upstream;
+            for (var attempt = 1; ; attempt++)
+            {
+                try
+                {
+                    upstream = await base.GenerateAsync(missTexts, options, cancellationToken);
+                    break;
+                }
+                catch (Exception ex) when (!cancellationToken.IsCancellationRequested
+                    && attempt < 3
+                    && RetryPolicy.IsRateLimitedOrOverloaded(ex))
+                {
+                    await RetryPolicy.DelayRateLimitAsync(ex, attempt, clock, cancellationToken);
+                }
+            }
             if (upstream.Count != missTexts.Count)
                 throw new InvalidDataException($"Embedding generator returned {upstream.Count} vectors for {missTexts.Count} inputs.");
 

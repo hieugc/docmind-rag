@@ -54,9 +54,12 @@ export async function httpRequest(path: string, options: HttpRequestOptions = {}
     ...init
   } = options;
 
+  const headers = new Headers(extraHeaders);
+  if (!headers.has("X-Requested-With")) headers.set("X-Requested-With", "docmind");
+
   const response = await fetch(`${baseUrl}${path}`, {
     ...init,
-    ...(extraHeaders ? { headers: extraHeaders } : {}),
+    headers,
     credentials: "include",
   });
   if (response.ok) return response;

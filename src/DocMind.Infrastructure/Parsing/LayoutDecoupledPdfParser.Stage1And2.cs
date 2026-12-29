@@ -61,9 +61,12 @@ public sealed partial class LayoutDecoupledPdfParser
                     artifact = await stageStore.TryGetStage1PageAsync(
                         stageCtx.TenantId, stageCtx.ContentHash, policy.RenderScalePx, page, token) ?? artifact;
                 }
+                else
+                {
+                    pngCache[page - 1] = png.Bytes;
+                }
 
                 artifacts[page - 1] = artifact;
-                pngCache[page - 1] = png.Bytes;
                 if (stageCtx is not null)
                 {
                     stageCtx.Tracker.RecordPage(IngestionStage.Render, cached: false, sw.ElapsedMilliseconds);
@@ -212,10 +215,13 @@ public sealed partial class LayoutDecoupledPdfParser
                         artifact = await stageStore.TryGetStage2PageAsync(
                             stageCtx.TenantId, stageCtx.ContentHash, stage2Hash, page, token) ?? artifact;
                     }
+                    else
+                    {
+                        inMemCrops[page - 1] = cropMap;
+                        inMemPreviews[page - 1] = pagePng;
+                    }
 
                     artifacts[page - 1] = artifact;
-                    inMemCrops[page - 1] = cropMap;
-                    inMemPreviews[page - 1] = pagePng;
                     if (stageCtx is not null)
                     {
                         stageCtx.Tracker.RecordPage(IngestionStage.Layout, cached: false, onnxMs + xyCutMs + cropMs);

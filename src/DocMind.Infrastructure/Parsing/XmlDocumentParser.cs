@@ -11,6 +11,7 @@ namespace DocMind.Infrastructure.Parsing;
 public sealed class XmlDocumentParser(IOptions<IngestionOptions>? options = null) : IDocumentParser
 {
     private const int MaxElementDepth = 128;
+    private const int MaxXmlElements = 20_000;
 
     public bool CanParse(string fileName, string contentType)
         => Path.GetExtension(fileName).Equals(".xml", StringComparison.OrdinalIgnoreCase)
@@ -31,13 +32,16 @@ public sealed class XmlDocumentParser(IOptions<IngestionOptions>? options = null
         if (root is null) return [];
 
         var segments = new List<ParsedSegment>();
-        Visit(root, "/" + NodeTest(root.Name), [], segments, ct);
+        var visited = 0;
+        Visit(root, "/" + NodeTest(root.Name), [], segments, ref visited, ct);
         return segments;
     }
 
-    private static void Visit(XElement element, string path, IReadOnlyList<DocumentBranch> ancestors, List<ParsedSegment> segments, CancellationToken ct)
+    private static void Visit(XElement element, string path, IReadOnlyList<DocumentBranch> ancestors, List<ParsedSegment> segments, ref int visited, CancellationToken ct)
     {
         ct.ThrowIfCancellationRequested();
+        if (++visited > MaxXmlElements)
+            throw new InvalidDataException($"XML element count exceeds {MaxXmlElements}.");
         if (ancestors.Count >= MaxElementDepth)
             throw new InvalidDataException($"XML element depth exceeds {MaxElementDepth}.");
 
@@ -61,7 +65,7 @@ public sealed class XmlDocumentParser(IOptions<IngestionOptions>? options = null
             var position = positions.GetValueOrDefault(child.Name) + 1;
             positions[child.Name] = position;
             var suffix = totals[child.Name] > 1 ? $"[{position}]" : string.Empty;
-            Visit(child, path + "/" + NodeTest(child.Name) + suffix, branches, segments, ct);
+            Visit(child, path + "/" + NodeTest(child.Name) + suffix, branches, segments, ref visited, ct);
         }
     }
 

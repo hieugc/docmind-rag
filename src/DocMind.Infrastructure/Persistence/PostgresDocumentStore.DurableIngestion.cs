@@ -97,12 +97,36 @@ public sealed partial class PostgresDocumentStore : IDurableIngestionStore
 
     public async Task<IngestionLease?> ClaimAsync(TimeSpan duration, Guid? jobId = null, CancellationToken ct = default)
     {
+        const int maxAttempts = 5;
+        await db.Database.ExecuteSqlInterpolatedAsync($"""
+            WITH dead AS (
+                UPDATE ingestion_jobs
+                SET "Status" = {(int)IngestionJobStatus.Failed},
+                    "ErrorMessage" = 'Ingestion exceeded maximum retry attempts.',
+                    "CompletedAtUtc" = clock_timestamp(),
+                    "LockedUntilUtc" = NULL,
+                    "LeaseId" = NULL
+                WHERE ({jobId}::uuid IS NULL OR "Id" = {jobId}::uuid)
+                  AND "Status" = {(int)IngestionJobStatus.Processing}
+                  AND "Attempts" >= {maxAttempts}
+                  AND ("LockedUntilUtc" IS NULL OR "LockedUntilUtc" <= clock_timestamp())
+                RETURNING "DocumentId"
+            )
+            UPDATE documents d
+            SET "Status" = {(int)DocumentStatus.Failed},
+                "ErrorMessage" = 'Ingestion exceeded maximum retry attempts.'
+            FROM dead
+            WHERE d."Id" = dead."DocumentId"
+              AND d."Status" = {(int)DocumentStatus.Processing}
+            """, ct);
+
         var leaseId = Guid.NewGuid();
         var jobs = await db.Database.SqlQuery<IngestionLease>($"""
             WITH candidate AS (
                 SELECT "Id" FROM ingestion_jobs
                 WHERE ({jobId}::uuid IS NULL OR "Id" = {jobId}::uuid)
                   AND (({jobId}::uuid IS NULL) OR "TenantId" = {tenantContext.TenantId})
+                  AND "Attempts" < {maxAttempts}
                   AND ("Status" = {(int)IngestionJobStatus.Queued} OR
                        ("Status" = {(int)IngestionJobStatus.Processing}
                         AND ("LockedUntilUtc" IS NULL OR "LockedUntilUtc" <= clock_timestamp())))
@@ -161,6 +185,8 @@ public sealed partial class PostgresDocumentStore : IDurableIngestionStore
 
     public async Task<bool> FinalizeAsync(IngestionLease lease, KnowledgeDocument document, CancellationToken ct = default)
     {
+        // Extend lease before acquiring row locks so background renewal does not contend on the same job row.
+        await RenewAsync(lease, TimeSpan.FromMinutes(5), ct);
         await using var transaction = await db.Database.BeginTransactionAsync(ct);
         await LockNotebookAsync(document.NotebookId, ct);
         var job = await LockOwnedJobAsync(lease, ct);

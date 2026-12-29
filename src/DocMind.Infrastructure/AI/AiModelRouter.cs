@@ -91,7 +91,7 @@ public sealed class AiModelRouter(
         var cacheKey = $"{resolved.Provider}:{resolved.BaseUrl}:{resolved.Model}:{resolved.Dimensions}:{resolved.RequestDimensions}:{HashKey(resolved.ApiKey)}";
         return _embeddingClients.GetOrAdd(cacheKey, _ =>
         {
-            var sdkClient = GetOrCreateSdkClient(resolved.Provider, resolved.BaseUrl, resolved.ApiKey, boundedNoSdkRetry: false);
+            var sdkClient = GetOrCreateSdkClient(resolved.Provider, resolved.BaseUrl, resolved.ApiKey, boundedNoSdkRetry: true);
             var raw = sdkClient.GetEmbeddingClient(resolved.Model).AsIEmbeddingGenerator();
             return resolved.RequestDimensions
                 ? new EmbeddingGeneratorBuilder<string, Embedding<float>>(raw)

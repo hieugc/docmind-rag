@@ -129,6 +129,13 @@ public sealed class VisionLlmOcrService(
                 }
             }
         }
+        else if (account is not null && OcrIngestionScope.TryClaimPhysicalPageForRun(pending[0].Image.SourceMeta?.Page ?? 1))
+        {
+            if (accountTotalPageLimit is int totalCap && account.TotalOcrPagesUsed >= totalCap)
+                throw new AccountTotalOcrQuotaException(totalCap);
+            if (accountUsageStore is not null)
+                await accountUsageStore.RecordUsageAsync(tenantId, accountId, today, AiUsageCategory.Ocr, 0, 0, ct);
+        }
         var needsReviewThreshold = effective?.NeedsReviewThreshold ?? options.NeedsReviewThreshold;
         var maxEscalationsPerPage = Math.Clamp(options.MaxOcrEscalationsPerPage, 0, 20);
         var maxEscalationsPerDoc = Math.Clamp(options.MaxOcrEscalationsPerDocument, 0, 200);

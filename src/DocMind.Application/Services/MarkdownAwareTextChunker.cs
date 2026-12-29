@@ -131,6 +131,15 @@ public sealed partial class MarkdownAwareTextChunker : ITextChunker
                         FlushCurrent();
                         drafts.Add(CreateDraft(chunkIndex++, block.Text, segment));
                     }
+                    else if (block.Kind is BlockKind.FencedCode or BlockKind.DisplayMath && block.Text.Length > maxChars * 4)
+                    {
+                        FlushCurrent();
+                        foreach (var piece in SplitTextOnWordBounds(block.Text, maxChars))
+                        {
+                            if (drafts.Count >= 5_000) break;
+                            drafts.Add(CreateDraft(chunkIndex++, piece, segment));
+                        }
+                    }
                     else
                     {
                         FlushCurrent();
@@ -449,7 +458,7 @@ public sealed partial class MarkdownAwareTextChunker : ITextChunker
 
     private static ChunkDraft CreateDraft(int index, string content, ParsedSegment segment)
     {
-        var tokenEstimate = Math.Max(1, (int)Math.Ceiling(content.Length / 4.0));
+        var tokenEstimate = EmbeddingBatchExecutor.EstimateTokens(content);
         return new ChunkDraft(
             index,
             content,
@@ -679,6 +688,8 @@ public sealed partial class MarkdownAwareTextChunker : ITextChunker
             var split = text.LastIndexOfAny([' ', '\n', '\t'], end - 1, Math.Min(maxChars / 2, end - start));
             if (split > start) end = split + 1;
             end = MoveBeforeSurrogatePair(text, end);
+            if (end <= start)
+                end = start + (char.IsSurrogatePair(text, start) ? 2 : 1);
             results.Add(text[start..end].TrimEnd());
             start = end;
             while (start < text.Length && char.IsWhiteSpace(text[start])) start++;

@@ -119,6 +119,13 @@ public interface IDocumentStore
     Task<IReadOnlyList<Notebook>> ListNotebooksAsync(CancellationToken ct = default);
     Task<Notebook?> GetNotebookAsync(Guid id, CancellationToken ct = default);
     Task SaveNotebookAsync(Notebook notebook, CancellationToken ct = default);
+    async Task<bool> TryCreateNotebookAsync(Notebook notebook, int? maxNotebooks, CancellationToken ct = default)
+    {
+        if (maxNotebooks is int limit && (await ListNotebooksAsync(ct)).Count >= limit)
+            return false;
+        await SaveNotebookAsync(notebook, ct);
+        return true;
+    }
     Task<bool> DeleteNotebookAsync(Guid id, CancellationToken ct = default);
     Task<bool> DismissNotebookFromWorkspaceAsync(Guid id, CancellationToken ct = default);
 

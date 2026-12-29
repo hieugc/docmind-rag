@@ -39,6 +39,8 @@ public sealed class IngestionOptions
     public int ChunkOverlapChars { get; set; } = 150;
     public bool AllowMockInDevelopment { get; set; }
     public int MaxOcrParallelism { get; set; } = 3;
+    public int MaxJobAttempts { get; set; } = 5;
+    public int WorkerConcurrency { get; set; } = 2;
     public double ScanCoverageThreshold { get; set; } = 0.85;
     public int MinCleanNativeCharsPerPage { get; set; } = 40;
     public double MaxNativeTextNoiseRatio { get; set; } = 0.18;

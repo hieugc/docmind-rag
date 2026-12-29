@@ -28,18 +28,40 @@ function UnifiedLoginContent() {
   const nextPath = searchParams.get("next");
 
   const [activeTab, setActiveTab] = useState<LoginTab>(allowAdminTab ? "admin" : "user");
-  const [accessMode, setAccessMode] = useState<"request" | "invite" | "password">(
-    initialToken ? "invite" : allowAdminTab ? "password" : "request",
-  );
+  const [accessMode, setAccessMode] = useState<"request" | "invite" | "password">(() => {
+    if (initialToken) return "invite";
+    if (typeof window !== "undefined") {
+      const hashToken = new URLSearchParams(window.location.hash.replace(/^#/, "")).get("token");
+      if (hashToken) return "invite";
+    }
+    return allowAdminTab ? "password" : "request";
+  });
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
-  const [inviteToken, setInviteToken] = useState(initialToken);
+  const [inviteToken, setInviteToken] = useState(() => {
+    if (initialToken) return initialToken;
+    if (typeof window !== "undefined") {
+      return new URLSearchParams(window.location.hash.replace(/^#/, "")).get("token") ?? "";
+    }
+    return "";
+  });
   const [adminKey, setAdminKey] = useState("");
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [availability, setAvailability] = useState<"checking" | "offline" | "online">("checking");
   const [attempt, setAttempt] = useState(0);
   const canSignIn = availability === "online" && !submitting;
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const hasHashToken = new URLSearchParams(window.location.hash.replace(/^#/, "")).has("token");
+    if (searchParams.has("token") || hasHashToken) {
+      const cleaned = new URL(window.location.href);
+      cleaned.searchParams.delete("token");
+      cleaned.hash = "";
+      window.history.replaceState(null, "", cleaned.pathname + cleaned.search);
+    }
+  }, [searchParams]);
 
   useEffect(() => {
     const controller = new AbortController();

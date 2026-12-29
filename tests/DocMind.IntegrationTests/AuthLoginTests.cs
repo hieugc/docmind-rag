@@ -275,4 +275,52 @@ public sealed class AuthLoginTests
         var limitBody = await limitRes.Content.ReadFromJsonAsync<JsonElement>();
         Assert.Equal("document_limit_exceeded", limitBody.GetProperty("code").GetString());
     }
+
+    [PostgresFact]
+    public async Task CookieAuth_RejectsCrossSiteCsrfRequests_AndEnforcesNoteAndNotebookLimits()
+    {
+        using var root = new EnforcedAuthWebFactory();
+        using var adminClient = root.CreateClient(new WebApplicationFactoryClientOptions { HandleCookies = true });
+        using var userClient = root.CreateClient(new WebApplicationFactoryClientOptions { HandleCookies = true });
+
+        Assert.Equal(HttpStatusCode.OK, (await adminClient.PostAsJsonAsync("/api/auth/admin/login", new { adminKey = "test-admin-key" })).StatusCode);
+
+        var createUser = await adminClient.PostAsJsonAsync("/api/admin/accounts", new
+        {
+            label = "CSRF & Limit User",
+            email = "csrf@example.com",
+            password = "Password123!",
+            maxNotebooks = 1,
+            maxDocuments = 5,
+            maxRequestsPerDay = 20,
+            seedSampleDocs = false
+        });
+        Assert.Equal(HttpStatusCode.Created, createUser.StatusCode);
+        Assert.Equal(HttpStatusCode.OK, (await userClient.PostAsJsonAsync("/api/auth/login", new
+        {
+            email = "csrf@example.com",
+            password = "Password123!"
+        })).StatusCode);
+
+        // Cross-site state-changing request via cookie must be rejected with 403
+        using var csrfReq = new HttpRequestMessage(HttpMethod.Post, "/api/notebooks")
+        {
+            Content = JsonContent.Create(new { title = "CSRF Notebook" })
+        };
+        csrfReq.Headers.Add("Sec-Fetch-Site", "cross-site");
+        Assert.Equal(HttpStatusCode.Forbidden, (await userClient.SendAsync(csrfReq)).StatusCode);
+
+        // Same-origin notebook creation respects maxNotebooks = 1
+        var nb1 = await userClient.PostAsJsonAsync("/api/notebooks", new { title = "Allowed Notebook" });
+        Assert.Equal(HttpStatusCode.Created, nb1.StatusCode);
+        var nbId = (await nb1.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("id").GetGuid();
+
+        var nb2 = await userClient.PostAsJsonAsync("/api/notebooks", new { title = "Second Notebook" });
+        Assert.Equal(HttpStatusCode.TooManyRequests, nb2.StatusCode);
+
+        // Oversized note (> 200 KiB) must be rejected with 400
+        var hugeNote = new string('x', 205 * 1024);
+        var noteRes = await userClient.PostAsJsonAsync($"/api/notebooks/{nbId}/notes", new { title = "Huge", content = hugeNote });
+        Assert.Equal(HttpStatusCode.BadRequest, noteRes.StatusCode);
+    }
 }
