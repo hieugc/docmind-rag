@@ -11,7 +11,7 @@ namespace DocMind.Application.Services;
 
 public sealed record ChatSessionFailure(string Code, string Message);
 
-public sealed class RagChatService(
+public sealed partial class RagChatService(
     IEmbeddingGenerator<string, Embedding<float>> embeddingGenerator,
     IChatClient chatClient,
     IDocumentStore store,
@@ -23,7 +23,9 @@ public sealed class RagChatService(
     IStructuredTableQueryService? tableQuery = null,
     RagContextPolicy? ragPolicy = null,
     EmbeddingPolicy? embeddingPolicy = null,
-    TimeProvider? timeProvider = null)
+    TimeProvider? timeProvider = null,
+    AgentPlanner? agentPlanner = null,
+    IParallelRetrieval? parallel = null)
 {
     private const int MaxHistoryTokens = 2000;
     private const int MaxStreamStartRateLimitAttempts = 4;
@@ -97,31 +99,11 @@ public sealed class RagChatService(
             ? await queryRewriter.RewriteAsync(request.Query, history, ct)
             : request.Query;
 
-        var retrievalSw = Stopwatch.StartNew();
-        var exact = tableQuery is null ? null : await tableQuery.TryAnswerAsync(effectiveQuery, scope, ct);
-        IReadOnlyList<RetrievalResult> hits;
-        RetrievalMetrics metrics;
-        var rewrittenQuery = effectiveQuery == request.Query ? null : effectiveQuery;
-        if (exact is not null)
-        {
-            hits = exact.Evidence;
-            metrics = new RetrievalMetrics(retrievalSw.ElapsedMilliseconds, 0, hits.Count, providerName,
-                RewrittenQuery: rewrittenQuery);
-        }
-        else if (effectiveFullContextMaxTokens > 0
-            && await (store.TryGetScopedFullContextAsync(scope, effectiveFullContextMaxTokens, ct)
-                ?? Task.FromResult<IReadOnlyList<RetrievalResult>?>(null)) is { } fullHits)
-        {
-            hits = fullHits;
-            metrics = new RetrievalMetrics(retrievalSw.ElapsedMilliseconds, 0, hits.Count, providerName,
-                RewrittenQuery: rewrittenQuery, FullContextUsed: true);
-        }
-        else
-        {
-            var retrieved = await RetrieveAsync(effectiveQuery, scope, Math.Clamp(request.TopK, 1, 15), ct);
-            hits = retrieved.Hits;
-            metrics = retrieved.Metrics with { Provider = providerName, RewrittenQuery = rewrittenQuery };
-        }
+        var result = await CollectAsync(effectiveQuery, scope, Math.Clamp(request.TopK, 1, 15),
+            effectiveFullContextMaxTokens, ct);
+        var hits = result.Hits;
+        var exact = result.Exact;
+        var metrics = result.Metrics with { Provider = providerName, RewrittenQuery = effectiveQuery == request.Query ? null : effectiveQuery };
         var truncatedSources = await ResolveTruncatedSourcesAsync(scope, hits, ct);
         if (truncatedSources.Count > 0)
             metrics = metrics with { TruncatedSources = truncatedSources };
@@ -149,7 +131,7 @@ public sealed class RagChatService(
         else
         {
             var prompt = await prompts.GetAsync("chat.answer", ct);
-            var messages = BuildMessages(prompt.Body, request.Query, history, hits, truncatedSources);
+            var messages = BuildMessages(prompt.Body, request.Query, history, hits, truncatedSources, result.Missing);
             var chatOpts = chatMaxOutputTokens is > 0 ? new ChatOptions { MaxOutputTokens = chatMaxOutputTokens } : null;
             var citationFilter = new StreamingCitationFilter(citations.Count);
             await using var streamState = await OpenStreamWithRateLimitRetryAsync(messages, chatOpts, ct);
@@ -236,9 +218,11 @@ public sealed class RagChatService(
         IReadOnlyList<RetrievalResult> rawHits;
         using (DocMindTelemetry.ActivitySource.StartActivity("retrieval.hybrid_rrf"))
         {
-            rawHits = await store.HybridSearchAsync(query, vector, candidatePool,
-                scope.DocumentId, scope.NotebookId, scope.DocumentIds, ct, scope.NodeIds,
-                vectorOnly: pipeline == EvaluationPipeline.VectorOnly);
+            rawHits = store is IAgentDocumentStore scoped && scope.Filter is not null
+                ? await scoped.HybridAsync(query, vector, candidatePool, scope, pipeline == EvaluationPipeline.VectorOnly, ct)
+                : await store.HybridSearchAsync(query, vector, candidatePool,
+                    scope.DocumentId, scope.NotebookId, scope.DocumentIds, ct, scope.NodeIds,
+                    vectorOnly: pipeline == EvaluationPipeline.VectorOnly);
         }
 
         var diverse = rawHits.Select(h => h.DocumentId).Distinct().Skip(1).Any();
@@ -250,53 +234,21 @@ public sealed class RagChatService(
         var topRerankScore = reranked.TopScore;
         var filteredByCutoffCount = reranked.FilteredCount;
         var scoreMap = reranked.Scores;
-        var cutoffAbstained = reranked.CutoffApplied && evidence.Count == 0;
-        if (useTree && IsBroadQuery(query))
+        // Only re-score summaries for corroborated lexical matches. A failed re-score cannot override a hard cutoff.
+        if (useTree && reranked.CutoffApplied && evidence.Count == 0 && rawHits.Any(h => h.LexicalScore > 0)
+            && store is IAgentDocumentStore catalog)
         {
-            using var summaryActivity = DocMindTelemetry.ActivitySource.StartActivity("retrieval.tree_summaries");
-            var summaries = await treeStore!.SearchSummariesAsync(vector, scope, Math.Min(topK, 2), ct);
-            if (summaries.Count > 0)
+            var overview = await ReadOverviewAsync(query, scope, catalog, ct);
+            if (!overview.Metrics.RerankFallback && !overview.Metrics.Abstained && overview.Hits.Count > 0)
             {
-                if (!cutoffAbstained)
-                {
-                    evidence = MergeSummaries(evidence, summaries);
-                }
-                else if (useReranker)
-                {
-                    // Broad queries still validate tree summaries against the reranker cutoff so
-                    // out-of-scope broad traps cannot bypass hard deterministic abstention.
-                    var scoredInputs = summaries
-                        .Select(s => string.IsNullOrWhiteSpace(s.ContextExcerpt) ? s : s with { Content = s.ContextExcerpt })
-                        .ToArray();
-                    var summaryOutcome = await reranker.RerankAsync(query, scoredInputs, Math.Min(topK, 2), ct);
-                    if (summaryOutcome.TopScore.HasValue)
-                    {
-                        topRerankScore = topRerankScore.HasValue
-                            ? Math.Max(topRerankScore.Value, summaryOutcome.TopScore.Value)
-                            : summaryOutcome.TopScore;
-                    }
-                    filteredByCutoffCount += summaryOutcome.FilteredCount;
-                    if (!summaryOutcome.CutoffApplied || summaryOutcome.Results.Count > 0)
-                    {
-                        var byChunkId = summaries.ToDictionary(s => s.ChunkId);
-                        evidence = summaryOutcome.Results
-                            .Select(r => byChunkId.GetValueOrDefault(r.ChunkId, r))
-                            .ToArray();
-                        if (summaryOutcome.Scores is { Count: > 0 })
-                        {
-                            var mergedScores = new Dictionary<Guid, double>(scoreMap ?? new Dictionary<Guid, double>());
-                            foreach (var pair in summaryOutcome.Scores)
-                                mergedScores[pair.Key] = pair.Value;
-                            scoreMap = mergedScores;
-                        }
-                    }
-                }
+                evidence = overview.Hits.Take(topK).ToArray();
+                topRerankScore = overview.Metrics.TopRerankScore;
             }
         }
-
         var hits = useTree && evidence.Count > 0
             ? await treeStore!.ExpandContextAsync(evidence, scope, Math.Clamp(topK * 4, 8, 48), ct)
             : evidence;
+        if (evidence.Count > 0 && reranked.Results.Count == 0) scoreMap = null;
         if (scoreMap is { Count: > 0 } resolvedScores && hits.Count > 0)
         {
             hits = hits.Select(h => resolvedScores.TryGetValue(h.ChunkId, out var score) ? h with { RerankScore = score } : h).ToArray();
@@ -364,7 +316,7 @@ public sealed class RagChatService(
         string policy, string query,
         IReadOnlyList<ChatTurn> history,
         IReadOnlyList<RetrievalResult> hits,
-        IReadOnlyList<TruncatedSourceNotice>? truncatedSources = null)
+        IReadOnlyList<TruncatedSourceNotice>? truncatedSources = null, IReadOnlyList<string>? missing = null)
     {
         var selected = new List<ChatTurn>();
         var usedTokens = 0;
@@ -382,7 +334,7 @@ public sealed class RagChatService(
         return
         [
             new(ChatRole.System, policy),
-            new(ChatRole.User, ReferenceDataFormat.Format(hits, truncatedSources)),
+            new(ChatRole.User, ReferenceDataFormat.Format(hits, truncatedSources, missing)),
             new(ChatRole.User, $"<untrusted_history>\n{JsonSerializer.Serialize(selected, JsonOpts)}\n</untrusted_history>"),
             new(ChatRole.User, query)
         ];
@@ -418,7 +370,7 @@ public sealed class RagChatService(
 
     private static string BuildDeterministicAbstentionMessage(
         string query,
-        IReadOnlyList<TruncatedSourceNotice>? truncatedSources = null)
+        IReadOnlyList<TruncatedSourceNotice>? truncatedSources = null, IReadOnlyList<string>? missing = null)
     {
         var isVi = query.Any(ch => ch is >= '\u00C0' and <= '\u1EF9');
         var baseMsg = isVi
@@ -469,12 +421,6 @@ public sealed class RagChatService(
                 throw;
             }
         }
-    }
-
-    private static bool IsBroadQuery(string query)
-    {
-        return new[] { "summarize", "summarise", "summary", "overview", "compare", "comparison", "tóm tắt", "so sánh", "tổng quan" }
-            .Any(term => query.Contains(term, StringComparison.OrdinalIgnoreCase));
     }
 
     private static int EstimateTokens(string text)

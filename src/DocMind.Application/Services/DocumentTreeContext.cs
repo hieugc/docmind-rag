@@ -55,7 +55,7 @@ public static class DocumentTreeContext
                 }
             }
         }
-        var selected = hits.SelectMany(h => (segments.GetValueOrDefault(h.ChunkId) ?? []).Append(h).OrderBy(x => x.ChunkIndex));
+        var selected = hits.SelectMany(h => (segments.GetValueOrDefault(h.ChunkId) ?? []).OrderBy(x => x.ChunkIndex).Prepend(h));
         return selected.GroupBy(h => (h.DocumentId, Branch: IsTable(h) ? TableId(h) : h.ChunkId))
             .SelectMany(group => group.OrderBy(h => h.ChunkIndex))
             .Select(h => h with { Breadcrumb = BuildBreadcrumb(h.NodeId, lookup) ?? h.Breadcrumb }).ToArray();

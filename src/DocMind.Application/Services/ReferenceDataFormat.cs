@@ -22,10 +22,13 @@ public static partial class ReferenceDataFormat
 
     public static string Format(
         IReadOnlyList<RetrievalResult> hits,
-        IReadOnlyList<TruncatedSourceNotice>? truncatedSources = null)
+        IReadOnlyList<TruncatedSourceNotice>? truncatedSources = null, IReadOnlyList<string>? missing = null)
     {
         var sb = new StringBuilder();
         sb.Append(Opening);
+        if (missing is { Count: > 0 })
+            sb.Append("<coverage_notice>Explicitly report missing evidence for these files. Do not infer their contents: ")
+                .Append(System.Text.Json.JsonSerializer.Serialize(missing)).Append("</coverage_notice>\n");
         if (truncatedSources is { Count: > 0 })
         {
             foreach (var notice in truncatedSources)
@@ -162,10 +165,10 @@ public static partial class ReferenceDataFormat
         return map;
     }
 
-    [GeneratedRegex(@"<(/?(?:reference_data|source|context_excerpt|untrusted_history|demo_limit_notice)\b)", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    [GeneratedRegex(@"<(/?(?:reference_data|source|context_excerpt|untrusted_history|demo_limit_notice|coverage_notice)\b)", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
     private static partial Regex ReservedEnvelopeTagRegex();
 
-    [GeneratedRegex(@"&lt;(/?(?:reference_data|source|context_excerpt|untrusted_history|demo_limit_notice)\b)", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    [GeneratedRegex(@"&lt;(/?(?:reference_data|source|context_excerpt|untrusted_history|demo_limit_notice|coverage_notice)\b)", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
     private static partial Regex EscapedReservedEnvelopeTagRegex();
 
     [GeneratedRegex(@"<source\b([^>]*)>([\s\S]*?)</source>", RegexOptions.CultureInvariant)]

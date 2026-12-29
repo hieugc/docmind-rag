@@ -267,6 +267,7 @@ public sealed partial class PostgresDocumentStore
     private IQueryable<KnowledgeDocument> ScopedDocuments(RetrievalScope scope)
     {
         var query = db.Documents.AsNoTracking().Where(doc => doc.Status == DocumentStatus.Indexed && doc.IsActive && doc.DeletedFromWorkspaceAtUtc == null);
+        if (scope.Filter is { } filter) query = FilterDocuments(query, filter);
         if (scope.NotebookId is Guid notebookId) query = query.Where(doc => doc.NotebookId == notebookId);
         if (scope.DocumentIds is { Count: > 0 } documents) return query.Where(doc => documents.Contains(doc.Id));
         if (scope.DocumentId is Guid documentId) return query.Where(doc => doc.Id == documentId);
@@ -277,6 +278,7 @@ public sealed partial class PostgresDocumentStore
     {
         var scopedDocuments = ScopedDocuments(scope);
         var chunks = db.Chunks.AsNoTracking().Where(c => scopedDocuments.Any(doc => doc.Id == c.DocumentId));
+        if (scope.Filter?.Page is int page) chunks = chunks.Where(chunk => chunk.PageNumber == page);
         if (scope.NodeIds is not { } selected) return chunks;
 
         return chunks.Where(chunk =>

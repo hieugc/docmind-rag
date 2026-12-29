@@ -142,6 +142,15 @@ public static class DependencyInjection
         services.AddSingleton<ITextChunker, MarkdownAwareTextChunker>();
         services.AddScoped<DocumentIngestionService>();
         services.AddScoped<RagChatService>();
+        services.AddScoped<IParallelRetrieval, ParallelRetrieval>();
+        services.AddScoped(sp =>
+        {
+            var router = sp.GetRequiredService<AiModelRouter>();
+            var enabled = configuration.GetValue<bool?>("Rag:EnableAgentPlanner");
+            return new AgentPlanner(sp.GetRequiredKeyedService<IChatClient>("bounded-retry"),
+                sp.GetRequiredService<PromptSession>(),
+                async ct => enabled ?? !(await router.ResolveRoleSettingsAsync(AiRoutingRole.Chat, ct)).IsMock);
+        });
         services.AddScoped<IStructuredTableQueryService, StructuredTableQueryService>();
         services.AddScoped<RetrievalEvaluator>();
         services.AddSingleton<StudioAudioCache>();

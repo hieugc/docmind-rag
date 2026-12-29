@@ -24,6 +24,8 @@ public sealed class FixedPromptSource(FrozenDictionary<string, PromptVersion> ve
         templates.Add("ocr.vision", new(Migrations.AddVisionPrompt.Seed));
         foreach (var pair in RegionVisionSeeds)
             templates.Add(pair.Key, new(pair.Value));
+        templates.Add("agent.planner", new(Migrations.AddAgentPrompts.Planner));
+        templates.Add("retrieval.crag_rewrite", new(Migrations.AddAgentPrompts.Rewrite));
         templates.Add("table.plan", new(Migrations.AddTablePlanPrompt.Seed));
         return new(templates.ToFrozenDictionary(pair => pair.Key,
             pair => new PromptVersion(pair.Key, 1, pair.Value.ValidateAndHash(pair.Key), 1, pair.Value)));

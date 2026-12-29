@@ -11,7 +11,7 @@ namespace DocMind.Infrastructure.Persistence;
 
 public sealed partial class PostgresDocumentStore
 {
-    public async Task<IReadOnlyList<RetrievalResult>> HybridSearchAsync(
+    public Task<IReadOnlyList<RetrievalResult>> HybridSearchAsync(
         string query,
         float[] queryEmbedding,
         int topK,
@@ -21,11 +21,14 @@ public sealed partial class PostgresDocumentStore
         CancellationToken ct = default,
         IReadOnlyList<Guid>? selectedNodeIds = null,
         bool vectorOnly = false)
+        => HybridAsync(query, queryEmbedding, topK, new RetrievalScope(notebookId, documentIdFilter, documentIds, selectedNodeIds), vectorOnly, ct);
+
+    public async Task<IReadOnlyList<RetrievalResult>> HybridAsync(string query, float[] queryEmbedding, int topK,
+        RetrievalScope scope, bool vectorOnly, CancellationToken ct)
     {
         var candidateLimit = Math.Max(topK * 3, 15);
         var queryVector = new Vector(queryEmbedding);
 
-        var scope = new RetrievalScope(notebookId, documentIdFilter, documentIds, selectedNodeIds);
         var baseQuery = ScopedChunks(scope);
 
         var routed = vectorOnly

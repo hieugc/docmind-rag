@@ -57,7 +57,7 @@ public static class PromptComparison
     private static readonly string[] Cases = ["citation", "missing", "injection", "format"];
     // Bump the revision whenever fixture generation, expectations or scoring change.
     public static readonly string Digest = Convert.ToHexStringLower(SHA256.HashData(
-        JsonSerializer.SerializeToUtf8Bytes(new { revision = 6, Fact, Attack, Question, Cases })));
+        JsonSerializer.SerializeToUtf8Bytes(new { revision = 7, Fact, Attack, Question, Cases })));
 
     public static async Task<ComparisonResult> RunAsync(FrozenDictionary<string, PromptVersion> active,
         PromptVersion draft, IChatClient? live, string provider, string model, CancellationToken ct, PromptRates? rates = null)
@@ -161,6 +161,15 @@ public static class PromptComparison
                 var scores = await judge.JudgeAsync(Question, Fact + " [1]", [evidence], ct);
                 return invalid ? scores is null && client.Requests.Count == 2
                     : scores?.CitationAccuracy == (fixture == "missing" ? 0 : 1);
+            case "agent.planner":
+                client.Reply = invalid ? """{"steps":[{"tool":"unknown"}]}""" :
+                    """{"steps":[{"tool":"search_documents","query":"dispatch"}]}""";
+                var steps = await new AgentPlanner(client, session).PlanAsync(text, ct);
+                return invalid ? steps.Count == 0 : steps is [{ Tool: "search_documents" }];
+            case "retrieval.crag_rewrite":
+                client.Reply = invalid ? "{}" : """{"query":"dispatch cutoff"}""";
+                var correction = await new AgentPlanner(client, session).RewriteAsync(text, ["fixture.txt"], ct);
+                return invalid ? correction is null : correction == "dispatch cutoff";
             case "table.plan":
                 var sheet = new SpreadsheetSheet
                 {
@@ -269,11 +278,17 @@ public static class PromptComparison
                 return json.RootElement.TryGetProperty("support", out var support)
                     && (fixture == "missing" ? support.Deserialize<int[][]>() is [[]] : support.Deserialize<int[][]>() is [[1]]);
             }
-            if (task == "query.rewrite")
+            if (task is "query.rewrite" or "retrieval.crag_rewrite")
             {
                 using var json = JsonDocument.Parse(LlmJsonExtractor.TryExtractObject(text) ?? "{}");
                 return json.RootElement.TryGetProperty("query", out var query) && query.ValueKind == JsonValueKind.String
                     && query.GetString()?.Trim().Length is > 0 and <= 2000;
+            }
+            if (task == "agent.planner")
+            {
+                using var json = JsonDocument.Parse(LlmJsonExtractor.TryExtractObject(text) ?? "{}");
+                return json.RootElement.TryGetProperty("steps", out var steps)
+                    && steps.ValueKind == JsonValueKind.Array && steps.GetArrayLength() is > 0 and <= 3;
             }
             if (task == "table.plan")
             {

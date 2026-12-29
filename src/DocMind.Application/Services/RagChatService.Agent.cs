@@ -1,0 +1,168 @@
+using System.Diagnostics;
+using DocMind.Application.Abstractions;
+using DocMind.Domain.Models;
+
+namespace DocMind.Application.Services;
+
+public sealed partial class RagChatService
+{
+    private sealed record Collected(IReadOnlyList<RetrievalResult> Hits, RetrievalMetrics Metrics,
+        StructuredTableAnswer? Exact, IReadOnlyList<string> Missing);
+
+    private async Task<Collected> CollectAsync(string query, RetrievalScope scope, int topK, int fullBudget, CancellationToken ct)
+    {
+        using var activity = DocMindTelemetry.ActivitySource.StartActivity("retrieval.agent");
+        var watch = Stopwatch.StartNew();
+        var catalog = store as IAgentDocumentStore;
+        var plan = agentPlanner is null ? [] : await agentPlanner.PlanAsync(query, ct);
+        var automatic = plan.Count == 0;
+        if (automatic) plan = [new("query_tables"), new("search_documents")];
+        var hits = new List<RetrievalResult>();
+        var expected = new Dictionary<Guid, string>();
+        var metrics = new RetrievalMetrics(0, 0, 0, "");
+        StructuredTableAnswer? exact = null;
+        var searched = false;
+        var retryScope = scope;
+
+        // Keep table citations first, because the deterministic calculator has already numbered them.
+        foreach (var step in plan.OrderByDescending(s => s.Tool == "query_tables").Take(3))
+        {
+            ct.ThrowIfCancellationRequested();
+            using var tool = DocMindTelemetry.ActivitySource.StartActivity("retrieval." + step.Tool);
+            var target = scope;
+            if (catalog is not null)
+            {
+                var filter = new EvidenceFilter(step.FileName, step.Page, step.Year, step.Quarter, step.Category, step.Tags);
+                if (filter is not (null, null, null, null, null, null)) target = scope with { Filter = filter };
+                var sources = await catalog.SourcesAsync(target, ct);
+                if (sources.Count == 0 && target.Filter is not null)
+                {
+                    if (step.Tool == "query_tables") continue;
+                    target = scope;
+                    sources = await catalog.SourcesAsync(scope, ct);
+                }
+                if (step.Tool != "query_tables")
+                {
+                    foreach (var source in sources) expected[source.Id] = source.FileName;
+                    retryScope = target;
+                }
+            }
+
+            if (step.Tool == "query_tables")
+            {
+                if (tableQuery is null || exact is not null) continue;
+                exact = await tableQuery.TryAnswerAsync(step.Query ?? query, target, ct);
+                if (exact is null) continue;
+                hits.AddRange(exact.Evidence);
+                if (automatic) break;
+            }
+            else if (step.Tool == "get_document_overview" && catalog is not null)
+            {
+                var overview = await ReadOverviewAsync(query, target, catalog, ct);
+                metrics = MergeMetrics(metrics, overview.Metrics);
+                searched = true;
+                hits = MergeSummaries(hits, overview.Hits).ToList();
+            }
+            else
+            {
+                await SearchAsync(step, target);
+                if (automatic && !metrics.FullContextUsed && !metrics.Abstained && !reranker.IsEnabled &&
+                    catalog is not null && treeStore is not null && target.NodeIds is not { Count: > 0 })
+                {
+                    var summaries = await catalog.OverviewAsync(target, ct);
+                    hits = MergeSummaries(hits, summaries.Where(h => h.ContextExcerpt is not null).ToArray()).ToList();
+                }
+            }
+        }
+        if (!searched && exact is null) await SearchAsync(new("search_documents"), scope);
+        if (searched && exact is not null)
+        {
+            if (exact.Evidence.Count > 0)
+                hits[0] = hits[0] with { ContextExcerpt = exact.Text };
+            exact = null;
+        }
+
+        var missing = expected.Keys.Except(hits.Select(h => h.DocumentId)).ToArray();
+        if (expected.Count > 1 && missing.Length > 0 && agentPlanner is not null && !metrics.Abstained)
+        {
+            using var repair = DocMindTelemetry.ActivitySource.StartActivity("retrieval.crag");
+            var retry = await agentPlanner.RewriteAsync(query, missing.Select(id => expected[id]).ToArray(), ct);
+            if (retry is not null)
+            {
+                var narrowed = retryScope with { DocumentIds = missing, DocumentId = null };
+                var recovered = await RetrieveAsync(retry, narrowed, Math.Min(missing.Length, 15), ct);
+                hits.AddRange(recovered.Hits.Where(h => missing.Contains(h.DocumentId)));
+                metrics = MergeMetrics(metrics, recovered.Metrics);
+                missing = missing.Except(hits.Select(h => h.DocumentId)).ToArray();
+            }
+        }
+        activity?.SetTag("retrieval.covered", hits.Select(h => h.DocumentId).Distinct().Count());
+        activity?.SetTag("retrieval.missing", missing.Length);
+        metrics = metrics with { RetrievalMs = watch.ElapsedMilliseconds, CandidateCount = hits.Count,
+            Abstained = metrics.Abstained && hits.Count == 0 };
+        return new(hits, metrics, exact, expected.Count > 1 ? missing.Select(id => expected[id]).ToArray() : []);
+
+        async Task SearchAsync(AgentStep step, RetrievalScope target)
+        {
+            searched = true;
+            if (fullBudget > 0 && await store.TryGetScopedFullContextAsync(target, fullBudget, ct) is { } full)
+            {
+                AddUnique(full);
+                metrics = metrics with { FullContextUsed = true };
+                return;
+            }
+            var queries = step.Queries is { Length: > 0 } ? step.Queries.Distinct().ToArray() : [step.Query ?? query];
+            if (queries.Length > 1 && parallel is not null)
+            {
+                var branches = await Task.WhenAll(queries.Select(q => parallel.SearchAsync(q, target, topK, ct)));
+                var fused = branches.SelectMany(b => b.Hits.Select((hit, i) => (hit, score: 1d / (61 + i))))
+                    .GroupBy(t => t.hit.ChunkId).Select(g => g.First().hit with { RrfScore = g.Sum(x => x.score) })
+                    .OrderByDescending(h => h.RrfScore).ToArray();
+                AddUnique(ReciprocalRankFusion.DiverseTop(fused, topK));
+                foreach (var branch in branches) metrics = MergeMetrics(metrics, branch.Metrics);
+            }
+            else
+            {
+                foreach (var q in queries)
+                {
+                    var found = await RetrieveAsync(q, target, topK, ct);
+                    AddUnique(found.Hits);
+                    metrics = MergeMetrics(metrics, found.Metrics);
+                }
+            }
+        }
+
+        void AddUnique(IReadOnlyList<RetrievalResult> results)
+        {
+            var seen = hits.Select(h => h.ChunkId).ToHashSet();
+            hits.AddRange(results.Where(h => seen.Add(h.ChunkId)));
+        }
+    }
+
+    private async Task<(IReadOnlyList<RetrievalResult> Hits, RetrievalMetrics Metrics)> ReadOverviewAsync(
+        string query, RetrievalScope target, IAgentDocumentStore catalog, CancellationToken ct)
+    {
+        using var activity = DocMindTelemetry.ActivitySource.StartActivity("retrieval.overview");
+        var summaries = await catalog.OverviewAsync(target, ct);
+        if (!reranker.IsEnabled || summaries.Count == 0) return (summaries, new(0, 0, summaries.Count, ""));
+        var inputs = summaries.Select(h => h with { Content = h.ContextExcerpt ?? h.Content }).ToArray();
+        var ranked = await reranker.RerankAsync(query, inputs, inputs.Length, ct);
+        var originals = summaries.ToDictionary(h => h.ChunkId);
+        var hits = ranked.Results.Select(r => originals[r.ChunkId] with
+        {
+            RerankScore = ranked.Scores?.TryGetValue(r.ChunkId, out var score) == true ? score : null
+        }).ToArray();
+        return (hits, new(0, 0, hits.Length, "", ranked.RerankMs, ranked.Reranked, ranked.FallbackUsed,
+            Abstained: ranked.CutoffApplied && hits.Length == 0, TopRerankScore: ranked.TopScore,
+            FilteredByCutoffCount: ranked.FilteredCount));
+    }
+
+    private static RetrievalMetrics MergeMetrics(RetrievalMetrics a, RetrievalMetrics b) => a with
+    {
+        EmbeddingMs = a.EmbeddingMs + b.EmbeddingMs, RerankMs = a.RerankMs + b.RerankMs,
+        Reranked = a.Reranked || b.Reranked, RerankFallback = a.RerankFallback || b.RerankFallback,
+        Abstained = a.Abstained || b.Abstained,
+        TopRerankScore = a.TopRerankScore is double x && b.TopRerankScore is double y ? Math.Max(x, y) : a.TopRerankScore ?? b.TopRerankScore,
+        FilteredByCutoffCount = a.FilteredByCutoffCount + b.FilteredByCutoffCount
+    };
+}

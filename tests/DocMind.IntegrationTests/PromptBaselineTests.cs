@@ -20,6 +20,18 @@ namespace DocMind.IntegrationTests;
 public sealed class PromptBaselineTests
 {
     [Fact]
+    public async Task AgentPromptsAreVersioned()
+    {
+        var seed = await FixedPromptSource.FromSeed().ReadAsync(default);
+        foreach (var task in new[] { "agent.planner", "retrieval.crag_rewrite" })
+        {
+            Assert.True(seed.ContainsKey(task));
+            Assert.True(seed[task].IsValid());
+            Assert.Equal(seed[task].Template, await Session().GetAsync(task, default));
+        }
+    }
+
+    [Fact]
     public async Task MissingPoliciesStopDispatchAndPreserveSafeOutcomes()
     {
         using var provider = new CaptureClient();

@@ -11,6 +11,8 @@ public sealed record RetrievalScope(
     IReadOnlyList<Guid>? DocumentIds,
     IReadOnlyList<Guid>? NodeIds)
 {
+    public EvidenceFilter? Filter { get; init; }
+
     public bool Allows(KnowledgeDocument document)
         => document.Status == DocumentStatus.Indexed && document.IsActive
             && (!NotebookId.HasValue || document.NotebookId == NotebookId)
@@ -44,4 +46,21 @@ public interface IDocumentTreeStore
     Task<IReadOnlyList<RoutedDocumentScore>> RouteDocumentScoresAsync(
         string query, float[] queryEmbedding, RetrievalScope scope, int maxDocuments = 4, CancellationToken ct = default)
         => Task.FromResult<IReadOnlyList<RoutedDocumentScore>>([]);
+}
+
+public sealed record EvidenceFilter(string? FileName, int? Page, int? Year, int? Quarter, string? Category, string[]? Tags);
+public sealed record ScopedSource(Guid Id, string FileName);
+
+public interface IAgentDocumentStore
+{
+    Task<IReadOnlyList<ScopedSource>> SourcesAsync(RetrievalScope scope, CancellationToken ct);
+    Task<IReadOnlyList<RetrievalResult>> OverviewAsync(RetrievalScope scope, CancellationToken ct);
+    Task<IReadOnlyList<RetrievalResult>> HybridAsync(string query, float[] embedding, int count,
+        RetrievalScope scope, bool vectorOnly, CancellationToken ct);
+}
+
+public interface IParallelRetrieval
+{
+    Task<(IReadOnlyList<RetrievalResult> Hits, RetrievalMetrics Metrics)> SearchAsync(
+        string query, RetrievalScope scope, int topK, CancellationToken ct);
 }
