@@ -1,19 +1,8 @@
 import { chatModel, contextualQuery, retrieve, type Passage, type Retrieval, type Turn } from "./libraryRetrieval.ts";
 
-const catalog: Record<string, { title: string; format: string }> = {
-  decree: { title: "Nghị định 141/2026", format: "PDF" },
-  freight: { title: "Hóa đơn vận chuyển", format: "PDF" },
-  packaging: { title: "Chứng nhận bao bì", format: "PDF" },
-  irs: { title: "Biểu mẫu 1040", format: "PDF" },
-  finance: { title: "Báo cáo tài chính", format: "Excel" },
-  ubl: { title: "Hóa đơn UBL", format: "XML" },
-};
-export const documents = Object.keys(catalog);
+import { catalog, documents, normalize, overviewRequest, summarize } from "./libraryOverview.ts";
 
-
-function normalize(text: string) {
-  return text.toLowerCase().normalize("NFD").replace(/\p{M}/gu, "").replaceAll("đ", "d");
-}
+export { documents };
 
 function inventoryLanguage(question: string) {
   const text = question.replace(/[^a-z0-9]+/g, " ").trim();
@@ -141,10 +130,23 @@ export type Answer = { sources: Passage[]; answer?: string; retrieval?: Retrieva
 export type Prepared = Answer & { query?: string };
 
 export async function prepareQuestion(env: Env, input: string, document: string, history: Turn[]): Promise<Prepared> {
+  const original = normalize(input);
+  const directInventory = inventoryLanguage(original);
+  if (directInventory) return inventory(env.LIBRARY, original, document, directInventory);
+
+  const scope = overviewRequest(original, history, document);
+  if (scope.kind === "clarify") return { answer: "Bạn muốn hỏi về tài liệu nào? Hãy chọn nguồn hoặc ghi rõ tên tài liệu.", sources: [] };
+  if (scope.kind === "overview") return summarize(env, scope);
+  document = scope.document;
+
   const question = await contextualQuery(env, input, history);
   const q = normalize(question);
-  const language = inventoryLanguage(q);
-  if (language) return inventory(env.LIBRARY, q, document, language);
+  if (history.length) {
+    const language = inventoryLanguage(q);
+    if (language) return inventory(env.LIBRARY, q, document, language);
+    const rewritten = overviewRequest(q, [], document);
+    if (rewritten.kind === "overview") return summarize(env, rewritten);
+  }
   const missing = { answer: "Không tìm thấy thông tin phù hợp. Hãy chọn một tài liệu hoặc thêm từ khóa cụ thể.", sources: [] };
   if ((!document || document === "finance") && /doanh so|doanh thu|sales|loi nhuan|profit|units sold|so luong ban/.test(q)
       && !/nghi dinh|ho kinh doanh|hoa don|thue/.test(q)) {

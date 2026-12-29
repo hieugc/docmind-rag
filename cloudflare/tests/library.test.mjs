@@ -274,3 +274,114 @@ test("a truncated provider stream never completes the turn or exposes provider e
   assert.equal(events[1].delta, "chưa đủ");
   assert.doesNotMatch(events[2].error, /Incomplete AI stream/);
 });
+
+function overviewFixture(t) {
+  const f = fixture(t);
+  const insert = f.db.prepare("INSERT INTO passages VALUES(?,?,?)");
+  const ids = ["decree", "finance", "freight", "irs", "packaging", "ubl"];
+  for (let n = 0; n < 20; n++) insert.run("decree", "Trang 1", "Mô tả ngắn gọn " + n);
+  for (const id of ids) insert.run(id, "p2", "Evidence for " + id);
+  f.env.AI.run = t.mock.fn(async (_, args) => {
+    const { documents } = JSON.parse(args.messages[1].content);
+    const content = documents
+      ? JSON.stringify(Object.fromEntries(documents.toReversed().map(d => [d.id, "Summary " + d.id])))
+      : "unrelated rewrite";
+    return { choices: [{ message: { content } }] };
+  });
+  return { ...f, ids };
+}
+
+test("library overview covers every current document once, even with skewed keyword hits", async t => {
+  const f = overviewFixture(t);
+  const cookie = await login(f);
+  const question = "mô tả ngắn gọn tất cả tài liệu";
+  const answer = await (await f.request("ask", { question }, cookie)).json();
+  assert.deepEqual(answer.sources.map(s => s.document), f.ids);
+  for (const [i, id] of f.ids.entries()) {
+    const line = answer.answer.split("\n").find(l => l.startsWith("[" + (i + 1) + "]"));
+    assert.ok(line?.includes("Summary " + id));
+    assert.match(answer.sources[i].content, new RegExp("Evidence for " + id));
+  }
+  assert.equal(f.env.AI.run.mock.calls.length, 1);
+  f.db.exec("DELETE FROM passages WHERE document='ubl'");
+  const prior = [{ question: "Doanh thu?", answer: "10" }];
+  const again = await (await f.request("ask", { question, history: prior }, cookie)).json();
+  assert.deepEqual(again.sources.map(s => s.document), f.ids.slice(0, 5));
+  assert.equal(f.env.AI.run.mock.calls.length, 2);
+});
+
+test("follow-ups retain the numbered PDF list, resolve ordinals and respect the selected source", async t => {
+  const f = overviewFixture(t);
+  const cookie = await login(f);
+  const ask = async (question, history = [], document = "") =>
+    (await f.request("ask", { question, history, document }, cookie)).json();
+  const question = "Liệt kê các tài liệu PDF";
+  const history = [{ question, answer: (await ask(question)).answer }];
+  const summary = await ask("Mô tả ngắn gọn từng cái", history);
+  assert.deepEqual(summary.sources.map(s => s.document), ["decree", "freight", "irs", "packaging"]);
+  assert.doesNotMatch(JSON.stringify(f.env.AI.run.mock.calls), /Evidence for (finance|ubl)/);
+  history.push({ question: "Mô tả ngắn gọn từng cái", answer: summary.answer });
+  assert.deepEqual((await ask("Tài liệu thứ hai nói gì?", history)).sources.map(s => s.document), ["freight"]);
+  assert.deepEqual((await ask("Tóm tắt tài liệu số 9", history)).sources, []);
+  assert.deepEqual((await ask("Tóm tắt tài liệu thứ 2", history, "irs")).sources, []);
+  assert.deepEqual((await ask("Briefly describe all documents", [], "irs")).sources.map(s => s.document), ["irs"]);
+  assert.deepEqual((await ask("Tóm tắt tất cả tài liệu XML", history)).sources.map(s => s.document), ["ubl"]);
+  assert.equal((await ask("Tóm tắt tất cả tài liệu", history)).sources.length, 6);
+  assert.equal((await ask("Có bao nhiêu tài liệu?", history)).sources.length, 6);
+});
+
+test("SSE overview keeps verifiable excerpts when generation fails and counts once", async t => {
+  const f = overviewFixture(t);
+  const cookie = await login(f);
+  f.env.AI.run = async () => { throw Error("private upstream error"); };
+  const response = await f.request("ask", {question: "Tóm tắt các file Excel"}, cookie, origin, "text/event-stream");
+  const frames = (await response.text()).trim().split("\n\n").map(frame => JSON.parse(frame.slice(6)));
+  assert.deepEqual(frames.map(e => e.type), ["sources", "token", "done"]);
+  assert.deepEqual(frames[0].sources.map(s => s.document), ["finance"]);
+  assert.match(frames[1].delta, /Báo cáo tài chính/);
+  assert.match(frames[1].delta, /trích đoạn/i);
+  assert.doesNotMatch(frames[1].delta, /private upstream/);
+  assert.equal(f.db.prepare("SELECT count(*) n FROM questions").get().n, 1);
+});
+
+test("an overview preserves the next turn's references even with long or incomplete model output", async t => {
+  const f = overviewFixture(t);
+  const cookie = await login(f);
+  f.env.AI.run = async () => ({ choices: [{ message: { content: JSON.stringify({
+    ...Object.fromEntries(f.ids.map(id => [id, "A long description ".repeat(9)])),
+    irs: null, ubl: "A fake [8] citation", private: "not in catalog",
+  }) } }] });
+  const ask = async (question, history = []) => (await f.request("ask", { question, history }, cookie)).json();
+  const question = "Tóm tắt từng tài liệu";
+  const { answer, sources } = await ask(question);
+  assert.equal(sources.length, 6);
+  assert.ok(answer.length <= 800);
+  assert.doesNotMatch(answer, /fake|not in catalog/);
+  assert.match(answer, /Evidence for ubl/);
+  const history = [{ question, answer }];
+  assert.deepEqual((await ask("Mô tả tài liệu thứ 6", history)).sources.map(s => s.document), ["ubl"]);
+  assert.deepEqual((await ask("Tài liệu đó nói về gì?", history)).sources, []);
+  assert.deepEqual((await ask("Mô tả ngắn gọn", history)).sources.map(s => s.document), f.ids);
+});
+
+test("specific questions with summary language keep the detailed query path", async t => {
+  const f = fixture(t);
+  const cookie = await login(f);
+  f.db.exec("INSERT INTO passages VALUES ('freight','p1','Northwind terms Net 30'),('irs','p1','Tax form')");
+  const question = "Tóm tắt điều khoản thanh toán của Northwind trong tất cả tài liệu";
+  const body = await (await f.request("ask", { question }, cookie)).json();
+  assert.equal(body.answer, "Net 30 [1]");
+  assert.deepEqual(body.sources.map(s => s.document), ["freight"]);
+});
+
+test("an implicit group and a short numbered follow-up keep the prior subset", async t => {
+  const f = overviewFixture(t);
+  const cookie = await login(f);
+  const ask = async (question, history = []) => (await f.request("ask", { question, history }, cookie)).json();
+  const question = "Liệt kê tài liệu PDF";
+  const history = [{ question, answer: (await ask(question)).answer }];
+  for (const follow of ["Tóm tắt những tài liệu trên", "Mô tả tất cả", "Tóm tắt chúng"]) {
+    assert.deepEqual((await ask(follow, history)).sources.map(s => s.document), ["decree", "freight", "irs", "packaging"]);
+  }
+  assert.deepEqual((await ask("Còn tài liệu thứ 2 thì sao?", history)).sources.map(s => s.document), ["freight"]);
+});
