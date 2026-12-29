@@ -763,10 +763,11 @@
             outputs: [
               { id: "sheet", name: "parsedSheets", type: "ParsedSheet[]", kind: "json", desc: "Cột/dòng chuẩn hóa ($1,250.50, 1.250.000 đ, (450)) kèm RowStart/RowEnd/Page/Bbox." }
             ],
-            cacheKey: "Lưu vào SpreadsheetSheets (DB) để Tier-1 SQL truy vấn phẳng",
-            fallback: "Bảng lồng <table>, rowspan > 1 hoặc data-row colspan > 1 → giữ nguyên HTML chunk, không ép ParsedSheet.",
+            cacheKey: "Lưu vào SpreadsheetSheets; tầng Application thực hiện phép tính xác định.",
+            fallback: "Caption + footer cùng vùng OCR có thể cấp đơn vị, scale và VAT đúng dòng; không suy diễn chú thích ngoài vùng. Bảng lồng / ô gộp không hỗ trợ giữ HTML.",
             files: [
               "src/DocMind.Application/Services/OcrTableSheetExtractor.cs",
+              "src/DocMind.Application/Services/OcrTableSheetExtractor.QuoteNote.cs",
               "src/DocMind.Application/Services/SpreadsheetProfiles.cs",
               "tests/DocMind.UnitTests/OcrTableSheetExtractorTests.cs"
             ],
@@ -842,7 +843,7 @@
             fallback: "Vượt MaxQueryChars hoặc dính mẫu prompt injection / </reference_data> / <|system|> → HTTP 400 invalid_query.",
             files: [
               "src/DocMind.Api/Endpoints/ChatAndEvalEndpoints.cs",
-              "src/DocMind.Infrastructure/Middleware/TenantAuthMiddleware.cs"
+              "src/DocMind.Api/Middleware/TenantAuthMiddleware.cs"
             ],
             payload: `{
   "query": "Tổng giá sản phẩm A trên 3 báo giá?",
@@ -867,7 +868,7 @@
               { id: "over", name: "get_document_overview", type: "AgentStep", kind: "llm", desc: "Đọc tóm tắt nút gốc khi hỏi tổng quan." }
             ],
             cacheKey: "Prompt head: agent.planner (Prompt Registry)",
-            fallback: "Tối đa 3 tool call. Hỏi riêng 1 nguồn (expected == 1) KHÔNG bật RequireCoverage để tránh báo thiếu nguồn khác.",
+            fallback: "Tối đa 3 tool call. Yêu cầu tính có FX rõ ràng đi thẳng luồng xác định; câu chỉ liệt kê báo giá theo tiền tệ vẫn qua planner.",
             files: [
               "src/DocMind.Application/Services/AgentPlanner.cs",
               "src/DocMind.Infrastructure/Persistence/PostgresDocumentStore.Agent.cs"
@@ -894,7 +895,7 @@
               { id: "calc", name: "tableCalculation", type: "ExactResult", kind: "json", desc: "Kết quả decimal chính xác + citation theo từng sheet/row range." }
             ],
             cacheKey: "Prompt head: table.plan + 3 sampleRows/sheet",
-            fallback: "Khi không chỉ định sheet, tự bỏ qua sheet phụ không khớp (vd Notes) thay vì hủy các bảng giá hợp lệ. Thiếu PromptSession → trả null an toàn.",
+            fallback: "Natural-language/translator không nêu sheet có thể bỏ qua sheet phụ. Chỉ tổng hợp giá có cơ sở tương thích; kết quả chỉ từ bảng đi thẳng SSE.",
             files: [
               "src/DocMind.Application/Services/StructuredTableQueryService.cs",
               "src/DocMind.Infrastructure/AI/TableQueryTranslator.cs"
@@ -903,8 +904,9 @@
   "operation": "SUM",
   "column": "Price",
   "matchedSheets": 3,
-  "ignoredSheets": ["Notes"],
-  "total": "13.79"
+  "exampleGroup": { "sku": "001", "currency": "USD", "unit": "item", "vatBasis": "exclusive" },
+  "totalWithinGroup": "13.79",
+  "crossGroupTotal": null
 }`
           },
           {
@@ -1262,6 +1264,176 @@
           { from: "cache", fromPort: "pin", to: "publish", toPort: "rep", kind: "err", dashed: true, label: "rollback" }
         ]
       }
+      , {
+  "id": "quote-fx",
+  "label": "5. Quote Compatibility & FX",
+  "canvasW": 1390,
+  "canvasH": 460,
+  "nodes": [
+    {
+      "id": "intent",
+      "x": 24,
+      "y": 155,
+      "badge": "ASK",
+      "badgeColor": "#0f766e",
+      "title": "FX intent & syntax",
+      "meta": "Quote / FX v1",
+      "sub": "QuoteCurrencyConversion.cs",
+      "inputs": [
+        {
+          "id": "in",
+          "name": "Scoped question",
+          "type": "Data",
+          "kind": "json",
+          "desc": "Chỉ truy vấn có intent tính + đích tiền tệ rõ ràng mới bypass planner."
+        }
+      ],
+      "outputs": [
+        {
+          "id": "out",
+          "name": "Validated intent",
+          "type": "Data",
+          "kind": "json",
+          "desc": "Chỉ truy vấn có intent tính + đích tiền tệ rõ ràng mới bypass planner."
+        }
+      ],
+      "cacheKey": "Chỉ truy vấn có intent tính + đích tiền tệ rõ ràng mới bypass planner.",
+      "fallback": "Câu liệt kê vẫn đi planner; sai vị trí đích FX hoặc ngày thì báo lỗi.",
+      "files": [
+        "src/DocMind.Application/Services/QuoteCurrencyConversion.cs"
+      ],
+      "payload": "{\n  \"query\": \"SUM(Price) in VND as of 2026-12-29\"\n}"
+    },
+    {
+      "id": "basis",
+      "x": 356,
+      "y": 155,
+      "badge": "CHECK",
+      "badgeColor": "#0f766e",
+      "title": "Price compatibility",
+      "meta": "Quote / FX v1",
+      "sub": "StructuredTableQueryService.Quotes.cs",
+      "inputs": [
+        {
+          "id": "in",
+          "name": "Validated intent",
+          "type": "Data",
+          "kind": "json",
+          "desc": "Giữ SKU/quy cách, tiền tệ, đơn vị, VAT, scale, giá gốc và citation."
+        }
+      ],
+      "outputs": [
+        {
+          "id": "out",
+          "name": "Eligible rows",
+          "type": "Data",
+          "kind": "json",
+          "desc": "Giữ SKU/quy cách, tiền tệ, đơn vị, VAT, scale, giá gốc và citation."
+        }
+      ],
+      "cacheKey": "Giữ SKU/quy cách, tiền tệ, đơn vị, VAT, scale, giá gốc và citation.",
+      "fallback": "Giá trống hoặc thiếu cơ sở: giữ nguồn, loại khỏi tổng; không coi là 0.",
+      "files": [
+        "src/DocMind.Application/Services/StructuredTableQueryService.Quotes.cs"
+      ],
+      "payload": "{\n  \"sku\": \"001\",\n  \"originalAmount\": \"10\",\n  \"currency\": \"USD\",\n  \"unit\": \"item\",\n  \"vatBasis\": \"exclusive\",\n  \"scale\": 1\n}"
+    },
+    {
+      "id": "rates",
+      "x": 688,
+      "y": 155,
+      "badge": "DB",
+      "badgeColor": "#0f766e",
+      "title": "Direct FX if requested",
+      "meta": "Quote / FX v1",
+      "sub": "PostgresExchangeRateStore.cs",
+      "inputs": [
+        {
+          "id": "in",
+          "name": "Eligible rows",
+          "type": "Data",
+          "kind": "json",
+          "desc": "Đúng chiều, global active, as-of; giữ source và revision. Admin hiện hữu ghi tỷ giá qua PUT /api/admin/fx-rates."
+        }
+      ],
+      "outputs": [
+        {
+          "id": "out",
+          "name": "Original / converted",
+          "type": "Data",
+          "kind": "json",
+          "desc": "Đúng chiều, global active, as-of; giữ source và revision. Admin hiện hữu ghi tỷ giá qua PUT /api/admin/fx-rates."
+        }
+      ],
+      "cacheKey": "Đúng chiều, global active, as-of; giữ source và revision. Admin hiện hữu ghi tỷ giá qua PUT /api/admin/fx-rates.",
+      "fallback": "Không yêu cầu hoặc cùng tiền: không tra DB. Thiếu/quá 7 ngày: loại khỏi tổng đích.",
+      "files": [
+        "src/DocMind.Infrastructure/Persistence/PostgresExchangeRateStore.cs"
+      ],
+      "payload": "{\n  \"example\": true,\n  \"from\": \"USD\",\n  \"to\": \"VND\",\n  \"mode\": \"direct\",\n  \"rateLookup\": \"active on or before asOfDate\"\n}"
+    },
+    {
+      "id": "answerFx",
+      "x": 1020,
+      "y": 155,
+      "badge": "OUT",
+      "badgeColor": "#0f766e",
+      "title": "Aggregate & citations",
+      "meta": "Quote / FX v1",
+      "sub": "StructuredTableQueryService.Quotes.cs",
+      "inputs": [
+        {
+          "id": "in",
+          "name": "Original / converted",
+          "type": "Data",
+          "kind": "json",
+          "desc": "Tính theo nhóm tương thích. Giữ giá gốc, số quy đổi trước làm tròn và citation."
+        }
+      ],
+      "outputs": [
+        {
+          "id": "out",
+          "name": "SSE answer",
+          "type": "Data",
+          "kind": "json",
+          "desc": "Tính theo nhóm tương thích. Giữ giá gốc, số quy đổi trước làm tròn và citation."
+        }
+      ],
+      "cacheKey": "Tính theo nhóm tương thích. Giữ giá gốc, số quy đổi trước làm tròn và citation.",
+      "fallback": "SUM mới hiện chênh lệch làm tròn; exact-only không qua LLM.",
+      "files": [
+        "src/DocMind.Application/Services/StructuredTableQueryService.Quotes.cs"
+      ],
+      "payload": "{\n  \"group\": \"001 / VND / item / exclusive\",\n  \"roundAtGroup\": true,\n  \"citation\": \"sheet + row or PDF page + bbox\"\n}"
+    }
+  ],
+  "edges": [
+    {
+      "from": "intent",
+      "fromPort": "out",
+      "to": "basis",
+      "toPort": "in",
+      "kind": "json",
+      "label": "scoped table"
+    },
+    {
+      "from": "basis",
+      "fromPort": "out",
+      "to": "rates",
+      "toPort": "in",
+      "kind": "json",
+      "label": "opt-in only"
+    },
+    {
+      "from": "rates",
+      "fromPort": "out",
+      "to": "answerFx",
+      "toPort": "in",
+      "kind": "json",
+      "label": "grouped price"
+    }
+  ]
+}
     ];
 
     let activePipeline = PIPELINES[0];
@@ -1371,7 +1543,7 @@
         nodesLayerEl.appendChild(card);
       }
 
-      requestAnimationFrame(drawEdges);
+      requestAnimationFrame(() => drawEdges());
     }
 
     function getPortCenter(nodeId, dir, portId) {
@@ -1571,6 +1743,7 @@
       if (ev.key === "2") switchPipeline("rag");
       if (ev.key === "3") switchPipeline("feedback");
       if (ev.key === "4") switchPipeline("prompts");
+      if (ev.key === "5") switchPipeline("quote-fx");
     });
 
     // Boot
