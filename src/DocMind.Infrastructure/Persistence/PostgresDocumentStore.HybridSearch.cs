@@ -119,6 +119,19 @@ public sealed partial class PostgresDocumentStore
             lexicalResults = await QueryLexicalAsync(baseQuery, candidateLimit);
         }
 
+        // A global candidate window can contain only one long file. Recover absent sources before fusion.
+        var represented = vectorResults.Concat(lexicalResults).Select(h => h.DocumentId).Distinct().ToArray();
+        if (topK > 1 && represented.Length < topK && (vectorResults.Count >= candidateLimit || lexicalResults.Count >= candidateLimit))
+        {
+            var missing = await baseQuery.Where(c => !represented.Contains(c.DocumentId))
+                .Select(c => c.DocumentId).Distinct().OrderBy(id => id).Take(Math.Min(topK - represented.Length, 15)).ToListAsync(ct);
+            foreach (var id in missing)
+            {
+                var local = baseQuery.Where(c => c.DocumentId == id);
+                vectorResults.AddRange(await QueryVectorAsync(local, 1));
+                if (lexicalResults.Count >= candidateLimit) lexicalResults.AddRange(await QueryLexicalAsync(local, 1));
+            }
+        }
         return ReciprocalRankFusion.Fuse(
             vectorResults,
             lexicalResults,

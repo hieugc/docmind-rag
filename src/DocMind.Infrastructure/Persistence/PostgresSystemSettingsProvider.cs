@@ -2,6 +2,8 @@ using DocMind.Application.Abstractions;
 using DocMind.Application.Services;
 using DocMind.Domain.Entities;
 using DocMind.Infrastructure.Options;
+using DocMind.Infrastructure.AI;
+using Microsoft.Extensions.AI;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
@@ -52,6 +54,36 @@ public sealed class PostgresSystemSettingsProvider(
             capabilities);
     }
 
+    private static async Task ValidateEmbeddingAsync(ResolvedEmbeddingSettings candidate, IServiceProvider services,
+        DocMindDbContext db, CancellationToken ct)
+    {
+        var column = db.Model.FindEntityType(typeof(DocumentChunkEntity))!.FindProperty(nameof(DocumentChunkEntity.Embedding))!;
+        var expected = column.GetColumnType();
+        var actual = candidate.Dimensions;
+        var nativeSmall = candidate.Provider == "OpenAI" && candidate.Model == EmbeddingOptions.CheapestOpenAiModel
+            && (string.IsNullOrWhiteSpace(candidate.BaseUrl) || candidate.BaseUrl.TrimEnd('/') == "https://api.openai.com/v1");
+        if (nativeSmall && !candidate.RequestDimensions) actual = 1536;
+        if (expected != $"vector({candidate.Dimensions})")
+            throw new InvalidOperationException($"Configured embedding dimensions must match {expected}.");
+        if (!candidate.IsMock && !nativeSmall)
+        {
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            timeout.CancelAfter(TimeSpan.FromSeconds(12));
+            try
+            {
+                var generator = services.GetRequiredService<AiModelRouter>().GetEmbeddingGenerator(candidate);
+                var probe = await generator.GenerateAsync(["dimension check"], cancellationToken: timeout.Token);
+                actual = probe.Single().Vector.Length;
+            }
+            catch (Exception) when (!ct.IsCancellationRequested)
+            {
+                throw new InvalidOperationException("Could not verify the proposed embedding model dimensions.");
+            }
+        }
+        if (expected != $"vector({actual})" || candidate.Dimensions != actual)
+            throw new InvalidOperationException($"Embedding dimension {actual} does not match the configured database type {expected}.");
+    }
+
     public async Task<SystemSettingsSnapshot> UpdateAsync(SystemSettingsPatch patch, CancellationToken ct = default)
     {
         var normalized = NormalizePatch(patch);
@@ -89,6 +121,13 @@ public sealed class PostgresSystemSettingsProvider(
         if (normalized.FullContextMaxTokens.IsSet) entity.FullContextMaxTokens = normalized.FullContextMaxTokens.Value;
         if (normalized.EmbeddingProvider.IsSet) entity.EmbeddingProvider = normalized.EmbeddingProvider.Value;
         if (normalized.EmbeddingModel.IsSet) entity.EmbeddingModel = normalized.EmbeddingModel.Value;
+
+        if (normalized.EmbeddingModel.IsSet || normalized.EmbeddingProvider.IsSet)
+        {
+            var candidate = ResolvedEmbeddingSettings.Resolve(aiOptions.Value, embeddingOptions.Value, providersOptions?.Value,
+                entity.EmbeddingProvider, entity.EmbeddingModel);
+            await ValidateEmbeddingAsync(candidate, scope.ServiceProvider, db, ct);
+        }
 
         entity.UpdatedAtUtc = timeProvider.GetUtcNow();
         await db.SaveChangesAsync(ct);

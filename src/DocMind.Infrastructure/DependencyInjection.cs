@@ -188,6 +188,7 @@ public static class DependencyInjection
                 sp.GetRequiredKeyedService<IChatClient>("bounded-retry"),
                 sp.GetRequiredService<Microsoft.Extensions.Logging.ILogger<TableQueryTranslator>>(),
                 isMockChat,
+                sp.GetRequiredService<PromptSession>(),
                 sp.GetService<RagContextPolicy>(),
                 async ct => (await router.ResolveRoleSettingsAsync(AiRoutingRole.Chat, ct)).IsMock);
         });

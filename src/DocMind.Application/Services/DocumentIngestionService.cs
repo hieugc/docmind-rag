@@ -303,6 +303,13 @@ public sealed partial class DocumentIngestionService(
         var maxChars = chunkingPolicy?.MaxChars ?? 800;
         var overlapChars = chunkingPolicy?.OverlapChars ?? 150;
         segments = ConsolidateSegmentsForChunking(segments, maxChars);
+        if (parser is not ISpreadsheetParser)
+        {
+            var extractedTables = OcrTableSheetExtractor.ExtractAndBind(segments);
+            segments = extractedTables.Segments;
+            if (extractedTables.Sheets.Count > 0)
+                sheets = sheets.Count == 0 ? extractedTables.Sheets : [.. sheets, .. extractedTables.Sheets];
+        }
         for (var segmentIndex = 0; segmentIndex < segments.Count; segmentIndex++)
         {
             var segment = segments[segmentIndex];

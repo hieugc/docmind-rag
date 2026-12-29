@@ -111,20 +111,25 @@ public sealed partial class PostgresDocumentStore
         var nodes = db.Nodes.AsNoTracking().Where(n => scopedDocuments.Any(doc => doc.Id == n.DocumentId));
         var ancestors = await nodes.Where(n => nodes.Any(hit => hitIds.Contains(hit.Id) && hit.Path.IsDescendantOf(n.Path)))
             .ToListAsync(ct);
-        var parentIds = ancestors.Where(node => hitIds.Contains(node.Id) && node.ParentId.HasValue)
-            .Select(node => node.ParentId!.Value).Distinct().ToArray();
+        var parentIds = ancestors.Where(node => hitIds.Contains(node.Id))
+            .Select(node => node.ParentId ?? node.Id).Distinct().ToArray();
         if (parentIds.Length == 0)
             return DocumentTreeContext.Expand(hits, ancestors.ConvertAll(node => node.ToDomain()), [], evidenceLimit);
 
         var hitChunks = hits.Select(hit => hit.ChunkId).ToArray();
+        var budget = settingsProvider is null ? 0 : (await settingsProvider.GetCurrentAsync(ct)).EffectiveFullContextMaxTokens;
+        var tokens = budget <= 0 ? 4096 : Math.Min(16384, budget);
+        var radius = Math.Min(evidenceLimit, tokens);
+        var indices = hits.SelectMany(hit => Enumerable.Range(hit.ChunkIndex - radius, 2 * radius + 1)).Distinct().ToArray();
         var neighbors = await ScopedChunks(scope)
-            .Where(chunk => chunk.Node != null && !hitChunks.Contains(chunk.Id)
-                && nodes.Any(parent => parentIds.Contains(parent.Id) && chunk.Node.Path.IsDescendantOf(parent.Path)))
-            .OrderBy(chunk => chunk.ChunkIndex).Take(Math.Max(8, hits.Count * 8))
+            .Where(chunk => chunk.Node != null && !hitChunks.Contains(chunk.Id) && indices.Contains(chunk.ChunkIndex)
+                && nodes.Any(parent => parentIds.Contains(parent.Id) && parent.DocumentId == chunk.DocumentId
+                    && chunk.Node.Path.IsDescendantOf(parent.Path)))
+            .OrderBy(chunk => chunk.ChunkIndex).Take(Math.Max(8, hits.Count * radius * 2))
             .Include(chunk => chunk.Node).Include(chunk => chunk.Document).ToListAsync(ct);
         var contextNodes = ancestors.Concat(neighbors.Select(chunk => chunk.Node!)).DistinctBy(node => node.Id)
             .Select(node => node.ToDomain()).ToArray();
-        return DocumentTreeContext.Expand(hits, contextNodes, neighbors.Select(ToEvidence).ToArray(), evidenceLimit);
+        return DocumentTreeContext.Expand(hits, contextNodes, neighbors.Select(ToEvidence).ToArray(), evidenceLimit, tokens);
     }
 
     public async Task<IReadOnlyList<RetrievalResult>> SearchSummariesAsync(

@@ -4,6 +4,7 @@ public sealed class RagOptions
 {
     public const string SectionName = "Rag";
 
+    public int MaxQueryChars { get; set; } = 4000;
     public int FullContextMaxTokens { get; set; } = 40000;
     public int? ChatMaxOutputTokens { get; set; }
     public int QueryRewriteMaxOutputTokens { get; set; } = 250;

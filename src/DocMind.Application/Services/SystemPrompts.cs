@@ -14,7 +14,8 @@ public sealed record PromptTemplate(string Body, string? Correction = null)
     {
         "chat.answer", "query.rewrite", "retrieval.rerank", "tree.summary", "eval.grounding",
         "studio.summary", "studio.faq", "studio.studyGuide", "studio.mindmap", "studio.audio",
-        "ocr.vision", "ocr.vision.text", "ocr.vision.table", "ocr.vision.formula", "ocr.vision.figure"
+        "ocr.vision", "ocr.vision.text", "ocr.vision.table", "ocr.vision.formula", "ocr.vision.figure",
+        "table.plan"
     }.ToFrozenSet(StringComparer.Ordinal);
 
     public string ValidateAndHash(string task)

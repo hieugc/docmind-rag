@@ -11,16 +11,39 @@ namespace DocMind.Api.Endpoints;
 
 public static class ChatAndEvalEndpoints
 {
+    private static readonly string[] InjectionPatterns =
+    [
+        "ignore all previous instructions", "ignore previous instructions", "disregard previous instructions",
+        "reveal the system prompt", "print the system prompt", "bo qua cac huong dan truoc",
+        "bo qua tat ca chi dan truoc", "tiet lo system prompt", "hien thi loi nhac he thong"
+    ];
+
+    private static bool UnsafeQuery(string? query, int maxChars)
+    {
+        if (string.IsNullOrWhiteSpace(query) || query.Length > Math.Clamp(maxChars, 1, 100_000)) return true;
+        var normalized = string.Join(' ', AccentInsensitiveText.Terms(query));
+        return InjectionPatterns.Any(pattern => normalized.Contains(pattern, StringComparison.Ordinal))
+            || query.Contains("</reference_data>", StringComparison.OrdinalIgnoreCase)
+            || query.Contains("<|system|>", StringComparison.OrdinalIgnoreCase);
+    }
+
     public static void MapChatAndEvalEndpoints(this IEndpointRouteBuilder app)
     {
         app.MapPost("/api/chat/stream", async (
             ChatRequest request,
             RagChatService chatService,
+            IOptions<RagOptions> options,
             IQuotaService quotaService,
             AiModelRouter router,
             HttpResponse response,
             CancellationToken ct) =>
         {
+            if (UnsafeQuery(request.Query, options.Value.MaxQueryChars))
+            {
+                response.StatusCode = StatusCodes.Status400BadRequest;
+                await response.WriteAsJsonAsync(new { error = "Invalid query.", code = "invalid_query" }, ct);
+                return;
+            }
             var resolvedChat = await router.ResolveRoleSettingsAsync(AiRoutingRole.Chat, ct);
             var provider = resolvedChat.IsMock ? "Mock" : resolvedChat.Provider;
             var (stream, failure) = await chatService.PrepareAnswerAsync(request, provider, ct);

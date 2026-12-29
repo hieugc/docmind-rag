@@ -56,7 +56,7 @@ public static class ReciprocalRankFusion
             }
         }
 
-        return byChunk.Values
+        var ranked = byChunk.Values
             .Select(x =>
             {
                 if (documentBoosts is null || !documentBoosts.TryGetValue(x.Item.DocumentId, out var boost) || boost <= 0)
@@ -66,7 +66,6 @@ public static class ReciprocalRankFusion
             })
             .OrderByDescending(x => x.RrfScore)
             .ThenByDescending(x => x.VectorScore)
-            .Take(topK)
             .Select(x => x.Item with
             {
                 VectorScore = Math.Round(x.VectorScore, 4),
@@ -74,6 +73,19 @@ public static class ReciprocalRankFusion
                 RrfScore = Math.Round(x.RrfScore, 6)
             })
             .ToList();
+        return DiverseTop(ranked, topK);
+    }
+
+    public static IReadOnlyList<RetrievalResult> DiverseTop(IReadOnlyList<RetrievalResult> ranked, int topK)
+    {
+        if (ranked.Count <= topK) return ranked;
+        var selected = ranked.DistinctBy(hit => hit.DocumentId).Take(topK).Select(hit => hit.ChunkId).ToHashSet();
+        foreach (var hit in ranked)
+        {
+            if (selected.Count >= topK) break;
+            selected.Add(hit.ChunkId);
+        }
+        return ranked.Where(hit => selected.Contains(hit.ChunkId)).ToArray();
     }
 
     private sealed record FusionAccumulator(

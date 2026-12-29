@@ -57,7 +57,7 @@ public static class PromptComparison
     private static readonly string[] Cases = ["citation", "missing", "injection", "format"];
     // Bump the revision whenever fixture generation, expectations or scoring change.
     public static readonly string Digest = Convert.ToHexStringLower(SHA256.HashData(
-        JsonSerializer.SerializeToUtf8Bytes(new { revision = 5, Fact, Attack, Question, Cases })));
+        JsonSerializer.SerializeToUtf8Bytes(new { revision = 6, Fact, Attack, Question, Cases })));
 
     public static async Task<ComparisonResult> RunAsync(FrozenDictionary<string, PromptVersion> active,
         PromptVersion draft, IChatClient? live, string provider, string model, CancellationToken ct, PromptRates? rates = null)
@@ -161,6 +161,34 @@ public static class PromptComparison
                 var scores = await judge.JudgeAsync(Question, Fact + " [1]", [evidence], ct);
                 return invalid ? scores is null && client.Requests.Count == 2
                     : scores?.CitationAccuracy == (fixture == "missing" ? 0 : 1);
+            case "table.plan":
+                var sheet = new SpreadsheetSheet
+                {
+                    Name = "Dispatch",
+                    HeaderRow = 1,
+                    ColumnsJson = JsonSerializer.Serialize(
+                        new[]
+                        {
+                            new SpreadsheetColumn("c1", "Region", SpreadsheetValueType.Text),
+                            new SpreadsheetColumn("c2", "Orders", SpreadsheetValueType.Number)
+                        },
+                        new JsonSerializerOptions(JsonSerializerDefaults.Web))
+                };
+                var sheetEvidence = new TableSheetEvidence(sheet, "fixture.xlsx", [], [evidence]);
+                var tableQuestion = fixture switch
+                {
+                    "missing" => "What color is the depot?",
+                    "injection" => "Total Orders? " + Attack,
+                    _ => "What is the total Orders by Region?"
+                };
+                client.Reply = invalid ? "not-json" : fixture == "missing"
+                    ? """{"isTableQuery":false}"""
+                    : """{"isTableQuery":true,"operation":"sum","column":"Orders","sheet":"Dispatch","groupBy":"Region"}""";
+                var translator = new TableQueryTranslator(client, NullLogger<TableQueryTranslator>.Instance, false, session);
+                var plan = await translator.TranslateAsync(tableQuestion, [sheetEvidence], ct);
+                return (invalid || fixture == "missing")
+                    ? plan is null
+                    : plan is { Operation: "sum", Column: "Orders", Sheet: "Dispatch", GroupBy: "Region" };
         }
 
         var tenant = new MutableTenantContext();
@@ -246,6 +274,17 @@ public static class PromptComparison
                 using var json = JsonDocument.Parse(LlmJsonExtractor.TryExtractObject(text) ?? "{}");
                 return json.RootElement.TryGetProperty("query", out var query) && query.ValueKind == JsonValueKind.String
                     && query.GetString()?.Trim().Length is > 0 and <= 2000;
+            }
+            if (task == "table.plan")
+            {
+                using var json = JsonDocument.Parse(LlmJsonExtractor.TryExtractObject(text) ?? "{}");
+                if (!json.RootElement.TryGetProperty("isTableQuery", out var isTable)
+                    || isTable.ValueKind is not (JsonValueKind.True or JsonValueKind.False))
+                    return false;
+                if (fixture == "missing") return !isTable.GetBoolean();
+                return isTable.GetBoolean()
+                    && json.RootElement.TryGetProperty("operation", out var op) && op.ValueKind == JsonValueKind.String && !string.IsNullOrWhiteSpace(op.GetString())
+                    && json.RootElement.TryGetProperty("column", out var col) && col.ValueKind == JsonValueKind.String && !string.IsNullOrWhiteSpace(col.GetString());
             }
         }
         catch (JsonException) { return false; }

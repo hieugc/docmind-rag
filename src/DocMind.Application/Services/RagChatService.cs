@@ -241,9 +241,11 @@ public sealed class RagChatService(
                 vectorOnly: pipeline == EvaluationPipeline.VectorOnly);
         }
 
+        var diverse = rawHits.Select(h => h.DocumentId).Distinct().Skip(1).Any();
         var reranked = useReranker
-            ? await reranker.RerankAsync(query, rawHits, topK, ct)
-            : new RerankOutcome(rawHits.Take(topK).ToArray(), 0, false, false);
+            ? await reranker.RerankAsync(query, rawHits, diverse ? rawHits.Count : topK, ct)
+            : new RerankOutcome(rawHits, 0, false, false);
+        reranked = reranked with { Results = ReciprocalRankFusion.DiverseTop(reranked.Results, topK) };
         var evidence = reranked.Results;
         var topRerankScore = reranked.TopScore;
         var filteredByCutoffCount = reranked.FilteredCount;
@@ -293,7 +295,7 @@ public sealed class RagChatService(
         }
 
         var hits = useTree && evidence.Count > 0
-            ? await treeStore!.ExpandContextAsync(evidence, scope, Math.Min(topK, 4), ct)
+            ? await treeStore!.ExpandContextAsync(evidence, scope, Math.Clamp(topK * 4, 8, 48), ct)
             : evidence;
         if (scoreMap is { Count: > 0 } resolvedScores && hits.Count > 0)
         {

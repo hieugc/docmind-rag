@@ -72,7 +72,7 @@ public sealed class PromptRegistryTests
     public async Task EveryTaskHasAnIsolatedScriptedComparison()
     {
         var active = await FixedPromptSource.FromSeed().ReadAsync(default);
-        Assert.Equal(15, active.Count);
+        Assert.Equal(16, active.Count);
         foreach (var original in active.Values)
         {
             var template = original.Template with { Body = original.Template.Body + "\nDraft instruction." };
@@ -159,7 +159,7 @@ public sealed class PromptRegistryTests
             Assert.Equal((1, "operator_access_denied"), await ListFromDllAsync(reader, author));
             var authorized = await ListFromDllAsync(author, reader);
             Assert.Equal(0, authorized.Status);
-            Assert.Equal(15, JsonSerializer.Deserialize<JsonElement>(authorized.Output).GetArrayLength());
+            Assert.Equal(16, JsonSerializer.Deserialize<JsonElement>(authorized.Output).GetArrayLength());
             var time = new Clock();
             using var first = new PostgresPromptSource(reader, time, 30, NullLogger<PostgresPromptSource>.Instance);
             using var second = new PostgresPromptSource(reader, time, 5, NullLogger<PostgresPromptSource>.Instance);
@@ -169,11 +169,11 @@ public sealed class PromptRegistryTests
             slowClock.StepSeconds = 0;
             var concurrent = await Task.WhenAll(Enumerable.Range(0, 8).Select(_ => slow.ReadAsync(default)));
             Assert.All(concurrent, set => Assert.Same(concurrent[0], set));
-            Assert.Equal(15, concurrent[0].Count);
+            Assert.Equal(16, concurrent[0].Count);
             await Assert.ThrowsAnyAsync<OperationCanceledException>(() => slow.ReadAsync(new(true)));
             var seed = await FixedPromptSource.FromSeed().ReadAsync(default);
             var snapshot = await first.ReadAsync(default);
-            Assert.Equal(15, snapshot.Count);
+            Assert.Equal(16, snapshot.Count);
             foreach (var pair in seed) Assert.Equal(pair.Value, snapshot[pair.Key]);
             const string task = "chat.answer";
             var pinned = Pin(first);

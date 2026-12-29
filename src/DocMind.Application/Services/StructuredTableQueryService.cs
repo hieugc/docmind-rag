@@ -38,7 +38,7 @@ public sealed partial class StructuredTableQueryService(
 
     public async Task<StructuredTableAnswer?> TryAnswerAsync(string query, RetrievalScope scope, CancellationToken ct = default)
     {
-        if (query.Length > 4000 || (!AnalyticalIntent().IsMatch(query) && !RowFilterIntent().IsMatch(query))) return null;
+        if (query.Length > 4000 || (translator is null && !AnalyticalIntent().IsMatch(query) && !RowFilterIntent().IsMatch(query))) return null;
         var hasExplicitSyntax = HasExplicitTableSyntax(query);
         var selection = await tables.ReadTablesAsync(scope, RowBudget, ct);
         if (!selection.HasSpreadsheets) return null;
@@ -46,57 +46,36 @@ public sealed partial class StructuredTableQueryService(
         if (selection.ExceedsBudget) return Unavailable("The selection exceeds the exact calculation limit. Select a sheet or row batch.");
         if (selection.Sheets.Count == 0) return Unavailable("Rebuild or re-upload the spreadsheet to enable exact calculations.");
 
-        if (!hasExplicitSyntax)
-        {
-            if (TryMatchNaturalLanguage(query, selection.Sheets, out var matchedSheet, out var nlRequest))
-            {
-                try
-                {
-                    return Execute(nlRequest, matchedSheet, ct);
-                }
-                catch (OverflowException)
-                {
-                    return Unavailable("This calculation exceeds the supported decimal range.");
-                }
-            }
-
-            if (translator is not null)
-            {
-                var plan = await translator.TranslateAsync(query, selection.Sheets, ct);
-                if (plan is not null && TryBuildFromPlan(plan, selection.Sheets, out var targetSheet, out var planRequest))
-                {
-                    try
-                    {
-                        return Execute(planRequest, targetSheet, ct);
-                    }
-                    catch (OverflowException)
-                    {
-                        return Unavailable("This calculation exceeds the supported decimal range.");
-                    }
-                }
-            }
-
-            return null;
-        }
-
         try
         {
-            var request = Parse(query);
-            var sheets = selection.Sheets.Where(sheet => request.Sheet is null
-                || MatchName(request.Sheet, sheet.Profile.Name) || MatchName(request.Sheet, sheet.FileName)).ToArray();
-            if (request.Sheet is null && sheets.Length > 1)
+            var sheets = selection.Sheets;
+            if (hasExplicitSyntax)
             {
-                var named = sheets.Where(sheet => query.Contains(sheet.Profile.Name, StringComparison.OrdinalIgnoreCase)).ToArray();
-                if (named.Length != 0) sheets = named;
+                var request = Parse(query);
+                var candidates = SelectSheets(sheets, request.Sheet);
+                if (candidates.Count == 0) return null;
+                return Execute(request, candidates, ct);
             }
 
-            if (sheets.Length != 1)
-                return Unavailable("Specify one selected sheet using FROM and its sheet name.");
-            return Execute(request, sheets[0], ct);
+            if (TryMatchNaturalLanguage(query, sheets, out var matched, out var natural))
+                return Execute(natural, matched, ct);
+
+            if (translator is null) return null;
+            var plan = await translator.TranslateAsync(query, sheets, ct);
+            if (plan is null) return null;
+            var targets = SelectSheets(sheets, plan.Sheet);
+            if (targets.Count == 0) return null;
+            TableRequest? validated = null;
+            foreach (var target in targets)
+            {
+                if (!TryBuildFromPlan(plan, target, out var request)) return null;
+                validated ??= request;
+            }
+            return Execute(validated!, targets, ct);
         }
         catch (InvalidDataException ex)
         {
-            return Unavailable(ex.Message);
+            return hasExplicitSyntax && selection.Sheets.Count == 1 ? Unavailable(ex.Message) : null;
         }
         catch (OverflowException)
         {
@@ -109,7 +88,64 @@ public sealed partial class StructuredTableQueryService(
             || RowFilterIntent().IsMatch(query)
             || GroupByIntent().IsMatch(query);
 
-    private static StructuredTableAnswer Execute(TableRequest request, TableSheetEvidence sheet, CancellationToken ct)
+    private static IReadOnlyList<TableSheetEvidence> SelectSheets(IReadOnlyList<TableSheetEvidence> sheets, string? name)
+        => string.IsNullOrWhiteSpace(name) ? sheets : sheets.Where(sheet =>
+            MatchName(name, sheet.Profile.Name) || MatchName(name, sheet.FileName)).ToArray();
+
+    private static StructuredTableAnswer Execute(TableRequest request, IReadOnlyList<TableSheetEvidence> sheets, CancellationToken ct)
+    {
+        var totals = new Dictionary<string, Aggregate>(StringComparer.Ordinal);
+        var evidence = new List<Domain.Models.RetrievalResult>();
+        var lines = new List<string>();
+        var rowCount = 0;
+        foreach (var file in sheets.GroupBy(s => s.Profile.DocumentId))
+        {
+            var first = file.First();
+            var groups = new Dictionary<string, Aggregate>(StringComparer.Ordinal);
+            var displayed = new List<string>();
+            var start = evidence.Count;
+            foreach (var sheet in file)
+            {
+                var matches = Accumulate(request, sheet, groups, displayed, ct);
+                if (request.Operation == Operation.Rows && (rowCount += matches.Count) > MaxResultRows)
+                    return Unavailable("More than 100 rows match. Narrow the filter to display results.");
+                var ranges = BuildEvidence(sheet, matches);
+                if (ranges.Count > MaxCitationRanges - evidence.Count)
+                    return Unavailable("This result spans too many separate source ranges. Narrow the selection.");
+                if (ranges.Sum(h => h.SourceMeta!.RowEnd - h.SourceMeta.RowStart + 1) != matches.Count)
+                    throw new InvalidDataException("Missing row provenance.");
+                evidence.AddRange(ranges);
+            }
+
+            lines.Add(sheets.Count == 1 ? $"Sheet: {first.Profile.Name}" : $"{first.FileName} · {string.Join(", ", file.Select(s => s.Profile.Name))}");
+            foreach (var (key, value) in groups)
+            {
+                displayed.Add(FormatAggregate(key, value, request, request.GroupBy is not null));
+                if (sheets.Count == 1) continue;
+                if (!totals.TryGetValue(key, out var total)) totals[key] = total = new Aggregate();
+                if (totals.Count > MaxResultRows) return Unavailable("More than 100 groups match. Narrow the selection.");
+                total.Count += value.Count;
+                total.Sum += value.Sum;
+                if (value.Minimum is decimal min) total.Minimum = Math.Min(min, total.Minimum ?? min);
+                if (value.Maximum is decimal max) total.Maximum = Math.Max(max, total.Maximum ?? max);
+            }
+            if (displayed.Count == 0) displayed.Add("No rows match the filter.");
+            lines.AddRange(displayed);
+            if (evidence.Count > start)
+                lines.Add(string.Join(' ', Enumerable.Range(start + 1, evidence.Count - start).Select(n => $"[{n}]")));
+            if (lines.Count > MaxResultRows + MaxCitationRanges * 2)
+                return Unavailable("Too many result groups. Narrow the selection.");
+        }
+        if (totals.Count > 0)
+        {
+            lines.Add("Combined:");
+            lines.AddRange(totals.Select(g => FormatAggregate(g.Key, g.Value, request, request.GroupBy is not null)));
+        }
+        return new StructuredTableAnswer(string.Join("\n", lines), evidence);
+    }
+
+    private static List<SpreadsheetRow> Accumulate(TableRequest request, TableSheetEvidence sheet,
+        Dictionary<string, Aggregate> groups, List<string> displayed, CancellationToken ct)
     {
         var headers = SpreadsheetProfiles.ReadColumns(sheet.Profile);
         var valueColumn = request.Column == "*" ? (int?)null : ResolveColumn(headers, request.Column);
@@ -121,9 +157,7 @@ public sealed partial class StructuredTableQueryService(
         if (request.Operation == Operation.Rows && groupColumn.HasValue)
             throw new InvalidDataException("Use an aggregate with GROUP BY.");
 
-        var groups = new Dictionary<string, Aggregate>(StringComparer.Ordinal);
-        if (groupColumn is null) groups.Add("", new Aggregate());
-        var displayed = new List<string>();
+        if (groupColumn is null && request.Operation != Operation.Rows) groups.TryAdd("", new Aggregate());
         var matches = new List<SpreadsheetRow>();
         foreach (var row in sheet.Rows.OrderBy(row => row.RowNumber))
         {
@@ -132,8 +166,8 @@ public sealed partial class StructuredTableQueryService(
             if (!predicates.All(filter => Compare(cells[filter.Index], filter.Operator, filter.Value))) continue;
             if (request.Operation == Operation.Rows)
             {
-                displayed.Add($"Row {row.RowNumber}: {string.Join(" | ", cells.Select(cell => cell.Text ?? "—"))}");
-                if (displayed.Count > MaxResultRows) return Unavailable("More than 100 rows match. Narrow the filter to display results.");
+                displayed.Add($"{sheet.Profile.Name} · Row {row.RowNumber}: {string.Join(" | ", cells.Select(cell => cell.Text ?? "—"))}");
+                if (displayed.Count > MaxResultRows) throw new InvalidDataException("More than 100 rows match. Narrow the filter to display results.");
                 matches.Add(row);
                 continue;
             }
@@ -141,7 +175,7 @@ public sealed partial class StructuredTableQueryService(
             var group = groupColumn is int groupIndex ? cells[groupIndex].Text ?? "(blank)" : "";
             if (!groups.TryGetValue(group, out var aggregate))
             {
-                if (groups.Count >= MaxResultRows) return Unavailable("More than 100 groups match. Narrow the selection.");
+                if (groups.Count >= MaxResultRows) throw new InvalidDataException("More than 100 groups match. Narrow the selection.");
                 aggregate = new Aggregate();
                 groups.Add(group, aggregate);
             }
@@ -166,15 +200,7 @@ public sealed partial class StructuredTableQueryService(
             matches.Add(row);
         }
 
-        var phrases = request.Operation == Operation.Rows
-            ? displayed
-            : groups.Select(group => FormatAggregate(group.Key, group.Value, request, groupColumn.HasValue)).ToList();
-        if (phrases.Count == 0) phrases.Add("No rows match the filter.");
-        var evidence = BuildEvidence(sheet, matches);
-        if (evidence.Count > MaxCitationRanges) return Unavailable("This result spans too many separate source ranges. Narrow the selection.");
-        var references = string.Join(' ', Enumerable.Range(1, evidence.Count).Select(number => $"[{number}]"));
-        return new StructuredTableAnswer(
-            $"Sheet: {sheet.Profile.Name}\n\n{string.Join("\n", phrases)}{(references.Length == 0 ? "" : $"\n\n{references}")}", evidence);
+        return matches;
     }
 
     private static List<Domain.Models.RetrievalResult> BuildEvidence(TableSheetEvidence sheet, IReadOnlyList<SpreadsheetRow> rows)
@@ -272,7 +298,7 @@ public sealed partial class StructuredTableQueryService(
     private static bool TryMatchNaturalLanguage(
         string query,
         IReadOnlyList<TableSheetEvidence> allSheets,
-        out TableSheetEvidence matchedSheet,
+        out IReadOnlyList<TableSheetEvidence> matchedSheet,
         out TableRequest request)
     {
         matchedSheet = default!;
@@ -312,10 +338,12 @@ public sealed partial class StructuredTableQueryService(
             resolved.Add((sheet, built));
         }
 
-        if (resolved.Count != 1)
+        if (resolved.Count == 0 || resolved.Count != candidates.Count)
             return false;
 
-        matchedSheet = resolved[0].Sheet;
+        if (resolved.Any(item => !MatchName(item.Request.Column, resolved[0].Request.Column)
+            || item.Request.GroupBy != resolved[0].Request.GroupBy)) return false;
+        matchedSheet = candidates;
         request = resolved[0].Request;
         return true;
     }
@@ -440,11 +468,9 @@ public sealed partial class StructuredTableQueryService(
 
     private static bool TryBuildFromPlan(
         TableQueryPlan plan,
-        IReadOnlyList<TableSheetEvidence> allSheets,
-        out TableSheetEvidence targetSheet,
+        TableSheetEvidence sheet,
         out TableRequest request)
     {
-        targetSheet = default!;
         request = default!;
 
         if (string.IsNullOrWhiteSpace(plan.Operation) || string.IsNullOrWhiteSpace(plan.Column))
@@ -455,13 +481,6 @@ public sealed partial class StructuredTableQueryService(
         if (op == Operation.Rows && !plan.Column.Trim().Equals("*", StringComparison.Ordinal))
             return false;
 
-        var matchingSheets = string.IsNullOrWhiteSpace(plan.Sheet)
-            ? allSheets
-            : allSheets.Where(s => MatchName(plan.Sheet, s.Profile.Name) || MatchName(plan.Sheet, s.FileName)).ToArray();
-        if (matchingSheets.Count != 1)
-            return false;
-
-        var sheet = matchingSheets[0];
         var columns = SpreadsheetProfiles.ReadColumns(sheet.Profile);
 
         var colName = plan.Column.Trim();
@@ -496,7 +515,6 @@ public sealed partial class StructuredTableQueryService(
             }
         }
 
-        targetSheet = sheet;
         request = new TableRequest(op, colName, sheet.Profile.Name, groupBy, filters);
         return true;
     }

@@ -23,43 +23,53 @@ public static class DocumentTreeContext
 
     public static IReadOnlyList<RetrievalResult> Expand(
         IReadOnlyList<RetrievalResult> hits, IReadOnlyList<DocumentNode> nodes,
-        IReadOnlyList<RetrievalResult> eligibleNeighbors, int limit)
+        IReadOnlyList<RetrievalResult> eligibleNeighbors, int limit, int tokenBudget = 4096)
     {
         var lookup = nodes.ToDictionary(node => node.Id);
-        var expanded = new List<RetrievalResult>(hits.Count + limit);
-        var seen = hits.Select(hit => hit.ChunkId).ToHashSet();
-        var remaining = limit;
-        var budget = 2400;
-        foreach (var hit in hits)
+        var seen = hits.Select(h => h.ChunkId).ToHashSet();
+        var remaining = tokenBudget - hits.Sum(h => EmbeddingBatchExecutor.EstimateTokens(h.Content));
+        var neighbors = eligibleNeighbors.ToLookup(h => (h.DocumentId, h.ChunkIndex));
+        var segments = new Dictionary<Guid, List<RetrievalResult>>();
+        foreach (var hit in hits.OrderByDescending(h => IsTable(h)))
         {
-            if (hit.NodeId is not Guid id || !lookup.TryGetValue(id, out var node))
+            if (limit <= 0 || remaining <= 0) break;
+            if (hit.NodeId is not Guid id || !lookup.TryGetValue(id, out var node)) continue;
+            var branch = node.NodeType == DocumentNodeType.Table ? node : lookup.GetValueOrDefault(node.ParentId ?? id);
+            if (branch is null) continue;
+            var segment = new List<RetrievalResult>();
+            segments[hit.ChunkId] = segment;
+            foreach (var step in new[] { -1, 1 })
             {
-                expanded.Add(hit);
-                continue;
+                for (var index = hit.ChunkIndex + step; limit > 0; index += step)
+                {
+                    var next = neighbors[(hit.DocumentId, index)].FirstOrDefault(h =>
+                        h.NodeId is Guid key && lookup.TryGetValue(key, out var candidate)
+                        && IsWithin(candidate.Path, branch.Path));
+                    if (next is null || seen.Contains(next.ChunkId)) break;
+                    var cost = EmbeddingBatchExecutor.EstimateTokens(next.Content);
+                    if (cost > remaining) break;
+                    segment.Add(next);
+                    seen.Add(next.ChunkId);
+                    remaining -= cost;
+                    limit--;
+                }
             }
-
-            var breadcrumb = BuildBreadcrumb(id, lookup);
-            expanded.Add(hit with { Breadcrumb = breadcrumb });
-
-            if (remaining == 0 || budget == 0 || node.ParentId is not Guid parentId
-                || !lookup.TryGetValue(parentId, out var parentNode))
-            {
-                continue;
-            }
-
-            var neighbor = eligibleNeighbors.Where(candidate => candidate.NodeId is Guid candidateId
-                    && lookup.TryGetValue(candidateId, out var candidateNode)
-                    && IsWithin(candidateNode.Path, parentNode.Path) && !seen.Contains(candidate.ChunkId))
-                .OrderBy(candidate => Math.Abs(candidate.ChunkIndex - hit.ChunkIndex))
-                .FirstOrDefault();
-            if (neighbor is null) continue;
-            var content = DocumentTreeBuilder.Truncate(neighbor.Content, Math.Min(budget, 600));
-            expanded.Add(neighbor with { Content = content });
-            seen.Add(neighbor.ChunkId);
-            remaining--;
-            budget -= content.Length;
         }
-        return expanded;
+        var selected = hits.SelectMany(h => (segments.GetValueOrDefault(h.ChunkId) ?? []).Append(h).OrderBy(x => x.ChunkIndex));
+        return selected.GroupBy(h => (h.DocumentId, Branch: IsTable(h) ? TableId(h) : h.ChunkId))
+            .SelectMany(group => group.OrderBy(h => h.ChunkIndex))
+            .Select(h => h with { Breadcrumb = BuildBreadcrumb(h.NodeId, lookup) ?? h.Breadcrumb }).ToArray();
+
+        Guid TableId(RetrievalResult hit)
+        {
+            var node = lookup[hit.NodeId!.Value];
+            return node.ParentId is Guid parent && lookup.GetValueOrDefault(parent)?.NodeType == DocumentNodeType.Table
+                ? parent : node.Id;
+        }
+
+        bool IsTable(RetrievalResult hit) => hit.NodeId is Guid id && lookup.TryGetValue(id, out var node)
+            && (node.NodeType == DocumentNodeType.Table ||
+                node.ParentId is Guid parent && lookup.GetValueOrDefault(parent)?.NodeType == DocumentNodeType.Table);
     }
 
     public static string? BuildBreadcrumb(Guid? nodeId, IReadOnlyDictionary<Guid, DocumentNode> lookup)

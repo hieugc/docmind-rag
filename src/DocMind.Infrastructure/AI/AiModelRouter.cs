@@ -74,7 +74,11 @@ public sealed class AiModelRouter(
 
     public async ValueTask<IEmbeddingGenerator<string, Embedding<float>>> GetEmbeddingGeneratorAsync(CancellationToken ct = default)
     {
-        var resolved = await ResolveEmbeddingSettingsAsync(ct);
+        return GetEmbeddingGenerator(await ResolveEmbeddingSettingsAsync(ct));
+    }
+
+    internal IEmbeddingGenerator<string, Embedding<float>> GetEmbeddingGenerator(ResolvedEmbeddingSettings resolved)
+    {
         if (resolved.IsMock)
             return _mockEmbeddings.GetOrAdd(resolved.Dimensions, dims => new MockEmbeddingGenerator(dims));
 

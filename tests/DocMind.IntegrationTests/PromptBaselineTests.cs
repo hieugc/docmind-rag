@@ -60,6 +60,9 @@ public sealed class PromptBaselineTests
         Assert.Equal(evidence[0], Assert.Single(rank.Results));
         var judge = new GroundingJudge(provider, NullLogger<GroundingJudge>.Instance, false, prompts);
         Assert.Null(await judge.JudgeAsync("What?", "Evidence [1]", evidence));
+        var tableTranslator = new TableQueryTranslator(provider, NullLogger<TableQueryTranslator>.Instance, false, prompts);
+        var tableSheet = new SpreadsheetSheet { Name = "Sheet1", HeaderRow = 1, ColumnsJson = """[{"id":"c1","name":"Sales","type":1}]""" };
+        Assert.Null(await tableTranslator.TranslateAsync("Total Sales?", [new TableSheetEvidence(tableSheet, "fixture.xlsx", [], evidence)]));
         using var embeddings = new MockEmbeddingGenerator();
         var tree = new DocumentTreeSummaryService(provider, embeddings, false, prompts);
         var stale = doc.Nodes.Select(node => node with { SummaryText = null, SummaryEmbedding = null }).ToArray();
