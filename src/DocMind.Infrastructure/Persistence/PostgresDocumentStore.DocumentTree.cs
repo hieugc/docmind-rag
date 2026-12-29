@@ -1,4 +1,5 @@
 using System.Data;
+using System.Linq.Expressions;
 using DocMind.Application.Abstractions;
 using DocMind.Application.Services;
 using DocMind.Domain.Entities;
@@ -111,21 +112,42 @@ public sealed partial class PostgresDocumentStore
         var nodes = db.Nodes.AsNoTracking().Where(n => scopedDocuments.Any(doc => doc.Id == n.DocumentId));
         var ancestors = await nodes.Where(n => nodes.Any(hit => hitIds.Contains(hit.Id) && hit.Path.IsDescendantOf(n.Path)))
             .ToListAsync(ct);
-        var parentIds = ancestors.Where(node => hitIds.Contains(node.Id))
-            .Select(node => node.ParentId ?? node.Id).Distinct().ToArray();
-        if (parentIds.Length == 0)
-            return DocumentTreeContext.Expand(hits, ancestors.ConvertAll(node => node.ToDomain()), [], evidenceLimit);
+        var nodesById = ancestors.ToDictionary(node => node.Id);
+        var windowParameter = Expression.Parameter(typeof(DocumentChunkEntity), "chunk");
+        Expression? eligible = null;
+        var maxNeighbors = 0;
+        foreach (var hit in hits)
+        {
+            if (hit.NodeId is not Guid id || !nodesById.TryGetValue(id, out var node)) continue;
+            var branch = node.NodeType == DocumentNodeType.Table ? node
+                : nodesById.GetValueOrDefault(node.ParentId ?? id);
+            if (branch is null) continue;
+
+            var radius = Math.Min(evidenceLimit, branch.NodeType == DocumentNodeType.Table ? 24 : 8);
+            if (radius <= 0) break;
+            var first = Math.Max(0, hit.ChunkIndex - radius);
+            var last = hit.ChunkIndex + radius;
+            var path = branch.Path;
+            var documentId = branch.DocumentId;
+            Expression<Func<DocumentChunkEntity, bool>> window = chunk => chunk.DocumentId == documentId
+                && chunk.ChunkIndex >= first && chunk.ChunkIndex <= last
+                && chunk.Node != null && chunk.Node.Path.IsDescendantOf(path);
+            var candidate = Expression.Invoke(window, windowParameter);
+            eligible = eligible is null ? candidate : Expression.OrElse(eligible, candidate);
+            maxNeighbors += last - first + 1;
+        }
+
+        var budget = settingsProvider is null ? 0 : (await settingsProvider.GetCurrentAsync(ct)).EffectiveFullContextMaxTokens;
+        var tokens = budget <= 0 ? 4096 : Math.Clamp(budget / 2, 2048, 8192);
+        if (eligible is null)
+            return DocumentTreeContext.Expand(hits, ancestors.ConvertAll(node => node.ToDomain()), [], evidenceLimit, tokens);
 
         var hitChunks = hits.Select(hit => hit.ChunkId).ToArray();
-        var budget = settingsProvider is null ? 0 : (await settingsProvider.GetCurrentAsync(ct)).EffectiveFullContextMaxTokens;
-        var tokens = budget <= 0 ? 4096 : Math.Min(16384, budget);
-        var radius = Math.Min(evidenceLimit, tokens);
-        var indices = hits.SelectMany(hit => Enumerable.Range(hit.ChunkIndex - radius, 2 * radius + 1)).Distinct().ToArray();
+        var predicate = Expression.Lambda<Func<DocumentChunkEntity, bool>>(eligible, windowParameter);
         var neighbors = await ScopedChunks(scope)
-            .Where(chunk => chunk.Node != null && !hitChunks.Contains(chunk.Id) && indices.Contains(chunk.ChunkIndex)
-                && nodes.Any(parent => parentIds.Contains(parent.Id) && parent.DocumentId == chunk.DocumentId
-                    && chunk.Node.Path.IsDescendantOf(parent.Path)))
-            .OrderBy(chunk => chunk.ChunkIndex).Take(Math.Max(8, hits.Count * radius * 2))
+            .Where(predicate)
+            .Where(chunk => !hitChunks.Contains(chunk.Id))
+            .OrderBy(chunk => chunk.ChunkIndex).ThenBy(chunk => chunk.Id).Take(maxNeighbors)
             .Include(chunk => chunk.Node).Include(chunk => chunk.Document).ToListAsync(ct);
         var contextNodes = ancestors.Concat(neighbors.Select(chunk => chunk.Node!)).DistinctBy(node => node.Id)
             .Select(node => node.ToDomain()).ToArray();

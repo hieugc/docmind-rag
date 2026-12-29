@@ -64,14 +64,19 @@ public sealed partial class StructuredTableQueryService(
             var plan = await translator.TranslateAsync(query, sheets, ct);
             if (plan is null) return null;
             var targets = SelectSheets(sheets, plan.Sheet);
-            if (targets.Count == 0) return null;
+            var matchedTargets = new List<TableSheetEvidence>();
             TableRequest? validated = null;
             foreach (var target in targets)
             {
-                if (!TryBuildFromPlan(plan, target, out var request)) return null;
+                if (!TryBuildFromPlan(plan, target, out var request))
+                {
+                    if (!string.IsNullOrWhiteSpace(plan.Sheet)) return null;
+                    continue;
+                }
+                matchedTargets.Add(target);
                 validated ??= request;
             }
-            return Execute(validated!, targets, ct);
+            return validated is null ? null : Execute(validated, matchedTargets, ct);
         }
         catch (InvalidDataException ex)
         {
@@ -338,12 +343,11 @@ public sealed partial class StructuredTableQueryService(
             resolved.Add((sheet, built));
         }
 
-        if (resolved.Count == 0 || resolved.Count != candidates.Count)
-            return false;
+        if (resolved.Count == 0) return false;
 
         if (resolved.Any(item => !MatchName(item.Request.Column, resolved[0].Request.Column)
             || item.Request.GroupBy != resolved[0].Request.GroupBy)) return false;
-        matchedSheet = candidates;
+        matchedSheet = resolved.Select(item => item.Sheet).ToArray();
         request = resolved[0].Request;
         return true;
     }

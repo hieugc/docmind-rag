@@ -78,9 +78,19 @@ public static class ReciprocalRankFusion
     }
 
     public static IReadOnlyList<RetrievalResult> DiverseTop(IReadOnlyList<RetrievalResult> ranked, int topK)
+        => DiverseTop(ranked, topK, hit => hit.RrfScore, 0.5);
+
+    internal static IReadOnlyList<RetrievalResult> DiverseTop(IReadOnlyList<RetrievalResult> ranked, int topK,
+        Func<RetrievalResult, double?> score, double minimumRatio)
     {
+        if (topK <= 0) return [];
         if (ranked.Count <= topK) return ranked;
-        var selected = ranked.DistinctBy(hit => hit.DocumentId).Take(topK).Select(hit => hit.ChunkId).ToHashSet();
+        // Rank-only rerankers and non-positive scores have no meaningful relative cutoff.
+        if (score(ranked[0]) is not double best || !double.IsFinite(best) || best <= 0)
+            return ranked.Take(topK).ToArray();
+        var threshold = best * minimumRatio;
+        var selected = ranked.Where(hit => score(hit) >= threshold)
+            .DistinctBy(hit => hit.DocumentId).Take(topK).Select(hit => hit.ChunkId).ToHashSet();
         foreach (var hit in ranked)
         {
             if (selected.Count >= topK) break;

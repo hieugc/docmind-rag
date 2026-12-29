@@ -896,13 +896,14 @@ public sealed class RetrievalQualityTests
         Assert.Equal(0, nlEvents.GetProperty("metrics").GetProperty("embeddingMs").GetInt32());
 
         var schemaChat = new StubTranslatorChat("""{"isTableQuery":true,"operation":"sum","column":"Amount","sheet":"Orders","groupBy":"Region"}""");
-        var mockTranslator = new TableQueryTranslator(schemaChat, NullLogger<TableQueryTranslator>.Instance, useMock: true);
+        var prompts = PromptBaselineTests.Session();
+        var mockTranslator = new TableQueryTranslator(schemaChat, NullLogger<TableQueryTranslator>.Instance, useMock: true, prompts: prompts);
         var store = services.GetRequiredService<IStructuredTableStore>();
         var selection = await store.ReadTablesAsync(scopeFilter, 1000);
         Assert.Null(await mockTranslator.TranslateAsync("What is total revenue by region?", selection.Sheets));
         Assert.Empty(schemaChat.Prompts);
 
-        var liveTranslator = new TableQueryTranslator(schemaChat, NullLogger<TableQueryTranslator>.Instance, useMock: false);
+        var liveTranslator = new TableQueryTranslator(schemaChat, NullLogger<TableQueryTranslator>.Instance, useMock: false, prompts: prompts);
         var translatedService = new StructuredTableQueryService(store, liveTranslator);
         var synAnswer = await translatedService.TryAnswerAsync("What is total revenue by region?", scopeFilter);
         Assert.NotNull(synAnswer);
@@ -911,8 +912,9 @@ public sealed class RetrievalQualityTests
 
         var rejectChat = new StubTranslatorChat("""{"isTableQuery":false}""");
         var rejectService = new StructuredTableQueryService(store,
-            new TableQueryTranslator(rejectChat, NullLogger<TableQueryTranslator>.Instance, useMock: false));
+            new TableQueryTranslator(rejectChat, NullLogger<TableQueryTranslator>.Instance, useMock: false, prompts: prompts));
         Assert.Null(await rejectService.TryAnswerAsync("What is the maximum clock frequency?", scopeFilter));
+        Assert.Single(rejectChat.Prompts);
     }
 
     private sealed class StubTranslatorChat(string replyJson) : DelegatingChatClient(new MockChatClient())

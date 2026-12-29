@@ -27,6 +27,12 @@ public sealed class TableQueryTranslator(
         ct.ThrowIfCancellationRequested();
         if (string.IsNullOrWhiteSpace(query) || query.Length > MaxQueryChars || sheets.Count == 0)
             return null;
+        if (prompts is null)
+        {
+            logger.LogWarning(new EventId(42702, "TableTranslateFallback"),
+                "Table translation skipped because no prompt session is available for table.plan");
+            return null;
+        }
 
         var effectiveMock = isMockResolver is not null ? await isMockResolver(ct) : useMock;
         if (effectiveMock)
@@ -62,9 +68,7 @@ public sealed class TableQueryTranslator(
 
         try
         {
-            var session = prompts ?? new PromptSession(Persistence.FixedPromptSource.FromSeed(),
-                Microsoft.Extensions.Logging.Abstractions.NullLogger<PromptSession>.Instance, "offline", "offline");
-            var systemPrompt = (await session.GetAsync("table.plan", deadline.Token)).Body;
+            var systemPrompt = (await prompts.GetAsync("table.plan", deadline.Token)).Body;
             var response = await chat.GetResponseAsync(
                 [
                     new ChatMessage(ChatRole.System, systemPrompt),

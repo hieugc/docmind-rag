@@ -5,6 +5,34 @@ namespace DocMind.UnitTests;
 
 public sealed class ReciprocalRankFusionTests
 {
+    [Theory]
+    [InlineData(0.01, 0.005, 1)]
+    [InlineData(0.50, 0.49, 2)]
+    [InlineData(0.51, 0.50, 3)]
+    public void DiverseTopReservesSlotsOnlyForCompetitiveSources(double next, double third, int sources)
+    {
+        var target = Guid.NewGuid();
+        double[] scores = [1, 0.95, 0.9, next, third, 0.002, 0.001];
+        var ranked = scores.Select((score, i) => new RetrievalResult(Guid.NewGuid(),
+            i < 3 ? target : Guid.NewGuid(), "test", i, "x", null, null, 0, 0, score)).ToArray();
+
+        var hits = ReciprocalRankFusion.DiverseTop(ranked, 3);
+
+        Assert.Equal(3, hits.Count);
+        Assert.Equal(sources, hits.Select(h => h.DocumentId).Distinct().Count());
+        Assert.Equal(ranked.Take(4 - sources).Concat(ranked.Skip(3).Take(sources - 1)), hits);
+    }
+
+    [Fact]
+    public void FuseKeepsDualChannelHitsOverWeakSingleChannelDocuments()
+    {
+        var target = Guid.NewGuid();
+        var hits = Enumerable.Range(0, 7).Select(i => new RetrievalResult(Guid.NewGuid(),
+            i < 3 ? target : Guid.NewGuid(), "test", i, "x", null, null, 1, 1, 0)).ToArray();
+        var fused = ReciprocalRankFusion.Fuse(hits, hits[..3], 3);
+        Assert.Equal(hits[..3].Select(h => h.ChunkId), fused.Select(h => h.ChunkId));
+    }
+
     [Fact]
     public void Fuse_BoostsDocumentsPresentInBothVectorAndLexicalResults()
     {

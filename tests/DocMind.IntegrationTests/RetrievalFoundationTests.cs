@@ -8,7 +8,9 @@ using DocMind.Domain.Models;
 using DocMind.Infrastructure.AI;
 using DocMind.Infrastructure.Persistence;
 using Microsoft.AspNetCore.Hosting;
+using Microsoft.AspNetCore.TestHost;
 using Microsoft.Extensions.AI;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging.Abstractions;
 
 namespace DocMind.IntegrationTests;
@@ -83,14 +85,74 @@ public sealed class RetrievalFoundationTests
         });
     }
 
-    private sealed class Spy() : DelegatingChatClient(new MockChatClient())
+    private static TableSheetEvidence Notes(Guid fileId)
+    {
+        var doc = new KnowledgeDocument { Id = fileId, FileName = "A.xlsx", ContentType = "test", ContentHash = "test" };
+        var meta = new DocumentSourceMeta(Sheet: "Notes", RowStart: 2, RowEnd: 2);
+        var chunk = new DocumentChunk { DocumentId = fileId, NodeId = Guid.NewGuid(), Content = "comment",
+            SourceMetaJson = DocumentSourceMeta.Serialize(meta) };
+        doc.Chunks.Add(chunk);
+        var profile = Assert.Single(SpreadsheetProfiles.Create(doc,
+            [new ParsedSheet("Notes", [new ParsedTableRow(1, ["Name", "Memo"]), new ParsedTableRow(2, ["Item", "check"])])]));
+        return new(profile, doc.FileName, profile.Rows, [DocumentTreeContext.AsEvidence(doc, chunk)]);
+    }
+
+    [Theory]
+    [InlineData("total Price", false, null)]
+    [InlineData("combined quotation cost", true, null)]
+    [InlineData("combined quotation cost", true, "  ")]
+    public async Task AuxiliaryNotesDoNotCancelMatchingPrices(string query, bool translate, string? sheet)
+    {
+        var file = Guid.NewGuid();
+        var pdf = Guid.NewGuid();
+        var tables = new Tables([Notes(file), Sheet("A.xlsx", file, null, "10.01", "2.03"),
+            Sheet("B.xlsx", Guid.NewGuid(), null, "1.20"), .. OcrPages(pdf)]);
+        using var spy = new Spy(JsonSerializer.Serialize(new { isTableQuery = true, operation = "sum", column = "Price", sheet }));
+        var translator = new TableQueryTranslator(spy, NullLogger<TableQueryTranslator>.Instance, false, PromptBaselineTests.Session());
+        var service = new StructuredTableQueryService(tables, translate ? translator : null);
+        var result = await service.TryAnswerAsync(query, new(null, null, null, null));
+
+        Assert.NotNull(result);
+        Assert.Equal(translate, spy.Payload.Length > 0);
+        Assert.Equal(7, result.Evidence.Count);
+        Assert.DoesNotContain("Notes", result.Text);
+        Assert.Contains("SUM(Price) = 12.04", result.Text);
+        Assert.Contains("SUM(Price) = 1.2", result.Text);
+        Assert.Contains("SUM(Price) = 0.55", result.Text);
+        Assert.Contains("SUM(Price) = 13.79", result.Text);
+        Assert.Equal(new int?[] { 2, 6, 10, 14, 20 }, result.Evidence.Where(h => h.DocumentId == pdf).Select(h => h.PageNumber));
+    }
+
+    [Fact]
+    public async Task ExplicitTranslatedTargetStillRejectsMissingColumns()
+    {
+        var file = Guid.NewGuid();
+        var tables = new Tables([Sheet("A.xlsx", file, null, "7"), Notes(file)]);
+        using var spy = new Spy("""{"isTableQuery":true,"operation":"sum","column":"Price","sheet":"A.xlsx"}""");
+        var translator = new TableQueryTranslator(spy, NullLogger<TableQueryTranslator>.Instance, false, PromptBaselineTests.Session());
+        var service = new StructuredTableQueryService(tables, translator);
+        Assert.Null(await service.TryAnswerAsync("combined quotation cost", new(null, null, null, null)));
+        Assert.NotEmpty(spy.Payload);
+    }
+
+    [Fact]
+    public async Task MissingTablePromptSessionStopsBeforeCallingChat()
+    {
+        using var spy = new Spy("""{"isTableQuery":true,"operation":"sum","column":"Price"}""");
+        var translator = new TableQueryTranslator(spy, NullLogger<TableQueryTranslator>.Instance, false, prompts: null);
+        var plan = await translator.TranslateAsync("total price", [Sheet("a.xlsx", Guid.NewGuid(), null, "10")]);
+        Assert.Empty(spy.Payload);
+        Assert.Null(plan);
+    }
+
+    private sealed class Spy(string reply = "{}") : DelegatingChatClient(new MockChatClient())
     {
         public string Payload = "";
         public override Task<ChatResponse> GetResponseAsync(IEnumerable<ChatMessage> messages,
             ChatOptions? options = null, CancellationToken cancellationToken = default)
         {
             Payload = messages.Last().Text;
-            return Task.FromResult(new ChatResponse(new ChatMessage(ChatRole.Assistant, "{}")));
+            return Task.FromResult(new ChatResponse(new ChatMessage(ChatRole.Assistant, reply)));
         }
     }
 
@@ -128,6 +190,45 @@ public sealed class RetrievalFoundationTests
         var hits = Enumerable.Range(0, 8).Select(i => new RetrievalResult(Guid.NewGuid(), docs[Math.Max(0, i - 5)],
             "a", i, "x", null, null, 1, 0, 0)).ToArray();
         Assert.Equal(3, ReciprocalRankFusion.Fuse(hits, [], 3).Select(h => h.DocumentId).Distinct().Count());
+    }
+
+    private sealed class ScoredRanker : IReranker
+    {
+        public bool IsEnabled => true;
+
+        public Task<RerankOutcome> RerankAsync(string query, IReadOnlyList<RetrievalResult> candidates,
+            int topK, CancellationToken ct = default)
+        {
+            var ranked = candidates.OrderBy(h => h.FileName, StringComparer.Ordinal).ThenBy(h => h.ChunkIndex).ToArray();
+            var scores = ranked.ToDictionary(h => h.ChunkId, h => h.FileName == "a.md"
+                ? 1.0 - h.ChunkIndex * 0.1 : query.Contains("compare", StringComparison.Ordinal) ? 0.4 : 0.01);
+            return Task.FromResult(new RerankOutcome(ranked.Take(topK).ToArray(), 1, true, false, Scores: scores));
+        }
+    }
+
+    [PostgresFact]
+    public async Task RerankedDiversityUsesProviderScoresBeforeTruncating()
+    {
+        using var factory = new DocMindWebFactory();
+        using var app = factory.WithWebHostBuilder(b => b.ConfigureTestServices(s => s.AddSingleton<IReranker>(new ScoredRanker())));
+        using var scope = app.Services.CreateScope();
+        var store = scope.ServiceProvider.GetRequiredService<IDocumentStore>();
+        var book = await store.EnsureDefaultNotebookAsync();
+        foreach (var name in new[] { "a.md", "b.md", "c.md" })
+        {
+            var doc = new KnowledgeDocument { TenantId = book.TenantId, NotebookId = book.Id, FileName = name,
+                ContentHash = name, ContentType = "text/markdown", Status = DocumentStatus.Indexed };
+            var root = DocumentTreeBuilder.CreateRoot(doc);
+            doc.Nodes.Add(root);
+            for (int i = 0; i < (name == "a.md" ? 3 : 1); i++)
+                doc.Chunks.Add(new DocumentChunk { DocumentId = doc.Id, NodeId = root.Id, ChunkIndex = i, Content = "compare quartz" });
+            await store.SaveAsync(doc);
+        }
+        var evaluator = scope.ServiceProvider.GetRequiredService<RetrievalEvaluator>();
+        var report = await evaluator.EvaluateAsync([new("quartz", "a.md", []), new("compare quartz", "a.md", [])],
+            topK: 3, notebookId: book.Id);
+        Assert.Equal(new[] { "a.md" }, report.Cases[0].TopSources);
+        Assert.Equal(new[] { "a.md", "b.md", "c.md" }, report.Cases[1].TopSources);
     }
 
     [PostgresFact]

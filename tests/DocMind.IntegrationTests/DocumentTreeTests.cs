@@ -15,6 +15,7 @@ using Microsoft.EntityFrameworkCore.Infrastructure;
 using Microsoft.EntityFrameworkCore.Migrations;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.AI;
+using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.TestHost;
 using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.Extensions.Hosting;
@@ -140,6 +141,58 @@ public sealed class DocumentTreeTests
         var after = Assert.IsType<DocumentTreeSnapshot>(await store.GetTreeAsync(doc.Id));
         Assert.NotNull(after.Nodes[0].SummaryText);
         Assert.False(after.Document.SummaryPending);
+    }
+
+    private static async Task<KnowledgeDocument> ExpansionDocumentAsync(IDocumentStore store, DocumentNodeType type,
+        int count, int chars)
+    {
+        var book = await store.EnsureDefaultNotebookAsync();
+        var doc = new KnowledgeDocument { TenantId = book.TenantId, NotebookId = book.Id, FileName = $"{type}.md",
+            ContentType = "text/markdown", ContentHash = type.ToString(), Status = DocumentStatus.Indexed, ChunkCount = count };
+        var root = DocumentTreeBuilder.CreateRoot(doc);
+        var branch = root with { Id = Guid.NewGuid(), ParentId = root.Id, Path = root.Path + ".branch",
+            NodeType = type, Depth = 1, OrderIndex = 1 };
+        var leaf = branch with { Id = Guid.NewGuid(), ParentId = branch.Id, Path = branch.Path + ".part",
+            NodeType = DocumentNodeType.Paragraph, Depth = 2, OrderIndex = 2 };
+        doc.Nodes.AddRange([root, branch, leaf]);
+        for (int i = 0; i < count; i++)
+            doc.Chunks.Add(new DocumentChunk { DocumentId = doc.Id, NodeId = leaf.Id, ChunkIndex = i,
+                Content = new string((char)('A' + i % 26), chars) });
+        await store.SaveAsync(doc);
+        return doc;
+    }
+
+    [PostgresFact]
+    public async Task ExpansionBoundsProseAndTableWindowsIndependently()
+    {
+        using var app = new DocMindWebFactory();
+        using var scope = app.Services.CreateScope();
+        var store = scope.ServiceProvider.GetRequiredService<IDocumentStore>();
+        var tree = scope.ServiceProvider.GetRequiredService<IDocumentTreeStore>();
+        var prose = await ExpansionDocumentAsync(store, DocumentNodeType.Section, 35, 60);
+        var table = await ExpansionDocumentAsync(store, DocumentNodeType.Table, 35, 60);
+        var result = await tree.ExpandContextAsync(
+            [DocumentTreeContext.AsEvidence(prose, prose.Chunks[0]), DocumentTreeContext.AsEvidence(table, table.Chunks[0])],
+            new(prose.NotebookId, null, [table.Id, prose.Id], null), 48);
+        Assert.Equal(Enumerable.Range(0, 9), result.Where(h => h.DocumentId == prose.Id).Select(h => h.ChunkIndex));
+        Assert.Equal(Enumerable.Range(0, 25), result.Where(h => h.DocumentId == table.Id).Select(h => h.ChunkIndex));
+    }
+
+    [PostgresFact]
+    public async Task ExpansionKeepsContiguousFullTableChunksWithinTokenBudget()
+    {
+        foreach (var (budget, count) in new[] { (6144, 3), (40000, 8), (1024, 2), (0, 4) })
+        {
+            using var factory = new DocMindWebFactory();
+            using var app = factory.WithWebHostBuilder(b => b.UseSetting("Rag:FullContextMaxTokens", budget.ToString()));
+            using var scope = app.Services.CreateScope();
+            var store = scope.ServiceProvider.GetRequiredService<IDocumentStore>();
+            var tree = scope.ServiceProvider.GetRequiredService<IDocumentTreeStore>();
+            var doc = await ExpansionDocumentAsync(store, DocumentNodeType.Table, 12, 3072);
+            var result = await tree.ExpandContextAsync([DocumentTreeContext.AsEvidence(doc, doc.Chunks[1])],
+                new(doc.NotebookId, doc.Id, null, null), 48);
+            Assert.Equal(doc.Chunks.Take(count).Select(c => c.Content), result.Select(h => h.Content));
+        }
     }
 
     [PostgresFact]

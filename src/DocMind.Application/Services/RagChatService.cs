@@ -235,8 +235,11 @@ public sealed partial class RagChatService(
         var reranked = useReranker
             ? await reranker.RerankAsync(query, rawHits, diverse ? rawHits.Count : topK, ct)
             : new RerankOutcome(rawHits, 0, false, false);
-        reranked = reranked with { Results = ReciprocalRankFusion.DiverseTop(reranked.Results, topK) };
-        var evidence = reranked.Results;
+        var ranked = reranked.Reranked
+            ? ReciprocalRankFusion.DiverseTop(reranked.Results, topK,
+                hit => reranked.Scores?.TryGetValue(hit.ChunkId, out var score) == true ? score : hit.RerankScore, 0.4)
+            : ReciprocalRankFusion.DiverseTop(reranked.Results, topK);
+        var evidence = ranked;
         var topRerankScore = reranked.TopScore;
         var filteredByCutoffCount = reranked.FilteredCount;
         var scoreMap = reranked.Scores;
@@ -254,7 +257,7 @@ public sealed partial class RagChatService(
         var hits = useTree && evidence.Count > 0
             ? await treeStore!.ExpandContextAsync(evidence, scope, Math.Clamp(topK * 4, 8, 48), ct)
             : evidence;
-        if (evidence.Count > 0 && reranked.Results.Count == 0) scoreMap = null;
+        if (evidence.Count > 0 && ranked.Count == 0) scoreMap = null;
         if (scoreMap is { Count: > 0 } resolvedScores && hits.Count > 0)
         {
             hits = hits.Select(h => resolvedScores.TryGetValue(h.ChunkId, out var score) ? h with { RerankScore = score } : h).ToArray();
@@ -266,7 +269,7 @@ public sealed partial class RagChatService(
             hits.Count, "", reranked.RerankMs, reranked.Reranked, reranked.FallbackUsed,
             Abstained: abstained,
             TopRerankScore: topRerankScore,
-            FilteredByCutoffCount: filteredByCutoffCount), reranked.Results);
+            FilteredByCutoffCount: filteredByCutoffCount), ranked);
     }
 
     private static IReadOnlyList<RetrievalResult> MergeSummaries(
