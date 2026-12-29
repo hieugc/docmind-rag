@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Linq.Expressions;
 using DocMind.Application.Abstractions;
 using DocMind.Application.Services;
@@ -12,6 +13,20 @@ namespace DocMind.Infrastructure.Persistence;
 
 public sealed partial class PostgresDocumentStore
 {
+    private static readonly ConcurrentDictionary<string, bool> IterativeScanSupportByConnection = new(StringComparer.Ordinal);
+
+    private async Task<bool> SupportsHnswIterativeScanAsync(CancellationToken ct)
+    {
+        var key = db.Database.GetConnectionString() ?? string.Empty;
+        if (IterativeScanSupportByConnection.TryGetValue(key, out var cached))
+            return cached;
+        var supported = await db.Database
+            .SqlQueryRaw<bool>("SELECT EXISTS (SELECT 1 FROM pg_settings WHERE name = 'hnsw.iterative_scan') AS \"Value\"")
+            .FirstOrDefaultAsync(ct);
+        IterativeScanSupportByConnection.TryAdd(key, supported);
+        return supported;
+    }
+
     public Task<IReadOnlyList<RetrievalResult>> HybridSearchAsync(
         string query,
         float[] queryEmbedding,
@@ -52,12 +67,6 @@ public sealed partial class PostgresDocumentStore
                     c.Document!.EmbeddingSignature == null || c.Document.EmbeddingSignature == activeEmbSig);
             }
 
-            await using var hnswTx = db.Database.CurrentTransaction is null
-                ? await db.Database.BeginTransactionAsync(ct)
-                : null;
-            await db.Database.ExecuteSqlRawAsync(
-                "SET LOCAL hnsw.iterative_scan = relaxed_order; SET LOCAL hnsw.ef_search = 100;", ct);
-
             var rows = await filtered
                 .Select(c => new
                 {
@@ -78,9 +87,6 @@ public sealed partial class PostgresDocumentStore
                 .OrderBy(x => x.Distance)
                 .Take(limit)
                 .ToListAsync(ct);
-
-            if (hnswTx is not null)
-                await hnswTx.CommitAsync(ct);
 
             return rows.Select(x => new RetrievalResult(
                 x.Id,
@@ -103,21 +109,35 @@ public sealed partial class PostgresDocumentStore
         }
 
         List<RetrievalResult> vectorResults;
-        if (routedDocIds.Length > 0)
+        var supportsIterativeScan = await SupportsHnswIterativeScanAsync(ct);
+        await using (var hnswTx = db.Database.CurrentTransaction is null
+            ? await db.Database.BeginTransactionAsync(ct)
+            : null)
         {
-            var routedLimit = Math.Max(topK * 2, 12);
-            var routedVector = await QueryVectorAsync(baseQuery.Where(c => routedDocIds.Contains(c.DocumentId)), routedLimit);
-            var globalVector = await QueryVectorAsync(baseQuery, candidateLimit);
-            vectorResults = routedVector
-                .Concat(globalVector)
-                .DistinctBy(x => x.ChunkId)
-                .OrderByDescending(x => x.VectorScore)
-                .Take(candidateLimit)
-                .ToList();
-        }
-        else
-        {
-            vectorResults = await QueryVectorAsync(baseQuery, candidateLimit);
+            var setLocalSql = supportsIterativeScan
+                ? "SET LOCAL hnsw.iterative_scan = relaxed_order; SET LOCAL hnsw.ef_search = 100;"
+                : "SET LOCAL hnsw.ef_search = 100;";
+            await db.Database.ExecuteSqlRawAsync(setLocalSql, ct);
+
+            if (routedDocIds.Length > 0)
+            {
+                var routedLimit = Math.Max(topK * 2, 12);
+                var routedVector = await QueryVectorAsync(baseQuery.Where(c => routedDocIds.Contains(c.DocumentId)), routedLimit);
+                var globalVector = await QueryVectorAsync(baseQuery, candidateLimit);
+                vectorResults = routedVector
+                    .Concat(globalVector)
+                    .DistinctBy(x => x.ChunkId)
+                    .OrderByDescending(x => x.VectorScore)
+                    .Take(candidateLimit)
+                    .ToList();
+            }
+            else
+            {
+                vectorResults = await QueryVectorAsync(baseQuery, candidateLimit);
+            }
+
+            if (hnswTx is not null)
+                await hnswTx.CommitAsync(ct);
         }
 
         if (vectorOnly) return vectorResults.Take(topK).ToArray();

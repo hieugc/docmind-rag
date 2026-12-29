@@ -335,19 +335,18 @@ public sealed partial class DocumentIngestionService(
                     NodeId = draft.NodeId,
                     Content = draft.Content
                 }).ToArray();
-                var deferChildSummaries = doc.Nodes.Count(n =>
-                    n.NodeType is DocumentNodeType.Chapter or DocumentNodeType.Sheet or DocumentNodeType.Page) > 6;
+                var deferChildSummaries = doc.Nodes.Count(DocumentTreeSummaryService.IsDeferredSummaryNode) > 6;
                 var summarized = deferChildSummaries
                     ? await summaryService.SummarizeRootOnlyAsync(doc.Nodes, summaryDrafts, ct)
                     : await summaryService.SummarizeAsync(doc.Nodes, summaryDrafts, ct);
                 doc.Nodes.Clear();
                 doc.Nodes.AddRange(summarized);
                 doc.SummaryPending = deferChildSummaries && summarized.Any(n =>
-                    n.NodeType is DocumentNodeType.Chapter or DocumentNodeType.Sheet or DocumentNodeType.Page
-                    && n.SummaryText is null);
+                    DocumentTreeSummaryService.IsDeferredSummaryNode(n) && n.SummaryText is null);
             }
             catch (Exception ex) when (ex is not OperationCanceledException)
             {
+                doc.SummaryPending = doc.Nodes.Any(DocumentTreeSummaryService.IsSummaryNode);
                 System.Diagnostics.Activity.Current?.AddEvent(new("document.summary.deferred"));
             }
         }
@@ -366,7 +365,12 @@ public sealed partial class DocumentIngestionService(
             ? await EmbeddingBatchExecutor.GenerateInBatchesAsync(embeddingGenerator, embedInputs, embeddingPolicy, ct)
             : [];
         var cachedEmbedCount = 0;
-        doc.EmbeddingSignature = embeddingPolicy?.ModelSignature;
+        var activeSig = settingsProvider is not null
+            ? await settingsProvider.GetActiveEmbeddingSignatureAsync(ct)
+            : null;
+        doc.EmbeddingSignature = !string.IsNullOrWhiteSpace(activeSig)
+            ? activeSig
+            : embeddingPolicy?.ModelSignature;
 
         for (var i = 0; i < drafts.Count; i++)
         {

@@ -15,8 +15,10 @@ public sealed class DocumentTreeSummaryService(
     EmbeddingPolicy? embeddingPolicy = null,
     RagContextPolicy? ragPolicy = null,
     Func<CancellationToken, ValueTask<bool>>? isMockResolver = null,
-    TimeProvider? timeProvider = null)
+    TimeProvider? timeProvider = null,
+    TimeSpan? callTimeout = null)
 {
+    private readonly TimeSpan _callTimeout = callTimeout ?? TimeSpan.FromSeconds(30);
     private const int MaxInputChars = 6000;
     private const int MaxOutputChars = 1000;
     private const int MaxRateLimitAttempts = 6;
@@ -124,9 +126,12 @@ public sealed class DocumentTreeSummaryService(
         return nodes.Select(node => prepared[node.Id]).ToArray();
     }
 
-    private static bool IsSummaryNode(DocumentNode node)
+    internal static bool IsSummaryNode(DocumentNode node)
         => (node.NodeType is DocumentNodeType.Document or DocumentNodeType.Chapter or DocumentNodeType.Sheet or DocumentNodeType.Page)
            || (node.NodeType == DocumentNodeType.Section && !node.Title.Equals("ocr", StringComparison.OrdinalIgnoreCase));
+
+    internal static bool IsDeferredSummaryNode(DocumentNode node)
+        => node.NodeType != DocumentNodeType.Document && IsSummaryNode(node);
 
     private static string BuildSummaryEmbeddingText(string summary, string? category, string[]? tags)
     {
@@ -233,9 +238,13 @@ public sealed class DocumentTreeSummaryService(
             try
             {
                 using var callTimeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
-                callTimeout.CancelAfter(TimeSpan.FromSeconds(30));
+                callTimeout.CancelAfter(_callTimeout);
                 response = await chat.GetResponseAsync(messages, chatOptions, callTimeout.Token);
                 break;
+            }
+            catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+            {
+                throw new TimeoutException("The document summary request timed out after 30 seconds.");
             }
             catch (Exception ex) when (!ct.IsCancellationRequested
                 && attempt < MaxRateLimitAttempts

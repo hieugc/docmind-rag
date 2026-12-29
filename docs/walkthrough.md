@@ -1354,7 +1354,16 @@ Baseline `3bca1e7`. Approved order: A (quote evidence and compatibility), then B
   - `DocMind.IntegrationTests`: **312 passed, 0 failed, 7 skipped** (external fixtures: `AdaptivePdfTests` x2, `PdfRegionTests` x2, `DurableStorageTests` MinIO x1, `IngestionSecurityTests` LibreOffice x1, `TimeClocksLayoutTests` x1).
   - `web/`: `pnpm lint` (0 errors, 0 warnings), `pnpm typecheck`, `pnpm test:contracts` (**43/43 passed**), `pnpm build`, `pnpm build:cloudflare`, `legacy-scan` (**0 findings**).
   - `cloudflare/`: `tsc --noEmit` and `npm test` (**31/31 passed**).
-  - Pending live acceptance: visual browser check of `/`, `/manage` (`NotebooksPanel`, `OcrInspectorPanel`), and `/hoi-dap-tai-lieu` against a running API + Worker.
+- **Pending live acceptance:** visual browser check of `/`, `/manage` (`NotebooksPanel`, `OcrInspectorPanel`), and `/hoi-dap-tai-lieu` against a running API + Worker.
+
+### Wave 3 Hardening & Missing Tests (`EmbeddingSignature`, `pgvector < 0.8`, Timeout, `Section` SummaryPending)
+
+- **Dynamic `EmbeddingSignature` & `PendingReindexCount`:** Added `ISystemSettingsProvider.GetActiveEmbeddingSignatureAsync` (cached, zero HTTP catalog probes) and `ActiveEmbeddingSignature` / `PendingReindexCount` on `SystemSettingsSnapshot`; `DocumentIngestionService` now stamps `doc.EmbeddingSignature` dynamically from the live active signature instead of the startup `EmbeddingPolicy` singleton.
+- **`pgvector < 0.8` Safety & Single Vector Transaction:** `PostgresDocumentStore.HybridSearch.cs` caches `SELECT EXISTS (SELECT 1 FROM pg_settings WHERE name = 'hnsw.iterative_scan')` per connection string, omits `hnsw.iterative_scan` on older pgvector versions, and wraps routed + global vector queries in a single `hnswTx` transaction.
+- **30s Summary Timeout & `Section` Deferred Nodes:** `DocumentTreeSummaryService.GenerateSummaryAsync` converts internal 30s timeouts (`!ct.IsCancellationRequested`) into `TimeoutException` so `DocumentIngestionService` falls back cleanly to `SummaryPending = doc.Nodes.Any(DocumentTreeSummaryService.IsSummaryNode)`; `deferChildSummaries` and `SummaryPending` now use `DocumentTreeSummaryService.IsDeferredSummaryNode` (including `DocumentNodeType.Section` except `"ocr"`).
+- **Added Wave 3 Tests & Full Verification (`bash scripts/verify.sh` — `EXIT=0`):**
+  - Added `StructuredTableQueryTests.RegularExcelTable_WithNonQuoteQuery_ReturnsNullSoRagHandlesIt`, `DocumentTreeTests.IsDeferredSummaryNode_IncludesSectionAndExcludesOcrAndRoot`, `DocumentTreeTests.GenerateSummary_InternalTimeout_ThrowsTimeoutExceptionRatherThanCancellation`, `StudioServiceTests.GetAudioBytesAsync_FallsBackToObjectStorageWhenMemoryCacheMisses`, `SystemSettingsTests.EmbeddingSignature_SwitchRequiresConfirmReindex_AndNewIngestUsesDynamicSignature`, and `DocumentTreeTests.SummaryLease_DeadLettersAfterMaxAttempts_AndSkipsConcurrentClaim`.
+  - Release build: **0 Warning(s), 0 Error(s)**; `DocMind.UnitTests`: **199 passed, 0 failed, 0 skipped**; `DocMind.IntegrationTests`: **314 passed, 0 failed, 7 skipped**; `web/`: **43/43** contracts, `0` lint warnings, `0` `legacy-scan` findings; `cloudflare/`: **31/31** passed.
 
 ### Wave 3 — Retrieval Quality & Scale-Out (`P0.2`, `P0.10`, `P1.4`, `P1.6`, `P1.7`, `P1.10`–`P1.12`)
 
@@ -1381,7 +1390,16 @@ Baseline `3bca1e7`. Approved order: A (quote evidence and compatibility), then B
   - `DocMind.IntegrationTests`: **312 passed, 0 failed, 7 skipped** (external fixtures: `AdaptivePdfTests` x2, `PdfRegionTests` x2, `DurableStorageTests` MinIO x1, `IngestionSecurityTests` LibreOffice x1, `TimeClocksLayoutTests` x1).
   - `web/`: `pnpm lint` (0 errors, 0 warnings), `pnpm typecheck`, `pnpm test:contracts` (**43/43 passed**), `pnpm build`, `pnpm build:cloudflare`, `legacy-scan` (**0 findings**).
   - `cloudflare/`: `tsc --noEmit` and `npm test` (**31/31 passed**).
-  - Pending live acceptance: visual browser check of `/`, `/manage` (`NotebooksPanel`, `OcrInspectorPanel`), and `/hoi-dap-tai-lieu` against a running API + Worker.
+- **Pending live acceptance:** visual browser check of `/`, `/manage` (`NotebooksPanel`, `OcrInspectorPanel`), and `/hoi-dap-tai-lieu` against a running API + Worker.
+
+### Wave 3 Hardening & Missing Tests (`EmbeddingSignature`, `pgvector < 0.8`, Timeout, `Section` SummaryPending)
+
+- **Dynamic `EmbeddingSignature` & `PendingReindexCount`:** Added `ISystemSettingsProvider.GetActiveEmbeddingSignatureAsync` (cached, zero HTTP catalog probes) and `ActiveEmbeddingSignature` / `PendingReindexCount` on `SystemSettingsSnapshot`; `DocumentIngestionService` now stamps `doc.EmbeddingSignature` dynamically from the live active signature instead of the startup `EmbeddingPolicy` singleton.
+- **`pgvector < 0.8` Safety & Single Vector Transaction:** `PostgresDocumentStore.HybridSearch.cs` caches `SELECT EXISTS (SELECT 1 FROM pg_settings WHERE name = 'hnsw.iterative_scan')` per connection string, omits `hnsw.iterative_scan` on older pgvector versions, and wraps routed + global vector queries in a single `hnswTx` transaction.
+- **30s Summary Timeout & `Section` Deferred Nodes:** `DocumentTreeSummaryService.GenerateSummaryAsync` converts internal 30s timeouts (`!ct.IsCancellationRequested`) into `TimeoutException` so `DocumentIngestionService` falls back cleanly to `SummaryPending = doc.Nodes.Any(DocumentTreeSummaryService.IsSummaryNode)`; `deferChildSummaries` and `SummaryPending` now use `DocumentTreeSummaryService.IsDeferredSummaryNode` (including `DocumentNodeType.Section` except `"ocr"`).
+- **Added Wave 3 Tests & Full Verification (`bash scripts/verify.sh` — `EXIT=0`):**
+  - Added `StructuredTableQueryTests.RegularExcelTable_WithNonQuoteQuery_ReturnsNullSoRagHandlesIt`, `DocumentTreeTests.IsDeferredSummaryNode_IncludesSectionAndExcludesOcrAndRoot`, `DocumentTreeTests.GenerateSummary_InternalTimeout_ThrowsTimeoutExceptionRatherThanCancellation`, `StudioServiceTests.GetAudioBytesAsync_FallsBackToObjectStorageWhenMemoryCacheMisses`, `SystemSettingsTests.EmbeddingSignature_SwitchRequiresConfirmReindex_AndNewIngestUsesDynamicSignature`, and `DocumentTreeTests.SummaryLease_DeadLettersAfterMaxAttempts_AndSkipsConcurrentClaim`.
+  - Release build: **0 Warning(s), 0 Error(s)**; `DocMind.UnitTests`: **199 passed, 0 failed, 0 skipped**; `DocMind.IntegrationTests`: **314 passed, 0 failed, 7 skipped**; `web/`: **43/43** contracts, `0` lint warnings, `0` `legacy-scan` findings; `cloudflare/`: **31/31** passed.
   - Pending live operational steps: re-import D1 `passages` with `export-library.py`, set `EDGE_SHARED_SECRET` / `Api__EdgeSharedSecret` in production, and visually verify `/manage` in browser against a running API.
 
 ### Wave 2 — Ingestion Reliability & Cost Control (`P0.4`, `P0.6`, `P0.9`, `P1.1`, `P1.2`, `P1.3`, `P1.5`, `P1.8`)
@@ -1413,7 +1431,16 @@ Baseline `3bca1e7`. Approved order: A (quote evidence and compatibility), then B
   - `DocMind.IntegrationTests`: **312 passed, 0 failed, 7 skipped** (external fixtures: `AdaptivePdfTests` x2, `PdfRegionTests` x2, `DurableStorageTests` MinIO x1, `IngestionSecurityTests` LibreOffice x1, `TimeClocksLayoutTests` x1).
   - `web/`: `pnpm lint` (0 errors, 0 warnings), `pnpm typecheck`, `pnpm test:contracts` (**43/43 passed**), `pnpm build`, `pnpm build:cloudflare`, `legacy-scan` (**0 findings**).
   - `cloudflare/`: `tsc --noEmit` and `npm test` (**31/31 passed**).
-  - Pending live acceptance: visual browser check of `/`, `/manage` (`NotebooksPanel`, `OcrInspectorPanel`), and `/hoi-dap-tai-lieu` against a running API + Worker.
+- **Pending live acceptance:** visual browser check of `/`, `/manage` (`NotebooksPanel`, `OcrInspectorPanel`), and `/hoi-dap-tai-lieu` against a running API + Worker.
+
+### Wave 3 Hardening & Missing Tests (`EmbeddingSignature`, `pgvector < 0.8`, Timeout, `Section` SummaryPending)
+
+- **Dynamic `EmbeddingSignature` & `PendingReindexCount`:** Added `ISystemSettingsProvider.GetActiveEmbeddingSignatureAsync` (cached, zero HTTP catalog probes) and `ActiveEmbeddingSignature` / `PendingReindexCount` on `SystemSettingsSnapshot`; `DocumentIngestionService` now stamps `doc.EmbeddingSignature` dynamically from the live active signature instead of the startup `EmbeddingPolicy` singleton.
+- **`pgvector < 0.8` Safety & Single Vector Transaction:** `PostgresDocumentStore.HybridSearch.cs` caches `SELECT EXISTS (SELECT 1 FROM pg_settings WHERE name = 'hnsw.iterative_scan')` per connection string, omits `hnsw.iterative_scan` on older pgvector versions, and wraps routed + global vector queries in a single `hnswTx` transaction.
+- **30s Summary Timeout & `Section` Deferred Nodes:** `DocumentTreeSummaryService.GenerateSummaryAsync` converts internal 30s timeouts (`!ct.IsCancellationRequested`) into `TimeoutException` so `DocumentIngestionService` falls back cleanly to `SummaryPending = doc.Nodes.Any(DocumentTreeSummaryService.IsSummaryNode)`; `deferChildSummaries` and `SummaryPending` now use `DocumentTreeSummaryService.IsDeferredSummaryNode` (including `DocumentNodeType.Section` except `"ocr"`).
+- **Added Wave 3 Tests & Full Verification (`bash scripts/verify.sh` — `EXIT=0`):**
+  - Added `StructuredTableQueryTests.RegularExcelTable_WithNonQuoteQuery_ReturnsNullSoRagHandlesIt`, `DocumentTreeTests.IsDeferredSummaryNode_IncludesSectionAndExcludesOcrAndRoot`, `DocumentTreeTests.GenerateSummary_InternalTimeout_ThrowsTimeoutExceptionRatherThanCancellation`, `StudioServiceTests.GetAudioBytesAsync_FallsBackToObjectStorageWhenMemoryCacheMisses`, `SystemSettingsTests.EmbeddingSignature_SwitchRequiresConfirmReindex_AndNewIngestUsesDynamicSignature`, and `DocumentTreeTests.SummaryLease_DeadLettersAfterMaxAttempts_AndSkipsConcurrentClaim`.
+  - Release build: **0 Warning(s), 0 Error(s)**; `DocMind.UnitTests`: **199 passed, 0 failed, 0 skipped**; `DocMind.IntegrationTests`: **314 passed, 0 failed, 7 skipped**; `web/`: **43/43** contracts, `0` lint warnings, `0` `legacy-scan` findings; `cloudflare/`: **31/31** passed.
 
 ### Wave 3 — Retrieval Quality & Scale-Out (`P0.2`, `P0.10`, `P1.4`, `P1.6`, `P1.7`, `P1.10`–`P1.12`)
 
@@ -1440,4 +1467,13 @@ Baseline `3bca1e7`. Approved order: A (quote evidence and compatibility), then B
   - `DocMind.IntegrationTests`: **312 passed, 0 failed, 7 skipped** (external fixtures: `AdaptivePdfTests` x2, `PdfRegionTests` x2, `DurableStorageTests` MinIO x1, `IngestionSecurityTests` LibreOffice x1, `TimeClocksLayoutTests` x1).
   - `web/`: `pnpm lint` (0 errors, 0 warnings), `pnpm typecheck`, `pnpm test:contracts` (**43/43 passed**), `pnpm build`, `pnpm build:cloudflare`, `legacy-scan` (**0 findings**).
   - `cloudflare/`: `tsc --noEmit` and `npm test` (**31/31 passed**).
-  - Pending live acceptance: visual browser check of `/`, `/manage` (`NotebooksPanel`, `OcrInspectorPanel`), and `/hoi-dap-tai-lieu` against a running API + Worker.
+- **Pending live acceptance:** visual browser check of `/`, `/manage` (`NotebooksPanel`, `OcrInspectorPanel`), and `/hoi-dap-tai-lieu` against a running API + Worker.
+
+### Wave 3 Hardening & Missing Tests (`EmbeddingSignature`, `pgvector < 0.8`, Timeout, `Section` SummaryPending)
+
+- **Dynamic `EmbeddingSignature` & `PendingReindexCount`:** Added `ISystemSettingsProvider.GetActiveEmbeddingSignatureAsync` (cached, zero HTTP catalog probes) and `ActiveEmbeddingSignature` / `PendingReindexCount` on `SystemSettingsSnapshot`; `DocumentIngestionService` now stamps `doc.EmbeddingSignature` dynamically from the live active signature instead of the startup `EmbeddingPolicy` singleton.
+- **`pgvector < 0.8` Safety & Single Vector Transaction:** `PostgresDocumentStore.HybridSearch.cs` caches `SELECT EXISTS (SELECT 1 FROM pg_settings WHERE name = 'hnsw.iterative_scan')` per connection string, omits `hnsw.iterative_scan` on older pgvector versions, and wraps routed + global vector queries in a single `hnswTx` transaction.
+- **30s Summary Timeout & `Section` Deferred Nodes:** `DocumentTreeSummaryService.GenerateSummaryAsync` converts internal 30s timeouts (`!ct.IsCancellationRequested`) into `TimeoutException` so `DocumentIngestionService` falls back cleanly to `SummaryPending = doc.Nodes.Any(DocumentTreeSummaryService.IsSummaryNode)`; `deferChildSummaries` and `SummaryPending` now use `DocumentTreeSummaryService.IsDeferredSummaryNode` (including `DocumentNodeType.Section` except `"ocr"`).
+- **Added Wave 3 Tests & Full Verification (`bash scripts/verify.sh` — `EXIT=0`):**
+  - Added `StructuredTableQueryTests.RegularExcelTable_WithNonQuoteQuery_ReturnsNullSoRagHandlesIt`, `DocumentTreeTests.IsDeferredSummaryNode_IncludesSectionAndExcludesOcrAndRoot`, `DocumentTreeTests.GenerateSummary_InternalTimeout_ThrowsTimeoutExceptionRatherThanCancellation`, `StudioServiceTests.GetAudioBytesAsync_FallsBackToObjectStorageWhenMemoryCacheMisses`, `SystemSettingsTests.EmbeddingSignature_SwitchRequiresConfirmReindex_AndNewIngestUsesDynamicSignature`, and `DocumentTreeTests.SummaryLease_DeadLettersAfterMaxAttempts_AndSkipsConcurrentClaim`.
+  - Release build: **0 Warning(s), 0 Error(s)**; `DocMind.UnitTests`: **199 passed, 0 failed, 0 skipped**; `DocMind.IntegrationTests`: **314 passed, 0 failed, 7 skipped**; `web/`: **43/43** contracts, `0` lint warnings, `0` `legacy-scan` findings; `cloudflare/`: **31/31** passed.

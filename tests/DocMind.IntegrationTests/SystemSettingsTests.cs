@@ -5,7 +5,9 @@ using System.Text;
 using System.Text.Json;
 using DocMind.Application.Abstractions;
 using DocMind.Domain.Models;
+using DocMind.Infrastructure.Persistence;
 using DocMind.Infrastructure.Options;
+using Microsoft.EntityFrameworkCore;
 using DocMind.Infrastructure.Parsing;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Mvc.Testing;
@@ -366,6 +368,100 @@ public sealed class SystemSettingsTests
         Assert.Equal(HttpStatusCode.Created, createdDefaultRes.StatusCode);
         var createdAccount = await createdDefaultRes.Content.ReadFromJsonAsync<JsonElement>();
         Assert.Equal(7, createdAccount.GetProperty("maxDocuments").GetInt32());
+    }
+
+    [PostgresFact]
+    public async Task EmbeddingSignature_SwitchRequiresConfirmReindex_AndNewIngestUsesDynamicSignature()
+    {
+        using var root = new DocMindWebFactory();
+        using var client = root.CreateClient();
+
+        using (var form1 = new MultipartFormDataContent())
+        using (var content1 = new ByteArrayContent(Encoding.UTF8.GetBytes("# Before Switch\n\nIndexed under legacy embedding.")))
+        {
+            content1.Headers.ContentType = new MediaTypeHeaderValue("text/markdown");
+            form1.Add(content1, "file", "before-switch.md");
+            var upload1 = await client.PostAsync("/api/documents", form1);
+            Assert.Equal(HttpStatusCode.Accepted, upload1.StatusCode);
+            var body1 = await upload1.Content.ReadFromJsonAsync<JsonElement>();
+            var doc1Id = body1.GetProperty("id").GetGuid();
+            await WaitForJobReadyAsync(client, body1.GetProperty("jobId").GetString()!);
+
+            // Simulate document previously indexed under a different embedding space (e.g., OpenAI).
+            await using var setupScope = root.Services.CreateAsyncScope();
+            var setupDb = setupScope.ServiceProvider.GetRequiredService<DocMindDbContext>();
+            await setupDb.Documents.IgnoreQueryFilters()
+                .Where(d => d.Id == doc1Id)
+                .ExecuteUpdateAsync(s => s.SetProperty(d => d.EmbeddingSignature, "OpenAI:text-embedding-3-small:1536"));
+        }
+
+        using (var blockedRes = await client.PutAsJsonAsync("/api/admin/settings", new
+        {
+            embeddingProvider = "Mock",
+            embeddingModel = "Mock",
+            confirmReindex = false
+        }))
+        {
+            Assert.Equal(HttpStatusCode.BadRequest, blockedRes.StatusCode);
+        }
+
+        using (var okSwitchRes = await client.PutAsJsonAsync("/api/admin/settings", new
+        {
+            embeddingProvider = "Mock",
+            embeddingModel = "Mock",
+            confirmReindex = true
+        }))
+        {
+            Assert.Equal(HttpStatusCode.OK, okSwitchRes.StatusCode);
+            var snapshot = await okSwitchRes.Content.ReadFromJsonAsync<JsonElement>();
+            Assert.Equal("Mock:Mock:1536", snapshot.GetProperty("activeEmbeddingSignature").GetString());
+            Assert.True(snapshot.GetProperty("pendingReindexCount").GetInt32() >= 1);
+        }
+
+        // Simulate a live non-startup ActiveEmbeddingSignature in system_settings to prove
+        // DocumentIngestionService resolves it dynamically instead of using the startup singleton.
+        await using (var sigScope = root.Services.CreateAsyncScope())
+        {
+            var sigDb = sigScope.ServiceProvider.GetRequiredService<DocMindDbContext>();
+            await sigDb.SystemSettings
+                .Where(s => s.Id == DocMind.Domain.Entities.SystemSettings.SingletonId)
+                .ExecuteUpdateAsync(s => s.SetProperty(x => x.ActiveEmbeddingSignature, "Custom:live-switched:1536"));
+            sigScope.ServiceProvider.GetRequiredService<ISystemSettingsProvider>().Invalidate();
+        }
+
+        Guid secondDocId;
+        using (var form2 = new MultipartFormDataContent())
+        using (var content2 = new ByteArrayContent(Encoding.UTF8.GetBytes("# After Switch\n\nIndexed under live switched embedding.")))
+        {
+            content2.Headers.ContentType = new MediaTypeHeaderValue("text/markdown");
+            form2.Add(content2, "file", "after-switch.md");
+            var upload2 = await client.PostAsync("/api/documents", form2);
+            Assert.Equal(HttpStatusCode.Accepted, upload2.StatusCode);
+            var body2 = await upload2.Content.ReadFromJsonAsync<JsonElement>();
+            secondDocId = body2.GetProperty("id").GetGuid();
+            await WaitForJobReadyAsync(client, body2.GetProperty("jobId").GetString()!);
+        }
+
+        await using var scope = root.Services.CreateAsyncScope();
+        var db = scope.ServiceProvider.GetRequiredService<DocMindDbContext>();
+        var savedSig = await db.Documents.IgnoreQueryFilters()
+            .Where(d => d.Id == secondDocId)
+            .Select(d => d.EmbeddingSignature)
+            .SingleAsync();
+        Assert.Equal("Custom:live-switched:1536", savedSig);
+    }
+
+    private static async Task WaitForJobReadyAsync(HttpClient client, string jobId)
+    {
+        for (var i = 0; i < 60; i++)
+        {
+            var job = await client.GetFromJsonAsync<JsonElement>($"/api/jobs/{jobId}");
+            var status = job.GetProperty("status").GetString();
+            if (status == "Ready") return;
+            if (status == "Failed") Assert.Fail($"Job {jobId} failed: {job.GetProperty("errorMessage").GetString()}");
+            await Task.Delay(50);
+        }
+        Assert.Fail($"Job {jobId} timed out.");
     }
 
     private sealed class ReadyLayoutDetector : ILayoutDetector

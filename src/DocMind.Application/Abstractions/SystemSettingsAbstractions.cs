@@ -104,7 +104,9 @@ public sealed record SystemSettingsSnapshot(
     SystemSettingsOverrides Overrides,
     SystemSettingsBaseline Baseline,
     DateTimeOffset? UpdatedAtUtc,
-    SystemSettingsCapabilities? Capabilities = null);
+    SystemSettingsCapabilities? Capabilities = null,
+    string? ActiveEmbeddingSignature = null,
+    int PendingReindexCount = 0);
 
 public readonly record struct OptionalPatch<T>(bool IsSet, T? Value)
 {
@@ -145,6 +147,7 @@ public interface IAiProviderCatalog
 public interface ISystemSettingsProvider
 {
     ValueTask<EffectiveOcrSettings> GetCurrentAsync(CancellationToken ct = default);
+    ValueTask<string?> GetActiveEmbeddingSignatureAsync(CancellationToken ct = default) => ValueTask.FromResult<string?>(null);
     Task<SystemSettingsSnapshot> GetSnapshotAsync(CancellationToken ct = default);
     Task<SystemSettingsSnapshot> UpdateAsync(SystemSettingsPatch patch, CancellationToken ct = default);
     Task<SystemSettingsSnapshot> ResetToDefaultsAsync(CancellationToken ct = default);

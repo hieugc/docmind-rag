@@ -30,7 +30,12 @@ public sealed class PostgresSystemSettingsProvider(
     private readonly SemaphoreSlim _loadLock = new(1, 1);
     private CachedOverrides? _cache;
 
-    private sealed record CachedOverrides(SystemSettingsOverrides Overrides, DateTimeOffset? UpdatedAtUtc, DateTimeOffset ExpiresAtUtc);
+    private sealed record CachedOverrides(
+        SystemSettingsOverrides Overrides,
+        DateTimeOffset? UpdatedAtUtc,
+        DateTimeOffset ExpiresAtUtc,
+        string? ActiveEmbeddingSignature = null,
+        int PendingReindexCount = 0);
 
     public async ValueTask<EffectiveOcrSettings> GetCurrentAsync(CancellationToken ct = default)
     {
@@ -38,20 +43,41 @@ public sealed class PostgresSystemSettingsProvider(
         return Merge(GetDefaults(), loaded.Overrides);
     }
 
+    public async ValueTask<string?> GetActiveEmbeddingSignatureAsync(CancellationToken ct = default)
+    {
+        var loaded = await LoadCachedAsync(ct);
+        if (!string.IsNullOrWhiteSpace(loaded.ActiveEmbeddingSignature))
+            return loaded.ActiveEmbeddingSignature;
+        var merged = Merge(GetDefaults(), loaded.Overrides);
+        var resolved = ResolvedEmbeddingSettings.Resolve(
+            aiOptions.Value, embeddingOptions.Value, providersOptions?.Value,
+            merged.EmbeddingProvider, merged.EmbeddingModel);
+        return $"{resolved.Provider}:{resolved.Model}:{resolved.Dimensions}";
+    }
+
     public async Task<SystemSettingsSnapshot> GetSnapshotAsync(CancellationToken ct = default)
     {
         var loaded = await LoadCachedAsync(ct);
         var defaults = GetDefaults();
+        var merged = Merge(defaults, loaded.Overrides);
         var capabilities = providerCatalog is not null
             ? await providerCatalog.GetCapabilitiesAsync(ct)
             : null;
+        var resolvedEmb = ResolvedEmbeddingSettings.Resolve(
+            aiOptions.Value, embeddingOptions.Value, providersOptions?.Value,
+            merged.EmbeddingProvider, merged.EmbeddingModel);
+        var activeSignature = !string.IsNullOrWhiteSpace(loaded.ActiveEmbeddingSignature)
+            ? loaded.ActiveEmbeddingSignature
+            : $"{resolvedEmb.Provider}:{resolvedEmb.Model}:{resolvedEmb.Dimensions}";
         return new SystemSettingsSnapshot(
-            Merge(defaults, loaded.Overrides),
+            merged,
             defaults,
             loaded.Overrides,
             BuildBaseline(),
             loaded.UpdatedAtUtc,
-            capabilities);
+            capabilities,
+            activeSignature,
+            loaded.PendingReindexCount);
     }
 
     private static async Task ValidateEmbeddingAsync(ResolvedEmbeddingSettings candidate, IServiceProvider services,
@@ -243,7 +269,19 @@ public sealed class PostgresSystemSettingsProvider(
                     row.EmbeddingProvider,
                     row.EmbeddingModel);
 
-            var refreshed = new CachedOverrides(overrides, row?.UpdatedAtUtc, now + CacheTtl);
+            var pendingReindexCount = row?.ActiveEmbeddingSignature is { Length: > 0 } sig
+                ? await db.Documents.IgnoreQueryFilters()
+                    .CountAsync(d => d.IsActive && d.DeletedFromWorkspaceAtUtc == null
+                        && d.Status == DocumentStatus.Indexed
+                        && d.EmbeddingSignature != null && d.EmbeddingSignature != sig, ct)
+                : 0;
+
+            var refreshed = new CachedOverrides(
+                overrides,
+                row?.UpdatedAtUtc,
+                now + CacheTtl,
+                row?.ActiveEmbeddingSignature,
+                pendingReindexCount);
             Volatile.Write(ref _cache, refreshed);
             return refreshed;
         }

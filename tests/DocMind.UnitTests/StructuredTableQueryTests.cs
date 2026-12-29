@@ -274,6 +274,20 @@ public sealed class StructuredTableQueryTests
         Assert.Contains("5 additional quote row(s)", result.Text);
     }
 
+    [Fact]
+    public async Task RegularExcelTable_WithNonQuoteQuery_ReturnsNullSoRagHandlesIt()
+    {
+        var sheet = BuildSheet("sales.xlsx", "Sales",
+            ["Segment", "Country", "Sales", "Profit"],
+            [["Government", "Canada", "100", "20"]]);
+        var service = new StructuredTableQueryService(
+            new FakeStructuredTableStore(new(true, false, [sheet])));
+
+        var result = await service.TryAnswerAsync("Explain the business strategy in the sales report", new(null, null, null, null));
+
+        Assert.Null(result);
+    }
+
     private static TableSheetEvidence BuildSheet(string file, string sheetName, string[] headers, string[][] dataRows)
     {
         var doc = new KnowledgeDocument

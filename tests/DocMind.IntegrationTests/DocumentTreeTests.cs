@@ -359,4 +359,53 @@ public sealed class DocumentTreeTests
         document.Nodes.AddRange(tree.Build().Select(node => node with { SummaryText = node.Title, SummaryEmbedding = vector }));
         return document;
     }
+
+    [PostgresFact]
+    public async Task SummaryLease_DeadLettersAfterMaxAttempts_AndSkipsConcurrentClaim()
+    {
+        using var testDb = TestPostgresDatabase.Create();
+        var tenant = new MutableTenantContext();
+        tenant.Set(Guid.NewGuid(), null, "Admin", true);
+        var options = new DbContextOptionsBuilder<DocMindDbContext>()
+            .UseNpgsql(testDb.ConnectionString, npgsql => npgsql.UseVector()).Options;
+        await using var db = new DocMindDbContext(options, tenant);
+        var store = new PostgresDocumentStore(db, tenant);
+        var notebook = await store.EnsureDefaultNotebookAsync();
+
+        var doc = new KnowledgeDocument
+        {
+            TenantId = tenant.TenantId,
+            NotebookId = notebook.Id,
+            FileName = "pending-summary.md",
+            ContentType = "text/markdown",
+            ContentHash = Guid.NewGuid().ToString("N"),
+            Status = DocumentStatus.Indexed,
+            SummaryPending = true,
+            SummaryAttempts = 0
+        };
+        await store.SaveAsync(doc);
+
+        var claimed1 = await store.ListPendingSummariesAsync();
+        Assert.Contains(claimed1, item => item.DocumentId == doc.Id);
+
+        // Concurrent worker cannot claim while lease is held.
+        var claimed2 = await store.ListPendingSummariesAsync();
+        Assert.DoesNotContain(claimed2, item => item.DocumentId == doc.Id);
+
+        // Simulate 5 failed attempts -> dead-lettered (no longer claimed and SummaryPending cleared).
+        await db.Documents.IgnoreQueryFilters()
+            .Where(d => d.Id == doc.Id)
+            .ExecuteUpdateAsync(s => s
+                .SetProperty(d => d.SummaryLeaseId, (Guid?)null)
+                .SetProperty(d => d.SummaryLockedUntilUtc, (DateTimeOffset?)null)
+                .SetProperty(d => d.SummaryAttempts, 5));
+
+        var claimedAfterDeadLetter = await store.ListPendingSummariesAsync();
+        Assert.DoesNotContain(claimedAfterDeadLetter, item => item.DocumentId == doc.Id);
+        var pendingAfterDeadLetter = await db.Documents.IgnoreQueryFilters()
+            .Where(d => d.Id == doc.Id)
+            .Select(d => d.SummaryPending)
+            .SingleAsync();
+        Assert.False(pendingAfterDeadLetter);
+    }
 }
