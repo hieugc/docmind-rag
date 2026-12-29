@@ -70,6 +70,7 @@ public static class DependencyInjection
         services.AddDbContext<DocMindDbContext>(options =>
             options.UseNpgsql(connStr, npgsql => npgsql.UseVector()));
         services.AddScoped<IDocumentStore, PostgresDocumentStore>();
+        services.AddScoped<IChatFeedbackStore>(sp => (PostgresDocumentStore)sp.GetRequiredService<IDocumentStore>());
         services.AddScoped<IOcrCacheStore>(sp => (PostgresDocumentStore)sp.GetRequiredService<IDocumentStore>());
         services.AddScoped<IEmbeddingCacheStore>(sp => (PostgresDocumentStore)sp.GetRequiredService<IDocumentStore>());
         services.AddScoped<IPageChunkStore>(sp => (PostgresDocumentStore)sp.GetRequiredService<IDocumentStore>());

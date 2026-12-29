@@ -25,6 +25,38 @@ namespace DocMind.Infrastructure.Persistence.Migrations
             NpgsqlModelBuilderExtensions.HasPostgresExtension(modelBuilder, "vector");
             NpgsqlModelBuilderExtensions.UseIdentityByDefaultColumns(modelBuilder);
 
+            modelBuilder.Entity("DocMind.Domain.Entities.ChatFeedback", b =>
+                {
+                    b.Property<Guid>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("uuid");
+
+                    b.Property<string>("Comment")
+                        .HasMaxLength(2000)
+                        .HasColumnType("character varying(2000)");
+
+                    b.Property<bool>("IsPositive")
+                        .HasColumnType("boolean");
+
+                    b.Property<Guid>("MessageId")
+                        .HasColumnType("uuid");
+
+                    b.Property<Guid>("TenantId")
+                        .HasColumnType("uuid");
+
+                    b.Property<DateTimeOffset>("UpdatedAtUtc")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("TenantId", "MessageId")
+                        .IsUnique();
+
+                    b.HasIndex("TenantId", "UpdatedAtUtc");
+
+                    b.ToTable("chat_feedback", (string)null);
+                });
+
             modelBuilder.Entity("DocMind.Domain.Entities.ChatSession", b =>
                 {
                     b.Property<Guid>("Id")
@@ -637,6 +669,9 @@ namespace DocMind.Infrastructure.Persistence.Migrations
                     b.Property<DateTimeOffset>("CreatedAtUtc")
                         .HasColumnType("timestamp with time zone");
 
+                    b.Property<Guid?>("InReplyToId")
+                        .HasColumnType("uuid");
+
                     b.Property<string>("MetricsJson")
                         .HasColumnType("jsonb");
 
@@ -967,6 +1002,16 @@ namespace DocMind.Infrastructure.Persistence.Migrations
                     b.HasKey("TenantId", "UtcDay");
 
                     b.ToTable("ocr_daily_usage", (string)null);
+                });
+
+            modelBuilder.Entity("DocMind.Domain.Entities.ChatFeedback", b =>
+                {
+                    b.HasOne("DocMind.Domain.Entities.StoredChatMessage", null)
+                        .WithMany()
+                        .HasForeignKey("TenantId", "MessageId")
+                        .HasPrincipalKey("TenantId", "Id")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired();
                 });
 
             modelBuilder.Entity("DocMind.Domain.Entities.SpreadsheetRow", b =>

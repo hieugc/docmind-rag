@@ -20,7 +20,9 @@ public sealed record RetrievalResult(
     DocumentSourceMeta? SourceMeta = null,
     string? Breadcrumb = null,
     string? ContextExcerpt = null,
-    double? RerankScore = null);
+    double? RerankScore = null,
+    bool VectorRanked = false,
+    bool LexicalRanked = false);
 
 public sealed record Citation(
     int Index,
@@ -34,7 +36,10 @@ public sealed record Citation(
     bool IsOcr = false,
     double? OcrConfidence = null,
     bool NeedsReview = false,
-    DocumentSourceMeta? SourceMeta = null);
+    DocumentSourceMeta? SourceMeta = null,
+    double? VectorScore = null,
+    double? LexicalScore = null,
+    double? RerankScore = null);
 
 public sealed record UpdateChunkRequest(string Content, bool MarkReviewed = true);
 
@@ -78,7 +83,8 @@ public sealed record ChatStreamEvent(
     IReadOnlyList<Citation>? Citations = null,
     RetrievalMetrics? Metrics = null,
     string? Error = null,
-    Guid? SessionId = null);
+    Guid? SessionId = null,
+    Guid? MessageId = null);
 
 public sealed record StudioGenerateRequest(
     StudioArtifactType Type,
@@ -172,7 +178,8 @@ public sealed record EvalCaseResult(
     int? OutOfRangeCitationsCount = null,
     double? TopRerankScore = null,
     bool Abstained = false,
-    int? FilteredByCutoffCount = null);
+    int? FilteredByCutoffCount = null,
+    Guid? FeedbackId = null);
 
 public sealed record EvalReport(
     int TotalQueries,

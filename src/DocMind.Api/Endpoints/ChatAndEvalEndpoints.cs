@@ -191,71 +191,80 @@ public static class ChatAndEvalEndpoints
             }));
         });
 
-        app.MapPost("/api/eval/run", async (
-            RetrievalEvaluator evaluator,
-            IDocumentStore store,
-            IReranker reranker,
-            IQuotaService quotaService,
-            AiModelRouter router,
-            IReadOnlyList<EvalQuery>? queries,
-            CancellationToken ct,
-            EvaluationPipeline pipeline = EvaluationPipeline.Default,
-            Guid? notebookId = null,
-            int topK = 5,
-            bool persist = true) =>
+        app.MapFeedbackEndpoints();
+        app.MapPost("/api/eval/run", (
+            RetrievalEvaluator evaluator, IDocumentStore store, IReranker reranker,
+            IQuotaService quotaService, AiModelRouter router, IReadOnlyList<EvalQuery>? queries,
+            CancellationToken ct, EvaluationPipeline pipeline = EvaluationPipeline.Default,
+            Guid? notebookId = null, int topK = 5, bool persist = true) =>
+            RunEvaluationAsync(evaluator, store, reranker, quotaService, router, queries, ct,
+                pipeline, notebookId, topK, persist));
+    }
+
+    internal static async Task<IResult> RunEvaluationAsync(
+        RetrievalEvaluator evaluator, IDocumentStore store, IReranker reranker,
+        IQuotaService quotaService, AiModelRouter router, IReadOnlyList<EvalQuery>? queries,
+        CancellationToken ct, EvaluationPipeline pipeline, Guid? notebookId, int topK,
+        bool persist, Guid[]? feedbackIds = null)
+    {
+        var check = await quotaService.TryConsumeRequestAsync(ct);
+        if (!check.Allowed) return EndpointHelpers.MapQuotaFailure(check);
+
+        if (queries is { Count: > 25 } || queries?.Any(query => query.Query.Length > 2000) == true)
+            return Results.BadRequest(new { error = "Evaluation supports up to 25 cases of at most 2000 characters." });
+
+        if (!Enum.IsDefined(pipeline) || topK is < 1 or > 10)
+            return Results.BadRequest(new { error = "Choose a supported pipeline and topK between 1 and 10." });
+        if (notebookId is Guid requestedNotebook && await store.GetNotebookAsync(requestedNotebook, ct) is null)
+            return Results.NotFound();
+        if (pipeline == EvaluationPipeline.TreeRerank && !reranker.IsEnabled)
+            return Results.Conflict(new { error = "TreeRerank requires an enabled live reranker." });
+
+        var evalSet = queries is { Count: > 0 }
+            ? queries
+            : [
+                new EvalQuery("What is the remote work and core collaboration hours policy?", "engineering-handbook.md", ["10:00", "15:00"]),
+                new EvalQuery("How are production incidents escalated and what is the P1 SLA?", "incident-runbook.md", ["15 minutes", "P1"]),
+                new EvalQuery("What database and vector index does DocMind use?", "engineering-handbook.md", ["pgvector", "HNSW"])
+            ];
+
+        var report = await evaluator.EvaluateAsync(evalSet, topK, ct, pipeline, notebookId);
+        var resolvedChat = await router.ResolveRoleSettingsAsync(AiRoutingRole.Chat, ct);
+        var resolvedEmb = await router.ResolveEmbeddingSettingsAsync(ct);
+        var provider = resolvedChat.IsMock ? "Mock" : resolvedChat.Provider;
+        report = report with
         {
-            var check = await quotaService.TryConsumeRequestAsync(ct);
-            if (!check.Allowed) return EndpointHelpers.MapQuotaFailure(check);
-
-            if (queries is { Count: > 25 } || queries?.Any(query => query.Query.Length > 2000) == true)
-                return Results.BadRequest(new { error = "Evaluation supports up to 25 cases of at most 2000 characters." });
-
-            if (!Enum.IsDefined(pipeline) || topK is < 1 or > 10)
-                return Results.BadRequest(new { error = "Choose a supported pipeline and topK between 1 and 10." });
-            if (notebookId is Guid requestedNotebook && await store.GetNotebookAsync(requestedNotebook, ct) is null)
-                return Results.NotFound();
-            if (pipeline == EvaluationPipeline.TreeRerank && !reranker.IsEnabled)
-                return Results.Conflict(new { error = "TreeRerank requires an enabled live reranker." });
-
-            var evalSet = queries is { Count: > 0 }
-                ? queries
-                : [
-                    new EvalQuery("What is the remote work and core collaboration hours policy?", "engineering-handbook.md", ["10:00", "15:00"]),
-                    new EvalQuery("How are production incidents escalated and what is the P1 SLA?", "incident-runbook.md", ["15 minutes", "P1"]),
-                    new EvalQuery("What database and vector index does DocMind use?", "engineering-handbook.md", ["pgvector", "HNSW"])
-                ];
-
-            var report = await evaluator.EvaluateAsync(evalSet, topK, ct, pipeline, notebookId);
-            var resolvedChat = await router.ResolveRoleSettingsAsync(AiRoutingRole.Chat, ct);
-            var resolvedEmb = await router.ResolveEmbeddingSettingsAsync(ct);
-            var provider = resolvedChat.IsMock ? "Mock" : resolvedChat.Provider;
+            Provider = provider,
+            ChatModel = resolvedChat.IsMock ? null : resolvedChat.Model,
+            EmbeddingModel = resolvedEmb.IsMock ? null : resolvedEmb.Model
+        };
+        if (feedbackIds is not null)
+        {
             report = report with
             {
-                Provider = provider,
-                ChatModel = resolvedChat.IsMock ? null : resolvedChat.Model,
-                EmbeddingModel = resolvedEmb.IsMock ? null : resolvedEmb.Model
+                Cases = report.Cases.Select((item, i) => item with { FeedbackId = feedbackIds[i] }).ToArray()
             };
-            if (persist)
+        }
+        if (persist)
+        {
+            var runId = Guid.NewGuid();
+            report = report with { RunId = runId };
+            var jsonOpts = new JsonSerializerOptions(JsonSerializerDefaults.Web);
+            await store.SaveEvalRunAsync(new EvalRun
             {
-                var runId = Guid.NewGuid();
-                report = report with { RunId = runId };
-                var jsonOpts = new JsonSerializerOptions(JsonSerializerDefaults.Web);
-                await store.SaveEvalRunAsync(new EvalRun
-                {
-                    Id = runId,
-                    Provider = provider,
-                    RerankEnabled = reranker.IsEnabled && pipeline is EvaluationPipeline.Default or EvaluationPipeline.TreeRerank,
-                    TopK = report.TopK,
-                    RecallAtK = report.RecallAtK,
-                    MeanReciprocalRank = report.MeanReciprocalRank,
-                    AvgRetrievalMs = report.AvgRetrievalMs,
-                    FaithfulnessScore = report.FaithfulnessScore,
-                    CitationAccuracy = report.CitationAccuracy,
-                    ReportJson = JsonSerializer.Serialize(report, jsonOpts)
-                }, ct);
-            }
+                Id = runId,
+                Provider = provider,
+                RerankEnabled = reranker.IsEnabled && pipeline is EvaluationPipeline.Default or EvaluationPipeline.TreeRerank,
+                TopK = report.TopK,
+                RecallAtK = report.RecallAtK,
+                MeanReciprocalRank = report.MeanReciprocalRank,
+                AvgRetrievalMs = report.AvgRetrievalMs,
+                FaithfulnessScore = report.FaithfulnessScore,
+                CitationAccuracy = report.CitationAccuracy,
+                ReportJson = JsonSerializer.Serialize(report, jsonOpts)
+            }, ct);
+        }
 
-            return Results.Ok(report);
-        });
+        return Results.Ok(report);
     }
 }

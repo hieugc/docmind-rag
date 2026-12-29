@@ -171,10 +171,13 @@ public sealed partial class RagChatService(
                 metrics = metrics with { CachedInputTokens = cachedInputTokens };
         }
 
+        Guid? messageId = null;
         if (session is not null)
         {
+            var questionId = Guid.NewGuid();
             await store.SaveChatMessageAsync(new StoredChatMessage
             {
+                Id = questionId,
                 TenantId = tenantContext.TenantId,
                 SessionId = session.Id,
                 Role = "user",
@@ -183,8 +186,11 @@ public sealed partial class RagChatService(
             }, ct);
 
             var fullAnswer = answerBuilder.ToString();
+            messageId = Guid.NewGuid();
             await store.SaveChatMessageAsync(new StoredChatMessage
             {
+                Id = messageId.Value,
+                InReplyToId = questionId,
                 TenantId = tenantContext.TenantId,
                 SessionId = session.Id,
                 Role = "assistant",
@@ -198,7 +204,7 @@ public sealed partial class RagChatService(
             await store.SaveChatSessionAsync(session, ct);
         }
 
-        yield return new ChatStreamEvent("done", SessionId: session?.Id);
+        yield return new ChatStreamEvent("done", SessionId: session?.Id, MessageId: messageId);
     }
 
     internal async Task<(IReadOnlyList<RetrievalResult> Hits, RetrievalMetrics Metrics, IReadOnlyList<RetrievalResult> Ranked)>
@@ -308,7 +314,10 @@ public sealed partial class RagChatService(
                 IsOcr: h.IsOcr,
                 OcrConfidence: h.OcrConfidence,
                 NeedsReview: h.NeedsReview,
-                SourceMeta: h.SourceMeta))
+                SourceMeta: h.SourceMeta,
+                VectorScore: h.VectorRanked || h.VectorScore != 0 ? h.VectorScore : null,
+                LexicalScore: h.LexicalRanked || h.LexicalScore != 0 ? h.LexicalScore : null,
+                RerankScore: h.RerankScore))
             .ToList();
     }
 

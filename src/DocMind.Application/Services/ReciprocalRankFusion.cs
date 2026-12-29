@@ -26,7 +26,7 @@ public static class ReciprocalRankFusion
             var item = vectorCandidates[i];
             var rank = i + 1;
             byChunk[item.ChunkId] = new FusionAccumulator(
-                item,
+                item with { VectorRanked = true },
                 VectorScore: item.VectorScore,
                 LexicalScore: 0,
                 RrfScore: vectorWeight / (k + rank));
@@ -42,6 +42,7 @@ public static class ReciprocalRankFusion
             {
                 byChunk[item.ChunkId] = existing with
                 {
+                    Item = existing.Item with { LexicalRanked = true },
                     LexicalScore = item.LexicalScore,
                     RrfScore = existing.RrfScore + lexicalContribution
                 };
@@ -49,7 +50,7 @@ public static class ReciprocalRankFusion
             else
             {
                 byChunk[item.ChunkId] = new FusionAccumulator(
-                    item,
+                    item with { LexicalRanked = true },
                     VectorScore: 0,
                     LexicalScore: item.LexicalScore,
                     RrfScore: lexicalContribution);

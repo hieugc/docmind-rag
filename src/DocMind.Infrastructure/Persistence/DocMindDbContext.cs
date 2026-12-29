@@ -22,6 +22,7 @@ public sealed class DocMindDbContext(
     public DbSet<ProvisionedAccount> ProvisionedAccounts => Set<ProvisionedAccount>();
     public DbSet<ChatSession> ChatSessions => Set<ChatSession>();
     public DbSet<StoredChatMessage> ChatMessages => Set<StoredChatMessage>();
+    public DbSet<ChatFeedback> ChatFeedbacks => Set<ChatFeedback>();
     public DbSet<EvalRun> EvalRuns => Set<EvalRun>();
     public DbSet<OcrCacheEntry> OcrCacheEntries => Set<OcrCacheEntry>();
     public DbSet<EmbeddingCacheEntry> EmbeddingCacheEntries => Set<EmbeddingCacheEntry>();
@@ -221,6 +222,20 @@ public sealed class DocMindDbContext(
             entity.Property(x => x.CitationsJson).HasColumnType("jsonb");
             entity.Property(x => x.MetricsJson).HasColumnType("jsonb");
             entity.HasIndex(x => new { x.TenantId, x.SessionId, x.CreatedAtUtc });
+            entity.HasQueryFilter(x => x.TenantId == tenantContext.TenantId);
+        });
+
+        modelBuilder.Entity<ChatFeedback>(entity =>
+        {
+            entity.ToTable("chat_feedback");
+            entity.HasKey(x => x.Id);
+            entity.Property(x => x.Comment).HasMaxLength(2000);
+            entity.HasIndex(x => new { x.TenantId, x.MessageId }).IsUnique();
+            entity.HasIndex(x => new { x.TenantId, x.UpdatedAtUtc });
+            entity.HasOne<StoredChatMessage>().WithMany()
+                .HasForeignKey(x => new { x.TenantId, x.MessageId })
+                .HasPrincipalKey(x => new { x.TenantId, x.Id })
+                .OnDelete(DeleteBehavior.Cascade);
             entity.HasQueryFilter(x => x.TenantId == tenantContext.TenantId);
         });
 
