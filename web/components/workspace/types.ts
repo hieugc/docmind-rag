@@ -129,7 +129,7 @@ export interface Message {
   content: string;
   citations?: Citation[];
   metrics?: RetrievalMetrics;
-  feedback?: { rating: "up" | "down"; comment?: string | null };
+  feedback?: { id?: string; vote: "up" | "down"; comment?: string | null };
 }
 
 export interface ChatSession {

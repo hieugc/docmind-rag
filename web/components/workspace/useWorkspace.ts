@@ -270,13 +270,13 @@ export function useWorkspace() {
     return false;
   }
 
-  async function voteFeedback(messageId: string, rating: "up" | "down") {
-    const updated = await apiJson<{ id: string; rating: "up" | "down"; comment?: string | null }>(
+  async function voteFeedback(messageId: string, vote: "up" | "down") {
+    const updated = await apiJson<{ id: string }>(
       `/api/chat/messages/${messageId}/feedback`,
-      jsonBody({ rating }, "PUT"),
+      jsonBody({ vote }, "PUT"),
     );
     setMessages((current) => current.map((m) => m.id === messageId
-      ? { ...m, feedback: { rating: updated.rating, comment: updated.comment } }
+      ? { ...m, feedback: { id: updated.id, vote, comment: m.feedback?.comment ?? null } }
       : m));
   }
 

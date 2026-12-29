@@ -887,3 +887,56 @@ test("uploadQueueController isolates onFileSettled errors and allows canceling a
   assert.equal(bItem?.status, "ready");
   controller.dispose();
 });
+
+test("uploadQueueController polls processing jobs concurrently without blocking subsequent uploads", async () => {
+  const { createUploadQueueController } = await import("../components/workspace/uploadQueue.ts");
+  let latest = [];
+  let releasePollA;
+  const pollAStarted = new Promise((resolve) => {
+    releasePollA = resolve;
+  });
+  let resolvePollA;
+  let uploadedBWhileAPolling = false;
+
+  const controller = createUploadQueueController({
+    autoClearDelayMs: 60_000,
+    onChange: (items) => { latest = items; },
+    enqueueFile: async (file) => {
+      if (file.name === "b.pdf") {
+        uploadedBWhileAPolling = latest.some((item) => item.fileName === "a.pdf" && item.status === "processing");
+        return { id: "doc-b", status: "Ready" };
+      }
+      return { id: "doc-a", jobId: "job-a", status: "Queued" };
+    },
+    pollJob: async () => {
+      releasePollA();
+      await new Promise((resolve) => {
+        resolvePollA = resolve;
+      });
+      return "Ready";
+    },
+  });
+
+  const fileA = new File(["a"], "a.pdf", { type: "application/pdf" });
+  const fileB = new File(["b"], "b.pdf", { type: "application/pdf" });
+  const drainPromise = controller.enqueue([fileA, fileB], "nb-1");
+  await pollAStarted;
+  // Wait a microtask so file B finishes uploading while file A is still polling.
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.equal(uploadedBWhileAPolling, true);
+  assert.equal(latest.find((item) => item.fileName === "b.pdf")?.status, "ready");
+  resolvePollA();
+  await drainPromise;
+  assert.equal(latest.find((item) => item.fileName === "a.pdf")?.status, "ready");
+  controller.dispose();
+});
+
+test("chat feedback contract uses vote field matching FeedbackEndpoints", async () => {
+  const { readFileSync } = await import("node:fs");
+  const useWorkspaceSource = readFileSync(new URL("../components/workspace/useWorkspace.ts", import.meta.url), "utf8");
+  const panelSource = readFileSync(new URL("../components/workspace/ChatWorkspacePanel.tsx", import.meta.url), "utf8");
+  assert.match(useWorkspaceSource, /jsonBody\(\{\s*vote\s*\},\s*"PUT"\)/);
+  assert.doesNotMatch(useWorkspaceSource, /updated\.rating|jsonBody\(\{\s*rating\s*\}/);
+  assert.match(panelSource, /message\.feedback\?\.vote === "up"/);
+  assert.doesNotMatch(panelSource, /message\.feedback\?\.rating/);
+});

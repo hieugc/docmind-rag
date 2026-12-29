@@ -85,6 +85,9 @@ export function createUploadQueueController(options: UploadQueueControllerOption
   let items: UploadQueueItem[] = [];
   const pendingFiles = new Map<string, { file: File; notebookId: string }>();
   const timers = new Map<string, ReturnType<typeof setTimeout>>();
+  const pollAborts = new Map<string, AbortController>();
+  const pollTasks = new Map<string, Promise<void>>();
+  let activeUploadId: string | null = null;
   let activeAbort: AbortController | null = null;
   let drainingPromise: Promise<void> | null = null;
   let disposed = false;
@@ -148,12 +151,13 @@ export function createUploadQueueController(options: UploadQueueControllerOption
         }
 
         const abort = new AbortController();
+        activeUploadId = next.id;
         activeAbort = abort;
         updateItem(next.id, { status: "uploading", detail: "Uploading…" });
 
         try {
           const response = await options.enqueueFile(payload.file, payload.notebookId, abort.signal);
-          if (disposed || abort.signal.aborted) break;
+          if (disposed || abort.signal.aborted) continue;
 
           if (!response.jobId) {
             pendingFiles.delete(next.id);
@@ -176,29 +180,55 @@ export function createUploadQueueController(options: UploadQueueControllerOption
             detail: "Processing…",
           });
 
-          const summary = await options.pollJob(
-            response.jobId,
+          const itemId = next.id;
+          const jobId = response.jobId;
+          const pollAbort = new AbortController();
+          pollAborts.set(itemId, pollAbort);
+          const pollTask = options.pollJob(
+            jobId,
             (progress) => {
-              if (!disposed && !abort.signal.aborted) {
-                updateItem(next.id, { status: "processing", detail: progress || "Processing…" });
+              if (!disposed && !pollAbort.signal.aborted) {
+                updateItem(itemId, { status: "processing", detail: progress || "Processing…" });
               }
             },
-            abort.signal,
-          );
-          if (disposed || abort.signal.aborted) break;
-
-          pendingFiles.delete(next.id);
-          const readyItem = updateItem(next.id, {
-            status: "ready",
-            detail: summary || "Ready",
-          });
-          if (readyItem && options.onFileSettled) {
-            await Promise.resolve(options.onFileSettled(readyItem)).catch(() => {});
-          }
-          scheduleAutoClear(next.id);
+            pollAbort.signal,
+          )
+            .then(async (summary) => {
+              if (disposed || pollAbort.signal.aborted) return;
+              pendingFiles.delete(itemId);
+              const readyItem = updateItem(itemId, {
+                status: "ready",
+                detail: summary || "Ready",
+              });
+              if (readyItem && options.onFileSettled) {
+                await Promise.resolve(options.onFileSettled(readyItem)).catch(() => {});
+              }
+              scheduleAutoClear(itemId);
+            })
+            .catch(async (error) => {
+              if (disposed || pollAbort.signal.aborted || (error instanceof DOMException && error.name === "AbortError")) {
+                return;
+              }
+              pendingFiles.delete(itemId);
+              const failure = extractFailure(error);
+              const failedItem = updateItem(itemId, {
+                status: "failed",
+                detail: failure.message,
+                error: failure.message,
+                statusCode: failure.status,
+              });
+              if (failedItem && options.onFileSettled) {
+                await Promise.resolve(options.onFileSettled(failedItem)).catch(() => {});
+              }
+            })
+            .finally(() => {
+              pollAborts.delete(itemId);
+              pollTasks.delete(itemId);
+            });
+          pollTasks.set(itemId, pollTask);
         } catch (error) {
           if (disposed || abort.signal.aborted || (error instanceof DOMException && error.name === "AbortError")) {
-            break;
+            continue;
           }
           pendingFiles.delete(next.id);
           const failure = extractFailure(error);
@@ -212,7 +242,10 @@ export function createUploadQueueController(options: UploadQueueControllerOption
             await Promise.resolve(options.onFileSettled(failedItem)).catch(() => {});
           }
         } finally {
-          if (activeAbort === abort) activeAbort = null;
+          if (activeAbort === abort) {
+            activeAbort = null;
+            activeUploadId = null;
+          }
         }
       }
     } finally {
@@ -224,8 +257,8 @@ export function createUploadQueueController(options: UploadQueueControllerOption
   };
 
   return {
-    enqueue: (files: File[], notebookId: string) => {
-      if (disposed || !files.length) return Promise.resolve();
+    enqueue: async (files: File[], notebookId: string) => {
+      if (disposed || !files.length) return;
       const added: UploadQueueItem[] = files.map((file, index) => {
         const id = makeQueueId(file, index);
         pendingFiles.set(id, { file, notebookId });
@@ -241,14 +274,27 @@ export function createUploadQueueController(options: UploadQueueControllerOption
       if (!drainingPromise) {
         drainingPromise = drainLoop();
       }
-      return drainingPromise;
+      await drainingPromise;
+      if (pollTasks.size > 0) {
+        await Promise.allSettled([...pollTasks.values()]);
+      }
     },
     dismissOrCancel: (id: string) => {
       const target = items.find((item) => item.id === id);
       if (!target) return;
-      if (target.status === "uploading" || target.status === "processing") {
-        activeAbort?.abort();
-        activeAbort = null;
+      if (target.status === "uploading") {
+        if (activeUploadId === id) {
+          activeAbort?.abort();
+          activeAbort = null;
+          activeUploadId = null;
+        }
+        removeItem(id);
+        return;
+      }
+      if (target.status === "processing") {
+        pollAborts.get(id)?.abort();
+        pollAborts.delete(id);
+        pollTasks.delete(id);
         removeItem(id);
         return;
       }
@@ -271,6 +317,10 @@ export function createUploadQueueController(options: UploadQueueControllerOption
       disposed = true;
       activeAbort?.abort();
       activeAbort = null;
+      activeUploadId = null;
+      for (const abort of pollAborts.values()) abort.abort();
+      pollAborts.clear();
+      pollTasks.clear();
       for (const timer of timers.values()) clearTimeout(timer);
       timers.clear();
       pendingFiles.clear();

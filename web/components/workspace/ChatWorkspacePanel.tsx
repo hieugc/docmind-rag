@@ -188,14 +188,14 @@ export function ChatWorkspacePanel({ notebookId, messages, scope, busy, failure,
                         <div className="flex items-center gap-1">
                           {onVote && !busy && (
                             <>
-                              <button type="button" aria-label="Helpful answer" aria-pressed={message.feedback?.rating === "up"}
+                              <button type="button" aria-label="Helpful answer" aria-pressed={message.feedback?.vote === "up"}
                                 onClick={() => void onVote(message.id, "up")}
-                                className={`ws-button px-1.5 ${message.feedback?.rating === "up" ? "border-emerald-500/50 text-tone-emerald" : ""}`}>
+                                className={`ws-button px-1.5 ${message.feedback?.vote === "up" ? "border-emerald-500/50 text-tone-emerald" : ""}`}>
                                 <ThumbsUp size={13} />
                               </button>
-                              <button type="button" aria-label="Unhelpful answer" aria-pressed={message.feedback?.rating === "down"}
+                              <button type="button" aria-label="Unhelpful answer" aria-pressed={message.feedback?.vote === "down"}
                                 onClick={() => void onVote(message.id, "down")}
-                                className={`ws-button px-1.5 ${message.feedback?.rating === "down" ? "border-rose-500/50 text-tone-rose" : ""}`}>
+                                className={`ws-button px-1.5 ${message.feedback?.vote === "down" ? "border-rose-500/50 text-tone-rose" : ""}`}>
                                 <ThumbsDown size={13} />
                               </button>
                             </>
