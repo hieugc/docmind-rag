@@ -20,11 +20,22 @@ public sealed partial class PostgresDocumentStore
         var key = db.Database.GetConnectionString() ?? string.Empty;
         if (IterativeScanSupportByConnection.TryGetValue(key, out var cached))
             return cached;
-        var supported = await db.Database
-            .SqlQueryRaw<bool>("SELECT EXISTS (SELECT 1 FROM pg_settings WHERE name = 'hnsw.iterative_scan') AS \"Value\"")
+        var version = await db.Database
+            .SqlQueryRaw<string>("SELECT extversion AS \"Value\" FROM pg_extension WHERE extname = 'vector'")
             .FirstOrDefaultAsync(ct);
+        var supported = IsPgvectorAtLeast08(version);
         IterativeScanSupportByConnection.TryAdd(key, supported);
         return supported;
+    }
+
+    internal static bool IsPgvectorAtLeast08(string? extversion)
+    {
+        if (string.IsNullOrWhiteSpace(extversion)) return false;
+        var clean = extversion.Split('-', '+')[0];
+        var parts = clean.Split('.');
+        if (parts.Length < 2 || !int.TryParse(parts[0], out var major) || !int.TryParse(parts[1], out var minor))
+            return false;
+        return major > 0 || minor >= 8;
     }
 
     public Task<IReadOnlyList<RetrievalResult>> HybridSearchAsync(
@@ -108,37 +119,39 @@ public sealed partial class PostgresDocumentStore
                 .ToList();
         }
 
-        List<RetrievalResult> vectorResults;
-        var supportsIterativeScan = await SupportsHnswIterativeScanAsync(ct);
-        await using (var hnswTx = db.Database.CurrentTransaction is null
-            ? await db.Database.BeginTransactionAsync(ct)
-            : null)
+        async Task<T> RunInHnswSessionAsync<T>(Func<Task<T>> action)
         {
+            var supportsIterativeScan = await SupportsHnswIterativeScanAsync(ct);
+            await using var hnswTx = db.Database.CurrentTransaction is null
+                ? await db.Database.BeginTransactionAsync(ct)
+                : null;
             var setLocalSql = supportsIterativeScan
                 ? "SET LOCAL hnsw.iterative_scan = relaxed_order; SET LOCAL hnsw.ef_search = 100;"
                 : "SET LOCAL hnsw.ef_search = 100;";
             await db.Database.ExecuteSqlRawAsync(setLocalSql, ct);
 
+            var result = await action();
+            if (hnswTx is not null)
+                await hnswTx.CommitAsync(ct);
+            return result;
+        }
+
+        var vectorResults = await RunInHnswSessionAsync(async () =>
+        {
             if (routedDocIds.Length > 0)
             {
                 var routedLimit = Math.Max(topK * 2, 12);
                 var routedVector = await QueryVectorAsync(baseQuery.Where(c => routedDocIds.Contains(c.DocumentId)), routedLimit);
                 var globalVector = await QueryVectorAsync(baseQuery, candidateLimit);
-                vectorResults = routedVector
+                return routedVector
                     .Concat(globalVector)
                     .DistinctBy(x => x.ChunkId)
                     .OrderByDescending(x => x.VectorScore)
                     .Take(candidateLimit)
                     .ToList();
             }
-            else
-            {
-                vectorResults = await QueryVectorAsync(baseQuery, candidateLimit);
-            }
-
-            if (hnswTx is not null)
-                await hnswTx.CommitAsync(ct);
-        }
+            return await QueryVectorAsync(baseQuery, candidateLimit);
+        });
 
         if (vectorOnly) return vectorResults.Take(topK).ToArray();
 
@@ -172,11 +185,25 @@ public sealed partial class PostgresDocumentStore
         {
             var missing = await baseQuery.Where(c => !represented.Contains(c.DocumentId))
                 .Select(c => c.DocumentId).Distinct().OrderBy(id => id).Take(Math.Min(topK - represented.Length, 15)).ToListAsync(ct);
-            foreach (var id in missing)
+            if (missing.Count > 0)
             {
-                var local = baseQuery.Where(c => c.DocumentId == id);
-                vectorResults.AddRange(await QueryVectorAsync(local, 1));
-                if (lexicalResults.Count >= candidateLimit) lexicalResults.AddRange(await QueryLexicalAsync(local, 1));
+                var missingVectors = await RunInHnswSessionAsync(async () =>
+                {
+                    var collected = new List<RetrievalResult>(missing.Count);
+                    foreach (var id in missing)
+                    {
+                        collected.AddRange(await QueryVectorAsync(baseQuery.Where(c => c.DocumentId == id), 1));
+                    }
+                    return collected;
+                });
+                vectorResults.AddRange(missingVectors);
+                if (lexicalResults.Count >= candidateLimit)
+                {
+                    foreach (var id in missing)
+                    {
+                        lexicalResults.AddRange(await QueryLexicalAsync(baseQuery.Where(c => c.DocumentId == id), 1));
+                    }
+                }
             }
         }
         return ReciprocalRankFusion.Fuse(

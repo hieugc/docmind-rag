@@ -361,13 +361,13 @@ public sealed partial class DocumentIngestionService(
         if (stageContext is not null)
             await stageContext.ReportAsync(stage3FinalProgress, ct);
 
+        var activeSig = settingsProvider is not null
+            ? await settingsProvider.GetActiveEmbeddingSignatureAsync(ct)
+            : null;
         var embeddings = drafts.Count > 0
             ? await EmbeddingBatchExecutor.GenerateInBatchesAsync(embeddingGenerator, embedInputs, embeddingPolicy, ct)
             : [];
         var cachedEmbedCount = 0;
-        var activeSig = settingsProvider is not null
-            ? await settingsProvider.GetActiveEmbeddingSignatureAsync(ct)
-            : null;
         doc.EmbeddingSignature = !string.IsNullOrWhiteSpace(activeSig)
             ? activeSig
             : embeddingPolicy?.ModelSignature;

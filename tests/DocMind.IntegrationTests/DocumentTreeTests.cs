@@ -408,4 +408,42 @@ public sealed class DocumentTreeTests
             .SingleAsync();
         Assert.False(pendingAfterDeadLetter);
     }
+
+    [PostgresFact]
+    public async Task HnswIterativeScan_IsEnabledOnPgvector08_AndRecallsFilteredSubset()
+    {
+        using var testDb = TestPostgresDatabase.Create();
+        var tenant = new MutableTenantContext();
+        tenant.Set(Guid.NewGuid(), null, "Admin", true);
+        var options = new DbContextOptionsBuilder<DocMindDbContext>()
+            .UseNpgsql(testDb.ConnectionString, npgsql => npgsql.UseVector()).Options;
+        await using var db = new DocMindDbContext(options, tenant);
+        var store = new PostgresDocumentStore(db, tenant);
+        var notebook = await store.EnsureDefaultNotebookAsync();
+
+        var extVersion = await db.Database
+            .SqlQueryRaw<string>("SELECT extversion AS \"Value\" FROM pg_extension WHERE extname = 'vector'")
+            .SingleAsync();
+        if (PostgresDocumentStore.IsPgvectorAtLeast08(extVersion))
+        {
+            await using var tx = await db.Database.BeginTransactionAsync();
+            await db.Database.ExecuteSqlRawAsync("SET LOCAL hnsw.iterative_scan = relaxed_order; SET LOCAL hnsw.ef_search = 100;");
+            var mode = await db.Database
+                .SqlQueryRaw<string>("SELECT current_setting('hnsw.iterative_scan') AS \"Value\"")
+                .SingleAsync();
+            var efSearch = await db.Database
+                .SqlQueryRaw<string>("SELECT current_setting('hnsw.ef_search') AS \"Value\"")
+                .SingleAsync();
+            Assert.Equal("relaxed_order", mode);
+            Assert.Equal("100", efSearch);
+            await tx.CommitAsync();
+        }
+
+        var doc = await BuildDocumentAsync(tenant.TenantId, notebook.Id);
+        await store.SaveAsync(doc);
+        var targetNodeId = doc.Nodes[1].Id;
+        var hits = await store.HybridSearchAsync("Wednesday", doc.Chunks[0].Embedding!, 5,
+            notebookId: notebook.Id, selectedNodeIds: [targetNodeId], vectorOnly: true);
+        Assert.Equal(doc.Chunks[0].Id, Assert.Single(hits).ChunkId);
+    }
 }
