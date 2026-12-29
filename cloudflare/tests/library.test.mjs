@@ -77,6 +77,54 @@ test("a library session respects scope, source citations, logout and revocation"
   assert.equal((await request("session", undefined, other)).status, 401);
 });
 
+test("shared document questions count distinct indexed sources, not matching passages or the top five", async t => {
+  const { db, request, env } = fixture(t);
+  const cookie = await login({ db, request });
+  const ask = async (question, document = "") => {
+    const response = await request("ask", { question, document }, cookie);
+    assert.equal(response.status, 200);
+    return response.json();
+  };
+  const insert = db.prepare("INSERT INTO passages VALUES(?, 'Trang 1', ?)");
+  for (const id of ["irs", "irs", "decree", "decree"]) insert.run(id, "chia se");
+  const question = "Có bao nhiêu tài liệu được chia sẻ";
+  const two = await ask(question);
+  assert.match(two.answer, /2 tài liệu/);
+  assert.deepEqual(two.sources.map(s => s.document).sort(), ["decree", "irs"]);
+  assert.match(two.answer, /1040/);
+  assert.match(two.answer, /141\/2026/);
+  assert.equal((await ask("Thư viện có những tài liệu nào?")).sources.length, 2);
+  assert.match((await ask(question, "finance")).answer, /0 tài liệu/);
+  for (const id of ["packaging", "freight", "finance", "ubl"]) insert.run(id, "other text");
+  const all = await ask(question + "?");
+  assert.match(all.answer, /6 tài liệu/);
+  assert.equal(new Set(all.sources.map(s => s.document)).size, 6);
+  for (const [i, source] of all.sources.entries()) {
+    assert.ok(all.answer.includes("[" + (i + 1) + "]"));
+    assert.ok(!source.content.includes("other text"));
+  }
+  const selected = await ask("Co bao nhieu tai lieu duoc chia se?", "irs");
+  assert.match(selected.answer, /1 tài liệu/);
+  assert.deepEqual(selected.sources.map(s => s.document), ["irs"]);
+  assert.equal((await ask("Có bao nhiêu file PDF?")).sources.length, 4);
+  assert.equal((await ask("Liệt kê tất cả các tài liệu Excel")).sources.length, 1);
+  const english = await ask("How many documents are shared?");
+  assert.equal(english.sources.length, 6);
+  assert.match(english.answer, /6 documents/);
+  assert.equal(env.AI.run.mock.calls.length, 0);
+});
+
+test("a question about content in one document is not a request for the library inventory", async t => {
+  const f = fixture(t);
+  const cookie = await login(f);
+  f.db.exec("INSERT INTO passages VALUES('freight','Trang 1','Northwind invoice terms Net 30')");
+  const response = await f.request("ask", { question: "Tài liệu Northwind có bao nhiêu ngày thanh toán?" }, cookie);
+  assert.equal((await response.json()).answer, "Net 30 [1]");
+  assert.equal(f.env.AI.run.mock.calls.length, 1);
+  const filtered = await f.request("ask", { question: "Có bao nhiêu tài liệu nói về Northwind?" }, cookie);
+  assert.doesNotMatch((await filtered.json()).answer, /Thư viện có/);
+});
+
 test("financial totals use all matching rows and both daily limits are enforced before inference", async t => {
   const f = fixture(t);
   const cookie = await login(f);

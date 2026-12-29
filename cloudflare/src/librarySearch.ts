@@ -1,9 +1,53 @@
-export const documents = ["decree", "freight", "packaging", "irs", "finance", "ubl"];
+const catalog: Record<string, { title: string; format: string }> = {
+  decree: { title: "Nghị định 141/2026", format: "PDF" },
+  freight: { title: "Hóa đơn vận chuyển", format: "PDF" },
+  packaging: { title: "Chứng nhận bao bì", format: "PDF" },
+  irs: { title: "Biểu mẫu 1040", format: "PDF" },
+  finance: { title: "Báo cáo tài chính", format: "Excel" },
+  ubl: { title: "Hóa đơn UBL", format: "XML" },
+};
+export const documents = Object.keys(catalog);
 
 type Passage = { document: string; location: string; content: string };
 
 function normalize(text: string) {
   return text.toLowerCase().normalize("NFD").replace(/\p{M}/gu, "").replaceAll("đ", "d");
+}
+
+function inventoryLanguage(question: string) {
+  const text = question.replace(/[^a-z0-9]+/g, " ").trim();
+  const en = /\b(?:how many|list|which|what) (?:all |the )?(?:shared |available )?(?:pdf |excel |xml )?(?:documents|files|sources)\b(.*)$/.exec(text);
+  if (en && /^(?: are)?(?: shared| available)?(?: in (?:the |this )?library)?$/.test(en[1])) return "en";
+
+  const vi = text.replace(/\b(?:tat ca|cac|nhung|duoc chia se|dang chia se|co san|trong thu vien|hien tai|hien co|o day|cho toi|giup toi|nhe|vay)\b/g, "")
+    .replace(/\s+/g, " ").trim();
+  const noun = "(?:tai lieu|tep|file|nguon)(?: pdf| excel| xlsx| xml)?";
+  const count = new RegExp("\\b(?:bao nhieu|may|tong so|so luong|danh sach|liet ke|co|gom) " + noun + "(?: nao| la bao nhieu)?$");
+  if (count.test(vi) || /\b(?:tai lieu|tep|file|nguon) (?:nao|gom gi|la bao nhieu)$/.test(vi)) return "vi";
+  return null;
+}
+
+async function inventory(db: D1Database, question: string, document: string, language: "vi" | "en") {
+  // A search window can contain several passages from one source and omit entire documents.
+  const { results } = await db.prepare(
+    "SELECT DISTINCT document FROM passages WHERE (?='' OR document=?) ORDER BY document"
+  ).bind(document, document).all<{ document: string }>();
+  const formats = new Set(question.replace(/\bxlsx\b/g, "excel").match(/\b(?:pdf|excel|xml)\b/g) ?? []);
+  const sources: Passage[] = [];
+  const names: string[] = [];
+  for (const row of results) {
+    if (!documents.includes(row.document)) continue;
+    const { title, format } = catalog[row.document];
+    if (formats.size && !formats.has(format.toLowerCase())) continue;
+    const name = title + " · " + format;
+    sources.push({ document: row.document, location: language === "en" ? "Catalog" : "Danh mục", content: name });
+    names.push(`[${sources.length}] ${name}`);
+  }
+  const filtered = Boolean(document || formats.size);
+  const summary = language === "en"
+    ? `${sources.length} document${sources.length === 1 ? "" : "s"} in the ${filtered ? "selection" : "library"}.`
+    : `${filtered ? "Trong phạm vi đã chọn" : "Thư viện"} có ${sources.length} tài liệu.`;
+  return { answer: [summary, ...names].join("\n"), sources };
 }
 
 const countries: Record<string, string> = {
@@ -94,6 +138,8 @@ function readField(q: string, document: string, sources: Passage[]) {
 
 export async function answerQuestion(env: Env, question: string, document: string) {
   const q = normalize(question);
+  const language = inventoryLanguage(q);
+  if (language) return inventory(env.LIBRARY, q, document, language);
   const missing = { answer: "Không tìm thấy thông tin phù hợp. Hãy chọn một tài liệu hoặc thêm từ khóa cụ thể.", sources: [] };
   if ((!document || document === "finance") && /doanh so|doanh thu|sales|loi nhuan|profit|units sold|so luong ban/.test(q)
       && !/nghi dinh|ho kinh doanh|hoa don|thue/.test(q)) {
