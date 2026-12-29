@@ -59,11 +59,54 @@ pnpm dev
 
 ## Public demo on Cloudflare
 
-The Worker serves the static Next.js export and proxies same-origin `/api/*` and
-`/health*` requests to DocMind.Api. The browser sends its session cookie to the
+The Worker serves the static Next.js export, handles `/api/library/*` on Cloudflare
+and proxies other same-origin `/api/*` and `/health*` requests to DocMind.Api.
+The browser sends its session cookie to the
 Worker. With no configured origin or an unreachable tunnel, the UI offers email
 contact and API requests return `503 DEMO_OFFLINE`. A live API can still report
 `503 OCR_ENGINE_UNAVAILABLE` independently.
+
+### Hỏi đáp tài liệu
+
+[Open the Vietnamese library](https://docmind-rag.hieu-phamgc.workers.dev/hoi-dap-tai-lieu)
+to ask questions without running the local API. The public landing page links to
+an email request. A library code grants read-only access to six demo sources
+and their excerpts. It cannot open a workspace. Workspace credentials do not
+unlock this library.
+
+Run these commands from the repository root with the authorized Wrangler account.
+The first issues a seven-day code (1–30 days allowed). Save the returned `id`
+for revocation and share only the `code` privately with the recipient.
+
+```bash
+node cloudflare/scripts/library-invite.mjs issue 7 --remote
+node cloudflare/scripts/library-invite.mjs revoke <id> --remote
+```
+
+Each code allows 20 questions per UTC day, subject to 50 questions per day
+across all codes. Each accepted request counts, including unsuccessful searches.
+Sessions last at most 24 hours and end when a code expires or is revoked.
+D1 stores code and session hashes and daily usage records. It keeps no message
+history. The Worker uses D1 full-text search, selected field extraction and SQL
+totals for sales, profit and units. Other matched questions and their excerpts
+go to Workers AI. If inference fails, the page shows excerpts with a notice.
+Avoid entering private information. Review [Workers AI usage and pricing](https://developers.cloudflare.com/workers-ai/platform/pricing/).
+
+To refresh the sample snapshot, review the allowlist and run the following
+commands from the repository root. The export reads the local Admin demo
+notebook with PostgreSQL read-only access, omits flagged OCR chunks and exports
+selected spreadsheet columns and XML fields. Inspect the generated SQL for
+private information before import. It replaces the library passages and sales
+rows while retaining invite and session tables. Keep the file outside Git and
+the public web build. Use `--local` instead of `--remote` for an isolated rehearsal.
+
+```bash
+snapshot="$(mktemp -d)/library.sql"
+python3 cloudflare/scripts/export-library.py > "$snapshot"
+less "$snapshot"
+pnpm --dir cloudflare exec wrangler d1 execute docmind-demo-library --remote --file library.sql
+pnpm --dir cloudflare exec wrangler d1 execute docmind-demo-library --remote --file "$snapshot"
+```
 
 ### Build and check locally
 

@@ -1,3 +1,5 @@
+import { handleLibrary } from "./library.ts";
+
 interface DemoEnv extends Env {
   TUNNEL_ORIGIN_URL?: string;
 }
@@ -24,6 +26,9 @@ function endToEndHeaders(source: Headers): Headers {
 
 export async function handleProxyRequest(request: Request, env: DemoEnv): Promise<Response> {
   const url = new URL(request.url);
+  if (url.pathname.startsWith("/api/library/")) {
+    return handleLibrary(request, env);
+  }
   if (!url.pathname.startsWith("/api/") && !url.pathname.startsWith("/health")) {
     return env.ASSETS.fetch(request);
   }

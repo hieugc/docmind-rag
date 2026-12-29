@@ -791,3 +791,16 @@ test("public entry checks the session before mounting workspace and offers manua
   assert.match(mail.searchParams.get("body"), /preferred time/i);
   assert.equal(request.mock.calls.length, 1);
 });
+
+test("library questions use the same origin and never send an invitation to the .NET proxy", async (t) => {
+  const { readFileSync } = await import("node:fs");
+  const login = readFileSync(new URL("../app/login/page.tsx", import.meta.url), "utf8");
+  assert.match(login, /href="\/hoi-dap-tai-lieu"/);
+  const { askLibrary } = await import("../lib/libraryClient.ts");
+  const request = t.mock.method(globalThis, "fetch", async () => Response.json({answer:"a",sources:[]}));
+  await askLibrary("a question", "finance");
+  const [url, init] = request.mock.calls[0].arguments;
+  assert.equal(url, "/api/library/ask");
+  assert.equal(init.credentials, "include");
+  assert.deepEqual(JSON.parse(init.body), {question:"a question",document:"finance"});
+});

@@ -27,6 +27,14 @@
       "/health*"
     ]
   },
+  "ai": { "binding": "AI" },
+  "d1_databases": [
+    {
+      "binding": "LIBRARY",
+      "database_name": "docmind-demo-library",
+      "database_id": "60c2ffbc-2641-4e5f-bbf1-035fa10ae42e"
+    }
+  ],
   "vars": {
     "PUBLIC_DEMO_EMAIL": "hieu.phamgc@gmail.com"
   }

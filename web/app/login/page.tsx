@@ -1,6 +1,7 @@
 "use client";
 
 import { Suspense, useEffect, useState } from "react";
+import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
 import { AlertCircle, ArrowRight, BookOpen, KeyRound, Lock, Mail, ServerOff, ShieldCheck, Ticket } from "lucide-react";
 import {
@@ -153,6 +154,14 @@ function UnifiedLoginContent() {
             </div>
           )}
 
+          {!allowAdminTab && process.env.NEXT_PUBLIC_API_URL === "" && (
+            <Link href="/hoi-dap-tai-lieu" lang="vi" className="dm-button min-h-11 justify-start gap-2 text-sm">
+              <BookOpen className="size-4 text-tone-indigo" />
+              Hỏi đáp tài liệu
+              <ArrowRight className="ml-auto size-4" />
+            </Link>
+          )}
+
           {requesting && (
             <div className="flex flex-col gap-3">
               <p className="text-sm leading-relaxed text-ws-muted">
@@ -174,8 +183,8 @@ function UnifiedLoginContent() {
               {availability === "online" ? <ShieldCheck className="size-4 shrink-0" /> : <ServerOff className="size-4 shrink-0" />}
               <span className="flex-1">
                 {availability === "checking" ? "Checking availability…"
-                  : availability === "online" ? "The demo is online."
-                  : attempt > 0 ? "The demo is still offline." : "The demo is offline."}
+                  : availability === "online" ? "The workspace is online."
+                  : attempt > 0 ? "The workspace is still offline." : "The workspace is offline."}
               </span>
               {availability === "offline" && (
                 <button type="button" className="min-h-8 font-medium text-tone-indigo underline" onClick={checkAgain}>
