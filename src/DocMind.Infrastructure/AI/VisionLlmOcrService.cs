@@ -179,9 +179,16 @@ public sealed class VisionLlmOcrService(
                                 : $"OCR daily limit of {limit} pages exceeded.",
                             reset);
                     }
+                    var hasTableRegion = slice.Any(p =>
+                        string.Equals(p.Image.SourceMeta?.RegionType, "table", StringComparison.OrdinalIgnoreCase));
+                    // Dense table/form pages (e.g. price catalogs, IRS Form 1040) need higher latency & output budgets.
+                    var effectiveTimeoutSec = hasTableRegion && visionTimeoutSec >= 15
+                        ? Math.Clamp(Math.Max(visionTimeoutSec, 90), 1, 300)
+                        : Math.Clamp(visionTimeoutSec, 1, 300);
+                    var callOptions = hasTableRegion ? new ChatOptions { MaxOutputTokens = 8192 } : null;
                     using var callTimeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
-                    callTimeout.CancelAfter(TimeSpan.FromSeconds(Math.Clamp(visionTimeoutSec, 1, 300)));
-                    var response = await chatClient.GetResponseAsync(messages, cancellationToken: callTimeout.Token);
+                    callTimeout.CancelAfter(TimeSpan.FromSeconds(effectiveTimeoutSec));
+                    var response = await chatClient.GetResponseAsync(messages, callOptions, cancellationToken: callTimeout.Token);
                     ct.ThrowIfCancellationRequested();
                     if (accountUsageStore is not null)
                     {
@@ -523,7 +530,7 @@ public sealed class VisionLlmOcrService(
             {
                 "table" => "Output a clean HTML table preserving all numbers, units and headers.",
                 "isolate_formula" => "Output display math wrapped in $$ with accurate LaTeX.",
-                "figure" => "Describe diagram/chart structure and extract every label and value.",
+                "figure" => "Identify the visual element accurately: for stamps or seals, transcribe all text verbatim and note ink color/status (e.g. RED VERIFIED, CANCELLED); for handwritten signatures, note the signature and any legible signer name without inventing a chart; for barcodes or QR codes, transcribe every printed digit and code verbatim; for diagrams or charts, describe structure and extract every label, axis, and numeric value.",
                 "title" => "Output a Markdown heading preserving the exact title.",
                 _ => "Output clean Markdown; preserve headings and de-hyphenate broken words."
             };

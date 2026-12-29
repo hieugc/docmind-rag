@@ -372,6 +372,58 @@ public sealed class StructuredTableQueryTests
             Sheets: [new TableSheetEvidence(profile, doc.FileName, profile.Rows, evidence)]));
     }
 
+    [Fact]
+    public async Task Sum_CleansExcelIeeeFloatNoise_WhilePreservingExactDecimals()
+    {
+        var notebookId = Guid.NewGuid();
+        var docId = Guid.NewGuid();
+        var nodeId = Guid.NewGuid();
+        var doc = new KnowledgeDocument
+        {
+            Id = docId,
+            TenantId = Guid.NewGuid(),
+            NotebookId = notebookId,
+            FileName = "FinancialSample.xlsx",
+            ContentType = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            ContentHash = "hash-float-noise",
+            Status = DocumentStatus.Indexed
+        };
+        var meta = new DocumentSourceMeta(Sheet: "Sheet1", RowStart: 2, RowEnd: 4);
+        var chunk = new DocumentChunk
+        {
+            DocumentId = docId,
+            NodeId = nodeId,
+            Content = "Sheet1 rows",
+            SourceMetaJson = DocumentSourceMeta.Serialize(meta)
+        };
+        doc.Chunks.Add(chunk);
+
+        var sheet = new ParsedSheet("Sheet1",
+        [
+            new ParsedTableRow(1, ["Segment", "Profit"]),
+            new ParsedTableRow(2, ["Government", "11388173.16999999996603"]),
+            new ParsedTableRow(3, ["Enterprise", "-614545.625"]),
+        ]);
+        var profile = Assert.Single(SpreadsheetProfiles.Create(doc, [sheet]));
+        var evidence = new List<RetrievalResult>
+        {
+            new(chunk.Id, docId, doc.FileName, 0, chunk.Content, "Sheet: Sheet1", null, 1, 0, 0,
+                NodeId: nodeId, SourceMeta: meta),
+        };
+        var tables = new FakeStructuredTableStore(new TableSelection(
+            HasSpreadsheets: true,
+            ExceedsBudget: false,
+            Sheets: [new TableSheetEvidence(profile, doc.FileName, profile.Rows, evidence)]));
+        var service = new StructuredTableQueryService(tables);
+
+        var result = await service.TryAnswerAsync("SUM(Profit) FROM Sheet1 GROUP BY Segment", new RetrievalScope(notebookId, docId, [docId], null));
+
+        Assert.NotNull(result);
+        Assert.Contains("Government: SUM(Profit) = 11388173.17", result.Text);
+        Assert.DoesNotContain("16999999996603", result.Text);
+        Assert.Contains("Enterprise: SUM(Profit) = -614545.625", result.Text);
+    }
+
     private sealed class FakeStructuredTableStore(TableSelection selection) : IStructuredTableStore
     {
         public Task<SheetPreview?> ReadSheetPreviewAsync(Guid documentId, string? sheet, int firstRow, int rowLimit,

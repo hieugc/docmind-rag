@@ -137,6 +137,7 @@ public sealed partial class LayoutDecoupledPdfParser
                     var onnxMs = onnxSw.ElapsedMilliseconds;
 
                     var workImage = rotatedBitmap ?? image;
+                    detected = RescueSignalAbandonRegions(detected, workImage);
                     var xySw = Stopwatch.StartNew();
                     var discardedNoise = detected.Count(r => r.IsNoise);
                     var nonNoise = detected.Where(r => !r.IsNoise).ToArray();
@@ -233,6 +234,102 @@ public sealed partial class LayoutDecoupledPdfParser
                     rotatedBitmap?.Dispose();
                 }
             });
+    }
+
+    private static IReadOnlyList<LayoutRegion> RescueSignalAbandonRegions(
+        IReadOnlyList<LayoutRegion> detected, SKBitmap image)
+    {
+        if (detected.Count == 0 || image.Width <= 0 || image.Height <= 0)
+            return detected;
+
+        LayoutRegion[]? rewritten = null;
+        for (var i = 0; i < detected.Count; i++)
+        {
+            var r = detected[i];
+            if (!string.Equals(r.RegionType, "abandon", StringComparison.Ordinal))
+                continue;
+            if (!LooksLikeStampOrBarcode(image, r))
+                continue;
+
+            rewritten ??= detected.ToArray();
+            // Promote colored stamps (e.g. RED VERIFIED/CANCELLED) and dense vertical barcodes to figure
+            // so Vision OCR transcribes them verbatim instead of discarding them as page-number noise.
+            rewritten[i] = r with { RegionType = "figure" };
+        }
+        return rewritten ?? detected;
+    }
+
+    private static bool LooksLikeStampOrBarcode(SKBitmap image, LayoutRegion region)
+    {
+        var left = Math.Clamp((int)Math.Floor(region.Left), 0, image.Width - 1);
+        var top = Math.Clamp((int)Math.Floor(region.Top), 0, image.Height - 1);
+        var right = Math.Clamp((int)Math.Ceiling(region.Right), left + 1, image.Width);
+        var bottom = Math.Clamp((int)Math.Ceiling(region.Bottom), top + 1, image.Height);
+        var w = right - left;
+        var h = bottom - top;
+        if (w < 24 || h < 14) return false;
+
+        // 1) Colored ink stamp/seal check (red, blue, green stamps have strong chromatic saturation).
+        var stepX = Math.Max(1, w / 96);
+        var stepY = Math.Max(1, h / 96);
+        var inkPixels = 0;
+        var coloredPixels = 0;
+        for (var y = top; y < bottom; y += stepY)
+        {
+            for (var x = left; x < right; x += stepX)
+            {
+                var px = image.GetPixel(x, y);
+                if (px.Red >= 230 && px.Green >= 230 && px.Blue >= 230) continue;
+                inkPixels++;
+                var max = Math.Max(px.Red, Math.Max(px.Green, px.Blue));
+                var min = Math.Min(px.Red, Math.Min(px.Green, px.Blue));
+                if (max - min >= 45) coloredPixels++;
+            }
+        }
+        if (inkPixels >= 40 && coloredPixels >= 24 && (double)coloredPixels / inkPixels >= 0.08)
+            return true;
+
+        // 2) Vertical barcode check: wide band with dense alternating vertical dark/light columns
+        // consistent across multiple horizontal scanlines.
+        if (w >= 60 && h >= 20 && w >= h * 1.4)
+        {
+            int[] ys = [top + (int)(h * 0.35), top + (int)(h * 0.50), top + (int)(h * 0.65)];
+            var minTransitions = int.MaxValue;
+            var consistentCols = 0;
+            var sampledCols = 0;
+            for (var line = 0; line < ys.Length; line++)
+            {
+                var transitions = 0;
+                var prevDark = IsDark(image.GetPixel(left, ys[line]));
+                for (var x = left + 1; x < right; x++)
+                {
+                    var curDark = IsDark(image.GetPixel(x, ys[line]));
+                    if (curDark != prevDark)
+                    {
+                        transitions++;
+                        prevDark = curDark;
+                    }
+                }
+                if (transitions < minTransitions) minTransitions = transitions;
+            }
+            if (minTransitions >= 20)
+            {
+                for (var x = left; x < right; x++)
+                {
+                    sampledCols++;
+                    var d0 = IsDark(image.GetPixel(x, ys[0]));
+                    var d1 = IsDark(image.GetPixel(x, ys[1]));
+                    var d2 = IsDark(image.GetPixel(x, ys[2]));
+                    if (d0 == d1 && d1 == d2) consistentCols++;
+                }
+                if (sampledCols > 0 && (double)consistentCols / sampledCols >= 0.72)
+                    return true;
+            }
+        }
+
+        return false;
+
+        static bool IsDark(SKColor px) => (px.Red * 299 + px.Green * 587 + px.Blue * 114) / 1000 < 160;
     }
 
     private async Task<byte[]> TryRenderHighDpiCropAsync(

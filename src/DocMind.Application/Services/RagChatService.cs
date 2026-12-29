@@ -120,12 +120,20 @@ public sealed partial class RagChatService(
 
         var answerBuilder = new StringBuilder();
         long? cachedInputTokens = null;
-        if (exact is not null)
+        var tableCalculation = result.TableCalculation;
+        var isLiveProvider = !providerName.Equals("Mock", StringComparison.OrdinalIgnoreCase);
+        if (exact is not null && IsFxInputError(exact.Text))
+        {
+            var reply = isLiveProvider ? FormatFriendlyFxError(request.Query, exact.Text) : exact.Text;
+            answerBuilder.Append(reply);
+            yield return new ChatStreamEvent("token", Delta: reply, SessionId: session?.Id);
+        }
+        else if (exact is not null && (!isLiveProvider || exact.Evidence.Count == 0))
         {
             answerBuilder.Append(exact.Text);
             yield return new ChatStreamEvent("token", Delta: exact.Text, SessionId: session?.Id);
         }
-        else if (metrics.Abstained)
+        else if (exact is null && metrics.Abstained)
         {
             var refusal = BuildDeterministicAbstentionMessage(request.Query, truncatedSources);
             answerBuilder.Append(refusal);
@@ -133,9 +141,11 @@ public sealed partial class RagChatService(
         }
         else
         {
+            if (exact is not null)
+                tableCalculation = exact.Text;
             var prompt = await prompts.GetAsync("chat.answer", ct);
             var messages = BuildMessages(prompt.Body, request.Query, history, hits, truncatedSources, result.Missing,
-                result.TableCalculation);
+                tableCalculation);
             var chatOpts = chatMaxOutputTokens is > 0 ? new ChatOptions { MaxOutputTokens = chatMaxOutputTokens } : null;
             var citationFilter = new StreamingCitationFilter(citations.Count);
             await using var streamState = await OpenStreamWithRateLimitRetryAsync(messages, chatOpts, ct);
@@ -191,6 +201,7 @@ public sealed partial class RagChatService(
 
             var fullAnswer = answerBuilder.ToString();
             messageId = Guid.NewGuid();
+            var persistedCitations = SelectPersistedCitations(fullAnswer, citations);
             await store.SaveChatMessageAsync(new StoredChatMessage
             {
                 Id = messageId.Value,
@@ -199,7 +210,7 @@ public sealed partial class RagChatService(
                 SessionId = session.Id,
                 Role = "assistant",
                 Content = fullAnswer,
-                CitationsJson = JsonSerializer.Serialize(citations.Take(24), JsonOpts),
+                CitationsJson = JsonSerializer.Serialize(persistedCitations, JsonOpts),
                 MetricsJson = JsonSerializer.Serialize(metrics, JsonOpts),
                 TokenEstimate = EstimateTokens(fullAnswer)
             }, ct);
@@ -342,10 +353,21 @@ public sealed partial class RagChatService(
         {
             var turn = history[i];
             var remaining = MaxHistoryTokens - usedTokens;
-            if (remaining == 0) break;
-            var value = DocumentTreeBuilder.Truncate(turn.Content ?? "", remaining * 4);
+            if (remaining <= 0) break;
+            var raw = turn.Content ?? string.Empty;
+            string value;
+            int tokens;
+            if (string.IsNullOrEmpty(raw))
+            {
+                value = string.Empty;
+                tokens = 1;
+            }
+            else
+            {
+                (value, tokens) = EmbeddingBatchExecutor.PrepareInput(raw, remaining);
+            }
             selected.Add(new ChatTurn(turn.Role == "assistant" ? "assistant" : "user", value));
-            usedTokens += EstimateTokens(value);
+            usedTokens += tokens;
         }
         selected.Reverse();
 
@@ -443,4 +465,65 @@ public sealed partial class RagChatService(
 
     private static int EstimateTokens(string text)
         => EmbeddingBatchExecutor.EstimateTokens(text ?? string.Empty);
+
+    private const int DefaultPersistedCitationCap = 24;
+    private const int MaxPersistedCitations = 128;
+
+    internal static IReadOnlyList<Citation> SelectPersistedCitations(string answer, IReadOnlyList<Citation> citations)
+    {
+        if (citations.Count <= DefaultPersistedCitationCap)
+            return citations;
+
+        var cited = new HashSet<int>();
+        if (!string.IsNullOrEmpty(answer))
+        {
+            foreach (System.Text.RegularExpressions.Match match in System.Text.RegularExpressions.Regex.Matches(answer, @"\[(\d{1,4})\]"))
+            {
+                if (int.TryParse(match.Groups[1].Value, System.Globalization.NumberStyles.None,
+                    System.Globalization.CultureInfo.InvariantCulture, out var idx) && idx >= 1)
+                {
+                    cited.Add(idx);
+                }
+            }
+        }
+
+        if (cited.Count == 0)
+            return citations.Take(DefaultPersistedCitationCap).ToArray();
+
+        // Always keep every explicitly cited passage (preserving original Index so [39]/[43] resolve after reload),
+        // then pad with leading citations up to DefaultPersistedCitationCap.
+        var kept = new List<Citation>(Math.Min(citations.Count, MaxPersistedCitations));
+        var keptIndices = new HashSet<int>();
+        foreach (var c in citations)
+        {
+            if (cited.Contains(c.Index) && kept.Count < MaxPersistedCitations && keptIndices.Add(c.Index))
+                kept.Add(c);
+        }
+        foreach (var c in citations)
+        {
+            if (kept.Count >= DefaultPersistedCitationCap) break;
+            if (keptIndices.Add(c.Index))
+                kept.Add(c);
+        }
+        kept.Sort((a, b) => a.Index.CompareTo(b.Index));
+        return kept;
+    }
+
+    private static bool IsFxInputError(string text)
+        => text.StartsWith("invalid_fx_date:", StringComparison.OrdinalIgnoreCase)
+            || text.StartsWith("invalid_fx_syntax:", StringComparison.OrdinalIgnoreCase);
+
+    private static string FormatFriendlyFxError(string query, string errorText)
+    {
+        var isVi = query.Any(ch => ch is >= '\u00C0' and <= '\u1EF9');
+        if (errorText.StartsWith("invalid_fx_date:", StringComparison.OrdinalIgnoreCase))
+        {
+            return isVi
+                ? "Ngày tỷ giá chưa đúng định dạng chuẩn. Anh/chị vui lòng dùng định dạng `YYYY-MM-DD` (ví dụ: `2026-12-29`)."
+                : "The exchange-rate date could not be parsed. Please specify the date as `YYYY-MM-DD` (for example, `2026-12-29`).";
+        }
+        return isVi
+            ? "Yêu cầu quy đổi tiền tệ chưa rõ loại tiền đích hoặc vị trí mốc ngày. Anh/chị hãy đặt loại tiền cần đổi ở cuối câu, ví dụ: *\"Tổng giá quy đổi sang VND ngày 2026-12-29\"*."
+            : "Please specify a single target currency at the end of the calculation request, for example: *\"SUM(Price) in VND as of 2026-12-29\"*.";
+    }
 }

@@ -302,7 +302,15 @@ public sealed partial class StructuredTableQueryService(
             ? decimal.Round(amount, precision, MidpointRounding.AwayFromZero) : amount);
     }
 
-    private static string Format(decimal value) => value.ToString("G29", CultureInfo.InvariantCulture);
+    private static string Format(decimal value)
+    {
+        // Strip IEEE-754 double serialization noise from Excel cells (e.g., 11388173.16999999996603 -> 11388173.17)
+        // while preserving exact small decimals like FX rates (e.g., 0.00003937) and clean fractions (-614545.625).
+        var rounded = decimal.Round(value, 6, MidpointRounding.AwayFromZero);
+        if (value != 0m && Math.Abs(value - rounded) <= Math.Abs(value) * 0.000000001m)
+            value = rounded;
+        return (value / 1.0000000000000000000000000000m).ToString("G29", CultureInfo.InvariantCulture);
+    }
 
     private static bool Compare(SpreadsheetCell cell, string operation, SpreadsheetCell expected)
     {

@@ -78,7 +78,7 @@ public static class ChatAndEvalEndpoints
                 {
                     response.HttpContext.RequestServices.GetRequiredService<ILoggerFactory>()
                         .CreateLogger("DocMind.Api.ChatStream")
-                        .LogWarning("Chat stream failed ({FailureType})", ex.GetType().Name);
+                        .LogWarning(ex, "Chat stream failed ({FailureType})", ex.GetType().Name);
                     var safeError = ex is System.ClientModel.ClientResultException { Status: var status } && status > 0
                         ? status switch
                         {

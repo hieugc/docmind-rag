@@ -32,7 +32,7 @@ public static partial class OcrQualityValidator
         if (trimmed.Length < 220 && RefusalRegex().IsMatch(trimmed))
             return new(false, "RefusalBoilerplate", downgraded, true);
 
-        if (HasRepetitionLoop(trimmed))
+        if (HasRepetitionLoop(trimmed, regionType))
             return new(false, "RepetitionLoop", downgraded, true);
 
         if (string.Equals(regionType, "table", StringComparison.OrdinalIgnoreCase)
@@ -46,8 +46,14 @@ public static partial class OcrQualityValidator
         return new(true, null, clamped, clamped < needsReviewThreshold);
     }
 
-    private static bool HasRepetitionLoop(string text)
+    private static bool HasRepetitionLoop(string text, string? regionType)
     {
+        if (string.Equals(regionType, "table", StringComparison.OrdinalIgnoreCase)
+            && text.Contains("<table", StringComparison.OrdinalIgnoreCase))
+        {
+            return HasHtmlTableRepetitionLoop(text);
+        }
+
         var lines = text.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
             .Where(line => line.Length >= 10 && !TableDividerRegex().IsMatch(line) && !HtmlTagOnlyRegex().IsMatch(line))
             .ToArray();
@@ -76,6 +82,47 @@ public static partial class OcrQualityValidator
         foreach (var line in text.Split('\n'))
         {
             if (line.Length >= 60 && InlineLoopRegex().IsMatch(line))
+                return true;
+        }
+
+        return false;
+    }
+
+    private static bool HasHtmlTableRepetitionLoop(string html)
+    {
+        // Evaluate HTML table repetition at the semantic <tr> row level, ignoring empty/checkbox/currency placeholder rows
+        // common in tax forms (e.g., IRS Form 1040) so valid dense forms are not false-flagged.
+        var rows = new List<string>();
+        foreach (Match match in HtmlTrBlockRegex().Matches(html))
+        {
+            var stripped = HtmlAnyTagRegex().Replace(match.Value, " ");
+            stripped = stripped.Replace("&nbsp;", " ", StringComparison.OrdinalIgnoreCase);
+            stripped = WhitespaceRunRegex().Replace(stripped, " ").Trim();
+            var letterOrDigitCount = stripped.Count(char.IsLetterOrDigit);
+            if (letterOrDigitCount < 15) continue;
+            rows.Add(stripped);
+            if (stripped.Length >= 60 && InlineLoopRegex().IsMatch(stripped))
+                return true;
+        }
+
+        var streak = 1;
+        for (var i = 1; i < rows.Count; i++)
+        {
+            if (string.Equals(rows[i], rows[i - 1], StringComparison.OrdinalIgnoreCase))
+            {
+                streak++;
+                if (streak >= 5) return true;
+            }
+            else
+            {
+                streak = 1;
+            }
+        }
+
+        if (rows.Count >= 8)
+        {
+            var topCount = rows.GroupBy(r => r, StringComparer.OrdinalIgnoreCase).Max(g => g.Count());
+            if (topCount >= Math.Max(6, (int)Math.Ceiling(rows.Count * 0.6)))
                 return true;
         }
 
@@ -172,6 +219,15 @@ public static partial class OcrQualityValidator
 
     [GeneratedRegex(@"\\begin\{[^}]+\}", RegexOptions.CultureInvariant)]
     private static partial Regex LatexBeginRegex();
+
+    [GeneratedRegex(@"<tr\b[^>]*>[\s\S]*?</tr>", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex HtmlTrBlockRegex();
+
+    [GeneratedRegex(@"<[^>]+>", RegexOptions.CultureInvariant)]
+    private static partial Regex HtmlAnyTagRegex();
+
+    [GeneratedRegex(@"\s+", RegexOptions.CultureInvariant)]
+    private static partial Regex WhitespaceRunRegex();
 
     [GeneratedRegex(@"\\end\{[^}]+\}", RegexOptions.CultureInvariant)]
     private static partial Regex LatexEndRegex();

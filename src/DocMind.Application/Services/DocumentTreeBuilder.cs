@@ -85,6 +85,7 @@ public sealed class DocumentTreeBuilder(KnowledgeDocument document)
 
     internal static string Truncate(string value, int maxChars)
     {
+        if (string.IsNullOrEmpty(value) || maxChars <= 0) return string.Empty;
         if (value.Length <= maxChars) return value;
         return value[..(char.IsHighSurrogate(value[maxChars - 1]) ? maxChars - 1 : maxChars)];
     }

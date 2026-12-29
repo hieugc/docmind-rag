@@ -66,11 +66,11 @@ public sealed partial class QuoteCurrencyConversion(IExchangeRateStore store, Ti
         return new(rate, null);
     }
 
-    [GeneratedRegex(@"\s+(?:in|into|sang|theo)\s+(?<code>[A-Z]{3}|VNĐ|₫)(?:\s+(?:as\s+of|on|ngày|ngay)\s+(?<date>\S+?))?[?.!]?\s*$",
+    [GeneratedRegex(@"\s+(?:(?:quy\s+đổi|quy\s+doi|đổi|doi|chuyển|chuyen|convert(?:ed)?)\s+)?(?:in|into|to|sang|theo|tính\s+bằng|tinh\s+bang|bằng|bang)\s+(?<code>[A-Z]{3}|VNĐ|₫)(?:\s+(?:as\s+of|on|(?:theo\s+(?:tỷ|ty)\s+(?:giá|gia)\s+)?(?:ngày|ngay))\s+(?<date>\S+?))?[?.!]?\s*$",
         RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.NonBacktracking)]
     private static partial Regex ExplicitTarget();
 
-    [GeneratedRegex(@"\s+(?:in|into|sang|theo)\s+(?<code>[A-Z]{3}\b|VNĐ\b|₫)",
+    [GeneratedRegex(@"\s+(?:(?:quy\s+đổi|quy\s+doi|đổi|doi|chuyển|chuyen|convert(?:ed)?)\s+)?(?:in|into|to|sang|theo|tính\s+bằng|tinh\s+bang|bằng|bang)\s+(?<code>[A-Z]{3}\b|VNĐ\b|₫)",
         RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.NonBacktracking)]
     private static partial Regex TargetCandidate();
 }

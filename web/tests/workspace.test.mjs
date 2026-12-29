@@ -940,3 +940,12 @@ test("chat feedback contract uses vote field matching FeedbackEndpoints", async 
   assert.match(panelSource, /message\.feedback\?\.vote === "up"/);
   assert.doesNotMatch(panelSource, /message\.feedback\?\.rating/);
 });
+
+test("SourceViewerPanel previews image uploads inline and ChatWorkspacePanel collapses Rewritten Query by default", async () => {
+  const { readFileSync } = await import("node:fs");
+  const viewerSource = readFileSync(new URL("../components/workspace/SourceViewerPanel.tsx", import.meta.url), "utf8");
+  const panelSource = readFileSync(new URL("../components/workspace/ChatWorkspacePanel.tsx", import.meta.url), "utf8");
+  assert.match(viewerSource, /export type ViewerKind =[^;\n]*"image"/);
+  assert.match(viewerSource, /mode === "image"/);
+  assert.doesNotMatch(panelSource, /<details\s+open\b[^>]*>[\s\S]*?Rewritten Query/);
+});

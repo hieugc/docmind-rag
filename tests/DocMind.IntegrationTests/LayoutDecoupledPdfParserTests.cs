@@ -765,4 +765,64 @@ public sealed class LayoutDecoupledPdfParserTests
             string primaryProvider, string primaryModel, CancellationToken ct = default)
             => ValueTask.FromResult<(IChatClient, string, string)?>((client, provider, model));
     }
+
+    [Fact]
+    public async Task Stage2_RescuesColoredStampAndBarcodeAbandonRegionsAsFigure()
+    {
+        var renderer = new StampAndBarcodeRenderer();
+        var detector = new StubDetector(_ =>
+        [
+            new LayoutRegion("plain_text", 10, 10, 180, 40, 0.95),
+            new LayoutRegion("abandon", 20, 60, 140, 110, 0.69),   // Red VERIFIED stamp
+            new LayoutRegion("abandon", 20, 130, 180, 175, 0.72),  // High-density vertical barcode
+            new LayoutRegion("abandon", 150, 182, 195, 198, 0.92), // Plain monochrome footer page number
+        ]);
+        var ocr = new RecordingBatchOcrService();
+        var parser = new LayoutDecoupledPdfParser(
+            detector,
+            ocr,
+            renderer,
+            new ReadyPdfEngine(),
+            new NoOpOcrPageStorage(),
+            Options.Create(new IngestionOptions { MaxRegionsPerBatch = 6, RegionCropPaddingPx = 2, MaxOcrParallelism = 1 }));
+
+        await using var stream = new MemoryStream(CreateSinglePagePdf());
+        var segments = await parser.ParseAsync(stream, "stamp-barcode.pdf");
+
+        Assert.Equal(3, segments.Count);
+        Assert.Equal(1, segments.Count(s => s.SourceMeta?.RegionType == "plain_text"));
+        Assert.Equal(2, segments.Count(s => s.SourceMeta?.RegionType == "figure"));
+        Assert.DoesNotContain(segments, s => s.SourceMeta?.RegionType == "abandon");
+    }
+
+    private sealed class StampAndBarcodeRenderer : IPdfPageRenderer
+    {
+        public Task<OcrPageImageData> RenderPageAsync(string directory, string source, int page, CancellationToken ct,
+            (int X, int Y, int Width, int Height)? crop = null)
+        {
+            using var bitmap = new SKBitmap(200, 200);
+            using var canvas = new SKCanvas(bitmap);
+            canvas.Clear(SKColors.White);
+
+            // Red stamp box inside (20, 60, 140, 110)
+            using (var red = new SKPaint { Color = new SKColor(210, 30, 30), Style = SKPaintStyle.Stroke, StrokeWidth = 4 })
+            {
+                canvas.DrawRect(28, 68, 100, 34, red);
+                canvas.DrawLine(34, 85, 120, 85, red);
+            }
+
+            // Vertical barcode bars inside (20, 130, 180, 175)
+            using (var black = new SKPaint { Color = SKColors.Black, Style = SKPaintStyle.Fill })
+            {
+                for (var x = 26; x <= 170; x += 5)
+                    canvas.DrawRect(x, 136, (x % 10 == 0) ? 2 : 3, 30, black);
+
+                // Small monochrome page number in bottom-right corner (150, 182, 195, 198)
+                canvas.DrawRect(170, 188, 6, 6, black);
+            }
+
+            using var encoded = bitmap.Encode(SKEncodedImageFormat.Png, 100);
+            return Task.FromResult(new OcrPageImageData(encoded.ToArray(), "image/png", new DocumentSourceMeta(Page: page)));
+        }
+    }
 }

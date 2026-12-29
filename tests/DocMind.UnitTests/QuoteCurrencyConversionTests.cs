@@ -32,4 +32,17 @@ public sealed class QuoteCurrencyConversionTests
         Assert.Equal(new DateOnly(2026, 12, 29), parsed.AsOf);
         Assert.Null(parsed.Error);
     }
+
+    [Theory]
+    [InlineData("Tổng giá quy đổi sang VND theo tỷ giá ngày 2026-12-29", "VND", "2026-12-29")]
+    [InlineData("Tổng tiền tính bằng VND ngày 2026-12-29", "VND", "2026-12-29")]
+    [InlineData("Total cost converted to VND as of 2026-12-29", "VND", "2026-12-29")]
+    public void ParseInstruction_AcceptsNaturalVietnameseAndEnglishFxPhrasing(string query, string expectedCurrency, string expectedDate)
+    {
+        var parsed = QuoteCurrencyConversion.ParseInstruction(query);
+        Assert.NotNull(parsed);
+        Assert.Null(parsed.Error);
+        Assert.Equal(expectedCurrency, parsed.Currency);
+        Assert.Equal(DateOnly.ParseExact(expectedDate, "yyyy-MM-dd", System.Globalization.CultureInfo.InvariantCulture), parsed.AsOf);
+    }
 }

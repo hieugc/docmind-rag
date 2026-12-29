@@ -18,8 +18,12 @@ public sealed partial class RagChatService
         var planned = !plannerEnabled ? new AgentPlan([])
             : await agentPlanner!.PlanAsync(query, catalog is null ? [] : await catalog.PlannerSourcesAsync(scope, ct), ct);
         var plan = planned.Steps;
+        var isOverviewIntent = catalog is not null && IsNotebookOverviewQuery(query);
         var automatic = plan.Count == 0;
-        if (automatic) plan = [new("query_tables"), new("search_documents")];
+        if (automatic)
+            plan = isOverviewIntent ? [new("get_document_overview")] : [new("query_tables"), new("search_documents")];
+        else if (isOverviewIntent && !plan.Any(s => s.Tool == "get_document_overview"))
+            plan = [new("get_document_overview"), .. plan.Take(2)];
         var hits = new List<RetrievalResult>();
         var expected = new Dictionary<Guid, string>();
         var metrics = new RetrievalMetrics(0, 0, 0, "");
@@ -64,7 +68,7 @@ public sealed partial class RagChatService
             }
             else if (step.Tool == "get_document_overview" && catalog is not null)
             {
-                var overview = await ReadOverviewAsync(query, target, catalog, ct);
+                var overview = await ReadOverviewAsync(query, target, catalog, ct, bypassCutoff: true);
                 metrics = MergeMetrics(metrics, overview.Metrics);
                 searched = true;
                 hits = MergeSummaries(hits, overview.Hits).ToList();
@@ -124,22 +128,29 @@ public sealed partial class RagChatService
                 return;
             }
             var queries = step.Queries is { Length: > 0 } ? step.Queries.Distinct().ToArray() : [step.Query ?? query];
+            if (queries.Length == 1)
+            {
+                var splitCodes = ExtractDistinctIdentifierQueries(queries[0]);
+                if (splitCodes.Length >= 2)
+                    queries = splitCodes;
+            }
             if (queries.Length > 1 && parallel is not null)
             {
                 var branches = await Task.WhenAll(queries.Select(q => parallel.SearchAsync(q, target, topK, ct)));
-                var fused = branches.SelectMany(b => b.Hits.Select((hit, i) => (hit, score: 1d / (61 + i))))
-                    .GroupBy(t => t.hit.ChunkId).Select(g => g.First().hit with
-                    {
-                        RrfScore = g.Sum(x => x.score),
-                        VectorRanked = g.Any(x => x.hit.VectorRanked),
-                        LexicalRanked = g.Any(x => x.hit.LexicalRanked),
-                        VectorScore = g.Max(x => x.hit.VectorScore),
-                        LexicalScore = g.Max(x => x.hit.LexicalScore),
-                        RerankScore = g.Max(x => x.hit.RerankScore)
-                    })
-                    .OrderByDescending(h => h.RrfScore).ToArray();
-                AddUnique(ReciprocalRankFusion.DiverseTop(fused, topK));
+                var fused = FuseMultiBranchHits(branches.Select(b => b.Hits).ToArray(), topK);
+                AddUnique(fused);
                 foreach (var branch in branches) metrics = MergeMetrics(metrics, branch.Metrics);
+            }
+            else if (queries.Length > 1)
+            {
+                var branchHits = new List<IReadOnlyList<RetrievalResult>>(queries.Length);
+                foreach (var q in queries)
+                {
+                    var found = await RetrieveAsync(q, target, topK, ct);
+                    branchHits.Add(found.Hits);
+                    metrics = MergeMetrics(metrics, found.Metrics);
+                }
+                AddUnique(FuseMultiBranchHits(branchHits, topK));
             }
             else
             {
@@ -160,7 +171,7 @@ public sealed partial class RagChatService
     }
 
     private async Task<(IReadOnlyList<RetrievalResult> Hits, RetrievalMetrics Metrics)> ReadOverviewAsync(
-        string query, RetrievalScope target, IAgentDocumentStore catalog, CancellationToken ct)
+        string query, RetrievalScope target, IAgentDocumentStore catalog, CancellationToken ct, bool bypassCutoff = false)
     {
         using var activity = DocMindTelemetry.ActivitySource.StartActivity("retrieval.overview");
         var summaries = await catalog.OverviewAsync(target, ct);
@@ -171,10 +182,132 @@ public sealed partial class RagChatService
         var hits = ranked.Results.Select(r => originals[r.ChunkId] with
         {
             RerankScore = ranked.Scores?.TryGetValue(r.ChunkId, out var score) == true ? score : null
-        }).ToArray();
-        return (hits, new(0, 0, hits.Length, "", ranked.RerankMs, ranked.Reranked, ranked.FallbackUsed,
-            Abstained: ranked.CutoffApplied && hits.Length == 0, TopRerankScore: ranked.TopScore,
-            FilteredByCutoffCount: ranked.FilteredCount));
+        }).ToList();
+
+        if (bypassCutoff && hits.Count < summaries.Count)
+        {
+            // Whole-notebook overview queries ("what files are uploaded / summarize each file") must never be
+            // abstained away by a strict lexical/passage MinScore cutoff.
+            var seen = hits.Select(h => h.ChunkId).ToHashSet();
+            foreach (var summary in summaries)
+            {
+                if (seen.Add(summary.ChunkId))
+                {
+                    var score = ranked.Scores?.TryGetValue(summary.ChunkId, out var s) == true ? s : (double?)null;
+                    hits.Add(summary with { RerankScore = score });
+                }
+            }
+        }
+
+        var abstained = !bypassCutoff && ranked.CutoffApplied && hits.Count == 0;
+        return (hits, new(0, 0, hits.Count, "", ranked.RerankMs, ranked.Reranked, ranked.FallbackUsed,
+            Abstained: abstained, TopRerankScore: ranked.TopScore,
+            FilteredByCutoffCount: bypassCutoff ? 0 : ranked.FilteredCount));
+    }
+
+    internal static bool IsNotebookOverviewQuery(string query)
+    {
+        if (string.IsNullOrWhiteSpace(query)) return false;
+        if (ExtractDistinctIdentifierQueries(query).Length >= 2) return false;
+        var norm = string.Join(' ', AccentInsensitiveText.Terms(query));
+        if (norm.Length == 0) return false;
+
+        var hasDocCollection = norm.Contains("cac file", StringComparison.Ordinal)
+            || norm.Contains("nhung file", StringComparison.Ordinal)
+            || norm.Contains("tung file", StringComparison.Ordinal)
+            || norm.Contains("moi file", StringComparison.Ordinal)
+            || norm.Contains("cac tai lieu", StringComparison.Ordinal)
+            || norm.Contains("tung tai lieu", StringComparison.Ordinal)
+            || norm.Contains("moi tai lieu", StringComparison.Ordinal)
+            || norm.Contains("tat ca tai lieu", StringComparison.Ordinal)
+            || norm.Contains("tat ca file", StringComparison.Ordinal)
+            || norm.Contains("toan bo tai lieu", StringComparison.Ordinal)
+            || norm.Contains("trong notebook", StringComparison.Ordinal)
+            || norm.Contains("files", StringComparison.Ordinal)
+            || norm.Contains("documents", StringComparison.Ordinal)
+            || norm.Contains("sources", StringComparison.Ordinal)
+            || norm.Contains("each file", StringComparison.Ordinal)
+            || norm.Contains("every file", StringComparison.Ordinal);
+        if (!hasDocCollection) return false;
+
+        return norm.Contains("co nhung gi", StringComparison.Ordinal)
+            || norm.Contains("co gi", StringComparison.Ordinal)
+            || norm.Contains("gom nhung gi", StringComparison.Ordinal)
+            || norm.Contains("tom tat", StringComparison.Ordinal)
+            || norm.Contains("tong quan", StringComparison.Ordinal)
+            || norm.Contains("chu de", StringComparison.Ordinal)
+            || norm.Contains("liet ke", StringComparison.Ordinal)
+            || norm.Contains("danh sach", StringComparison.Ordinal)
+            || norm.Contains("summarize", StringComparison.Ordinal)
+            || norm.Contains("summary", StringComparison.Ordinal)
+            || norm.Contains("overview", StringComparison.Ordinal)
+            || norm.Contains("what files", StringComparison.Ordinal)
+            || norm.Contains("what documents", StringComparison.Ordinal)
+            || norm.Contains("list all", StringComparison.Ordinal);
+    }
+
+    internal static string[] ExtractDistinctIdentifierQueries(string query)
+    {
+        if (string.IsNullOrWhiteSpace(query)) return [];
+        var matches = System.Text.RegularExpressions.Regex.Matches(
+            query,
+            @"(?<![A-Za-z0-9-])(?:[A-Za-z]{1,6}[-_]?[0-9][A-Za-z0-9-]{2,}|[0-9]{2,4}-[0-9A-Za-z]{2,}|[0-9]{5,})(?![A-Za-z0-9-])");
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var codes = new List<string>();
+        foreach (System.Text.RegularExpressions.Match m in matches)
+        {
+            var token = m.Value.Trim();
+            // Skip ISO dates (YYYY-MM-DD) or 4-digit years.
+            if (System.Text.RegularExpressions.Regex.IsMatch(token, @"^(?:19|20)\d{2}(?:-\d{2}-\d{2})?$"))
+                continue;
+            if (seen.Add(token))
+                codes.Add(token);
+            if (codes.Count >= 5) break;
+        }
+        return codes.Count >= 2 ? codes.ToArray() : [];
+    }
+
+    private static IReadOnlyList<RetrievalResult> FuseMultiBranchHits(
+        IReadOnlyList<IReadOnlyList<RetrievalResult>> branches, int topK)
+    {
+        var fused = branches.SelectMany(b => b.Select((hit, i) => (hit, score: 1d / (61 + i))))
+            .GroupBy(t => t.hit.ChunkId).Select(g => g.First().hit with
+            {
+                RrfScore = g.Sum(x => x.score),
+                VectorRanked = g.Any(x => x.hit.VectorRanked),
+                LexicalRanked = g.Any(x => x.hit.LexicalRanked),
+                VectorScore = g.Max(x => x.hit.VectorScore),
+                LexicalScore = g.Max(x => x.hit.LexicalScore),
+                RerankScore = g.Max(x => x.hit.RerankScore)
+            })
+            .OrderByDescending(h => h.RrfScore).ToArray();
+        var byChunk = fused.ToDictionary(h => h.ChunkId);
+
+        // Reserve at least 1-2 top hits per sub-query branch so one multi-chunk SKU cannot crowd out another SKU.
+        var targetCount = Math.Max(topK, Math.Min(branches.Count * 2, 15));
+        var selected = new List<RetrievalResult>(targetCount);
+        var seen = new HashSet<Guid>();
+        var reservedPerBranch = branches.Count <= 3 ? 2 : 1;
+        foreach (var branch in branches)
+        {
+            var added = 0;
+            foreach (var hit in branch)
+            {
+                if (added >= reservedPerBranch || selected.Count >= targetCount) break;
+                if (seen.Add(hit.ChunkId))
+                {
+                    selected.Add(byChunk[hit.ChunkId]);
+                    added++;
+                }
+            }
+        }
+        foreach (var hit in ReciprocalRankFusion.DiverseTop(fused, targetCount))
+        {
+            if (selected.Count >= targetCount) break;
+            if (seen.Add(hit.ChunkId))
+                selected.Add(hit);
+        }
+        return selected;
     }
 
     private static RetrievalMetrics MergeMetrics(RetrievalMetrics a, RetrievalMetrics b) => a with

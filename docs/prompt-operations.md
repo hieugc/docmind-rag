@@ -239,3 +239,30 @@ against the new revision.
   backups and the activation journal on an isolated restore, reconcile the latest
   consistent versions, hashes, heads, reports and audit history, then restore under
   change control and verify fresh reads. Avoid reseeding or downgrading the schema.
+
+## Publishing the bundled v2 prompt drafts (`chat.answer`, `ocr.vision.figure`, `agent.planner`)
+
+Ready-to-publish v2 drafts live under [docs/prompts/v2/](prompts/v2/) (natural conversational `chat.answer`, stamp/signature/barcode-aware `ocr.vision.figure`, and multi-SKU-splitting `agent.planner`). All drafts satisfy `PromptTemplate.ValidateAndHash` (no `{`/`}` braces). Publish each task through the standard role-separated CLI flow:
+
+```sh
+# 1. Editor role: stage draft version 2
+ConnectionStrings__PromptOperator="$EDITOR_CONN" \
+  dotnet DocMind.Api.dll prompts draft chat.answer < docs/prompts/v2/chat.answer.json
+ConnectionStrings__PromptOperator="$EDITOR_CONN" \
+  dotnet DocMind.Api.dll prompts draft ocr.vision.figure < docs/prompts/v2/ocr.vision.figure.json
+ConnectionStrings__PromptOperator="$EDITOR_CONN" \
+  dotnet DocMind.Api.dll prompts draft agent.planner < docs/prompts/v2/agent.planner.json
+
+# 2. Evaluator role: run scripted (or --live) comparison and record the returned report UUIDs
+ConnectionStrings__PromptOperator="$EVALUATOR_CONN" dotnet DocMind.Api.dll prompts compare chat.answer 2
+ConnectionStrings__PromptOperator="$EVALUATOR_CONN" dotnet DocMind.Api.dll prompts compare ocr.vision.figure 2
+ConnectionStrings__PromptOperator="$EVALUATOR_CONN" dotnet DocMind.Api.dll prompts compare agent.planner 2
+
+# 3. Publisher role: activate version 2 from revision 1 using each reviewed report UUID
+ConnectionStrings__PromptOperator="$PUBLISHER_CONN" \
+  dotnet DocMind.Api.dll prompts publish chat.answer 2 1 "$(uuidgen)" --reviewed "$CHAT_REPORT_ID"
+ConnectionStrings__PromptOperator="$PUBLISHER_CONN" \
+  dotnet DocMind.Api.dll prompts publish ocr.vision.figure 2 1 "$(uuidgen)" --reviewed "$FIGURE_REPORT_ID"
+ConnectionStrings__PromptOperator="$PUBLISHER_CONN" \
+  dotnet DocMind.Api.dll prompts publish agent.planner 2 1 "$(uuidgen)" --reviewed "$PLANNER_REPORT_ID"
+```

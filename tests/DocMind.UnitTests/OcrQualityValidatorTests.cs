@@ -1,4 +1,6 @@
+using DocMind.Application.Abstractions;
 using DocMind.Application.Services;
+using DocMind.Domain.Models;
 
 namespace DocMind.UnitTests;
 
@@ -31,5 +33,99 @@ public sealed class OcrQualityValidatorTests
         var refusal = OcrQualityValidator.Validate("Sorry, I cannot transcribe this blurry region.", "plain_text", 0.91, 0.75);
         Assert.False(refusal.IsValid);
         Assert.Equal("RefusalBoilerplate", refusal.FailureReason);
+    }
+
+    [Fact]
+    public void Validate_AllowsForm1040HtmlTableWithRepeatedCheckboxAndBlankRows()
+    {
+        var form1040 = """
+            <table>
+              <tr><th>Line</th><th>Description</th><th>Amount</th></tr>
+              <tr><td>1a</td><td>Total amount from Form(s) W-2, box 1</td><td>$</td></tr>
+              <tr><td>1b</td><td>Household employee wages not reported on Form(s) W-2</td><td>$</td></tr>
+              <tr><td>1c</td><td>Tip income not reported on line 1a</td><td>$</td></tr>
+              <tr><td>1d</td><td>Medicaid waiver payments</td><td>$</td></tr>
+              <tr>
+                <td>[ ] Single</td>
+                <td>[ ] Married filing jointly</td>
+                <td>[ ] Head of household</td>
+              </tr>
+              <tr>
+                <td>&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;</td>
+                <td>&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;</td>
+                <td>&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;</td>
+              </tr>
+              <tr>
+                <td>&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;</td>
+                <td>&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;</td>
+                <td>&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;</td>
+              </tr>
+              <tr>
+                <td>&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;</td>
+                <td>&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;</td>
+                <td>&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;</td>
+              </tr>
+              <tr>
+                <td>&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;</td>
+                <td>&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;</td>
+                <td>&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;</td>
+              </tr>
+              <tr><td>2a</td><td>Tax-exempt interest</td><td>$</td></tr>
+              <tr><td>2b</td><td>Taxable interest</td><td>$</td></tr>
+            </table>
+            """;
+
+        var result = OcrQualityValidator.Validate(form1040, "table", 0.94, 0.75);
+        Assert.True(result.IsValid, $"Expected Form 1040 table to be valid, got failure '{result.FailureReason}'.");
+    }
+
+    [Fact]
+    public void BuildTaskGroupedBatches_CapsDenseTableBatchesAtTwo()
+    {
+        var tables = Enumerable.Range(0, 5)
+            .Select(i => new OcrPageImageData([1, 2, 3, (byte)i], "image/png",
+                new DocumentSourceMeta(Page: 1, RegionType: "table")))
+            .ToArray();
+
+        var batches = OcrPageProcessor.BuildTaskGroupedBatches(tables, maxCount: 6, maxBytes: 20 * 1024 * 1024);
+
+        Assert.Equal([2, 2, 1], batches.Select(b => b.Count).ToArray());
+    }
+
+    [Fact]
+    public void BuildMessages_VietnameseHistoryExceedingTokenBudget_DoesNotThrowIndexOutOfRange()
+    {
+        // Vietnamese text has high non-ASCII ratio so EstimateTokens exceeds chars/4;
+        // previously remaining = MaxHistoryTokens - usedTokens became negative and crashed Truncate.
+        var vietnameseTurn = string.Concat(Enumerable.Repeat("Nghị định hướng dẫn quản lý thuế và hóa đơn điện tử đối với hộ kinh doanh tại Việt Nam. ", 18));
+        var history = Enumerable.Range(0, 6)
+            .Select(i => new ChatTurn(i % 2 == 0 ? "user" : "assistant", vietnameseTurn))
+            .ToArray();
+
+        var messages = RagChatService.BuildMessages("System policy", "Tóm tắt tiếp điều kiện miễn thuế?", history, []);
+
+        Assert.Equal(4, messages.Count);
+        Assert.Equal("Tóm tắt tiếp điều kiện miễn thuế?", messages[3].Text);
+    }
+
+    [Theory]
+    [InlineData("chat.answer")]
+    [InlineData("ocr.vision.figure")]
+    [InlineData("agent.planner")]
+    public void BundledV2PromptDrafts_PassPromptTemplateValidateAndHash(string task)
+    {
+        var dir = new DirectoryInfo(AppContext.BaseDirectory);
+        while (dir is not null && !File.Exists(Path.Combine(dir.FullName, "DocMind.slnx")))
+            dir = dir.Parent;
+        Assert.NotNull(dir);
+        var path = Path.Combine(dir!.FullName, "docs", "prompts", "v2", $"{task}.json");
+        Assert.True(File.Exists(path), $"Missing bundled v2 prompt file at {path}.");
+
+        var template = System.Text.Json.JsonSerializer.Deserialize<PromptTemplate>(
+            File.ReadAllText(path),
+            System.Text.Json.JsonSerializerOptions.Web);
+        Assert.NotNull(template);
+        var hash = template!.ValidateAndHash(task);
+        Assert.Equal(64, hash.Length);
     }
 }

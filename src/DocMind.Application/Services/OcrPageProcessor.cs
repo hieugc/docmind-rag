@@ -64,14 +64,17 @@ public static class OcrPageProcessor
         foreach (var task in taskOrder)
         {
             var group = grouped[task];
-            var current = new List<(int OrderIndex, OcrPageImageData Image)>(Math.Min(maxCount, group.Count));
+            // Dense HTML tables generate far more output tokens and latency than prose regions; cap table batches at 2
+            // to prevent 45s timeouts and mid-table HTML truncation on multi-table catalog pages.
+            var taskMaxCount = task == "ocr.vision.table" ? Math.Min(maxCount, 2) : maxCount;
+            var current = new List<(int OrderIndex, OcrPageImageData Image)>(Math.Min(taskMaxCount, group.Count));
             long currentBytes = 0;
             foreach (var item in group)
             {
-                if (current.Count >= maxCount || (current.Count > 0 && currentBytes + item.Image.Bytes.LongLength > maxBytes))
+                if (current.Count >= taskMaxCount || (current.Count > 0 && currentBytes + item.Image.Bytes.LongLength > maxBytes))
                 {
                     batches.Add(current);
-                    current = new List<(int OrderIndex, OcrPageImageData Image)>(maxCount);
+                    current = new List<(int OrderIndex, OcrPageImageData Image)>(taskMaxCount);
                     currentBytes = 0;
                 }
                 current.Add(item);

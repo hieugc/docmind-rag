@@ -6,10 +6,11 @@ import { API_URL, apiJson, apiRequest, jsonBody } from "./api";
 import { PdfCanvas } from "./PdfCanvas";
 import type { Citation, SourceMeta } from "./types";
 
-export type ViewerKind = "pdf" | "sheet" | "xml" | "text";
+export type ViewerKind = "pdf" | "image" | "sheet" | "xml" | "text";
 
 export function viewerKind(citation: Citation): ViewerKind {
   if (/\.pdf$/i.test(citation.fileName)) return "pdf";
+  if (/\.(png|jpe?g|webp|gif)$/i.test(citation.fileName)) return "image";
   if (/\.(xlsx|csv)$/i.test(citation.fileName)) return "sheet";
   if (/\.xml$/i.test(citation.fileName)) return "xml";
   return "text";
@@ -110,7 +111,10 @@ export function SourceViewerPanel({ citation, siblings, answer, isAdmin = true, 
   }
 
   const tabs: { mode: ViewerKind; title: string }[] = [
-    { mode: "pdf", title: "PDF View" }, { mode: "sheet", title: "XLSX Sheet" }, { mode: "xml", title: "XML XPath" },
+    { mode: "pdf", title: "PDF View" },
+    ...(mode === "image" ? [{ mode: "image" as const, title: "Image" }] : []),
+    { mode: "sheet", title: "XLSX Sheet" },
+    { mode: "xml", title: "XML XPath" },
     ...(mode === "text" ? [{ mode: "text" as const, title: "Source" }] : []),
   ];
 
@@ -140,6 +144,16 @@ export function SourceViewerPanel({ citation, siblings, answer, isAdmin = true, 
             <RefreshCw size={13} /> Re-OCR Page (Bypass Cache)
           </button>}
         </>}
+        {mode === "image" && (
+          <div className="ws-card space-y-2 p-3">
+            <ProtectedFigure route={path} fullSize alt={citation.fileName} />
+            {(!chunk || !isAdmin) && (
+              <p className="whitespace-pre-wrap break-words text-sm text-ws-muted">
+                {chunk?.content || citation.snippet || "Open the original image to inspect it."}
+              </p>
+            )}
+          </div>
+        )}
         {mode === "sheet" && <SheetEvidence key={`${citation.documentId}-${meta?.sheet}-${meta?.rowStart}`} citation={citation} answer={answer} onFailure={onFailure} />}
         {mode === "xml" && <XmlEvidence path={path} xpath={meta?.xpath} onFailure={onFailure} />}
         {mode === "text" && (!chunk || !isAdmin) && <p className="ws-card whitespace-pre-wrap break-words p-3 text-sm">{chunk?.content || citation.snippet || "Open the original source to inspect it."}</p>}
@@ -163,7 +177,7 @@ export function SourceViewerPanel({ citation, siblings, answer, isAdmin = true, 
             )}
           </div>
         )}
-        {mode === "text" && isAdmin && chunk && (
+        {(mode === "text" || mode === "image") && isAdmin && chunk && (
           <div className="ws-card p-3">
             <textarea aria-label="Chunk content" rows={8} className="ws-field w-full resize-y font-mono text-xs" value={draft}
               onChange={(event) => setDraft(event.target.value)} />
@@ -176,10 +190,10 @@ export function SourceViewerPanel({ citation, siblings, answer, isAdmin = true, 
   );
 }
 
-function ProtectedFigure({ route }: { route: string }) {
+function ProtectedFigure({ route, fullSize = false, alt = "Extracted PDF figure" }: { route: string; fullSize?: boolean; alt?: string }) {
   const [image, setImage] = useState<string>();
   useEffect(() => {
-    if (!route.startsWith("/api/documents/")) return;
+    if (!route.startsWith("/api/documents/") || route.includes("..")) return;
     const request = new AbortController();
     let objectUrl: string | undefined;
     void apiRequest(route, { signal: request.signal }).then((res) => res.blob()).then((blob) => {
@@ -189,9 +203,9 @@ function ProtectedFigure({ route }: { route: string }) {
     }).catch(() => {});
     return () => { request.abort(); if (objectUrl) URL.revokeObjectURL(objectUrl); };
   }, [route]);
-  // The figure is read as an authenticated blob and stays local to the browser.
+  // The image is read as an authenticated blob and stays local to the browser.
   // eslint-disable-next-line @next/next/no-img-element
-  return image ? <img src={image} alt="Extracted PDF figure" className="max-h-40 max-w-full rounded-md border border-ws-line object-contain" /> : null;
+  return image ? <img src={image} alt={alt} className={`${fullSize ? "max-h-[55dvh] w-full" : "max-h-40"} max-w-full rounded-md border border-ws-line object-contain`} /> : null;
 }
 
 function SheetEvidence({ citation, answer, onFailure }: { citation: Citation; answer?: string; onFailure: (error: unknown) => void }) {

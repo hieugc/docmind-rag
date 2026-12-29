@@ -173,7 +173,7 @@ export function ChatWorkspacePanel({ notebookId, messages, scope, busy, failure,
               ) : (
                 <div key={message.id} className="min-w-0 space-y-2">
                   {message.metrics?.rewrittenQuery && (
-                    <details open className="rounded-xl border border-ws-line bg-ws-rail px-3 py-2 text-xs text-ws-muted">
+                    <details className="rounded-xl border border-ws-line bg-ws-rail px-3 py-2 text-xs text-ws-muted">
                       <summary className="flex cursor-pointer list-none items-center justify-between">Rewritten Query <ChevronDown size={13} /></summary>
                       <p className="mt-1 break-words">{message.metrics.rewrittenQuery}</p>
                     </details>
@@ -181,8 +181,11 @@ export function ChatWorkspacePanel({ notebookId, messages, scope, busy, failure,
                   <TruncatedSourceBanner sources={message.metrics?.truncatedSources} />
                   <article className="ws-card p-3 sm:p-4">
                     <div className="mb-2 flex flex-wrap items-center justify-between gap-1.5">
-                      <span className="inline-flex items-center gap-1 rounded border border-indigo-500/40 bg-indigo-500/10 px-2 py-0.5 font-mono text-[11px] tabular-nums text-tone-indigo">
-                        <Sparkles size={13} /> {message.metrics ? `${message.metrics.provider} · ${message.metrics.retrievalMs} ms${message.metrics.fullContextUsed ? " · Full context" : message.metrics.reranked ? " · Reranked" : ""}` : "DocMind"}
+                      <span
+                        title={message.metrics ? `${message.metrics.provider} · ${message.metrics.retrievalMs} ms${message.metrics.fullContextUsed ? " · Full context" : message.metrics.reranked ? " · Reranked" : ""}` : "DocMind"}
+                        className="inline-flex items-center gap-1 rounded border border-indigo-500/40 bg-indigo-500/10 px-2 py-0.5 text-[11px] font-medium text-tone-indigo"
+                      >
+                        <Sparkles size={13} /> DocMind
                       </span>
                       {message.content && (
                         <div className="flex items-center gap-1">

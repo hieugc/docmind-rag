@@ -11,7 +11,8 @@ public sealed partial class StructuredTableQueryService
     {
         if (ParenthesizedAggregate().IsMatch(query)) return true;
         if (!NaturalAggregateOperation().IsMatch(query)) return false;
-        return AccentInsensitiveText.Terms(query).Any(term => term is "price" or "prices" or "gia");
+        return AccentInsensitiveText.Terms(query).Any(term =>
+            term is "price" or "prices" or "gia" or "tien" or "cost" or "amount" or "total" or "tong" or "chi" or "phi");
     }
 
     private static bool IsQuoteAmount(string column) => Key(column) is
