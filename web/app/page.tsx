@@ -239,7 +239,9 @@ function NotebookWorkspace({ workspace, isAdminUser }: { workspace: Workspace; i
 
         <ChatWorkspacePanel notebookId={notebookId} messages={messages} scope={scope} busy={busy === "chat"}
           authReady={!loading && failure?.status !== 401 && failure?.code !== "DEMO_OFFLINE"} failure={failure}
-          onSend={(text) => void workspace.send(text, scope)} onCitation={openCitation}
+          onSend={(text) => workspace.send(text, scope)} onStop={workspace.stop}
+          onDismissFailure={() => workspace.setFailure(undefined)} onVote={workspace.voteFeedback}
+          onCitation={openCitation}
           onPin={async (content, cites) => { await workspace.noteFromAnswer(content, cites); setNotesRevision((value) => value + 1); setRight("notes"); }}
           onAudio={(overview) => { setAudio(overview); setRight("audio"); }} onFailure={report} />
 

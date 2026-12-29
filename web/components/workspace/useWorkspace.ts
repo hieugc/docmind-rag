@@ -205,9 +205,15 @@ export function useWorkspace() {
     }
   }
 
-  async function send(text: string, selection: SourceScope) {
+  const stop = useCallback(() => {
+    stream.current?.abort();
+    stream.current = null;
+    setBusy(null);
+  }, []);
+
+  async function send(text: string, selection: SourceScope): Promise<boolean> {
     const query = text.trim();
-    if (!query || !notebookId || busy || !selection.documentIds.length) return;
+    if (!query || !notebookId || busy || stream.current || !selection.documentIds.length) return false;
     const request = new AbortController();
     stream.current = request;
     const id = notebookId;
@@ -215,6 +221,7 @@ export function useWorkspace() {
     setBusy("chat");
     const userId = crypto.randomUUID();
     const assistantId = crypto.randomUUID();
+    let receivedToken = false;
     setMessages((current) => [
       ...current,
       { id: userId, role: "user", content: query },
@@ -225,6 +232,11 @@ export function useWorkspace() {
       if (request.signal.aborted || notebookRef.current !== id) return;
       if (event.sessionId) setSessionId(event.sessionId);
       if (event.type === "error") throw new Error(event.error ?? "The response was interrupted.");
+      if (event.type === "token" && event.delta) receivedToken = true;
+      if (event.type === "done" && event.messageId) {
+        const persistedId = event.messageId;
+        setMessages((current) => current.map((m) => m.id === assistantId ? { ...m, id: persistedId } : m));
+      }
       if (event.type === "token" || event.type === "citations") {
         setMessages((current) => current.map((message) => message.id !== assistantId ? message
           : event.type === "token" ? { ...message, content: message.content + (event.delta ?? "") }
@@ -240,12 +252,13 @@ export function useWorkspace() {
         }), signal: request.signal,
       });
       await readChatStream(response, applyEvent);
-      await reload(id, request.signal);
     } catch (error) {
       if (!request.signal.aborted) {
         setMessages((current) => messagesAfterChatError(current, userId, assistantId, error));
         report(error);
+        return !receivedToken;
       }
+      return false;
     } finally {
       if (stream.current === request) {
         stream.current = null;
@@ -253,6 +266,18 @@ export function useWorkspace() {
       }
       void refreshQuota();
     }
+    await reload(id, request.signal).catch(() => {});
+    return false;
+  }
+
+  async function voteFeedback(messageId: string, rating: "up" | "down") {
+    const updated = await apiJson<{ id: string; rating: "up" | "down"; comment?: string | null }>(
+      `/api/chat/messages/${messageId}/feedback`,
+      jsonBody({ rating }, "PUT"),
+    );
+    setMessages((current) => current.map((m) => m.id === messageId
+      ? { ...m, feedback: { rating: updated.rating, comment: updated.comment } }
+      : m));
   }
 
   async function noteFromAnswer(content: string, citations: Citation[] = []) {
@@ -264,7 +289,7 @@ export function useWorkspace() {
 
   return {
     notebooks, notebookId, sessionId, sessions, docs, messages, quota, engineStatus, failure, busy, loading, uploadQueue, uploadProgress, report, setFailure,
-    refreshQuota, selectNotebook, createNotebook, selectSession, deleteSession, dismissDocument, newChat, upload, dismissQueueItem, clearSettledQueue, seedDemo, send,
+    refreshQuota, selectNotebook, createNotebook, selectSession, deleteSession, dismissDocument, newChat, upload, dismissQueueItem, clearSettledQueue, seedDemo, send, stop, voteFeedback,
     noteFromAnswer, reload,
   };
 }

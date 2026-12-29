@@ -4,7 +4,7 @@ import { TruncatedSourceBanner } from "./TruncatedSourceBanner";
 
 import { Fragment, useEffect, useRef, useState } from "react";
 import Link from "next/link";
-import { ArrowUpRight, BookmarkPlus, ChevronDown, Headphones, Send, ShieldAlert, Sparkles } from "lucide-react";
+import { ArrowUpRight, BookmarkPlus, ChevronDown, Headphones, Send, ShieldAlert, Sparkles, Square, ThumbsDown, ThumbsUp, X } from "lucide-react";
 import { apiJson, formatCitationLabel, jsonBody, partitionReferencedCitations } from "./api";
 import { Mindmap } from "./Mindmap";
 import type { AudioOverview, Citation, Message, SourceScope, StudioArtifact, WorkspaceFailure } from "./types";
@@ -19,17 +19,27 @@ const PROMPTS = ["What is the remote work policy?", "What is the P1 incident SLA
 
 function CitedText({ message, onCitation }: { message: Message; onCitation: (citation: Citation, all: Citation[]) => void }) {
   const citations = message.citations ?? [];
-  return message.content.split(/(\[\d+\])/g).map((part, index) => {
+  return message.content.split(/(\[\d+\]|`[^`\n]+`|\*\*[^*\n]+\*\*)/g).map((part, index) => {
     const citation = /^\[(\d+)\]$/.test(part) ? citations.find((item) => item.index === Number(part.slice(1, -1))) : undefined;
-    return citation ? <button type="button" key={index} title={formatCitationLabel(citation)} onClick={() => onCitation(citation, citations)}
-      className="mx-0.5 rounded border border-indigo-500/40 bg-indigo-500/10 px-1 font-mono text-xs text-tone-indigo">{part}</button>
-      : <Fragment key={index}>{part}</Fragment>;
+    if (citation) {
+      return <button type="button" key={index} title={formatCitationLabel(citation)} onClick={() => onCitation(citation, citations)}
+        className="mx-0.5 rounded border border-indigo-500/40 bg-indigo-500/10 px-1 font-mono text-xs text-tone-indigo">{part}</button>;
+    }
+    if (part.startsWith("`") && part.endsWith("`") && part.length > 2) {
+      return <code key={index} className="rounded bg-ws-rail px-1 py-0.5 font-mono text-xs">{part.slice(1, -1)}</code>;
+    }
+    if (part.startsWith("**") && part.endsWith("**") && part.length > 4) {
+      return <strong key={index} className="font-semibold">{part.slice(2, -2)}</strong>;
+    }
+    return <Fragment key={index}>{part}</Fragment>;
   });
 }
 
-export function ChatWorkspacePanel({ notebookId, messages, scope, busy, failure, authReady, onSend, onCitation, onPin, onAudio, onFailure }: {
+export function ChatWorkspacePanel({ notebookId, messages, scope, busy, failure, authReady, onSend, onStop, onDismissFailure, onVote, onCitation, onPin, onAudio, onFailure }: {
   notebookId: string; messages: Message[]; scope: SourceScope; busy: boolean; failure?: WorkspaceFailure;
-  authReady: boolean; onSend: (text: string) => void; onCitation: (citation: Citation, all: Citation[]) => void;
+  authReady: boolean; onSend: (text: string) => Promise<boolean> | void; onStop?: () => void; onDismissFailure?: () => void;
+  onVote?: (messageId: string, rating: "up" | "down") => Promise<void>;
+  onCitation: (citation: Citation, all: Citation[]) => void;
   onPin: (text: string, citations?: Citation[]) => Promise<void>; onAudio: (audio: AudioOverview) => void; onFailure: (error: unknown) => void;
 }) {
   const [tab, setTab] = useState<number | null>(null);
@@ -38,14 +48,18 @@ export function ChatWorkspacePanel({ notebookId, messages, scope, busy, failure,
   const [pending, setPending] = useState(false);
   const [pinned, setPinned] = useState<Set<string>>(new Set());
   const [expandedCitations, setExpandedCitations] = useState<Set<string>>(new Set());
+  const scrollBox = useRef<HTMLDivElement>(null);
+  const stickToBottom = useRef(true);
   const end = useRef<HTMLDivElement>(null);
   const generation = useRef<AbortController | null>(null);
   const selected = STUDIO.find((entry) => entry.type === tab);
   const artifact = artifacts.find((entry) => entry.type === selected?.serverType);
-  const locked = !authReady || failure?.status === 429 || failure?.status === 403 || failure?.code === "DEMO_OFFLINE";
+  const locked = !authReady || failure?.status === 401 || failure?.code === "DEMO_OFFLINE";
 
   useEffect(() => {
-    if (tab === null) end.current?.scrollIntoView({ block: "end" });
+    if (tab === null && stickToBottom.current) {
+      end.current?.scrollIntoView({ block: "end" });
+    }
   }, [messages, tab]);
 
   useEffect(() => {
@@ -105,6 +119,11 @@ export function ChatWorkspacePanel({ notebookId, messages, scope, busy, failure,
             {failure.message} {failure.resetAtUtc && `Resets ${new Date(failure.resetAtUtc).toLocaleString()}.`}
           </span>
           {(failure.status === 401 || failure.status === 429) && <Link href="/invite" className="font-medium underline">Use invite token</Link>}
+          {onDismissFailure && (
+            <button type="button" aria-label="Dismiss error" onClick={onDismissFailure} className="rounded p-0.5 hover:bg-rose-500/20">
+              <X size={14} />
+            </button>
+          )}
         </div>
       )}
 
@@ -127,7 +146,16 @@ export function ChatWorkspacePanel({ notebookId, messages, scope, busy, failure,
         </div>
       ) : (
         <>
-          <div aria-live="polite" className="min-h-0 flex-1 overflow-y-auto px-3 pt-4 sm:px-5">
+          <div
+            ref={scrollBox}
+            aria-live="polite"
+            onScroll={() => {
+              const el = scrollBox.current;
+              if (!el) return;
+              stickToBottom.current = el.scrollHeight - el.scrollTop - el.clientHeight < 64;
+            }}
+            className="min-h-0 flex-1 overflow-y-auto px-3 pt-4 sm:px-5"
+          >
             <div className="mx-auto flex max-w-3xl min-w-0 flex-col gap-3">
               {messages.length === 0 && !busy && authReady && (
                 <div className="ws-card mt-4 p-4 sm:p-6">
@@ -156,10 +184,28 @@ export function ChatWorkspacePanel({ notebookId, messages, scope, busy, failure,
                       <span className="inline-flex items-center gap-1 rounded border border-indigo-500/40 bg-indigo-500/10 px-2 py-0.5 font-mono text-[11px] tabular-nums text-tone-indigo">
                         <Sparkles size={13} /> {message.metrics ? `${message.metrics.provider} · ${message.metrics.retrievalMs} ms${message.metrics.fullContextUsed ? " · Full context" : message.metrics.reranked ? " · Reranked" : ""}` : "DocMind"}
                       </span>
-                      {message.content && <button type="button" className="ws-button" disabled={pinned.has(message.id)}
-                        onClick={() => void pin(message.id, message.content, message.citations)}>
-                        <BookmarkPlus size={13} /> {pinned.has(message.id) ? "Saved" : "Pin to Note"}
-                      </button>}
+                      {message.content && (
+                        <div className="flex items-center gap-1">
+                          {onVote && !busy && (
+                            <>
+                              <button type="button" aria-label="Helpful answer" aria-pressed={message.feedback?.rating === "up"}
+                                onClick={() => void onVote(message.id, "up")}
+                                className={`ws-button px-1.5 ${message.feedback?.rating === "up" ? "border-emerald-500/50 text-tone-emerald" : ""}`}>
+                                <ThumbsUp size={13} />
+                              </button>
+                              <button type="button" aria-label="Unhelpful answer" aria-pressed={message.feedback?.rating === "down"}
+                                onClick={() => void onVote(message.id, "down")}
+                                className={`ws-button px-1.5 ${message.feedback?.rating === "down" ? "border-rose-500/50 text-tone-rose" : ""}`}>
+                                <ThumbsDown size={13} />
+                              </button>
+                            </>
+                          )}
+                          <button type="button" className="ws-button" disabled={pinned.has(message.id)}
+                            onClick={() => void pin(message.id, message.content, message.citations)}>
+                            <BookmarkPlus size={13} /> {pinned.has(message.id) ? "Saved" : "Pin to Note"}
+                          </button>
+                        </div>
+                      )}
                     </div>
                     <div className="whitespace-pre-wrap break-words text-sm leading-relaxed">
                       {message.content ? <CitedText message={message} onCitation={onCitation} /> : <span className="text-ws-muted">Preparing an answer…</span>}
@@ -215,13 +261,28 @@ export function ChatWorkspacePanel({ notebookId, messages, scope, busy, failure,
             <div ref={end} />
           </div>
           <form className="mx-3 my-4 flex min-w-0 items-center gap-2 rounded-xl border border-ws-line bg-ws-card p-2 sm:mx-5"
-            onSubmit={(event) => { event.preventDefault(); if (!query.trim()) return; onSend(query); setQuery(""); }}>
+            onSubmit={(event) => {
+              event.preventDefault();
+              const submitted = query;
+              if (!submitted.trim() || busy) return;
+              stickToBottom.current = true;
+              setQuery("");
+              void Promise.resolve(onSend(submitted)).then((restore) => {
+                if (restore) setQuery((current) => current || submitted);
+              });
+            }}>
             <input value={query} onChange={(event) => setQuery(event.target.value)} aria-label="Ask across selected sources"
               disabled={locked || !scope.documentIds.length} placeholder={scope.documentIds.length ? `Ask across ${scope.selectedNodeIds?.length ?? scope.documentIds.length} selected sources…` : "Choose sources to start a chat"}
               className="min-w-0 flex-1 bg-transparent px-1.5 text-sm placeholder:text-ws-muted" />
-            <button type="submit" className="ws-button ws-primary" disabled={busy || locked || !query.trim() || !scope.documentIds.length}>
-              <Send size={14} /> Send
-            </button>
+            {busy && onStop ? (
+              <button type="button" onClick={onStop} className="ws-button border-rose-500/50 text-tone-rose">
+                <Square size={12} /> Stop
+              </button>
+            ) : (
+              <button type="submit" className="ws-button ws-primary" disabled={busy || locked || !query.trim() || !scope.documentIds.length}>
+                <Send size={14} /> Send
+              </button>
+            )}
           </form>
         </>
       )}

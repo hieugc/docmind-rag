@@ -107,10 +107,23 @@ export function useInspectorPolling({
 
   // Only refresh the inspected page payload when the selected document itself is still running,
   // preventing background jobs in other documents from clobbering active Markdown edits.
+  // Pause polling while the tab is hidden.
   useEffect(() => {
     if (!anyDocActive) return;
-    const timer = window.setInterval(() => refreshInspector(selectedDocActive), 3000);
-    return () => window.clearInterval(timer);
+    const tick = () => {
+      if (typeof document === "undefined" || !document.hidden) {
+        refreshInspector(selectedDocActive);
+      }
+    };
+    const timer = window.setInterval(tick, 3000);
+    const onVisibility = () => {
+      if (!document.hidden) refreshInspector(selectedDocActive);
+    };
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", onVisibility);
+    };
   }, [anyDocActive, refreshInspector, selectedDocActive]);
 
   return {

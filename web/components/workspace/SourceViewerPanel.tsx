@@ -34,10 +34,12 @@ export function SourceViewerPanel({ citation, siblings, answer, isAdmin = true, 
   const [status, setStatus] = useState<{ chunkId: string; text: string } | null>(null);
   const [working, setWorking] = useState(false);
   const [ocrPagesState, setOcrPagesState] = useState<{ documentId: string; pages: number[] } | null>(null);
-  const [previewError, setPreviewError] = useState<string>();
+  const previewKey = `${path}:${page}`;
+  const [previewErrorState, setPreviewErrorState] = useState<{ key: string; message: string }>();
+  const previewError = previewErrorState?.key === previewKey ? previewErrorState.message : undefined;
   const handlePdfError = useCallback((error: unknown) => {
-    setPreviewError(error instanceof Error ? error.message : "The PDF could not be rendered.");
-  }, []);
+    setPreviewErrorState({ key: previewKey, message: error instanceof Error ? error.message : "The PDF could not be rendered." });
+  }, [previewKey]);
   const chunk = citation.chunkId ? chunks.find((item) => item.id === citation.chunkId) : undefined;
   const draft = draftEdit?.chunkId === citation.chunkId ? draftEdit.text : (chunk?.content ?? "");
   const statusText = status?.chunkId === citation.chunkId ? status.text : "";
@@ -261,7 +263,29 @@ function XmlEvidence({ path, xpath, onFailure }: { path: string; xpath?: string 
       if (request.signal.aborted) return;
       const document = new DOMParser().parseFromString(decodeXml(source), "application/xml");
       if (document.querySelector("parsererror")) throw new Error("XML preview is unavailable for this document.");
-      const matched = xpath ? document.evaluate(xpath, document, null, XPathResult.FIRST_ORDERED_NODE_TYPE, null).singleNodeValue : null;
+      const root = document.documentElement;
+      const nsMap = new Map<string, string>();
+      if (root) {
+        for (const attr of Array.from(root.attributes)) {
+          if (attr.name === "xmlns") nsMap.set("", attr.value);
+          else if (attr.name.startsWith("xmlns:")) nsMap.set(attr.name.slice(6), attr.value);
+        }
+      }
+      const baseResolver = document.createNSResolver(root ?? document);
+      const nsResolver: XPathNSResolver = {
+        lookupNamespaceURI(prefix: string | null): string | null {
+          if (!prefix) return nsMap.get("") ?? root?.namespaceURI ?? null;
+          return nsMap.get(prefix) ?? baseResolver.lookupNamespaceURI(prefix) ?? null;
+        },
+      };
+      let matched: Node | null = null;
+      if (xpath) {
+        try {
+          matched = document.evaluate(xpath, document, nsResolver, XPathResult.FIRST_ORDERED_NODE_TYPE, null).singleNodeValue;
+        } catch {
+          matched = null;
+        }
+      }
       const output: XmlLine[] = [];
       function walk(element: Element, depth: number) {
         if (output.length >= 2400 || depth > 120) return;

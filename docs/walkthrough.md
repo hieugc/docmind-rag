@@ -1342,6 +1342,20 @@ Baseline `3bca1e7`. Approved order: A (quote evidence and compatibility), then B
   - `web/`: `pnpm lint` (0 errors, 0 warnings), `pnpm typecheck`, `pnpm test:contracts` (**41/41 passed**), `pnpm build`, `pnpm build:cloudflare`, `legacy-scan` (**0 findings**).
   - `cloudflare/`: `tsc --noEmit` and `npm test` (**30/30 passed**).
 
+### Wave 4 — Frontend Polish, Edge Atomic Swap & UI Parity (`P1.13`–`P1.15`, `P1.18`, P2 Web Polish)
+
+- **P1.13 (Chat Stream & Feedback):** Added Stop button (`stop()`), synchronous double-submit guard, `429`/`403` input unlock (preserving lock for `!authReady`, `401`, `DEMO_OFFLINE`), pre-token error query restoration, `try/catch` around `JSON.parse` in `chatStream.ts`, smart `stickToBottom` follow-scroll, 👍/👎 feedback voting (`voteFeedback` + `messageId` capture on `done`), and safe inline `` `code` `` / `**bold**` React rendering in `CitedText`.
+- **P1.14 (Upload Queue & Polling Resilience):** Added transient `5xx`/`429`/network exponential backoff and `document.hidden` visibility pause in `waitForJob`; enabled canceling active `"uploading"`/`"processing"` items in `uploadQueue.ts` `dismissOrCancel` and isolated `onFileSettled` callbacks with `Promise.resolve(...).catch(() => {})`; canceled active queue items when deleting the active notebook.
+- **P1.15 (PdfCanvas & Accessible Confirm Dialogs):** Serialized `PdfCanvas` `RenderTask` via `activeRenderRef` (`cancel()` + `await promise.catch(() => {})`), debounced `ResizeObserver` by `120ms`, called `sourcePage?.cleanup()` in `finally`, and reset `previewError` per `${path}:${page}` key; added reusable `<dialog>` `ConfirmDialog` for notebook deletion (`NotebooksPanel.tsx`) and OCR Inspector purge (`OcrInspectorPanel.tsx`).
+- **P1.18 & P2 Web Polish:** Changed `cloudflare/src/libraryRetrieval.ts` `signatures` to `Map<number, Set<string>>` so orphan Vectorize hits sharing a `rowid` cannot overwrite valid hits; added `XPathNSResolver` in `SourceViewerPanel.tsx` `XmlEvidence` for namespaced XML; synced `Mindmap.tsx` Mermaid theme with `prefers-color-scheme`; paused `useInspectorPolling.ts` when `document.hidden`.
+- **Full Verification (`bash scripts/verify.sh` — `EXIT=0`):**
+  - Release build: **0 Warning(s), 0 Error(s)**.
+  - `DocMind.UnitTests`: **195 passed, 0 failed, 0 skipped**.
+  - `DocMind.IntegrationTests`: **312 passed, 0 failed, 7 skipped** (external fixtures: `AdaptivePdfTests` x2, `PdfRegionTests` x2, `DurableStorageTests` MinIO x1, `IngestionSecurityTests` LibreOffice x1, `TimeClocksLayoutTests` x1).
+  - `web/`: `pnpm lint` (0 errors, 0 warnings), `pnpm typecheck`, `pnpm test:contracts` (**43/43 passed**), `pnpm build`, `pnpm build:cloudflare`, `legacy-scan` (**0 findings**).
+  - `cloudflare/`: `tsc --noEmit` and `npm test` (**31/31 passed**).
+  - Pending live acceptance: visual browser check of `/`, `/manage` (`NotebooksPanel`, `OcrInspectorPanel`), and `/hoi-dap-tai-lieu` against a running API + Worker.
+
 ### Wave 3 — Retrieval Quality & Scale-Out (`P0.2`, `P0.10`, `P1.4`, `P1.6`, `P1.7`, `P1.10`–`P1.12`)
 
 - **P0.2 & P0.10 (EmbeddingSignature, HNSW `iterative_scan`, stale vector nulling):** Added `EmbeddingSignature` on `documents` and `ActiveEmbeddingSignature` on `system_settings` via EF migration `Wave3ScaleAndRetrieval`, requiring `confirmReindex=true` when switching embedding spaces while active indexed docs exist and validating baseline embeddings on `ResetToDefaultsAsync`; removed redundant Stage 4 object-storage vector JSON; enabled `SET LOCAL hnsw.iterative_scan = relaxed_order; SET LOCAL hnsw.ef_search = 100;` on vector queries; nulled `Embedding`/`SummaryEmbedding` on superseded/dismissed documents.
@@ -1354,6 +1368,20 @@ Baseline `3bca1e7`. Approved order: A (quote evidence and compatibility), then B
   - `DocMind.IntegrationTests`: **312 passed, 0 failed, 7 skipped** (external fixtures: `AdaptivePdfTests` x2, `PdfRegionTests` x2, `DurableStorageTests` MinIO x1, `IngestionSecurityTests` LibreOffice x1, `TimeClocksLayoutTests` x1).
   - `web/`: `pnpm lint` (0 errors, 0 warnings), `pnpm typecheck`, `pnpm test:contracts` (**41/41 passed**), `pnpm build`, `pnpm build:cloudflare`, `legacy-scan` (**0 findings**).
   - `cloudflare/`: `tsc --noEmit` and `npm test` (**30/30 passed**).
+
+### Wave 4 — Frontend Polish, Edge Atomic Swap & UI Parity (`P1.13`–`P1.15`, `P1.18`, P2 Web Polish)
+
+- **P1.13 (Chat Stream & Feedback):** Added Stop button (`stop()`), synchronous double-submit guard, `429`/`403` input unlock (preserving lock for `!authReady`, `401`, `DEMO_OFFLINE`), pre-token error query restoration, `try/catch` around `JSON.parse` in `chatStream.ts`, smart `stickToBottom` follow-scroll, 👍/👎 feedback voting (`voteFeedback` + `messageId` capture on `done`), and safe inline `` `code` `` / `**bold**` React rendering in `CitedText`.
+- **P1.14 (Upload Queue & Polling Resilience):** Added transient `5xx`/`429`/network exponential backoff and `document.hidden` visibility pause in `waitForJob`; enabled canceling active `"uploading"`/`"processing"` items in `uploadQueue.ts` `dismissOrCancel` and isolated `onFileSettled` callbacks with `Promise.resolve(...).catch(() => {})`; canceled active queue items when deleting the active notebook.
+- **P1.15 (PdfCanvas & Accessible Confirm Dialogs):** Serialized `PdfCanvas` `RenderTask` via `activeRenderRef` (`cancel()` + `await promise.catch(() => {})`), debounced `ResizeObserver` by `120ms`, called `sourcePage?.cleanup()` in `finally`, and reset `previewError` per `${path}:${page}` key; added reusable `<dialog>` `ConfirmDialog` for notebook deletion (`NotebooksPanel.tsx`) and OCR Inspector purge (`OcrInspectorPanel.tsx`).
+- **P1.18 & P2 Web Polish:** Changed `cloudflare/src/libraryRetrieval.ts` `signatures` to `Map<number, Set<string>>` so orphan Vectorize hits sharing a `rowid` cannot overwrite valid hits; added `XPathNSResolver` in `SourceViewerPanel.tsx` `XmlEvidence` for namespaced XML; synced `Mindmap.tsx` Mermaid theme with `prefers-color-scheme`; paused `useInspectorPolling.ts` when `document.hidden`.
+- **Full Verification (`bash scripts/verify.sh` — `EXIT=0`):**
+  - Release build: **0 Warning(s), 0 Error(s)**.
+  - `DocMind.UnitTests`: **195 passed, 0 failed, 0 skipped**.
+  - `DocMind.IntegrationTests`: **312 passed, 0 failed, 7 skipped** (external fixtures: `AdaptivePdfTests` x2, `PdfRegionTests` x2, `DurableStorageTests` MinIO x1, `IngestionSecurityTests` LibreOffice x1, `TimeClocksLayoutTests` x1).
+  - `web/`: `pnpm lint` (0 errors, 0 warnings), `pnpm typecheck`, `pnpm test:contracts` (**43/43 passed**), `pnpm build`, `pnpm build:cloudflare`, `legacy-scan` (**0 findings**).
+  - `cloudflare/`: `tsc --noEmit` and `npm test` (**31/31 passed**).
+  - Pending live acceptance: visual browser check of `/`, `/manage` (`NotebooksPanel`, `OcrInspectorPanel`), and `/hoi-dap-tai-lieu` against a running API + Worker.
   - Pending live operational steps: re-import D1 `passages` with `export-library.py`, set `EDGE_SHARED_SECRET` / `Api__EdgeSharedSecret` in production, and visually verify `/manage` in browser against a running API.
 
 ### Wave 2 — Ingestion Reliability & Cost Control (`P0.4`, `P0.6`, `P0.9`, `P1.1`, `P1.2`, `P1.3`, `P1.5`, `P1.8`)
@@ -1373,6 +1401,20 @@ Baseline `3bca1e7`. Approved order: A (quote evidence and compatibility), then B
   - `web/`: `pnpm lint` (0 errors, 0 warnings), `pnpm typecheck`, `pnpm test:contracts` (**41/41 passed**), `pnpm build`, `pnpm build:cloudflare`, `legacy-scan` (**0 findings**).
   - `cloudflare/`: `tsc --noEmit` and `npm test` (**30/30 passed**).
 
+### Wave 4 — Frontend Polish, Edge Atomic Swap & UI Parity (`P1.13`–`P1.15`, `P1.18`, P2 Web Polish)
+
+- **P1.13 (Chat Stream & Feedback):** Added Stop button (`stop()`), synchronous double-submit guard, `429`/`403` input unlock (preserving lock for `!authReady`, `401`, `DEMO_OFFLINE`), pre-token error query restoration, `try/catch` around `JSON.parse` in `chatStream.ts`, smart `stickToBottom` follow-scroll, 👍/👎 feedback voting (`voteFeedback` + `messageId` capture on `done`), and safe inline `` `code` `` / `**bold**` React rendering in `CitedText`.
+- **P1.14 (Upload Queue & Polling Resilience):** Added transient `5xx`/`429`/network exponential backoff and `document.hidden` visibility pause in `waitForJob`; enabled canceling active `"uploading"`/`"processing"` items in `uploadQueue.ts` `dismissOrCancel` and isolated `onFileSettled` callbacks with `Promise.resolve(...).catch(() => {})`; canceled active queue items when deleting the active notebook.
+- **P1.15 (PdfCanvas & Accessible Confirm Dialogs):** Serialized `PdfCanvas` `RenderTask` via `activeRenderRef` (`cancel()` + `await promise.catch(() => {})`), debounced `ResizeObserver` by `120ms`, called `sourcePage?.cleanup()` in `finally`, and reset `previewError` per `${path}:${page}` key; added reusable `<dialog>` `ConfirmDialog` for notebook deletion (`NotebooksPanel.tsx`) and OCR Inspector purge (`OcrInspectorPanel.tsx`).
+- **P1.18 & P2 Web Polish:** Changed `cloudflare/src/libraryRetrieval.ts` `signatures` to `Map<number, Set<string>>` so orphan Vectorize hits sharing a `rowid` cannot overwrite valid hits; added `XPathNSResolver` in `SourceViewerPanel.tsx` `XmlEvidence` for namespaced XML; synced `Mindmap.tsx` Mermaid theme with `prefers-color-scheme`; paused `useInspectorPolling.ts` when `document.hidden`.
+- **Full Verification (`bash scripts/verify.sh` — `EXIT=0`):**
+  - Release build: **0 Warning(s), 0 Error(s)**.
+  - `DocMind.UnitTests`: **195 passed, 0 failed, 0 skipped**.
+  - `DocMind.IntegrationTests`: **312 passed, 0 failed, 7 skipped** (external fixtures: `AdaptivePdfTests` x2, `PdfRegionTests` x2, `DurableStorageTests` MinIO x1, `IngestionSecurityTests` LibreOffice x1, `TimeClocksLayoutTests` x1).
+  - `web/`: `pnpm lint` (0 errors, 0 warnings), `pnpm typecheck`, `pnpm test:contracts` (**43/43 passed**), `pnpm build`, `pnpm build:cloudflare`, `legacy-scan` (**0 findings**).
+  - `cloudflare/`: `tsc --noEmit` and `npm test` (**31/31 passed**).
+  - Pending live acceptance: visual browser check of `/`, `/manage` (`NotebooksPanel`, `OcrInspectorPanel`), and `/hoi-dap-tai-lieu` against a running API + Worker.
+
 ### Wave 3 — Retrieval Quality & Scale-Out (`P0.2`, `P0.10`, `P1.4`, `P1.6`, `P1.7`, `P1.10`–`P1.12`)
 
 - **P0.2 & P0.10 (EmbeddingSignature, HNSW `iterative_scan`, stale vector nulling):** Added `EmbeddingSignature` on `documents` and `ActiveEmbeddingSignature` on `system_settings` via EF migration `Wave3ScaleAndRetrieval`, requiring `confirmReindex=true` when switching embedding spaces while active indexed docs exist and validating baseline embeddings on `ResetToDefaultsAsync`; removed redundant Stage 4 object-storage vector JSON; enabled `SET LOCAL hnsw.iterative_scan = relaxed_order; SET LOCAL hnsw.ef_search = 100;` on vector queries; nulled `Embedding`/`SummaryEmbedding` on superseded/dismissed documents.
@@ -1385,3 +1427,17 @@ Baseline `3bca1e7`. Approved order: A (quote evidence and compatibility), then B
   - `DocMind.IntegrationTests`: **312 passed, 0 failed, 7 skipped** (external fixtures: `AdaptivePdfTests` x2, `PdfRegionTests` x2, `DurableStorageTests` MinIO x1, `IngestionSecurityTests` LibreOffice x1, `TimeClocksLayoutTests` x1).
   - `web/`: `pnpm lint` (0 errors, 0 warnings), `pnpm typecheck`, `pnpm test:contracts` (**41/41 passed**), `pnpm build`, `pnpm build:cloudflare`, `legacy-scan` (**0 findings**).
   - `cloudflare/`: `tsc --noEmit` and `npm test` (**30/30 passed**).
+
+### Wave 4 — Frontend Polish, Edge Atomic Swap & UI Parity (`P1.13`–`P1.15`, `P1.18`, P2 Web Polish)
+
+- **P1.13 (Chat Stream & Feedback):** Added Stop button (`stop()`), synchronous double-submit guard, `429`/`403` input unlock (preserving lock for `!authReady`, `401`, `DEMO_OFFLINE`), pre-token error query restoration, `try/catch` around `JSON.parse` in `chatStream.ts`, smart `stickToBottom` follow-scroll, 👍/👎 feedback voting (`voteFeedback` + `messageId` capture on `done`), and safe inline `` `code` `` / `**bold**` React rendering in `CitedText`.
+- **P1.14 (Upload Queue & Polling Resilience):** Added transient `5xx`/`429`/network exponential backoff and `document.hidden` visibility pause in `waitForJob`; enabled canceling active `"uploading"`/`"processing"` items in `uploadQueue.ts` `dismissOrCancel` and isolated `onFileSettled` callbacks with `Promise.resolve(...).catch(() => {})`; canceled active queue items when deleting the active notebook.
+- **P1.15 (PdfCanvas & Accessible Confirm Dialogs):** Serialized `PdfCanvas` `RenderTask` via `activeRenderRef` (`cancel()` + `await promise.catch(() => {})`), debounced `ResizeObserver` by `120ms`, called `sourcePage?.cleanup()` in `finally`, and reset `previewError` per `${path}:${page}` key; added reusable `<dialog>` `ConfirmDialog` for notebook deletion (`NotebooksPanel.tsx`) and OCR Inspector purge (`OcrInspectorPanel.tsx`).
+- **P1.18 & P2 Web Polish:** Changed `cloudflare/src/libraryRetrieval.ts` `signatures` to `Map<number, Set<string>>` so orphan Vectorize hits sharing a `rowid` cannot overwrite valid hits; added `XPathNSResolver` in `SourceViewerPanel.tsx` `XmlEvidence` for namespaced XML; synced `Mindmap.tsx` Mermaid theme with `prefers-color-scheme`; paused `useInspectorPolling.ts` when `document.hidden`.
+- **Full Verification (`bash scripts/verify.sh` — `EXIT=0`):**
+  - Release build: **0 Warning(s), 0 Error(s)**.
+  - `DocMind.UnitTests`: **195 passed, 0 failed, 0 skipped**.
+  - `DocMind.IntegrationTests`: **312 passed, 0 failed, 7 skipped** (external fixtures: `AdaptivePdfTests` x2, `PdfRegionTests` x2, `DurableStorageTests` MinIO x1, `IngestionSecurityTests` LibreOffice x1, `TimeClocksLayoutTests` x1).
+  - `web/`: `pnpm lint` (0 errors, 0 warnings), `pnpm typecheck`, `pnpm test:contracts` (**43/43 passed**), `pnpm build`, `pnpm build:cloudflare`, `legacy-scan` (**0 findings**).
+  - `cloudflare/`: `tsc --noEmit` and `npm test` (**31/31 passed**).
+  - Pending live acceptance: visual browser check of `/`, `/manage` (`NotebooksPanel`, `OcrInspectorPanel`), and `/hoi-dap-tai-lieu` against a running API + Worker.

@@ -5,6 +5,7 @@ import { ShieldAlert } from "lucide-react";
 import { apiJson, apiRequest, checkEngineReadiness, jsonBody, reprocessDocument } from "../workspace/api";
 import type { EngineStatus, IngestionStageName } from "../workspace/types";
 import { useGlobalUploadQueue } from "../workspace/useGlobalUploadQueue";
+import { ConfirmDialog } from "../ui/ConfirmDialog";
 import { ChunkEditorPane } from "./notebooks/ChunkEditorPane";
 import { DocumentQueueList } from "./notebooks/DocumentQueueList";
 import { NotebookSidebar } from "./notebooks/NotebookSidebar";
@@ -39,6 +40,7 @@ export function NotebooksPanel({ initialNotebookId, onNotebookChange }: Notebook
   const [stageByDoc, setStageByDoc] = useState<Record<string, IngestionStageName>>({});
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [pendingDeleteNotebook, setPendingDeleteNotebook] = useState<{ id: string; title: string } | null>(null);
   const [engineStatus, setEngineStatus] = useState<EngineStatus>();
   const fileInputRef = useRef<HTMLInputElement>(null);
 
@@ -196,6 +198,9 @@ export function NotebooksPanel({ initialNotebookId, onNotebookChange }: Notebook
 
   const handleDeleteNotebook = async (id: string) => {
     setError(null);
+    if (activeNotebookId === id) {
+      for (const item of uploadQueue) dismissQueueItem(item.id);
+    }
     try {
       await apiRequest(`/api/notebooks/${id}`, { method: "DELETE" });
       const remaining = notebooks.filter((n) => n.id !== id);
@@ -386,7 +391,10 @@ export function NotebooksPanel({ initialNotebookId, onNotebookChange }: Notebook
           showCreateNb={showCreateNb}
           onToggleCreate={() => setShowCreateNb((value) => !value)}
           onSelectNotebook={(id) => void handleSelectNotebook(id)}
-          onDeleteNotebook={(id) => void handleDeleteNotebook(id)}
+          onDeleteNotebook={(id) => {
+            const target = notebooks.find((n) => n.id === id);
+            setPendingDeleteNotebook({ id, title: target?.title || "this notebook" });
+          }}
         />
 
         <DocumentQueueList
@@ -436,6 +444,19 @@ export function NotebooksPanel({ initialNotebookId, onNotebookChange }: Notebook
           onReOcrPage={(page) => void handleReOcrPage(page)}
         />
       </div>
+
+      <ConfirmDialog
+        open={pendingDeleteNotebook !== null}
+        title="Delete notebook?"
+        description={`Delete "${pendingDeleteNotebook?.title ?? ""}" and remove its workspace documents? This cannot be undone.`}
+        confirmLabel="Delete notebook"
+        onCancel={() => setPendingDeleteNotebook(null)}
+        onConfirm={() => {
+          const targetId = pendingDeleteNotebook?.id;
+          setPendingDeleteNotebook(null);
+          if (targetId) void handleDeleteNotebook(targetId);
+        }}
+      />
     </div>
   );
 }

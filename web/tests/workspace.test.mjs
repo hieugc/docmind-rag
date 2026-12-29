@@ -827,3 +827,63 @@ test("library conversation sends bounded history to the same-origin POST stream 
   events.pop();
   await assert.rejects(client.streamLibrary("test","",[],signal,()=>{}), /interrupted/);
 });
+
+test("readChatStream surfaces friendly error on malformed JSON frames and preserves messageId on done", async () => {
+  const { readChatStream } = await import("../components/workspace/chatStream.ts");
+  const badSse = 'data: {"type":"token","delta":"Hello "}\n\ndata: {broken-json\n\n';
+  await assert.rejects(
+    readChatStream(new Response(badSse, { headers: { "Content-Type": "text/event-stream" } }), () => {}),
+    /malformed stream data/i,
+  );
+  const goodSse = 'data: {"type":"token","delta":"Hello "}\n\ndata: {"type":"done","messageId":"msg-123"}\n\n';
+  const events = [];
+  await readChatStream(new Response(goodSse, { headers: { "Content-Type": "text/event-stream" } }), (event) => {
+    events.push(event);
+  });
+  assert.deepEqual(events, [
+    { type: "token", delta: "Hello " },
+    { type: "done", messageId: "msg-123" },
+  ]);
+});
+
+test("uploadQueueController isolates onFileSettled errors and allows canceling active uploads", async () => {
+  const { createUploadQueueController } = await import("../components/workspace/uploadQueue.ts");
+  let latest = [];
+  let releaseFirst;
+  const firstStarted = new Promise((resolve) => {
+    releaseFirst = resolve;
+  });
+  let abortedFirst = false;
+
+  const controller = createUploadQueueController({
+    autoClearDelayMs: 60_000,
+    onChange: (items) => { latest = items; },
+    onFileSettled: async () => { throw new Error("UI refresh failed"); },
+    enqueueFile: async (file, _nb, signal) => {
+      if (file.name === "a.pdf") {
+        signal?.addEventListener("abort", () => { abortedFirst = true; }, { once: true });
+        releaseFirst();
+        await new Promise((_, reject) => {
+          signal?.addEventListener("abort", () => reject(new DOMException("Aborted", "AbortError")), { once: true });
+        });
+      }
+      return { id: "doc-b", status: "Ready" };
+    },
+    pollJob: async () => "Ready",
+  });
+
+  const fileA = new File(["a"], "a.pdf", { type: "application/pdf" });
+  const fileB = new File(["b"], "b.pdf", { type: "application/pdf" });
+  const drainPromise = controller.enqueue([fileA, fileB], "nb-1");
+  await firstStarted;
+  const activeItem = latest.find((item) => item.fileName === "a.pdf");
+  assert.equal(activeItem?.status, "uploading");
+  controller.dismissOrCancel(activeItem.id);
+  await drainPromise;
+
+  assert.equal(abortedFirst, true);
+  assert.equal(latest.some((item) => item.fileName === "a.pdf"), false);
+  const bItem = latest.find((item) => item.fileName === "b.pdf");
+  assert.equal(bItem?.status, "ready");
+  controller.dispose();
+});

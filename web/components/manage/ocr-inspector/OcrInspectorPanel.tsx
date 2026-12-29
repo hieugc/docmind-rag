@@ -3,6 +3,7 @@
 import { useCallback, useMemo, useState } from "react";
 import { AlertCircle, Loader2, ScanSearch } from "lucide-react";
 import { useAdminAuth } from "@/lib/useAdminAuth";
+import { ConfirmDialog } from "../../ui/ConfirmDialog";
 import { PipelineStagePills } from "../PipelineStagePills";
 import { InspectorFilterToolbar } from "./InspectorFilterToolbar";
 import { PageDetectionCanvas } from "./PageDetectionCanvas";
@@ -164,6 +165,8 @@ export function OcrInspectorPanel({ initialDocumentId, initialPage }: OcrInspect
     }
   }
 
+  const [confirmPurgeOpen, setConfirmPurgeOpen] = useState(false);
+
   async function handlePurgeDocument() {
     if (!selectedDocId || workingAction !== null) return;
     setWorkingAction("purge");
@@ -231,7 +234,7 @@ export function OcrInspectorPanel({ initialDocumentId, initialPage }: OcrInspect
         onReprocessStageChange={setReprocessStage}
         onReprocess={() => void handleReprocess()}
         onReOcrPage={() => void handleReOcrPage()}
-        onPurge={() => void handlePurgeDocument()}
+        onPurge={() => setConfirmPurgeOpen(true)}
       />
 
       {error && (
@@ -355,6 +358,19 @@ export function OcrInspectorPanel({ initialDocumentId, initialPage }: OcrInspect
           )
         )}
       </div>
+
+      <ConfirmDialog
+        open={confirmPurgeOpen}
+        title="Purge document permanently?"
+        description={`Permanently purge "${selectedDoc?.fileName ?? "this document"}"? Its chunks and vector embeddings will be removed while OCR diagnostic logs are retained.`}
+        confirmLabel="Purge permanently"
+        busy={workingAction === "purge"}
+        onCancel={() => setConfirmPurgeOpen(false)}
+        onConfirm={() => {
+          setConfirmPurgeOpen(false);
+          void handlePurgeDocument();
+        }}
+      />
     </div>
   );
 }

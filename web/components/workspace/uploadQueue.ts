@@ -162,7 +162,9 @@ export function createUploadQueueController(options: UploadQueueControllerOption
               status: "ready",
               detail: response.deduplicated ? "Ready (already indexed)" : "Ready",
             });
-            if (settled && options.onFileSettled) await options.onFileSettled(settled);
+            if (settled && options.onFileSettled) {
+              await Promise.resolve(options.onFileSettled(settled)).catch(() => {});
+            }
             scheduleAutoClear(next.id);
             continue;
           }
@@ -190,7 +192,9 @@ export function createUploadQueueController(options: UploadQueueControllerOption
             status: "ready",
             detail: summary || "Ready",
           });
-          if (readyItem && options.onFileSettled) await options.onFileSettled(readyItem);
+          if (readyItem && options.onFileSettled) {
+            await Promise.resolve(options.onFileSettled(readyItem)).catch(() => {});
+          }
           scheduleAutoClear(next.id);
         } catch (error) {
           if (disposed || abort.signal.aborted || (error instanceof DOMException && error.name === "AbortError")) {
@@ -204,7 +208,9 @@ export function createUploadQueueController(options: UploadQueueControllerOption
             error: failure.message,
             statusCode: failure.status,
           });
-          if (failedItem && options.onFileSettled) await options.onFileSettled(failedItem);
+          if (failedItem && options.onFileSettled) {
+            await Promise.resolve(options.onFileSettled(failedItem)).catch(() => {});
+          }
         } finally {
           if (activeAbort === abort) activeAbort = null;
         }
@@ -240,6 +246,12 @@ export function createUploadQueueController(options: UploadQueueControllerOption
     dismissOrCancel: (id: string) => {
       const target = items.find((item) => item.id === id);
       if (!target) return;
+      if (target.status === "uploading" || target.status === "processing") {
+        activeAbort?.abort();
+        activeAbort = null;
+        removeItem(id);
+        return;
+      }
       if (target.status === "queued" || target.status === "ready" || target.status === "failed") {
         removeItem(id);
       }

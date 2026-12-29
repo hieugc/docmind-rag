@@ -441,3 +441,37 @@ test("streamed request body exceeding 24 KiB without Content-Length returns 413"
   }), f.env);
   assert.equal(res.status, 413);
 });
+
+test("orphan Vectorize hit sharing a rowid does not overwrite a valid signature", async t => {
+  const f = fixture(t);
+  const cookie = await login(f);
+  const doc = "freight";
+  const loc = "Trang 1";
+  const content = "Northwind invoice terms Net 30";
+  f.db.prepare("INSERT INTO passages(document,location,content,search_content) VALUES(?,?,?,?)")
+    .run(doc, loc, content, normalize(content));
+  const row = f.db.prepare("SELECT rowid AS id FROM passages LIMIT 1").get();
+  const hash = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(JSON.stringify([doc, loc, content])));
+  const validSig = Array.from(new Uint8Array(hash, 0, 12), b => b.toString(16).padStart(2, "0")).join("");
+  const orphanSig = "0".repeat(24);
+  f.env.AI = {
+    run: async (model) => {
+      if (model === "@cf/baai/bge-m3") return { data: [Array(1024).fill(0.1)] };
+      return { choices: [{ message: { content: "Net 30 [1]" } }] };
+    },
+  };
+  f.env.VECTORS = {
+    query: async () => ({
+      matches: [
+        { id: `${row.id}:${validSig}`, score: 0.9 },
+        { id: `${row.id}:${orphanSig}`, score: 0.95 },
+      ],
+    }),
+  };
+  const res = await (await f.request("ask", { question: "unmatchedkeywordquery" }, cookie)).json();
+  assert.equal(res.retrieval.keyword, 0);
+  assert.equal(res.retrieval.semantic, 1);
+  assert.equal(res.sources.length, 1);
+  assert.equal(res.sources[0].document, doc);
+  assert.equal(res.sources[0].location, loc);
+});

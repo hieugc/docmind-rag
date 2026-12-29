@@ -30,10 +30,17 @@ async function vectorRows(env: Env, query: string, document: string): Promise<Ro
   const { matches } = await env.VECTORS.query(vector, {
     topK: 16, ...(document ? { filter: { document } } : {}),
   });
-  const signatures = new Map<number, string>();
+  const signatures = new Map<number, Set<string>>();
   for (const match of matches) {
     const parts = /^(\d+):([a-f0-9]{24})$/.exec(match.id);
-    if (parts) signatures.set(Number(parts[1]), parts[2]);
+    if (!parts) continue;
+    const id = Number(parts[1]);
+    let set = signatures.get(id);
+    if (!set) {
+      set = new Set<string>();
+      signatures.set(id, set);
+    }
+    set.add(parts[2]);
   }
   if (!signatures.size) return [];
   const keys = [...signatures.keys()];
@@ -46,7 +53,7 @@ async function vectorRows(env: Env, query: string, document: string): Promise<Ro
     const input = JSON.stringify([row.document, row.location, row.content]);
     const hash = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(input));
     const signature = Array.from(new Uint8Array(hash, 0, 12), b => b.toString(16).padStart(2,"0")).join("");
-    if (signature === signatures.get(row.id)) current.set(row.id, row);
+    if (signatures.get(row.id)?.has(signature)) current.set(row.id, row);
   }));
   return keys.flatMap(id => current.get(id) ?? []);
 }

@@ -3,6 +3,7 @@ import type { Citation, RetrievalMetrics } from "./types";
 export type ChatEvent = {
   type: string;
   sessionId?: string;
+  messageId?: string;
   citations?: Citation[];
   metrics?: RetrievalMetrics;
   delta?: string;
@@ -24,7 +25,12 @@ export async function readChatStream(response: Response, applyEvent: (event: Cha
       for (const frame of frames) {
         const data = frame.split("\n").filter((line) => line.startsWith("data:")).map((line) => line.slice(5).trimStart()).join("\n");
         if (!data) continue;
-        const event: ChatEvent = JSON.parse(data);
+        let event: ChatEvent;
+        try {
+          event = JSON.parse(data) as ChatEvent;
+        } catch {
+          throw new Error("Received malformed stream data from the server.");
+        }
         applyEvent(event);
         if (event.type === "done") completed = true;
       }

@@ -222,6 +222,28 @@ export async function dismissWorkspaceDocument(documentId: string): Promise<void
   await apiRequest(`/api/documents/${documentId}?preserveLogs=true`, { method: "DELETE" });
 }
 
+async function waitWhileHidden(signal?: AbortSignal): Promise<void> {
+  if (typeof document === "undefined" || !document.hidden) return;
+  await new Promise<void>((resolve, reject) => {
+    const onVisibility = () => {
+      if (!document.hidden) {
+        cleanup();
+        resolve();
+      }
+    };
+    const onAbort = () => {
+      cleanup();
+      reject(signal?.reason ?? new DOMException("Aborted", "AbortError"));
+    };
+    const cleanup = () => {
+      document.removeEventListener("visibilitychange", onVisibility);
+      signal?.removeEventListener("abort", onAbort);
+    };
+    document.addEventListener("visibilitychange", onVisibility);
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
 export async function waitForJob(
   jobId: string,
   update: (label: string) => void,
@@ -229,17 +251,32 @@ export async function waitForJob(
   attempts = Number.POSITIVE_INFINITY,
   intervalMs?: number,
 ) {
+  let transientFailures = 0;
   for (let attempt = 0; attempt < attempts; attempt++) {
     signal?.throwIfAborted();
-    const delayMs = intervalMs ?? (attempt < 15 ? 500 : 1500);
+    await waitWhileHidden(signal);
+    const baseDelay = intervalMs ?? (attempt < 15 ? 500 : 1500);
+    const delayMs = transientFailures > 0
+      ? Math.min(baseDelay * (2 ** transientFailures), 10_000)
+      : baseDelay;
     await new Promise((resolve) => setTimeout(resolve, delayMs));
     signal?.throwIfAborted();
-    const job = await apiJson<IngestionJob>(`/api/jobs/${jobId}`, { signal });
-    signal?.throwIfAborted();
-    if (job.status === "Failed") throw new Error(job.errorMessage ?? "Ingestion failed.");
-    const label = formatJobProgress(job);
-    if (job.status === "Ready") return label;
-    update(label);
+    await waitWhileHidden(signal);
+    try {
+      const job = await apiJson<IngestionJob>(`/api/jobs/${jobId}`, { signal });
+      transientFailures = 0;
+      signal?.throwIfAborted();
+      if (job.status === "Failed") throw new Error(job.errorMessage ?? "Ingestion failed.");
+      const label = formatJobProgress(job);
+      if (job.status === "Ready") return label;
+      update(label);
+    } catch (error) {
+      if (signal?.aborted) throw error;
+      const status = (error as { status?: number } | undefined)?.status;
+      const isTransient = error instanceof TypeError || (typeof status === "number" && (status >= 500 || status === 429));
+      if (!isTransient || transientFailures >= 5) throw error;
+      transientFailures++;
+    }
   }
   throw new Error("The source is still processing. Refresh later to check its status.");
 }

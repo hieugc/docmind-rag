@@ -23,9 +23,18 @@ export function PdfCanvas({ path, page, bbox, onError }: { path: string; page: n
   useEffect(() => {
     const element = holder.current;
     if (!element) return;
-    const resize = new ResizeObserver(([entry]) => setWidth(Math.floor(entry.contentRect.width)));
+    let timer: number | undefined;
+    const resize = new ResizeObserver(([entry]) => {
+      const next = Math.floor(entry.contentRect.width);
+      if (!next) return;
+      window.clearTimeout(timer);
+      timer = window.setTimeout(() => setWidth((prev) => (prev === next ? prev : next)), 120);
+    });
     resize.observe(element);
-    return () => resize.disconnect();
+    return () => {
+      window.clearTimeout(timer);
+      resize.disconnect();
+    };
   }, []);
 
   useEffect(() => {
@@ -49,12 +58,21 @@ export function PdfCanvas({ path, page, bbox, onError }: { path: string; page: n
     };
   }, [path]);
 
+  const activeRenderRef = useRef<RenderTask | null>(null);
+
   useEffect(() => {
     if (!activeDoc || !width) return;
     let alive = true;
     let rendering: RenderTask | undefined;
+    let sourcePage: Awaited<ReturnType<typeof activeDoc.getPage>> | undefined;
     void (async () => {
-      const sourcePage = await activeDoc.getPage(page);
+      if (activeRenderRef.current) {
+        activeRenderRef.current.cancel();
+        await activeRenderRef.current.promise.catch(() => {});
+        activeRenderRef.current = null;
+      }
+      if (!alive) return;
+      sourcePage = await activeDoc.getPage(page);
       if (!alive || !canvas.current) return;
       const base = sourcePage.getViewport({ scale: 1 });
       const viewport = sourcePage.getViewport({ scale: width / base.width });
@@ -76,9 +94,15 @@ export function PdfCanvas({ path, page, bbox, onError }: { path: string; page: n
         setHighlight(undefined);
       }
       rendering = sourcePage.render({ canvas: element, viewport, transform: ratio === 1 ? undefined : [ratio, 0, 0, ratio, 0, 0] });
+      activeRenderRef.current = rendering;
       await rendering.promise;
       if (alive) setRenderKey((current) => current + 1);
-    })().catch((error) => { if (alive) onErrorRef.current(error); });
+    })().catch((error) => {
+      if (alive) onErrorRef.current(error);
+    }).finally(() => {
+      if (rendering && activeRenderRef.current === rendering) activeRenderRef.current = null;
+      sourcePage?.cleanup();
+    });
     return () => {
       alive = false;
       rendering?.cancel();
