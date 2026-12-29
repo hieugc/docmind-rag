@@ -1,0 +1,1582 @@
+<!doctype html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="color-scheme" content="dark light" />
+  <title>DocMind RAG — Interactive Workflow Pipelines (Langflow Style)</title>
+  <style>
+    :root {
+      --bg: #0c0e14;
+      --bg-panel: #131620;
+      --bg-card: #181c28;
+      --bg-card-hover: #1e2333;
+      --bg-elev: #22283a;
+      --dot: rgba(148, 163, 184, 0.16);
+      --border: rgba(148, 163, 184, 0.16);
+      --border-strong: rgba(148, 163, 184, 0.34);
+      --text: #eef2ff;
+      --text-muted: #9aa4bf;
+      --text-dim: #6f7a99;
+      --accent: #6366f1;
+      --accent-soft: rgba(99, 102, 241, 0.16);
+      --p-bin: #38bdf8;
+      --p-json: #34d399;
+      --p-vec: #a78bfa;
+      --p-llm: #fbbf24;
+      --p-err: #fb7185;
+      --shadow: 0 18px 40px rgba(0, 0, 0, 0.42);
+      --radius: 14px;
+    }
+
+    @media (prefers-color-scheme: light) {
+      :root:not([data-theme="dark"]) {
+        --bg: #f4f6fb;
+        --bg-panel: #ffffff;
+        --bg-card: #ffffff;
+        --bg-card-hover: #f8faff;
+        --bg-elev: #eef2f9;
+        --dot: rgba(71, 85, 105, 0.18);
+        --border: rgba(15, 23, 42, 0.12);
+        --border-strong: rgba(15, 23, 42, 0.25);
+        --text: #0f172a;
+        --text-muted: #475569;
+        --text-dim: #64748b;
+        --accent: #4f46e5;
+        --accent-soft: rgba(79, 70, 229, 0.1);
+        --p-bin: #0284c7;
+        --p-json: #059669;
+        --p-vec: #7c3aed;
+        --p-llm: #d97706;
+        --p-err: #e11d48;
+        --shadow: 0 14px 32px rgba(15, 23, 42, 0.1);
+      }
+    }
+
+    :root[data-theme="light"] {
+      --bg: #f4f6fb;
+      --bg-panel: #ffffff;
+      --bg-card: #ffffff;
+      --bg-card-hover: #f8faff;
+      --bg-elev: #eef2f9;
+      --dot: rgba(71, 85, 105, 0.18);
+      --border: rgba(15, 23, 42, 0.12);
+      --border-strong: rgba(15, 23, 42, 0.25);
+      --text: #0f172a;
+      --text-muted: #475569;
+      --text-dim: #64748b;
+      --accent: #4f46e5;
+      --accent-soft: rgba(79, 70, 229, 0.1);
+      --p-bin: #0284c7;
+      --p-json: #059669;
+      --p-vec: #7c3aed;
+      --p-llm: #d97706;
+      --p-err: #e11d48;
+      --shadow: 0 14px 32px rgba(15, 23, 42, 0.1);
+    }
+
+    * { box-sizing: border-box; }
+    html, body {
+      margin: 0;
+      padding: 0;
+      height: 100%;
+      overflow: hidden;
+      font-family: Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      -webkit-font-smoothing: antialiased;
+    }
+
+    .app {
+      display: grid;
+      grid-template-rows: 58px 1fr 34px;
+      height: 100vh;
+      width: 100vw;
+    }
+
+    /* Top bar */
+    .topbar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 0 16px;
+      background: var(--bg-panel);
+      border-bottom: 1px solid var(--border);
+      z-index: 20;
+    }
+
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      white-space: nowrap;
+    }
+    .brand-dot {
+      width: 28px;
+      height: 28px;
+      border-radius: 9px;
+      background: linear-gradient(135deg, #6366f1, #06b6d4);
+      display: grid;
+      place-items: center;
+      color: #fff;
+      font-weight: 800;
+      font-size: 13px;
+      letter-spacing: -0.02em;
+    }
+    .brand h1 {
+      margin: 0;
+      font-size: 14px;
+      font-weight: 700;
+      letter-spacing: -0.01em;
+    }
+    .brand span {
+      font-size: 11px;
+      color: var(--text-dim);
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      padding: 2px 6px;
+      border-radius: 6px;
+      background: var(--bg-elev);
+      border: 1px solid var(--border);
+    }
+
+    .tabs {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      background: var(--bg-elev);
+      padding: 4px;
+      border-radius: 10px;
+      border: 1px solid var(--border);
+    }
+    .tab {
+      border: 0;
+      background: transparent;
+      color: var(--text-muted);
+      padding: 6px 12px;
+      border-radius: 7px;
+      font-size: 12.5px;
+      font-weight: 600;
+      cursor: pointer;
+      transition: all 140ms ease;
+      white-space: nowrap;
+    }
+    .tab:hover { color: var(--text); }
+    .tab.active {
+      background: var(--bg-panel);
+      color: var(--text);
+      box-shadow: 0 2px 8px rgba(0, 0, 0, 0.16);
+    }
+
+    .controls {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+    .btn {
+      border: 1px solid var(--border);
+      background: var(--bg-elev);
+      color: var(--text);
+      padding: 6px 10px;
+      border-radius: 8px;
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+      transition: border-color 120ms ease, background 120ms ease;
+      white-space: nowrap;
+    }
+    .btn:hover { border-color: var(--border-strong); }
+    .btn.primary {
+      background: var(--accent);
+      border-color: transparent;
+      color: #fff;
+    }
+    .btn.primary:hover { filter: brightness(1.08); }
+    .zoom-readout {
+      min-width: 44px;
+      text-align: center;
+      font-size: 11.5px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      color: var(--text-muted);
+    }
+
+    /* Main workspace */
+    .workspace {
+      position: relative;
+      overflow: hidden;
+      background-color: var(--bg);
+      background-image: radial-gradient(var(--dot) 1.2px, transparent 1.2px);
+      background-size: 22px 22px;
+      cursor: grab;
+    }
+    .workspace.dragging { cursor: grabbing; }
+
+    .stage-wrap {
+      position: absolute;
+      inset: 0;
+      transform-origin: 0 0;
+      will-change: transform;
+    }
+
+    svg.edges {
+      position: absolute;
+      top: 0;
+      left: 0;
+      width: 2400px;
+      height: 1400px;
+      overflow: visible;
+      pointer-events: none;
+      z-index: 1;
+    }
+    .edge-path {
+      fill: none;
+      stroke-width: 2.2;
+      opacity: 0.72;
+      transition: opacity 150ms ease, stroke-width 150ms ease;
+    }
+    .edge-path.dashed {
+      stroke-dasharray: 6 5;
+      opacity: 0.62;
+    }
+    .edge-path.highlight {
+      opacity: 1;
+      stroke-width: 3.1;
+      stroke-dasharray: 10 6;
+      animation: flowDash 0.9s linear infinite;
+    }
+    @keyframes flowDash {
+      from { stroke-dashoffset: 32; }
+      to { stroke-dashoffset: 0; }
+    }
+    .edge-label-bg {
+      fill: var(--bg-panel);
+      stroke: var(--border);
+      stroke-width: 1;
+    }
+    .edge-label {
+      font-size: 10.5px;
+      font-weight: 600;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      fill: var(--text-muted);
+    }
+
+    /* Langflow-style node card */
+    .node {
+      position: absolute;
+      width: 274px;
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      box-shadow: var(--shadow);
+      z-index: 2;
+      cursor: pointer;
+      transition: border-color 140ms ease, transform 140ms ease, background 140ms ease;
+      user-select: none;
+    }
+    .node:hover {
+      border-color: var(--border-strong);
+      background: var(--bg-card-hover);
+      transform: translateY(-1px);
+    }
+    .node.selected {
+      border-color: var(--accent);
+      box-shadow: 0 0 0 3px var(--accent-soft), var(--shadow);
+    }
+    .node.pulse {
+      border-color: var(--p-json);
+      box-shadow: 0 0 0 4px rgba(52, 211, 153, 0.22), var(--shadow);
+    }
+
+    .node-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 10px 12px;
+      border-bottom: 1px solid var(--border);
+      border-radius: var(--radius) var(--radius) 0 0;
+    }
+    .node-title-wrap {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      min-width: 0;
+    }
+    .badge {
+      flex-shrink: 0;
+      font-size: 10px;
+      font-weight: 800;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      padding: 3px 6px;
+      border-radius: 6px;
+      color: #fff;
+      letter-spacing: 0.02em;
+    }
+    .node-title {
+      font-size: 13px;
+      font-weight: 700;
+      line-height: 1.25;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .node-meta {
+      flex-shrink: 0;
+      font-size: 10px;
+      color: var(--text-dim);
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      background: var(--bg-elev);
+      padding: 2px 6px;
+      border-radius: 99px;
+      border: 1px solid var(--border);
+    }
+
+    .node-sub {
+      padding: 7px 12px 6px;
+      font-size: 11px;
+      color: var(--text-muted);
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      border-bottom: 1px dashed var(--border);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .ports-section {
+      padding: 8px 0;
+      display: grid;
+      gap: 5px;
+    }
+    .port-row {
+      position: relative;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 2px 12px;
+      font-size: 11.5px;
+      line-height: 1.3;
+    }
+    .port-row.in { justify-content: flex-start; }
+    .port-row.out { justify-content: flex-end; }
+    .port-name {
+      font-weight: 600;
+      color: var(--text);
+    }
+    .port-type {
+      font-size: 10px;
+      color: var(--text-dim);
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      background: var(--bg-elev);
+      padding: 1px 5px;
+      border-radius: 5px;
+      border: 1px solid var(--border);
+    }
+    .port-dot {
+      position: absolute;
+      top: 50%;
+      width: 10px;
+      height: 10px;
+      border-radius: 99px;
+      transform: translateY(-50%);
+      border: 2px solid var(--bg-card);
+      box-shadow: 0 0 0 1px var(--border-strong);
+    }
+    .port-dot.left { left: -5px; }
+    .port-dot.right { right: -5px; }
+
+    .node-foot {
+      padding: 7px 12px 9px;
+      border-top: 1px solid var(--border);
+      font-size: 11px;
+      color: var(--text-muted);
+      line-height: 1.38;
+    }
+    .node-foot strong { color: var(--p-err); font-weight: 600; }
+
+    /* Inspector Drawer */
+    .drawer {
+      position: absolute;
+      top: 12px;
+      right: 12px;
+      bottom: 12px;
+      width: 390px;
+      max-width: calc(100vw - 24px);
+      background: var(--bg-panel);
+      border: 1px solid var(--border-strong);
+      border-radius: 14px;
+      box-shadow: var(--shadow);
+      z-index: 15;
+      display: flex;
+      flex-direction: column;
+      transform: translateX(calc(100% + 24px));
+      transition: transform 200ms cubic-bezier(0.22, 1, 0.36, 1);
+      cursor: default;
+    }
+    .drawer.open { transform: translateX(0); }
+
+    .drawer-head {
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 14px 16px;
+      border-bottom: 1px solid var(--border);
+    }
+    .drawer-head h2 {
+      margin: 4px 0 0;
+      font-size: 15px;
+      font-weight: 700;
+      letter-spacing: -0.01em;
+    }
+    .drawer-close {
+      border: 1px solid var(--border);
+      background: var(--bg-elev);
+      color: var(--text);
+      width: 28px;
+      height: 28px;
+      border-radius: 8px;
+      cursor: pointer;
+      font-size: 14px;
+      display: grid;
+      place-items: center;
+      flex-shrink: 0;
+    }
+    .drawer-body {
+      padding: 14px 16px 20px;
+      overflow-y: auto;
+      display: grid;
+      gap: 14px;
+      font-size: 12.5px;
+      line-height: 1.5;
+    }
+    .d-sec h3 {
+      margin: 0 0 6px;
+      font-size: 10.5px;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      color: var(--text-dim);
+      font-weight: 700;
+    }
+    .io-list {
+      display: grid;
+      gap: 6px;
+    }
+    .io-item {
+      padding: 7px 9px;
+      border-radius: 8px;
+      background: var(--bg-elev);
+      border: 1px solid var(--border);
+      display: grid;
+      gap: 2px;
+    }
+    .io-item-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    .io-item-name {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      font-weight: 600;
+      font-size: 12px;
+    }
+    .swatch {
+      width: 8px;
+      height: 8px;
+      border-radius: 99px;
+      flex-shrink: 0;
+    }
+    .io-item-desc {
+      font-size: 11.5px;
+      color: var(--text-muted);
+    }
+    .chip-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 5px;
+    }
+    .file-chip {
+      font-size: 11px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      padding: 3px 7px;
+      border-radius: 6px;
+      background: var(--bg-elev);
+      border: 1px solid var(--border);
+      color: var(--text);
+      word-break: break-all;
+    }
+    pre.payload {
+      margin: 0;
+      padding: 10px;
+      border-radius: 9px;
+      background: var(--bg);
+      border: 1px solid var(--border);
+      font-size: 11px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      color: var(--text);
+      overflow-x: auto;
+      line-height: 1.45;
+      white-space: pre;
+    }
+    .callout {
+      padding: 9px 11px;
+      border-radius: 9px;
+      border: 1px solid rgba(251, 113, 133, 0.35);
+      background: rgba(251, 113, 133, 0.08);
+      font-size: 12px;
+      color: var(--text);
+    }
+
+    /* Footer legend */
+    .statusbar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 0 16px;
+      background: var(--bg-panel);
+      border-top: 1px solid var(--border);
+      font-size: 11px;
+      color: var(--text-muted);
+      z-index: 20;
+    }
+    .legend {
+      display: flex;
+      align-items: center;
+      gap: 14px;
+      flex-wrap: nowrap;
+      overflow-x: auto;
+    }
+    .legend-item {
+      display: flex;
+      align-items: center;
+      gap: 5px;
+      white-space: nowrap;
+    }
+    .hint {
+      white-space: nowrap;
+      color: var(--text-dim);
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    }
+
+    @media (max-width: 960px) {
+      .brand span, .hint { display: none; }
+      .topbar { padding: 0 10px; gap: 6px; }
+      .tab { padding: 5px 8px; font-size: 11.5px; }
+      .btn { padding: 5px 8px; font-size: 11.5px; }
+    }
+  </style>
+</head>
+<body>
+  <div class="app">
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-dot">DM</div>
+        <h1>DocMind RAG Workflows</h1>
+        <span>HEAD 7721b21</span>
+      </div>
+      <nav class="tabs" id="tabs" aria-label="Chọn pipeline"></nav>
+      <div class="controls">
+        <button class="btn primary" id="playBtn" type="button">▶ Play Flow</button>
+        <button class="btn" id="zoomOutBtn" type="button" title="Thu nhỏ">−</button>
+        <span class="zoom-readout" id="zoomReadout">100%</span>
+        <button class="btn" id="zoomInBtn" type="button" title="Phóng to">+</button>
+        <button class="btn" id="fitBtn" type="button">Fit</button>
+        <button class="btn" id="themeBtn" type="button" title="Đổi giao diện Sáng/Tối">◐</button>
+      </div>
+    </header>
+
+    <main class="workspace" id="workspace">
+      <div class="stage-wrap" id="stageWrap">
+        <svg class="edges" id="edgesSvg"></svg>
+        <div id="nodesLayer"></div>
+      </div>
+
+      <aside class="drawer" id="drawer" aria-label="Chi tiết Node">
+        <div class="drawer-head">
+          <div>
+            <div id="drawerBadge"></div>
+            <h2 id="drawerTitle">Chọn một node</h2>
+          </div>
+          <button class="drawer-close" id="drawerClose" type="button" aria-label="Đóng">×</button>
+        </div>
+        <div class="drawer-body" id="drawerBody"></div>
+      </aside>
+    </main>
+
+    <footer class="statusbar">
+      <div class="legend">
+        <span class="legend-item"><span class="swatch" style="background:var(--p-bin)"></span>Binary / Image</span>
+        <span class="legend-item"><span class="swatch" style="background:var(--p-json)"></span>Structured / JSON</span>
+        <span class="legend-item"><span class="swatch" style="background:var(--p-vec)"></span>Vectors / Rank</span>
+        <span class="legend-item"><span class="swatch" style="background:var(--p-llm)"></span>LLM / Prompt</span>
+        <span class="legend-item"><span class="swatch" style="background:var(--p-err)"></span>Guard / Fallback</span>
+      </div>
+      <div class="hint">Kéo để di chuyển · Cuộn để zoom · Click node xem I/O & JSON · Phím 1–4 đổi luồng</div>
+    </footer>
+  </div>
+
+  <script>
+    const PORT_COLOR = {
+      bin: "var(--p-bin)",
+      json: "var(--p-json)",
+      vec: "var(--p-vec)",
+      llm: "var(--p-llm)",
+      err: "var(--p-err)"
+    };
+
+    const PIPELINES = [
+      {
+        id: "ocr",
+        label: "1. OCR 4-Stage Pipeline",
+        canvasW: 1680,
+        canvasH: 640,
+        nodes: [
+          {
+            id: "upload",
+            x: 30, y: 150,
+            badge: "IN", badgeColor: "#0284c7",
+            title: "PDF Upload & Quota",
+            meta: "<=25MB · 1..20p",
+            sub: "POST /api/documents",
+            inputs: [
+              { id: "file", name: "fileStream", type: "Stream", kind: "bin", desc: "Tệp PDF gốc từ người dùng (header multipart)." },
+              { id: "tenant", name: "tenant + quota", type: "AuthCtx", kind: "json", desc: "TenantId, Role, MaxDocuments, TotalOcrPagesUsed." }
+            ],
+            outputs: [
+              { id: "pdf", name: "cappedPdf", type: "PDF (1..N)", kind: "bin", desc: "PDF đã cắt trước Stage 1 nếu vượt MaxOcrPagesPerFile (vd 20 trang)." },
+              { id: "job", name: "ingestionJob", type: "IngestionJob", kind: "json", desc: "Job durable (contentHash, OriginalPageCount, IndexedPageCount)." }
+            ],
+            cacheKey: "tenants/{tenantId}/pdf-stages/{contentHash}/",
+            fallback: "Thiếu pdftoppm hoặc ONNX → HTTP 503 OCR_ENGINE_UNAVAILABLE trước khi queue.",
+            files: [
+              "src/DocMind.Api/Endpoints/NotebookAndDocumentEndpoints.cs",
+              "src/DocMind.Api/Security/UploadValidator.cs",
+              "src/DocMind.Infrastructure/Services/DurableIngestionWorker.cs"
+            ],
+            payload: `{
+  "documentId": "c724e771-...",
+  "contentHash": "sha256:9ab4...",
+  "originalPageCount": 87,
+  "indexedPageCount": 20,
+  "startStage": "auto"
+}`
+          },
+          {
+            id: "s1",
+            x: 350, y: 150,
+            badge: "S1", badgeColor: "#0ea5e9",
+            title: "Stage 1: Render",
+            meta: "2000px",
+            sub: "PopplerPdfRenderer.cs",
+            inputs: [
+              { id: "pdf", name: "cappedPdf", type: "PDF (1..N)", kind: "bin", desc: "Các trang hợp lệ trong giới hạn OCR." }
+            ],
+            outputs: [
+              { id: "png", name: "pagePng[]", type: "PNG[]", kind: "bin", desc: "Ảnh raster từng trang, đặt prefix riêng theo job." }
+            ],
+            cacheKey: "tenants/{tenantId}/pdf-stages/{hash}/render/{renderScalePx}/",
+            fallback: "Nếu tái xử lý từ fromStage=layout|ocr|embed và cache còn nguyên → bỏ qua S1 (0 ms).",
+            files: [
+              "src/DocMind.Infrastructure/Parsing/PopplerPdfRenderer.cs",
+              "src/DocMind.Infrastructure/Ocr/ObjectPdfStageStore.cs"
+            ],
+            payload: `{
+  "stage": "render",
+  "renderScalePx": 2000,
+  "pages": ["page-1.png", "page-2.png"],
+  "cacheHit": false
+}`
+          },
+          {
+            id: "s2",
+            x: 670, y: 110,
+            badge: "S2", badgeColor: "#10b981",
+            title: "Stage 2: Layout & XY-Cut",
+            meta: "ONNX · s2|v3",
+            sub: "OnnxDocLayoutDetector.cs",
+            inputs: [
+              { id: "png", name: "pagePng[]", type: "PNG[]", kind: "bin", desc: "Ảnh trang 2000px từ Stage 1." }
+            ],
+            outputs: [
+              { id: "regions", name: "orderedRegions", type: "Region[]", kind: "json", desc: "Đã lọc abandon/header/footer, sắp xếp theo XY-Cut + gắn caption." },
+              { id: "crops", name: "regionCrops", type: "PNG[]", kind: "bin", desc: "Crop tăng DPI (2400–3200px) cho table và isolate_formula." }
+            ],
+            cacheKey: "tenants/{tenantId}/pdf-stages/{hash}/layout/{stage2ConfigHash}/",
+            fallback: "Trang scan xoay bị gắn nhầm toàn bộ abandon → tự xoay 180° → 90° → 270° và ánh xạ ngược PdfBox.",
+            files: [
+              "src/DocMind.Infrastructure/Parsing/OnnxDocLayoutDetector.cs",
+              "src/DocMind.Application/Services/XyCutReadingOrder.cs",
+              "src/DocMind.Infrastructure/Parsing/LayoutDecoupledPdfParser.cs"
+            ],
+            payload: `{
+  "page": 2,
+  "totalRegionsDetected": 15,
+  "discardedNoiseRegions": 2,
+  "crops": [
+    { "order": 1, "type": "table", "dpiPx": 2400, "pdfBox": [48,120,540,410] }
+  ]
+}`
+          },
+          {
+            id: "s3",
+            x: 990, y: 90,
+            badge: "S3", badgeColor: "#f59e0b",
+            title: "Stage 3: Vision OCR",
+            meta: "PromptTask batch",
+            sub: "VisionLlmOcrService.cs",
+            inputs: [
+              { id: "crops", name: "regionCrops", type: "PNG[]", kind: "bin", desc: "Gom batch theo ocr.vision.{text|table|formula|figure}." },
+              { id: "regions", name: "orderedRegions", type: "Region[]", kind: "json", desc: "OrderIndex, RegionType, PdfBox." }
+            ],
+            outputs: [
+              { id: "segs", name: "ocrSegments", type: "Segment[]", kind: "json", desc: "Markdown/HTML table + OcrConfidence + CacheHit + ExtractionMethod." }
+            ],
+            cacheKey: "tenants/{tenantId}/pdf-stages/{hash}/ocr/{stage3ConfigHash}/ (+ latest.json)",
+            fallback: "HTTP 429/503 → retry nguyên batch theo retryDelay. Lỗi schema/timeout → bisect N → N/2 → 1. Lỗi chất lượng → escalate tối đa 3/trang.",
+            files: [
+              "src/DocMind.Infrastructure/AI/VisionLlmOcrService.cs",
+              "src/DocMind.Application/Services/OcrQualityValidator.cs",
+              "src/DocMind.Application/Services/OcrIngestionScope.cs"
+            ],
+            payload: `{
+  "promptTask": "ocr.vision.table",
+  "promptVersion": "v1",
+  "cacheHit": false,
+  "confidence": 0.95,
+  "markdown": "<table><thead><tr><th>SKU</th><th>Price</th></tr></thead>...</table>"
+}`
+          },
+          {
+            id: "tbl",
+            x: 990, y: 390,
+            badge: "EXT", badgeColor: "#14b8a6",
+            title: "OcrTableSheetExtractor",
+            meta: "Wave 1 · New",
+            sub: "OcrTableSheetExtractor.cs",
+            inputs: [
+              { id: "segs", name: "tableSegments", type: "HTML / MD", kind: "json", desc: "Bảng HTML (thô/fenced) hoặc pipe Markdown, kể cả xuyên trang table-pages-*." }
+            ],
+            outputs: [
+              { id: "sheet", name: "parsedSheets", type: "ParsedSheet[]", kind: "json", desc: "Cột/dòng chuẩn hóa ($1,250.50, 1.250.000 đ, (450)) kèm RowStart/RowEnd/Page/Bbox." }
+            ],
+            cacheKey: "Lưu vào SpreadsheetSheets (DB) để Tier-1 SQL truy vấn phẳng",
+            fallback: "Bảng lồng <table>, rowspan > 1 hoặc data-row colspan > 1 → giữ nguyên HTML chunk, không ép ParsedSheet.",
+            files: [
+              "src/DocMind.Application/Services/OcrTableSheetExtractor.cs",
+              "src/DocMind.Application/Services/SpreadsheetProfiles.cs",
+              "tests/DocMind.UnitTests/OcrTableSheetExtractorTests.cs"
+            ],
+            payload: `{
+  "sheet": "PDF_Page_2_Table_1",
+  "rowStart": 2,
+  "rowEnd": 14,
+  "columns": [{ "name": "Price", "type": "Number" }],
+  "parsedSample": "$1,250.50 -> 1250.50"
+}`
+          },
+          {
+            id: "s4",
+            x: 1320, y: 170,
+            badge: "S4", badgeColor: "#8b5cf6",
+            title: "Stage 4: Chunk, Tree & Embed",
+            meta: "1536d · Batch 128",
+            sub: "DocumentIngestionService.cs",
+            inputs: [
+              { id: "segs", name: "ocrSegments", type: "Segment[]", kind: "json", desc: "Prose/table/formula + bbox + liên kết bảng xuyên trang." },
+              { id: "sheet", name: "parsedSheets", type: "ParsedSheet[]", kind: "json", desc: "SourceMeta bảng đã trích từ OCR (nếu hợp lệ)." }
+            ],
+            outputs: [
+              { id: "db", name: "chunks + vectors", type: "vector(1536)", kind: "vec", desc: "DocumentChunk[], Tree ltree, Category/Tags nút gốc, EmbeddingCache (TTL 30 ngày)." }
+            ],
+            cacheKey: "tenants/{tenantId}/pdf-stages/{hash}/embed/{stage4ConfigHash}/chunks.json",
+            fallback: "Input vượt 7,500 tokens chỉ cắt bản gửi embed; Content gốc lưu DB không đổi. Chiều vector lệch pgvector → chặn khi cấu hình.",
+            files: [
+              "src/DocMind.Application/Services/MarkdownAwareTextChunker.cs",
+              "src/DocMind.Application/Services/EmbeddingContext.cs",
+              "src/DocMind.Infrastructure/AI/CachingEmbeddingGenerator.cs"
+            ],
+            payload: `{
+  "chunkCount": 42,
+  "embeddingModel": "text-embedding-3-small",
+  "dimensions": 1536,
+  "batchCap": 128,
+  "rootCategory": "Financial Report",
+  "rootTags": ["pricing", "vnd", "quote"]
+}`
+          }
+        ],
+        edges: [
+          { from: "upload", fromPort: "pdf", to: "s1", toPort: "pdf", kind: "bin", label: "1..20p" },
+          { from: "s1", fromPort: "png", to: "s2", toPort: "png", kind: "bin", label: "PNG 2000px" },
+          { from: "s2", fromPort: "crops", to: "s3", toPort: "crops", kind: "bin", label: "High-DPI crops" },
+          { from: "s2", fromPort: "regions", to: "s3", toPort: "regions", kind: "json" },
+          { from: "s3", fromPort: "segs", to: "s4", toPort: "segs", kind: "json", label: "segments" },
+          { from: "s3", fromPort: "segs", to: "tbl", toPort: "segs", kind: "json", dashed: true, label: "HTML/MD table" },
+          { from: "tbl", fromPort: "sheet", to: "s4", toPort: "sheet", kind: "json", label: "ParsedSheet" }
+        ]
+      },
+      {
+        id: "rag",
+        label: "2. RAG Agentic & Hybrid Loop",
+        canvasW: 1960,
+        canvasH: 760,
+        nodes: [
+          {
+            id: "guard",
+            x: 24, y: 260,
+            badge: "IN", badgeColor: "#e11d48",
+            title: "Input Guard & Auth",
+            meta: "MaxQueryChars",
+            sub: "POST /api/chat/stream",
+            inputs: [
+              { id: "q", name: "request.Query", type: "string", kind: "json", desc: "Câu hỏi người dùng + sessionId + nodeIds scope." }
+            ],
+            outputs: [
+              { id: "clean", name: "validatedQuery", type: "string", kind: "json", desc: "Câu hỏi hợp lệ kèm RetrievalScope (TenantId, NotebookId, NodeIds)." }
+            ],
+            cacheKey: "Kiểm tra trước khi trừ quota IQuotaService",
+            fallback: "Vượt MaxQueryChars hoặc dính mẫu prompt injection / </reference_data> / <|system|> → HTTP 400 invalid_query.",
+            files: [
+              "src/DocMind.Api/Endpoints/ChatAndEvalEndpoints.cs",
+              "src/DocMind.Infrastructure/Middleware/TenantAuthMiddleware.cs"
+            ],
+            payload: `{
+  "query": "Tổng giá sản phẩm A trên 3 báo giá?",
+  "notebookId": "83260f76-...",
+  "maxQueryChars": 2000,
+  "passedGuard": true
+}`
+          },
+          {
+            id: "planner",
+            x: 340, y: 240,
+            badge: "PLAN", badgeColor: "#f59e0b",
+            title: "AgentPlanner",
+            meta: "agent.planner · <=20 src",
+            sub: "AgentPlanner.cs",
+            inputs: [
+              { id: "clean", name: "validatedQuery", type: "string", kind: "json", desc: "Câu hỏi + tối đa 20 mô tả nguồn trong scope (Take(20))." }
+            ],
+            outputs: [
+              { id: "table", name: "query_tables", type: "AgentStep", kind: "json", desc: "Gọi tính toán bảng phẳng (Excel/CSV + bảng PDF OCR)." },
+              { id: "search", name: "search_documents", type: "AgentStep", kind: "vec", desc: "Tối đa 3 sub-query song song + filter fileName/page/year/quarter/category/tags." },
+              { id: "over", name: "get_document_overview", type: "AgentStep", kind: "llm", desc: "Đọc tóm tắt nút gốc khi hỏi tổng quan." }
+            ],
+            cacheKey: "Prompt head: agent.planner (Prompt Registry)",
+            fallback: "Tối đa 3 tool call. Hỏi riêng 1 nguồn (expected == 1) KHÔNG bật RequireCoverage để tránh báo thiếu nguồn khác.",
+            files: [
+              "src/DocMind.Application/Services/AgentPlanner.cs",
+              "src/DocMind.Infrastructure/Persistence/PostgresDocumentStore.Agent.cs"
+            ],
+            payload: `{
+  "requireCoverage": true,
+  "steps": [
+    { "tool": "query_tables", "query": "SUM(Price)" },
+    { "tool": "search_documents", "queries": ["SKU A price quote"], "fileName": "quote-pdf.pdf" }
+  ]
+}`
+          },
+          {
+            id: "tableTool",
+            x: 680, y: 40,
+            badge: "SQL", badgeColor: "#14b8a6",
+            title: "Multi-Source Table Query",
+            meta: "table.plan",
+            sub: "StructuredTableQueryService.cs",
+            inputs: [
+              { id: "step", name: "query_tables", type: "AgentStep", kind: "json", desc: "Yêu cầu tính tổng/đếm/trung bình/lọc/group by." }
+            ],
+            outputs: [
+              { id: "calc", name: "tableCalculation", type: "ExactResult", kind: "json", desc: "Kết quả decimal chính xác + citation theo từng sheet/row range." }
+            ],
+            cacheKey: "Prompt head: table.plan + 3 sampleRows/sheet",
+            fallback: "Khi không chỉ định sheet, tự bỏ qua sheet phụ không khớp (vd Notes) thay vì hủy các bảng giá hợp lệ. Thiếu PromptSession → trả null an toàn.",
+            files: [
+              "src/DocMind.Application/Services/StructuredTableQueryService.cs",
+              "src/DocMind.Infrastructure/AI/TableQueryTranslator.cs"
+            ],
+            payload: `{
+  "operation": "SUM",
+  "column": "Price",
+  "matchedSheets": 3,
+  "ignoredSheets": ["Notes"],
+  "total": "13.79"
+}`
+          },
+          {
+            id: "hybrid",
+            x: 680, y: 260,
+            badge: "RRF", badgeColor: "#8b5cf6",
+            title: "Parallel Hybrid + Diversity",
+            meta: "Max score · 50%/40%",
+            sub: "PostgresDocumentStore.HybridSearch.cs",
+            inputs: [
+              { id: "step", name: "search_documents", type: "AgentStep", kind: "vec", desc: "1–3 sub-query chạy song song trong TenantId + scope." }
+            ],
+            outputs: [
+              { id: "hits", name: "rankedHits", type: "RetrievalResult[]", kind: "vec", desc: "VectorRanked/LexicalRanked (Any), điểm Vector/Lexical/Rerank (Max), DiverseTop." }
+            ],
+            cacheKey: "VectorOnly giữ VectorRanked=true để điểm 0.0 không thành null",
+            fallback: "DiverseTop chỉ ưu tiên đa dạng nguồn trong nhóm ≥50% top RRF hoặc ≥40% top rerank số; rank-only reranker giữ thứ tự gốc.",
+            files: [
+              "src/DocMind.Infrastructure/Persistence/PostgresDocumentStore.HybridSearch.cs",
+              "src/DocMind.Infrastructure/Persistence/ParallelRetrieval.cs",
+              "src/DocMind.Application/Services/ReciprocalRankFusion.cs"
+            ],
+            payload: `{
+  "vectorRanked": true,
+  "lexicalRanked": true,
+  "vectorScore": 0.0,
+  "lexicalScore": 0.341,
+  "rrfScore": 0.02418
+}`
+          },
+          {
+            id: "rse",
+            x: 680, y: 500,
+            badge: "RSE", badgeColor: "#6366f1",
+            title: "Bounded Context Expansion",
+            meta: "8 prose · 24 table",
+            sub: "PostgresDocumentStore.DocumentTree.cs",
+            inputs: [
+              { id: "hits", name: "rankedHits", type: "RetrievalResult[]", kind: "vec", desc: "Top chunks đã lọc qua Rerank/MinScore." }
+            ],
+            outputs: [
+              { id: "exp", name: "expandedHits", type: "RetrievalResult[]", kind: "json", desc: "Mở rộng đoạn liền kề trong cùng tài liệu/nhánh trong ngân sách 2,048–8,192 token." }
+            ],
+            cacheKey: "Capped 8 chunk/chiều (prose), 24 chunk/chiều (bảng)",
+            fallback: "Không bao giờ vượt ra ngoài TenantId, DocumentId, Page hoặc NodeIds đang chọn.",
+            files: [
+              "src/DocMind.Infrastructure/Persistence/PostgresDocumentStore.DocumentTree.cs",
+              "src/DocMind.Application/Services/DocumentTreeContext.cs"
+            ],
+            payload: `{
+  "tokenBudget": 4096,
+  "proseWindowEachSide": 8,
+  "tableWindowEachSide": 24,
+  "scopePreserved": true
+}`
+          },
+          {
+            id: "crag",
+            x: 1060, y: 260,
+            badge: "CRAG", badgeColor: "#e11d48",
+            title: "CRAG Coverage Gate",
+            meta: "crag_rewrite · max 1x",
+            sub: "RagChatService.Agent.cs",
+            inputs: [
+              { id: "hits", name: "expandedHits", type: "RetrievalResult[]", kind: "vec", desc: "Tập chunk thu được sau lượt 1." },
+              { id: "calc", name: "tableCalculation?", type: "ExactResult?", kind: "json", desc: "Kết quả tính bảng nếu có trộn." }
+            ],
+            outputs: [
+              { id: "ev", name: "envelope", type: "ReferenceData", kind: "json", desc: "<reference_data> kèm <table_calculation> & <coverage_notice> (nếu còn thiếu)." }
+            ],
+            cacheKey: "Prompt head: retrieval.crag_rewrite",
+            fallback: "Chỉ tìm bù 1 lần khi (RequireCoverage && expected > 1 && thiếu nguồn) hoặc (0 hit); luôn dựng lại từ scope gốc của người gọi.",
+            files: [
+              "src/DocMind.Application/Services/RagChatService.Agent.cs",
+              "src/DocMind.Application/Services/ReferenceDataFormat.cs"
+            ],
+            payload: `{
+  "repairTriggered": true,
+  "missingFiles": ["quote-c.pdf"],
+  "rebuiltFromCallerScope": true,
+  "envelopeTags": ["<table_calculation>", "<coverage_notice>", "<source>"]
+}`
+          },
+          {
+            id: "sse",
+            x: 1420, y: 260,
+            badge: "OUT", badgeColor: "#059669",
+            title: "Answer LLM & SSE Done",
+            meta: "chat.answer · msgId",
+            sub: "RagChatService.cs",
+            inputs: [
+              { id: "ev", name: "envelope", type: "ReferenceData", kind: "json", desc: "Ngữ cảnh đã escape thẻ reserved." }
+            ],
+            outputs: [
+              { id: "done", name: "SSE done + Citations", type: "ChatStreamEvent", kind: "llm", desc: "Trả messageId + Citation[] có vectorScore, lexicalScore, rerankScore (nullable)." }
+            ],
+            cacheKey: "Lưu chat_messages (InReplyToId = questionId)",
+            fallback: "StreamingCitationFilter loại bỏ trích dẫn [0] hoặc [k > N] ngoài phạm vi; lỗi 401/403/404/429 map sang thông báo an toàn.",
+            files: [
+              "src/DocMind.Application/Services/RagChatService.cs",
+              "src/DocMind.Application/Services/StreamingCitationFilter.cs",
+              "src/DocMind.Domain/Models/RagModels.cs"
+            ],
+            payload: `{
+  "type": "done",
+  "messageId": "a1b2c3d4-...",
+  "citations": [
+    { "index": 1, "score": 0.02418, "vectorScore": 0.0, "lexicalScore": 0.341, "rerankScore": 0.87 }
+  ]
+}`
+          }
+        ],
+        edges: [
+          { from: "guard", fromPort: "clean", to: "planner", toPort: "clean", kind: "json", label: "scoped query" },
+          { from: "planner", fromPort: "table", to: "tableTool", toPort: "step", kind: "json", label: "query_tables" },
+          { from: "planner", fromPort: "search", to: "hybrid", toPort: "step", kind: "vec", label: "<=3 sub-queries" },
+          { from: "hybrid", fromPort: "hits", to: "rse", toPort: "hits", kind: "vec", label: "DiverseTop" },
+          { from: "tableTool", fromPort: "calc", to: "crag", toPort: "calc", kind: "json", label: "<table_calculation>" },
+          { from: "rse", fromPort: "exp", to: "crag", toPort: "hits", kind: "json", label: "expanded chunks" },
+          { from: "crag", fromPort: "ev", to: "sse", toPort: "ev", kind: "json", label: "<reference_data>" },
+          { from: "crag", fromPort: "ev", to: "hybrid", toPort: "step", kind: "err", dashed: true, label: "repair <=1x" }
+        ]
+      },
+      {
+        id: "feedback",
+        label: "3. Feedback & Reviewed Eval",
+        canvasW: 1620,
+        canvasH: 560,
+        nodes: [
+          {
+            id: "msg",
+            x: 30, y: 170,
+            badge: "CHAT", badgeColor: "#059669",
+            title: "Persisted Q&A Pair",
+            meta: "InReplyToId",
+            sub: "chat_messages table",
+            inputs: [
+              { id: "done", name: "SSE done", type: "ChatStreamEvent", kind: "llm", desc: "messageId của câu trả lời assistant đã lưu." }
+            ],
+            outputs: [
+              { id: "pair", name: "assistant + user", type: "StoredChatMessage", kind: "json", desc: "Liên kết chặt assistant.InReplyToId -> user.Id cùng session & tenant." }
+            ],
+            cacheKey: "GET /api/sessions/{sessionId}/messages (batch-load feedback)",
+            fallback: "Tin nhắn cũ có InReplyToId == null vẫn vote được, nhưng từ chối tự suy đoán câu hỏi khi chạy Eval.",
+            files: [
+              "src/DocMind.Domain/Entities/StoredChatMessage.cs",
+              "src/DocMind.Api/Endpoints/ChatAndEvalEndpoints.cs"
+            ],
+            payload: `{
+  "id": "a1b2c3d4-...",
+  "role": "assistant",
+  "inReplyToId": "99887766-...",
+  "feedback": { "id": "fb-01...", "vote": "down", "comment": "Thiếu bảng giá C" }
+}`
+          },
+          {
+            id: "vote",
+            x: 370, y: 170,
+            badge: "PUT", badgeColor: "#0284c7",
+            title: "Save Vote (Atomic Upsert)",
+            meta: "rag-api limit",
+            sub: "PUT /api/chat/messages/{id}/feedback",
+            inputs: [
+              { id: "pair", name: "messageId + vote", type: "VoteRequest", kind: "json", desc: "vote: \"up\" | \"down\", comment <= 2000 ký tự." }
+            ],
+            outputs: [
+              { id: "fb", name: "feedbackId", type: "Guid", kind: "json", desc: "1 ID cố định / (TenantId, MessageId), xóa tin nhắn tự CASCADE." }
+            ],
+            cacheKey: "Unique Index (TenantId, MessageId) + Composite FK",
+            fallback: "Concurrent vote không tạo bản ghi trùng. Comment/downvote không bao giờ tự thành ground truth.",
+            files: [
+              "src/DocMind.Api/Endpoints/FeedbackEndpoints.cs",
+              "src/DocMind.Infrastructure/Persistence/PostgresDocumentStore.Feedback.cs",
+              "src/DocMind.Domain/Entities/ChatFeedback.cs"
+            ],
+            payload: `{
+  "vote": "down",
+  "comment": "Thiếu bảng giá trang 2",
+  "returnedId": "f3a1c02b-..."
+}`
+          },
+          {
+            id: "list",
+            x: 710, y: 170,
+            badge: "GET", badgeColor: "#6366f1",
+            title: "Filter Feedback Samples",
+            meta: "notebookId · vote",
+            sub: "GET /api/chat/feedback",
+            inputs: [
+              { id: "fb", name: "savedVotes", type: "QueryFilter", kind: "json", desc: "Tùy chọn: notebookId, vote (up|down), limit (1..100)." }
+            ],
+            outputs: [
+              { id: "samples", name: "FeedbackSample[]", kind: "json", type: "Array", desc: "Mẫu phản hồi đã lọc ở SQL trước Take(limit), cô lập theo TenantId." }
+            ],
+            cacheKey: "Rate policy: rag-api (đồng bộ cả 3 route feedback/eval)",
+            fallback: "Truyền giá trị vote không phải up/down → HTTP 400 Bad Request.",
+            files: [
+              "src/DocMind.Api/Endpoints/FeedbackEndpoints.cs",
+              "src/DocMind.Application/Abstractions/IChatFeedbackStore.cs"
+            ],
+            payload: `GET /api/chat/feedback?notebookId=8326...&vote=down&limit=50
+-> [{ "id": "f3a1...", "vote": "down", "query": "Tổng giá A?" }]`
+          },
+          {
+            id: "review",
+            x: 1050, y: 170,
+            badge: "ADMIN", badgeColor: "#f59e0b",
+            title: "Reviewed Feedback Eval",
+            meta: "IsActive · Trim",
+            sub: "POST /api/eval/feedback/run",
+            inputs: [
+              { id: "samples", name: "ReviewedCase[]", type: "1..25 items", kind: "json", desc: "Admin truyền tường minh feedbackId, expectedSourceFile, expectedKeywords[]." }
+            ],
+            outputs: [
+              { id: "run", name: "EvalRun + Report", type: "EvalReport", kind: "vec", desc: "Recall@K, MRR, Faithfulness, CitationAccuracy gắn kèm FeedbackId từng case." }
+            ],
+            cacheKey: "Admin-only dưới Enforced mode (/api/eval/*)",
+            fallback: "Trim ExpectedSourceFile; từ chối 400 nếu file chỉ tồn tại dạng IsActive == false, trùng feedbackId, hoặc khác notebook.",
+            files: [
+              "src/DocMind.Api/Endpoints/FeedbackEndpoints.cs",
+              "src/DocMind.Infrastructure/Persistence/PostgresDocumentStore.Feedback.cs",
+              "tests/DocMind.IntegrationTests/FeedbackFollowupTests.cs"
+            ],
+            payload: `[
+  {
+    "feedbackId": "f3a1c02b-...",
+    "expectedSourceFile": "quote-c.pdf",
+    "expectedKeywords": ["13.79"]
+  }
+]`
+          }
+        ],
+        edges: [
+          { from: "msg", fromPort: "pair", to: "vote", toPort: "pair", kind: "json", label: "assistantId" },
+          { from: "vote", fromPort: "fb", to: "list", toPort: "fb", kind: "json", label: "chat_feedback" },
+          { from: "list", fromPort: "samples", to: "review", toPort: "samples", kind: "json", label: "Admin review" }
+        ]
+      },
+      {
+        id: "prompts",
+        label: "4. Prompt Registry & Migration",
+        canvasW: 1620,
+        canvasH: 560,
+        nodes: [
+          {
+            id: "seed",
+            x: 24, y: 170,
+            badge: "EF", badgeColor: "#6366f1",
+            title: "Migrations & Prompt Seeds",
+            meta: "18 heads",
+            sub: "PromptSources.cs",
+            inputs: [
+              { id: "mig", name: "EF Migration SQL", type: "SQL", kind: "json", desc: "18 task hiện có (gồm table.plan, agent.planner, retrieval.crag_rewrite)." }
+            ],
+            outputs: [
+              { id: "ver", name: "docmind_prompts.versions", type: "ImmutableRow", kind: "json", desc: "Bản ghi bất biến kèm SHA-256 hash; không ghi đè lịch sử cũ." }
+            ],
+            cacheKey: "docmind_prompts.{versions, heads, activations}",
+            fallback: "PostgreSQL gặp lỗi tuyệt đối KHÔNG fallback sang prompt đóng gói cứng trong code.",
+            files: [
+              "src/DocMind.Infrastructure/Persistence/PromptSources.cs",
+              "src/DocMind.Infrastructure/Persistence/Migrations/20261229090000_AddTablePlanPrompt.cs",
+              "src/DocMind.Infrastructure/Persistence/Migrations/20261229092228_AddAgentPrompts.cs"
+            ],
+            payload: `{
+  "activeHeads": 18,
+  "newTasks": ["table.plan", "agent.planner", "retrieval.crag_rewrite"],
+  "immutableVersions": true
+}`
+          },
+          {
+            id: "compare",
+            x: 360, y: 170,
+            badge: "CLI", badgeColor: "#f59e0b",
+            title: "Draft & Compare Report",
+            meta: "PromptOperator",
+            sub: "PromptOperator.cs",
+            inputs: [
+              { id: "ver", name: "draftVersion", type: "JSON", kind: "llm", desc: "Xuất bản JSON hiện hành, tạo bản nháp vN+1 và so sánh 2 nhánh." }
+            ],
+            outputs: [
+              { id: "rep", name: "comparisonReportId", type: "Guid", kind: "json", desc: "Báo cáo kiểm thử 2 nhánh (scripted hoặc --live) bắt buộc trước khi publish." }
+            ],
+            cacheKey: "Chỉ chạy qua CLI với ConnectionStrings__PromptOperator",
+            fallback: "Runtime login không có quyền ghi trực tiếp (SQLSTATE 42501); không mở HTTP route quản lý prompt.",
+            files: [
+              "src/DocMind.Infrastructure/Persistence/PromptOperator.cs",
+              "src/DocMind.Infrastructure/AI/PromptComparison.cs",
+              "docs/prompt-operations.md"
+            ],
+            payload: `{
+  "task": "agent.planner",
+  "baseline": "v1",
+  "candidate": "v2",
+  "reportId": "6e18e401-6c79-4ab1-929d-85e4da206b40",
+  "checksPassed": 4
+}`
+          },
+          {
+            id: "publish",
+            x: 696, y: 170,
+            badge: "TX", badgeColor: "#10b981",
+            title: "Atomic Publish / Rollback",
+            meta: "lock + journal",
+            sub: "docmind_prompts.heads",
+            inputs: [
+              { id: "rep", name: "comparisonReportId", type: "Guid", kind: "json", desc: "Publisher truyền reportId để xác thực phát hành hoặc chọn rollback." }
+            ],
+            outputs: [
+              { id: "head", name: "activeHead", type: "Pointer+Rev", kind: "json", desc: "Khóa 1 task, cập nhật đồng thời con trỏ heads và nhật ký activations." }
+            ],
+            cacheKey: "Revision tăng đơn điệu (v1 → v2 → v1 tăng rev 3 → 4 → 5)",
+            fallback: "Ghi audit lỗi hoặc reportId stale/failed → rollback transaction, giữ nguyên active head cũ.",
+            files: [
+              "src/DocMind.Infrastructure/Persistence/PromptOperator.cs",
+              "tests/DocMind.IntegrationTests/PromptRegistryTests.cs"
+            ],
+            payload: `{
+  "task": "chat.answer",
+  "activeVersion": "v2",
+  "revision": 4,
+  "sha256Prefix": "6f2595239094"
+}`
+          },
+          {
+            id: "cache",
+            x: 1032, y: 170,
+            badge: "30s", badgeColor: "#0284c7",
+            title: "Replica Cache & Pinning",
+            meta: "PromptSession",
+            sub: "SystemPrompts.cs",
+            inputs: [
+              { id: "head", name: "activeHead", type: "Pointer+Rev", kind: "json", desc: "Mỗi replica tự làm mới cache tối đa 30s từ lúc bắt đầu đọc." }
+            ],
+            outputs: [
+              { id: "pin", name: "pinnedSet", type: "PromptSet", kind: "llm", desc: "Mỗi request/scope pin cố định 1 bộ prompt hợp lệ ngay lần dùng đầu." }
+            ],
+            cacheKey: "TTL cache <= 30 giây / replica",
+            fallback: "Thiếu head hoặc hash hỏng → dừng dispatch an toàn (SSE error / 503 / TableTranslateFallback trả null).",
+            files: [
+              "src/DocMind.Application/Services/SystemPrompts.cs",
+              "tests/DocMind.IntegrationTests/PromptBaselineTests.cs"
+            ],
+            payload: `{
+  "refreshMaxAgeSec": 30,
+  "pinnedTasks": ["chat.answer", "table.plan", "agent.planner", "retrieval.crag_rewrite"],
+  "failClosed": true
+}`
+          }
+        ],
+        edges: [
+          { from: "seed", fromPort: "ver", to: "compare", toPort: "ver", kind: "json", label: "export/draft" },
+          { from: "compare", fromPort: "rep", to: "publish", toPort: "rep", kind: "json", label: "reportId" },
+          { from: "publish", fromPort: "head", to: "cache", toPort: "head", kind: "json", label: "<=30s sync" },
+          { from: "cache", fromPort: "pin", to: "publish", toPort: "rep", kind: "err", dashed: true, label: "rollback" }
+        ]
+      }
+    ];
+
+    let activePipeline = PIPELINES[0];
+    let selectedNodeId = null;
+    let scale = 1;
+    let panX = 24;
+    let panY = 24;
+    let isDragging = false;
+    let dragStartX = 0;
+    let dragStartY = 0;
+    let flowTimer = null;
+
+    const tabsEl = document.getElementById("tabs");
+    const workspaceEl = document.getElementById("workspace");
+    const stageWrapEl = document.getElementById("stageWrap");
+    const edgesSvgEl = document.getElementById("edgesSvg");
+    const nodesLayerEl = document.getElementById("nodesLayer");
+    const zoomReadoutEl = document.getElementById("zoomReadout");
+    const drawerEl = document.getElementById("drawer");
+    const drawerBadgeEl = document.getElementById("drawerBadge");
+    const drawerTitleEl = document.getElementById("drawerTitle");
+    const drawerBodyEl = document.getElementById("drawerBody");
+    const playBtnEl = document.getElementById("playBtn");
+
+    function renderTabs() {
+      tabsEl.innerHTML = "";
+      for (const p of PIPELINES) {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "tab" + (p.id === activePipeline.id ? " active" : "");
+        btn.textContent = p.label;
+        btn.addEventListener("click", () => switchPipeline(p.id));
+        tabsEl.appendChild(btn);
+      }
+    }
+
+    function applyTransform() {
+      stageWrapEl.style.transform = `translate(${panX}px, ${panY}px) scale(${scale})`;
+      zoomReadoutEl.textContent = `${Math.round(scale * 100)}%`;
+    }
+
+    function fitView() {
+      const rect = workspaceEl.getBoundingClientRect();
+      const pad = 42;
+      const sx = (rect.width - pad * 2) / activePipeline.canvasW;
+      const sy = (rect.height - pad * 2) / activePipeline.canvasH;
+      scale = Math.max(0.45, Math.min(1.08, Math.min(sx, sy)));
+      panX = Math.max(16, (rect.width - activePipeline.canvasW * scale) / 2);
+      panY = Math.max(16, (rect.height - activePipeline.canvasH * scale) / 2);
+      applyTransform();
+    }
+
+    function escapeHtml(str) {
+      return String(str)
+        .replaceAll("&", "&amp;")
+        .replaceAll("<", "&lt;")
+        .replaceAll(">", "&gt;")
+        .replaceAll('"', "&quot;");
+    }
+
+    function renderPipeline() {
+      nodesLayerEl.innerHTML = "";
+      edgesSvgEl.innerHTML = "";
+      edgesSvgEl.setAttribute("width", activePipeline.canvasW);
+      edgesSvgEl.setAttribute("height", activePipeline.canvasH);
+      edgesSvgEl.style.width = `${activePipeline.canvasW}px`;
+      edgesSvgEl.style.height = `${activePipeline.canvasH}px`;
+
+      for (const n of activePipeline.nodes) {
+        const card = document.createElement("div");
+        card.className = "node" + (n.id === selectedNodeId ? " selected" : "");
+        card.dataset.nodeId = n.id;
+        card.style.left = `${n.x}px`;
+        card.style.top = `${n.y}px`;
+
+        const inHtml = n.inputs.map(p => `
+          <div class="port-row in" data-port-dir="in" data-port-id="${escapeHtml(p.id)}">
+            <span class="port-dot left" style="background:${PORT_COLOR[p.kind]}"></span>
+            <span class="port-name">${escapeHtml(p.name)}</span>
+            <span class="port-type">${escapeHtml(p.type)}</span>
+          </div>`).join("");
+
+        const outHtml = n.outputs.map(p => `
+          <div class="port-row out" data-port-dir="out" data-port-id="${escapeHtml(p.id)}">
+            <span class="port-type">${escapeHtml(p.type)}</span>
+            <span class="port-name">${escapeHtml(p.name)}</span>
+            <span class="port-dot right" style="background:${PORT_COLOR[p.kind]}"></span>
+          </div>`).join("");
+
+        card.innerHTML = `
+          <div class="node-head">
+            <div class="node-title-wrap">
+              <span class="badge" style="background:${n.badgeColor}">${escapeHtml(n.badge)}</span>
+              <span class="node-title" title="${escapeHtml(n.title)}">${escapeHtml(n.title)}</span>
+            </div>
+            <span class="node-meta">${escapeHtml(n.meta)}</span>
+          </div>
+          <div class="node-sub" title="${escapeHtml(n.sub)}">${escapeHtml(n.sub)}</div>
+          <div class="ports-section">${inHtml}${outHtml}</div>
+          <div class="node-foot"><strong>Guard:</strong> ${escapeHtml(n.fallback.length > 86 ? n.fallback.slice(0, 86) + "…" : n.fallback)}</div>
+        `;
+
+        card.addEventListener("click", (ev) => {
+          ev.stopPropagation();
+          selectNode(n.id);
+        });
+        nodesLayerEl.appendChild(card);
+      }
+
+      requestAnimationFrame(drawEdges);
+    }
+
+    function getPortCenter(nodeId, dir, portId) {
+      const card = nodesLayerEl.querySelector(`.node[data-node-id="${nodeId}"]`);
+      if (!card) return null;
+      const row = card.querySelector(`.port-row[data-port-dir="${dir}"][data-port-id="${portId}"]`);
+      const x = parseFloat(card.style.left) + (dir === "out" ? card.offsetWidth : 0);
+      const y = parseFloat(card.style.top) + (row ? row.offsetTop + row.offsetHeight / 2 : card.offsetHeight / 2);
+      return { x, y };
+    }
+
+    function drawEdges(highlightIds = new Set()) {
+      const ns = "http://www.w3.org/2000/svg";
+      edgesSvgEl.innerHTML = "";
+      activePipeline.edges.forEach((e, idx) => {
+        const a = getPortCenter(e.from, "out", e.fromPort);
+        const b = getPortCenter(e.to, "in", e.toPort);
+        if (!a || !b) return;
+
+        let d;
+        if (b.x < a.x - 40) {
+          // Repair loop back edge arcs cleanly below nodes
+          const loopY = Math.max(a.y, b.y) + 335;
+          d = `M ${a.x} ${a.y} C ${a.x + 80} ${loopY}, ${b.x - 80} ${loopY}, ${b.x} ${b.y}`;
+        } else {
+          const dx = Math.max(58, Math.abs(b.x - a.x) * 0.45);
+          d = `M ${a.x} ${a.y} C ${a.x + dx} ${a.y}, ${b.x - dx} ${b.y}, ${b.x} ${b.y}`;
+        }
+
+        const path = document.createElementNS(ns, "path");
+        path.setAttribute("d", d);
+        path.setAttribute("stroke", PORT_COLOR[e.kind] || "var(--accent)");
+        path.classList.add("edge-path");
+        if (e.dashed) path.classList.add("dashed");
+        if (highlightIds.has(idx)) path.classList.add("highlight");
+        edgesSvgEl.appendChild(path);
+
+        if (e.label) {
+          const mx = b.x < a.x - 40 ? (a.x + b.x) / 2 : (a.x + b.x) / 2;
+          const my = b.x < a.x - 40 ? Math.max(a.y, b.y) + 252 : (a.y + b.y) / 2 - 10;
+          const text = document.createElementNS(ns, "text");
+          text.setAttribute("x", mx);
+          text.setAttribute("y", my);
+          text.setAttribute("text-anchor", "middle");
+          text.classList.add("edge-label");
+          text.textContent = e.label;
+          edgesSvgEl.appendChild(text);
+
+          const bb = text.getBBox();
+          const rect = document.createElementNS(ns, "rect");
+          rect.setAttribute("x", bb.x - 6);
+          rect.setAttribute("y", bb.y - 3);
+          rect.setAttribute("width", bb.width + 12);
+          rect.setAttribute("height", bb.height + 6);
+          rect.setAttribute("rx", 5);
+          rect.classList.add("edge-label-bg");
+          edgesSvgEl.insertBefore(rect, text);
+        }
+      });
+    }
+
+    function selectNode(nodeId) {
+      selectedNodeId = nodeId;
+      for (const el of nodesLayerEl.querySelectorAll(".node")) {
+        el.classList.toggle("selected", el.dataset.nodeId === nodeId);
+      }
+      const n = activePipeline.nodes.find(x => x.id === nodeId);
+      if (!n) return;
+      drawerBadgeEl.innerHTML = `<span class="badge" style="background:${n.badgeColor}">${escapeHtml(n.badge)}</span> <span class="node-meta">${escapeHtml(n.meta)}</span>`;
+      drawerTitleEl.textContent = n.title;
+
+      const renderIo = (items) => items.map(p => `
+        <div class="io-item">
+          <div class="io-item-top">
+            <span class="io-item-name"><span class="swatch" style="background:${PORT_COLOR[p.kind]}"></span>${escapeHtml(p.name)}</span>
+            <span class="port-type">${escapeHtml(p.type)}</span>
+          </div>
+          <div class="io-item-desc">${escapeHtml(p.desc)}</div>
+        </div>`).join("");
+
+      drawerBodyEl.innerHTML = `
+        <div class="d-sec"><h3>Inputs</h3><div class="io-list">${renderIo(n.inputs)}</div></div>
+        <div class="d-sec"><h3>Outputs</h3><div class="io-list">${renderIo(n.outputs)}</div></div>
+        <div class="d-sec"><h3>Storage / Cache / Prompt Key</h3><div class="file-chip">${escapeHtml(n.cacheKey)}</div></div>
+        <div class="d-sec"><h3>Fallback & Guardrails</h3><div class="callout">${escapeHtml(n.fallback)}</div></div>
+        <div class="d-sec"><h3>Source Files</h3><div class="chip-row">${n.files.map(f => `<span class="file-chip">${escapeHtml(f)}</span>`).join("")}</div></div>
+        <div class="d-sec"><h3>Sample Payload</h3><pre class="payload">${escapeHtml(n.payload)}</pre></div>
+      `;
+      drawerEl.classList.add("open");
+
+      const related = new Set();
+      activePipeline.edges.forEach((e, i) => {
+        if (e.from === nodeId || e.to === nodeId) related.add(i);
+      });
+      drawEdges(related);
+    }
+
+    function closeDrawer() {
+      selectedNodeId = null;
+      drawerEl.classList.remove("open");
+      for (const el of nodesLayerEl.querySelectorAll(".node")) el.classList.remove("selected");
+      drawEdges();
+    }
+
+    function stopFlow() {
+      if (flowTimer) {
+        clearInterval(flowTimer);
+        flowTimer = null;
+      }
+      playBtnEl.textContent = "▶ Play Flow";
+      for (const el of nodesLayerEl.querySelectorAll(".node")) el.classList.remove("pulse");
+      drawEdges();
+    }
+
+    function toggleFlow() {
+      if (flowTimer) { stopFlow(); return; }
+      playBtnEl.textContent = "■ Stop";
+      let step = 0;
+      const tick = () => {
+        const idx = step % activePipeline.nodes.length;
+        const cur = activePipeline.nodes[idx];
+        for (const el of nodesLayerEl.querySelectorAll(".node")) {
+          el.classList.toggle("pulse", el.dataset.nodeId === cur.id);
+        }
+        const hi = new Set();
+        activePipeline.edges.forEach((e, i) => {
+          if (e.from === cur.id || e.to === cur.id) hi.add(i);
+        });
+        drawEdges(hi);
+        step++;
+      };
+      tick();
+      flowTimer = setInterval(tick, 1050);
+    }
+
+    function switchPipeline(id) {
+      stopFlow();
+      closeDrawer();
+      activePipeline = PIPELINES.find(p => p.id === id) || PIPELINES[0];
+      renderTabs();
+      renderPipeline();
+      fitView();
+    }
+
+    // Interactions
+    workspaceEl.addEventListener("pointerdown", (ev) => {
+      if (ev.target.closest(".node") || ev.target.closest(".drawer")) return;
+      isDragging = true;
+      dragStartX = ev.clientX - panX;
+      dragStartY = ev.clientY - panY;
+      workspaceEl.classList.add("dragging");
+      workspaceEl.setPointerCapture(ev.pointerId);
+    });
+    workspaceEl.addEventListener("pointermove", (ev) => {
+      if (!isDragging) return;
+      panX = ev.clientX - dragStartX;
+      panY = ev.clientY - dragStartY;
+      applyTransform();
+    });
+    workspaceEl.addEventListener("pointerup", () => {
+      isDragging = false;
+      workspaceEl.classList.remove("dragging");
+    });
+    workspaceEl.addEventListener("click", (ev) => {
+      if (!ev.target.closest(".node") && !ev.target.closest(".drawer")) closeDrawer();
+    });
+    workspaceEl.addEventListener("wheel", (ev) => {
+      if (ev.target.closest(".drawer")) return;
+      ev.preventDefault();
+      const factor = ev.deltaY < 0 ? 1.1 : 0.91;
+      const next = Math.max(0.4, Math.min(1.8, scale * factor));
+      const rect = workspaceEl.getBoundingClientRect();
+      const mx = ev.clientX - rect.left;
+      const my = ev.clientY - rect.top;
+      panX = mx - (mx - panX) * (next / scale);
+      panY = my - (my - panY) * (next / scale);
+      scale = next;
+      applyTransform();
+    }, { passive: false });
+
+    document.getElementById("drawerClose").addEventListener("click", closeDrawer);
+    document.getElementById("playBtn").addEventListener("click", toggleFlow);
+    document.getElementById("zoomInBtn").addEventListener("click", () => { scale = Math.min(1.8, scale * 1.12); applyTransform(); });
+    document.getElementById("zoomOutBtn").addEventListener("click", () => { scale = Math.max(0.4, scale * 0.89); applyTransform(); });
+    document.getElementById("fitBtn").addEventListener("click", fitView);
+    document.getElementById("themeBtn").addEventListener("click", () => {
+      const root = document.documentElement;
+      const cur = root.getAttribute("data-theme");
+      if (cur === "light") root.setAttribute("data-theme", "dark");
+      else if (cur === "dark") root.setAttribute("data-theme", "light");
+      else root.setAttribute("data-theme", matchMedia("(prefers-color-scheme: light)").matches ? "dark" : "light");
+    });
+    window.addEventListener("resize", () => requestAnimationFrame(() => drawEdges()));
+    window.addEventListener("keydown", (ev) => {
+      if (ev.key === "Escape") closeDrawer();
+      if (ev.key === "1") switchPipeline("ocr");
+      if (ev.key === "2") switchPipeline("rag");
+      if (ev.key === "3") switchPipeline("feedback");
+      if (ev.key === "4") switchPipeline("prompts");
+    });
+
+    // Boot
+    renderTabs();
+    renderPipeline();
+    fitView();
+  </script>
+</body>
+</html>
