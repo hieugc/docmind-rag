@@ -7,14 +7,17 @@ namespace DocMind.Application.Services;
 public sealed partial class RagChatService
 {
     private sealed record Collected(IReadOnlyList<RetrievalResult> Hits, RetrievalMetrics Metrics,
-        StructuredTableAnswer? Exact, IReadOnlyList<string> Missing);
+        StructuredTableAnswer? Exact, IReadOnlyList<string> Missing, string? TableCalculation);
 
     private async Task<Collected> CollectAsync(string query, RetrievalScope scope, int topK, int fullBudget, CancellationToken ct)
     {
         using var activity = DocMindTelemetry.ActivitySource.StartActivity("retrieval.agent");
         var watch = Stopwatch.StartNew();
         var catalog = store as IAgentDocumentStore;
-        var plan = agentPlanner is null ? [] : await agentPlanner.PlanAsync(query, ct);
+        var plannerEnabled = agentPlanner is not null && await agentPlanner.IsEnabledAsync(ct);
+        var planned = !plannerEnabled ? new AgentPlan([])
+            : await agentPlanner!.PlanAsync(query, catalog is null ? [] : await catalog.PlannerSourcesAsync(scope, ct), ct);
+        var plan = planned.Steps;
         var automatic = plan.Count == 0;
         if (automatic) plan = [new("query_tables"), new("search_documents")];
         var hits = new List<RetrievalResult>();
@@ -22,7 +25,7 @@ public sealed partial class RagChatService
         var metrics = new RetrievalMetrics(0, 0, 0, "");
         StructuredTableAnswer? exact = null;
         var searched = false;
-        var retryScope = scope;
+        string? tableCalculation = null;
 
         // Keep table citations first, because the deterministic calculator has already numbered them.
         foreach (var step in plan.OrderByDescending(s => s.Tool == "query_tables").Take(3))
@@ -44,7 +47,6 @@ public sealed partial class RagChatService
                 if (step.Tool != "query_tables")
                 {
                     foreach (var source in sources) expected[source.Id] = source.FileName;
-                    retryScope = target;
                 }
             }
 
@@ -70,28 +72,34 @@ public sealed partial class RagChatService
                     catalog is not null && treeStore is not null && target.NodeIds is not { Count: > 0 })
                 {
                     var summaries = await catalog.OverviewAsync(target, ct);
-                    hits = MergeSummaries(hits, summaries.Where(h => h.ContextExcerpt is not null).ToArray()).ToList();
+                    var matched = hits.Select(h => h.DocumentId).ToHashSet();
+                    hits = MergeSummaries(hits, summaries.Where(h => h.ContextExcerpt is not null
+                        && (matched.Count == 0 || matched.Contains(h.DocumentId))).ToArray()).ToList();
                 }
             }
         }
         if (!searched && exact is null) await SearchAsync(new("search_documents"), scope);
         if (searched && exact is not null)
         {
-            if (exact.Evidence.Count > 0)
-                hits[0] = hits[0] with { ContextExcerpt = exact.Text };
+            tableCalculation = exact.Text;
             exact = null;
         }
 
-        var missing = expected.Keys.Except(hits.Select(h => h.DocumentId)).ToArray();
-        if (expected.Count > 1 && missing.Length > 0 && agentPlanner is not null && !metrics.Abstained)
+        var requireCoverage = planned.RequireCoverage && expected.Count > 1;
+        var missing = requireCoverage ? expected.Keys.Except(hits.Select(h => h.DocumentId)).ToArray() : [];
+        var repairCoverage = requireCoverage && missing.Length > 0 && !(metrics.Abstained && hits.Count == 0);
+        var repairZeroHits = !requireCoverage && hits.Count == 0 && exact is null;
+        if (plannerEnabled && (repairCoverage || repairZeroHits))
         {
             using var repair = DocMindTelemetry.ActivitySource.StartActivity("retrieval.crag");
-            var retry = await agentPlanner.RewriteAsync(query, missing.Select(id => expected[id]).ToArray(), ct);
+            var names = repairCoverage ? missing.Select(id => expected[id]).ToArray() : [];
+            var retry = await agentPlanner!.RewriteAsync(query, names, ct);
             if (retry is not null)
             {
-                var narrowed = retryScope with { DocumentIds = missing, DocumentId = null };
-                var recovered = await RetrieveAsync(retry, narrowed, Math.Min(missing.Length, 15), ct);
-                hits.AddRange(recovered.Hits.Where(h => missing.Contains(h.DocumentId)));
+                // Rebuild from the caller's scope, never the last planner step's filter.
+                var narrowed = repairCoverage ? scope with { DocumentIds = missing, DocumentId = null } : scope;
+                var recovered = await RetrieveAsync(retry, narrowed, repairCoverage ? Math.Min(missing.Length, 15) : topK, ct);
+                AddUnique(repairCoverage ? recovered.Hits.Where(h => missing.Contains(h.DocumentId)).ToArray() : recovered.Hits);
                 metrics = MergeMetrics(metrics, recovered.Metrics);
                 missing = missing.Except(hits.Select(h => h.DocumentId)).ToArray();
             }
@@ -100,7 +108,7 @@ public sealed partial class RagChatService
         activity?.SetTag("retrieval.missing", missing.Length);
         metrics = metrics with { RetrievalMs = watch.ElapsedMilliseconds, CandidateCount = hits.Count,
             Abstained = metrics.Abstained && hits.Count == 0 };
-        return new(hits, metrics, exact, expected.Count > 1 ? missing.Select(id => expected[id]).ToArray() : []);
+        return new(hits, metrics, exact, missing.Select(id => expected[id]).ToArray(), tableCalculation);
 
         async Task SearchAsync(AgentStep step, RetrievalScope target)
         {

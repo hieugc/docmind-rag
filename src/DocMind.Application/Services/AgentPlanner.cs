@@ -1,11 +1,14 @@
 using System.Text.Json;
 using Microsoft.Extensions.AI;
+using DocMind.Application.Abstractions;
 
 namespace DocMind.Application.Services;
 
 public sealed record AgentStep(string Tool, string? Query = null, string[]? Queries = null,
     string? FileName = null, int? Page = null, int? Year = null, int? Quarter = null,
-    string? Category = null, string[]? Tags = null);
+    string? Category = null, string[]? Tags = null, bool RequireCoverage = false);
+
+public sealed record AgentPlan(IReadOnlyList<AgentStep> Steps, bool RequireCoverage = false);
 
 public sealed class AgentPlanner(IChatClient client, PromptSession prompts,
     Func<CancellationToken, ValueTask<bool>>? enabled = null)
@@ -16,21 +19,31 @@ public sealed class AgentPlanner(IChatClient client, PromptSession prompts,
         AIFunctionFactory.Create((string query, string? fileName = null) =>
             new AgentStep("query_tables", query, FileName: fileName), "query_tables", "Exact flat-table calculation"),
         AIFunctionFactory.Create((string[] queries, string? fileName = null, int? page = null, int? year = null,
-            int? quarter = null, string? category = null, string[]? tags = null) =>
-            new AgentStep("search_documents", null, queries, fileName, page, year, quarter, category, tags),
+            int? quarter = null, string? category = null, string[]? tags = null, bool requireCoverage = false) =>
+            new AgentStep("search_documents", null, queries, fileName, page, year, quarter, category, tags, requireCoverage),
             "search_documents", "Find scoped passages for up to three questions"),
         AIFunctionFactory.Create((string? fileName = null) => new AgentStep("get_document_overview", FileName: fileName),
             "get_document_overview", "Read source summaries")
     ];
 
     public async Task<IReadOnlyList<AgentStep>> PlanAsync(string query, CancellationToken ct)
+        => (await PlanCoreAsync(new { query }, ct)).Steps;
+
+    public Task<AgentPlan> PlanAsync(string query, IReadOnlyList<ScopedSource> sources, CancellationToken ct)
+        => PlanCoreAsync(new { query, sources = sources.Take(20) }, ct);
+
+    public ValueTask<bool> IsEnabledAsync(CancellationToken ct)
+        => enabled is null ? ValueTask.FromResult(true) : enabled(ct);
+
+    private async Task<AgentPlan> PlanCoreAsync(object input, CancellationToken ct)
     {
-        var response = await RequestAsync("agent.planner", new { query }, true, ct);
-        if (response is null) return [];
+        var response = await RequestAsync("agent.planner", input, true, ct);
+        if (response is null) return new([]);
         try
         {
             var calls = response.Messages.SelectMany(m => m.Contents).OfType<FunctionCallContent>().Take(3).ToArray();
             var steps = new List<AgentStep>();
+            var requireCoverage = false;
             foreach (var call in calls)
             {
                 if (!Tools.Any(tool => tool.Name == call.Name)) continue;
@@ -40,17 +53,24 @@ public sealed class AgentPlanner(IChatClient client, PromptSession prompts,
             if (calls.Length == 0 && LlmJsonExtractor.TryExtractObject(response.Text) is { } text)
             {
                 var plan = JsonSerializer.Deserialize<Plan>(text, Json);
+                requireCoverage = plan?.RequireCoverage == true;
                 if (plan?.Steps is { } items) steps.AddRange(items.Take(3));
             }
-            return steps.Where(s => s is not null && Tools.Any(tool => tool.Name == s.Tool)
+            var valid = steps.Where(s => s is not null && Tools.Any(tool => tool.Name == s.Tool)
                     && s.Query is not { Length: > 4000 } && s.Queries is not { Length: > 3 }
                     && s.Queries?.Any(q => string.IsNullOrWhiteSpace(q) || q.Length > 4000) != true
                     && s.FileName is not { Length: > 255 } && s.Page is not < 1 && s.Year is not (< 1000 or > 9999)
                     && s.Quarter is not (< 1 or > 4) && s.Category is not { Length: > 128 }
                     && s.Tags is not { Length: > 8 } && s.Tags?.Any(t => string.IsNullOrWhiteSpace(t) || t.Length > 128) != true)
                 .ToArray();
+            var distinctRetrievals = valid.Where(s => s.Tool != "query_tables")
+                .Select(s => new { s.Tool, s.Query, s.FileName, s.Page, s.Year, s.Quarter, s.Category,
+                    Queries = string.Join('\n', s.Queries ?? []), Tags = string.Join('\n', s.Tags ?? []) })
+                .Distinct().Count();
+            return new(valid, requireCoverage || distinctRetrievals >= 2
+                || valid.Any(s => s.RequireCoverage || s.Tool == "get_document_overview"));
         }
-        catch (JsonException) { return []; }
+        catch (JsonException) { return new([]); }
     }
 
     public async Task<string?> RewriteAsync(string query, string[] missing, CancellationToken ct)
@@ -81,6 +101,6 @@ public sealed class AgentPlanner(IChatClient client, PromptSession prompts,
         catch (Exception) when (!ct.IsCancellationRequested) { return null; }
     }
 
-    private sealed record Plan(AgentStep[]? Steps);
+    private sealed record Plan(AgentStep[]? Steps, bool RequireCoverage = false);
     private sealed record Rewrite(string? Query);
 }

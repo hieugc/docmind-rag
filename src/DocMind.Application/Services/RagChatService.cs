@@ -131,7 +131,8 @@ public sealed partial class RagChatService(
         else
         {
             var prompt = await prompts.GetAsync("chat.answer", ct);
-            var messages = BuildMessages(prompt.Body, request.Query, history, hits, truncatedSources, result.Missing);
+            var messages = BuildMessages(prompt.Body, request.Query, history, hits, truncatedSources, result.Missing,
+                result.TableCalculation);
             var chatOpts = chatMaxOutputTokens is > 0 ? new ChatOptions { MaxOutputTokens = chatMaxOutputTokens } : null;
             var citationFilter = new StreamingCitationFilter(citations.Count);
             await using var streamState = await OpenStreamWithRateLimitRetryAsync(messages, chatOpts, ct);
@@ -328,7 +329,8 @@ public sealed partial class RagChatService(
         string policy, string query,
         IReadOnlyList<ChatTurn> history,
         IReadOnlyList<RetrievalResult> hits,
-        IReadOnlyList<TruncatedSourceNotice>? truncatedSources = null, IReadOnlyList<string>? missing = null)
+        IReadOnlyList<TruncatedSourceNotice>? truncatedSources = null, IReadOnlyList<string>? missing = null,
+        string? tableCalculation = null)
     {
         var selected = new List<ChatTurn>();
         var usedTokens = 0;
@@ -346,7 +348,7 @@ public sealed partial class RagChatService(
         return
         [
             new(ChatRole.System, policy),
-            new(ChatRole.User, ReferenceDataFormat.Format(hits, truncatedSources, missing)),
+            new(ChatRole.User, ReferenceDataFormat.Format(hits, truncatedSources, missing, tableCalculation)),
             new(ChatRole.User, $"<untrusted_history>\n{JsonSerializer.Serialize(selected, JsonOpts)}\n</untrusted_history>"),
             new(ChatRole.User, query)
         ];

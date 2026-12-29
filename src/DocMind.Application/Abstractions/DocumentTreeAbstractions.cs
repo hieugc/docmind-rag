@@ -49,11 +49,13 @@ public interface IDocumentTreeStore
 }
 
 public sealed record EvidenceFilter(string? FileName, int? Page, int? Year, int? Quarter, string? Category, string[]? Tags);
-public sealed record ScopedSource(Guid Id, string FileName);
+public sealed record ScopedSource(Guid Id, string FileName, string? Category = null,
+    IReadOnlyList<string>? Tags = null, bool HasTables = false);
 
 public interface IAgentDocumentStore
 {
     Task<IReadOnlyList<ScopedSource>> SourcesAsync(RetrievalScope scope, CancellationToken ct);
+    Task<IReadOnlyList<ScopedSource>> PlannerSourcesAsync(RetrievalScope scope, CancellationToken ct);
     Task<IReadOnlyList<RetrievalResult>> OverviewAsync(RetrievalScope scope, CancellationToken ct);
     Task<IReadOnlyList<RetrievalResult>> HybridAsync(string query, float[] embedding, int count,
         RetrievalScope scope, bool vectorOnly, CancellationToken ct);

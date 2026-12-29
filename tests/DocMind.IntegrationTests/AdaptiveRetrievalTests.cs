@@ -13,15 +13,17 @@ namespace DocMind.IntegrationTests;
 
 public sealed class AdaptiveRetrievalTests
 {
-    private sealed class Planner(string plan) : DelegatingChatClient(new MockChatClient())
+    private sealed class Planner(string plan, string rewrite) : DelegatingChatClient(new MockChatClient())
     {
         public int Calls;
         public int Tools;
         public string Evidence = "";
+        public string PlannerInput = "";
         public override Task<ChatResponse> GetResponseAsync(IEnumerable<ChatMessage> messages,
             ChatOptions? options = null, CancellationToken cancellationToken = default)
         {
             Calls++;
+            if (Calls == 1) PlannerInput = messages.Last().Text;
             if (plan == "native")
             {
                 return Task.FromResult(new ChatResponse(new ChatMessage(ChatRole.Assistant, [
@@ -33,7 +35,7 @@ public sealed class AdaptiveRetrievalTests
             }
             Tools = Math.Max(Tools, options?.Tools?.Count ?? 0);
             return Task.FromResult(new ChatResponse(new ChatMessage(ChatRole.Assistant,
-                Calls == 1 ? plan : """{"query":"unfindable"}""")));
+                Calls == 1 ? plan : System.Text.Json.JsonSerializer.Serialize(new { query = rewrite }))));
         }
 
         public override async IAsyncEnumerable<ChatResponseUpdate> GetStreamingResponseAsync(
@@ -49,13 +51,13 @@ public sealed class AdaptiveRetrievalTests
     {
         public Task<StructuredTableAnswer?> TryAnswerAsync(string query, RetrievalScope scope, CancellationToken ct = default)
             => Task.FromResult<StructuredTableAnswer?>(new("SUM(Price) = 12.34 [1]",
-                [new RetrievalResult(Guid.NewGuid(), id, "a.xlsx", 0, "rows 2–3", null, null, 0, 0, 1)]));
+                [new RetrievalResult(Guid.NewGuid(), id, "a.xlsx", 0, "rows 2–3", null, null, 0, 0, 1, ContextExcerpt: "Original table excerpt")]));
     }
 
-    private static async Task<(IReadOnlyList<Citation> Hits, string Data, int Calls, int Tools)> Run(
-        string plan, bool useTable = false, bool missing = false, int topK = 1)
+    private static async Task<(IReadOnlyList<Citation> Hits, string Data, int Calls, int Tools, string PlannerInput)> Run(
+        string plan, bool useTable = false, bool missing = false, int topK = 1, string rewrite = "unfindable")
     {
-        using var client = new Planner(plan);
+        using var client = new Planner(plan, rewrite);
         using var root = new DocMindWebFactory();
         using var app = root.WithWebHostBuilder(b => b.UseSetting("Rag:EnableAgentPlanner", "true")
             .UseSetting("Rag:FullContextMaxTokens", "0").ConfigureTestServices(s =>
@@ -90,7 +92,7 @@ public sealed class AdaptiveRetrievalTests
             DocumentIds: ids, TopK: topK), "Mock"))
             if (item.Citations is not null) hits = item.Citations;
         Assert.DoesNotContain("outside.pdf", client.Evidence);
-        return (hits, client.Evidence, client.Calls, client.Tools);
+        return (hits, client.Evidence, client.Calls, client.Tools, client.PlannerInput);
     }
 
     [PostgresFact]
@@ -107,7 +109,9 @@ public sealed class AdaptiveRetrievalTests
     public async Task OneAnswerCombinesExactDataWithFilteredTerms()
     {
         var result = await Run("""{"steps":[{"tool":"query_tables","query":"SUM(Price)"},{"tool":"search_documents","query":"VAT","fileName":"b-2025-Q2.pdf"}]}""", true);
+        Assert.Contains("<table_calculation>", result.Data);
         Assert.Contains("SUM(Price) = 12.34", result.Data);
+        Assert.Contains("<context_excerpt>Original table excerpt</context_excerpt>", result.Data);
         Assert.Contains("VAT terms for b-2025-Q2.pdf", result.Data);
         Assert.Equal(3, result.Tools);
     }
@@ -131,10 +135,58 @@ public sealed class AdaptiveRetrievalTests
     [PostgresFact]
     public async Task MissingSourceGetsOnlyOneRewriteAndCoverageNotice()
     {
-        var result = await Run("""{"steps":[{"tool":"search_documents","query":"VAT"}]}""", missing: true, topK: 3);
+        var result = await Run("""{"requireCoverage":true,"steps":[{"tool":"search_documents","query":"VAT"}]}""", missing: true, topK: 3);
         Assert.Equal(2, result.Calls);
         Assert.Contains("<coverage_notice>", result.Data);
         Assert.Contains("c.pdf", result.Data);
         Assert.DoesNotContain(result.Hits, h => h.FileName == "c.pdf");
+    }
+
+    [PostgresFact]
+    public async Task SingleSourceIntentDoesNotRepairOrEmitCoverageNotice()
+    {
+        var result = await Run("""{"requireCoverage":false,"steps":[{"tool":"search_documents","query":"VAT"}]}""", missing: true, topK: 3);
+        Assert.Equal(1, result.Calls);
+        Assert.DoesNotContain("<coverage_notice>", result.Data);
+    }
+
+    [PostgresFact]
+    public async Task ZeroHitsForSingleSourceIntentMayRewriteOnce()
+    {
+        var result = await Run("""{"steps":[{"tool":"search_documents","query":"neverexists","fileName":"b-2025-Q2.pdf"}]}""");
+        Assert.Equal(2, result.Calls);
+        Assert.DoesNotContain("<coverage_notice>", result.Data);
+    }
+
+    [PostgresFact]
+    public async Task PlannerReceivesScopedCatalogAndAbbreviatedFileNameResolves()
+    {
+        var result = await Run("""{"steps":[{"tool":"search_documents","query":"VAT","fileName":"B-2025-q2"}]}""", topK: 3);
+        Assert.Equal("b-2025-Q2.pdf", Assert.Single(result.Hits).FileName);
+        Assert.Contains("b-2025-Q2.pdf", result.PlannerInput);
+        Assert.Contains("Finance", result.PlannerInput);
+        Assert.Contains("quote", result.PlannerInput);
+        Assert.DoesNotContain("outside.pdf", result.PlannerInput);
+    }
+
+    [PostgresFact]
+    public async Task AutomaticSearchDoesNotInsertUnmatchedOverviewDocuments()
+    {
+        var result = await Run("{}", missing: true, topK: 1);
+        Assert.Single(result.Hits);
+        Assert.DoesNotContain("c.pdf", result.Data);
+    }
+
+    [PostgresFact]
+    public async Task CoverageRepairDiscardsTheLastPlannerFilterWithoutWideningSelection()
+    {
+        var result = await Run("""
+            {"steps":[{"tool":"search_documents","query":"VAT","page":3},
+                      {"tool":"search_documents","query":"VAT","fileName":"b-2025-Q2.pdf"}]}
+            """, missing: true, topK: 3, rewrite: "desert");
+        Assert.Equal(2, result.Calls);
+        Assert.Equal(3, result.Hits.Select(h => h.DocumentId).Distinct().Count());
+        Assert.Contains(result.Hits, h => h.FileName == "c.pdf");
+        Assert.DoesNotContain("<coverage_notice>", result.Data);
     }
 }

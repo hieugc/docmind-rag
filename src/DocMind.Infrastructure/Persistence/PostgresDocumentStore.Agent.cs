@@ -11,8 +11,11 @@ public sealed partial class PostgresDocumentStore : IAgentDocumentStore
     {
         if (!string.IsNullOrWhiteSpace(filter.FileName))
         {
-            var name = filter.FileName.Trim().ToLowerInvariant();
-            docs = docs.Where(d => d.FileName.ToLower() == name);
+            var name = filter.FileName.Trim().Replace("!", "!!", StringComparison.Ordinal)
+                .Replace("%", "!%", StringComparison.Ordinal).Replace("_", "!_", StringComparison.Ordinal);
+            var stem = name + ".%";
+            docs = docs.Where(d => EF.Functions.ILike(d.FileName, name, "!")
+                || EF.Functions.ILike(d.FileName, stem, "!"));
         }
         if (filter.Year is int year)
         {
@@ -39,6 +42,27 @@ public sealed partial class PostgresDocumentStore : IAgentDocumentStore
         var chunks = ScopedChunks(scope);
         return await ScopedDocuments(scope).Where(d => chunks.Any(c => c.DocumentId == d.Id))
             .OrderBy(d => d.Id).Select(d => new ScopedSource(d.Id, d.FileName)).ToListAsync(ct);
+    }
+
+    public async Task<IReadOnlyList<ScopedSource>> PlannerSourcesAsync(RetrievalScope scope, CancellationToken ct)
+    {
+        var chunks = ScopedChunks(scope);
+        var wholeDocuments = scope.NodeIds is not { Count: > 0 } && scope.Filter?.Page is null;
+        var rows = await ScopedDocuments(scope).Where(d => chunks.Any(c => c.DocumentId == d.Id))
+            .OrderBy(d => d.FileName).ThenBy(d => d.Id).Take(20)
+            .Select(d => new
+            {
+                d.Id, d.FileName,
+                Meta = db.Nodes.Where(n => n.DocumentId == d.Id && n.NodeType == DocumentNodeType.Document)
+                    .Select(n => n.SourceMetaJson).FirstOrDefault(),
+                HasTables = (wholeDocuments && db.Sheets.Any(s => s.DocumentId == d.Id))
+                    || chunks.Any(c => c.DocumentId == d.Id && c.Node != null && c.Node.NodeType == DocumentNodeType.Table)
+            }).ToListAsync(ct);
+        return rows.Select(row =>
+        {
+            var meta = DocumentSourceMeta.Deserialize(row.Meta);
+            return new ScopedSource(row.Id, row.FileName, meta?.Category, meta?.Tags?.Take(8).ToArray(), row.HasTables);
+        }).ToArray();
     }
 
     public async Task<IReadOnlyList<RetrievalResult>> OverviewAsync(RetrievalScope scope, CancellationToken ct)
