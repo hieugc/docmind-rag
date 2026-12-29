@@ -95,9 +95,12 @@ public sealed partial class RagChatService(
             ? (0, (int?)null)
             : await ragPolicy.ResolveRuntimeBudgetAsync(ct);
 
-        var effectiveQuery = queryRewriter is not null && history.Count > 0 && ragPolicy?.EnableQueryRewrite != false
+        var explicitFx = QuoteCurrencyConversion.ParseInstruction(request.Query) is not null;
+        var effectiveQuery = !explicitFx && queryRewriter is not null && history.Count > 0 && ragPolicy?.EnableQueryRewrite != false
             ? await queryRewriter.RewriteAsync(request.Query, history, ct)
             : request.Query;
+        if (!explicitFx && QuoteCurrencyConversion.ParseInstruction(effectiveQuery) is not null)
+            effectiveQuery = request.Query;
 
         var result = await CollectAsync(effectiveQuery, scope, Math.Clamp(request.TopK, 1, 15),
             effectiveFullContextMaxTokens, ct);

@@ -8,7 +8,8 @@ namespace DocMind.Application.Services;
 
 public sealed partial class StructuredTableQueryService(
     IStructuredTableStore tables,
-    ITableQueryTranslator? translator = null) : IStructuredTableQueryService
+    ITableQueryTranslator? translator = null,
+    QuoteCurrencyConversion? currencyConversion = null) : IStructuredTableQueryService
 {
     private const int RowBudget = 100_000;
     private const int MaxResultRows = 100;
@@ -39,6 +40,9 @@ public sealed partial class StructuredTableQueryService(
     public async Task<StructuredTableAnswer?> TryAnswerAsync(string query, RetrievalScope scope, CancellationToken ct = default)
     {
         if (query.Length > 4000 || (translator is null && !AnalyticalIntent().IsMatch(query) && !RowFilterIntent().IsMatch(query))) return null;
+        var targetCurrency = QuoteCurrencyConversion.ParseInstruction(query);
+        if (targetCurrency?.Error is { } fxError) return Unavailable(fxError);
+        if (targetCurrency is not null) query = targetCurrency.Query;
         var hasExplicitSyntax = HasExplicitTableSyntax(query);
         var selection = await tables.ReadTablesAsync(scope, RowBudget, ct);
         if (!selection.HasSpreadsheets) return null;
@@ -54,11 +58,11 @@ public sealed partial class StructuredTableQueryService(
                 var request = Parse(query);
                 var candidates = SelectSheets(sheets, request.Sheet);
                 if (candidates.Count == 0) return null;
-                return Execute(request, candidates, ct);
+                return await ExecuteAsync(request, candidates, targetCurrency, ct);
             }
 
             if (TryMatchNaturalLanguage(query, sheets, out var matched, out var natural))
-                return Execute(natural, matched, ct);
+                return await ExecuteAsync(natural, matched, targetCurrency, ct);
 
             if (translator is null) return null;
             var plan = await translator.TranslateAsync(query, sheets, ct);
@@ -76,7 +80,7 @@ public sealed partial class StructuredTableQueryService(
                 matchedTargets.Add(target);
                 validated ??= request;
             }
-            return validated is null ? null : Execute(validated, matchedTargets, ct);
+            return validated is null ? null : await ExecuteAsync(validated, matchedTargets, targetCurrency, ct);
         }
         catch (InvalidDataException ex)
         {
@@ -97,8 +101,25 @@ public sealed partial class StructuredTableQueryService(
         => string.IsNullOrWhiteSpace(name) ? sheets : sheets.Where(sheet =>
             MatchName(name, sheet.Profile.Name) || MatchName(name, sheet.FileName)).ToArray();
 
+    private async Task<StructuredTableAnswer> ExecuteAsync(TableRequest request, IReadOnlyList<TableSheetEvidence> sheets,
+        QuoteCurrencyConversion.Instruction? target, CancellationToken ct)
+    {
+        var anyQuoteAmount = IsQuoteAmount(request.Column) || sheets.Any(sheet =>
+        {
+            var columns = SpreadsheetProfiles.ReadColumns(sheet.Profile);
+            return columns.Any(column => (MatchName(column.Name, request.Column)
+                || column.Id.Equals(request.Column, StringComparison.OrdinalIgnoreCase)) && IsQuoteAmount(column.Name));
+        });
+        if (anyQuoteAmount && request.Operation is not (Operation.Count or Operation.Rows))
+            return await ExecuteQuotedAmountsAsync(request, sheets, target, ct);
+        if (target is not null && request.Operation is not (Operation.Count or Operation.Rows))
+            return Unavailable("FX applies only to identified price columns.");
+        return Execute(request, sheets, ct);
+    }
+
     private static StructuredTableAnswer Execute(TableRequest request, IReadOnlyList<TableSheetEvidence> sheets, CancellationToken ct)
     {
+
         var totals = new Dictionary<string, Aggregate>(StringComparer.Ordinal);
         var evidence = new List<Domain.Models.RetrievalResult>();
         var lines = new List<string>();
@@ -243,16 +264,16 @@ public sealed partial class StructuredTableQueryService(
         return evidence;
     }
 
-    private static string FormatAggregate(string group, Aggregate value, TableRequest request, bool grouped)
+    private static string FormatAggregate(string group, Aggregate value, TableRequest request, bool grouped, int? digits = null)
     {
         var number = request.Operation switch
         {
             Operation.Count => value.Count.ToString(CultureInfo.InvariantCulture),
             _ when value.Count == 0 => "No numeric values",
-            Operation.Sum => Format(value.Sum),
-            Operation.Average => $"{Format(value.Sum / value.Count)} (sum {Format(value.Sum)} ÷ {value.Count})",
-            Operation.Minimum => Format(value.Minimum!.Value),
-            Operation.Maximum => Format(value.Maximum!.Value),
+            Operation.Sum => Display(value.Sum),
+            Operation.Average => $"{Display(value.Sum / value.Count)} (sum {Format(value.Sum)} ÷ {value.Count})",
+            Operation.Minimum => Display(value.Minimum!.Value),
+            Operation.Maximum => Display(value.Maximum!.Value),
             _ => throw new InvalidOperationException("Unsupported aggregate.")
         };
         var label = request.Operation switch
@@ -263,6 +284,9 @@ public sealed partial class StructuredTableQueryService(
             _ => request.Operation.ToString().ToUpperInvariant()
         };
         return $"{(grouped ? group + ": " : "")}{label}({request.Column}) = {number}";
+
+        string Display(decimal amount) => Format(digits is int precision
+            ? decimal.Round(amount, precision, MidpointRounding.AwayFromZero) : amount);
     }
 
     private static string Format(decimal value) => value.ToString("G29", CultureInfo.InvariantCulture);
@@ -674,6 +698,7 @@ public sealed partial class StructuredTableQueryService(
     {
         public int Count { get; set; }
         public decimal Sum { get; set; }
+        public decimal SumRoundedQuoteLines { get; set; }
         public decimal? Minimum { get; set; }
         public decimal? Maximum { get; set; }
     }

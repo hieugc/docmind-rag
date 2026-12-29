@@ -26,6 +26,7 @@ public sealed class DocMindDbContext(
     public DbSet<EvalRun> EvalRuns => Set<EvalRun>();
     public DbSet<OcrCacheEntry> OcrCacheEntries => Set<OcrCacheEntry>();
     public DbSet<EmbeddingCacheEntry> EmbeddingCacheEntries => Set<EmbeddingCacheEntry>();
+    internal DbSet<ExchangeRate> ExchangeRates => Set<ExchangeRate>();
     public DbSet<SystemSettings> SystemSettings => Set<SystemSettings>();
 
     public static string ImmutableUnaccent(string value)
@@ -37,6 +38,22 @@ public sealed class DocMindDbContext(
         modelBuilder.HasPostgresExtension("ltree");
         modelBuilder.HasDbFunction(typeof(DocMindDbContext).GetMethod(nameof(ImmutableUnaccent))!)
             .HasName("immutable_unaccent").HasSchema("public");
+
+        modelBuilder.Entity<ExchangeRate>(entity =>
+        {
+            entity.ToTable("exchange_rates", table =>
+            {
+                table.HasCheckConstraint("ck_exchange_rates_positive", "\"Rate\" > 0");
+                table.HasCheckConstraint("ck_exchange_rates_distinct", "\"BaseCurrency\" <> \"QuoteCurrency\"");
+            });
+            entity.HasKey(x => x.Id);
+            entity.Property(x => x.BaseCurrency).HasMaxLength(3).IsRequired();
+            entity.Property(x => x.QuoteCurrency).HasMaxLength(3).IsRequired();
+            entity.Property(x => x.Source).HasMaxLength(128).IsRequired();
+            entity.Property(x => x.Rate).HasPrecision(20, 8);
+            entity.HasIndex(x => new { x.BaseCurrency, x.QuoteCurrency, x.EffectiveDate })
+                .IsUnique().HasFilter("\"IsActive\"");
+        });
 
         modelBuilder.Entity<OcrDailyUsage>(entity =>
         {

@@ -65,7 +65,7 @@ public static partial class OcrTableSheetExtractor
                 var candidate = segments[i];
                 if (candidate.Table is not null
                     || !string.IsNullOrWhiteSpace(candidate.SourceMeta?.Sheet)
-                    || !TryParseTable(candidate.Text, out var rows))
+                    || !TryParseTable(candidate.Text, groupCount == 1, out var rows))
                 {
                     validGroup = false;
                     break;
@@ -142,24 +142,25 @@ public static partial class OcrTableSheetExtractor
         return null;
     }
 
-    private static bool TryParseTable(string rawText, out List<string[]> rows)
+    private static bool TryParseTable(string rawText, bool singleRegion, out List<string[]> rows)
     {
         rows = [];
         var unwrapped = DocumentTextPostProcessor.UnwrapFencedHtmlTable(rawText);
         if (unwrapped.StartsWith("<table", StringComparison.OrdinalIgnoreCase))
-            return TryParseHtmlTable(unwrapped, out rows);
+            return TryParseHtmlTable(unwrapped, singleRegion, out rows);
 
         return TryParseMarkdownTable(unwrapped, out rows);
     }
 
-    private static bool TryParseHtmlTable(string html, out List<string[]> rows)
+    private static bool TryParseHtmlTable(string html, bool singleRegion, out List<string[]> rows)
     {
         rows = [];
         // Reject nested tables to avoid corrupting structured rows (safe fallback to HTML chunk).
         if (HtmlTableOpenRegex().Matches(html).Count != 1)
             return false;
 
-        var rowMatches = HtmlRowRegex().Matches(html);
+        var note = singleRegion ? ReadQuoteNote(html) : null;
+        var rowMatches = HtmlRowRegex().Matches(note?.WithoutFooter ?? html);
         if (rowMatches.Count < 2)
             return false;
 
@@ -224,6 +225,7 @@ public static partial class OcrTableSheetExtractor
             rows.Add(rowCells.Select(c => c.Text).ToArray());
         }
 
+        if (note is not null) BindQuoteNote(rows, note);
         return rows.Count >= 2 && rows[0].Length >= MinColumns;
     }
 

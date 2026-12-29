@@ -152,6 +152,8 @@ public static class DependencyInjection
                 sp.GetRequiredService<PromptSession>(),
                 async ct => enabled ?? !(await router.ResolveRoleSettingsAsync(AiRoutingRole.Chat, ct)).IsMock);
         });
+        services.AddScoped<IExchangeRateStore, PostgresExchangeRateStore>();
+        services.AddScoped<QuoteCurrencyConversion>();
         services.AddScoped<IStructuredTableQueryService, StructuredTableQueryService>();
         services.AddScoped<RetrievalEvaluator>();
         services.AddSingleton<StudioAudioCache>();

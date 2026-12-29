@@ -26,9 +26,9 @@ public sealed class RetrievalFoundationTests
         var chunk = new DocumentChunk { DocumentId = id, NodeId = Guid.NewGuid(), Content = "table",
             PageNumber = page, IsOcr = page.HasValue, SourceMetaJson = DocumentSourceMeta.Serialize(meta) };
         doc.Chunks.Add(chunk);
-        var rows = amounts.Select((a, i) => new ParsedTableRow(i + 2, ["Item", a]));
+        var rows = amounts.Select((a, i) => new ParsedTableRow(i + 2, ["Item", a, "USD", "item", "exclusive", "1"]));
         var profile = Assert.Single(SpreadsheetProfiles.Create(doc,
-            [new ParsedSheet(name, [new ParsedTableRow(1, ["Name", "Price"]), .. rows])]));
+            [new ParsedSheet(name, [new ParsedTableRow(1, ["SKU", "Price", "Currency", "Unit", "VAT Basis", "Scale"]), .. rows])]));
         return new(profile, file, profile.Rows, [DocumentTreeContext.AsEvidence(doc, chunk)]);
     }
 
@@ -36,7 +36,7 @@ public sealed class RetrievalFoundationTests
     {
         var doc = new KnowledgeDocument { Id = id, FileName = "C.pdf", ContentType = "application/pdf", ContentHash = "pdf" };
         var pages = Enumerable.Range(1, 20).Select(page => page is 2 or 6 or 10 or 14 or 20
-            ? new ParsedSegment("<table><tr><th>Name</th><th>Price</th></tr><tr><td>Item</td><td>0.11</td></tr></table>",
+            ? new ParsedSegment("<table><tr><th>SKU</th><th>Price</th><th>Currency</th><th>Unit</th><th>VAT Basis</th><th>Scale</th></tr><tr><td>Item</td><td>0.11</td><td>USD</td><td>item</td><td>exclusive</td><td>1</td></tr></table>",
                 page, "Price sheet", IsOcr: true, SourceMeta: new DocumentSourceMeta(Page: page, Bbox: [1, 2, 3, 4], RegionType: "table"))
             : new ParsedSegment("Terms", page, "Terms")).ToArray();
         var parsed = OcrTableSheetExtractor.ExtractAndBind(pages);

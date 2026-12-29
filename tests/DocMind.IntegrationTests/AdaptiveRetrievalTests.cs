@@ -55,7 +55,7 @@ public sealed class AdaptiveRetrievalTests
     }
 
     private static async Task<(IReadOnlyList<Citation> Hits, string Data, int Calls, int Tools, string PlannerInput)> Run(
-        string plan, bool useTable = false, bool missing = false, int topK = 1, string rewrite = "unfindable")
+        string plan, bool useTable = false, bool missing = false, int topK = 1, string rewrite = "unfindable", string query = "VAT")
     {
         using var client = new Planner(plan, rewrite);
         using var root = new DocMindWebFactory();
@@ -88,11 +88,20 @@ public sealed class AdaptiveRetrievalTests
         var chat = useTable ? ActivatorUtilities.CreateInstance<RagChatService>(sp, new Table(ids[0]))
             : sp.GetRequiredService<RagChatService>();
         IReadOnlyList<Citation> hits = [];
-        await foreach (var item in chat.StreamAnswerAsync(new ChatRequest("VAT", NotebookId: book.Id,
+        await foreach (var item in chat.StreamAnswerAsync(new ChatRequest(query, NotebookId: book.Id,
             DocumentIds: ids, TopK: topK), "Mock"))
             if (item.Citations is not null) hits = item.Citations;
         Assert.DoesNotContain("outside.pdf", client.Evidence);
         return (hits, client.Evidence, client.Calls, client.Tools, client.PlannerInput);
+    }
+
+    [PostgresFact]
+    public async Task ListingQuotesInCurrencyKeepsDocumentPlanner()
+    {
+        var result = await Run("""{"steps":[{"tool":"search_documents","query":"VAT","fileName":"b-2025-Q2.pdf"}]}""",
+            query: "List quotes in USD");
+        Assert.Equal(1, result.Calls);
+        Assert.Equal("b-2025-Q2.pdf", Assert.Single(result.Hits).FileName);
     }
 
     [PostgresFact]

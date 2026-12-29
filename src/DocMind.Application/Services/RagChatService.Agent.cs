@@ -14,7 +14,7 @@ public sealed partial class RagChatService
         using var activity = DocMindTelemetry.ActivitySource.StartActivity("retrieval.agent");
         var watch = Stopwatch.StartNew();
         var catalog = store as IAgentDocumentStore;
-        var plannerEnabled = agentPlanner is not null && await agentPlanner.IsEnabledAsync(ct);
+        var plannerEnabled = QuoteCurrencyConversion.ParseInstruction(query) is null && agentPlanner is not null && await agentPlanner.IsEnabledAsync(ct);
         var planned = !plannerEnabled ? new AgentPlan([])
             : await agentPlanner!.PlanAsync(query, catalog is null ? [] : await catalog.PlannerSourcesAsync(scope, ct), ct);
         var plan = planned.Steps;
@@ -53,7 +53,11 @@ public sealed partial class RagChatService
             if (step.Tool == "query_tables")
             {
                 if (tableQuery is null || exact is not null) continue;
-                exact = await tableQuery.TryAnswerAsync(step.Query ?? query, target, ct);
+                var tableInput = step.Query ?? query;
+                if (step.Query is not null && !string.Equals(step.Query, query, StringComparison.Ordinal)
+                    && QuoteCurrencyConversion.ParseInstruction(step.Query) is not null)
+                    tableInput = query;
+                exact = await tableQuery.TryAnswerAsync(tableInput, target, ct);
                 if (exact is null) continue;
                 hits.AddRange(exact.Evidence);
                 if (automatic) break;

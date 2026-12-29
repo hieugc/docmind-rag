@@ -1,0 +1,63 @@
+using System.Globalization;
+using System.Text.RegularExpressions;
+using DocMind.Application.Abstractions;
+using DocMind.Domain.Entities;
+
+namespace DocMind.Application.Services;
+
+public sealed partial class QuoteCurrencyConversion(IExchangeRateStore store, TimeProvider clock)
+{
+    private static readonly TimeZoneInfo BusinessZone = TimeZoneInfo.FindSystemTimeZoneById("Asia/Ho_Chi_Minh");
+    private static readonly HashSet<string> SupportedCurrencies = new(StringComparer.Ordinal)
+    {
+        "USD", "VND", "EUR", "JPY", "CAD", "GBP", "AUD", "CHF", "CNY", "SGD"
+    };
+
+    public static string? NormalizeCurrency(string? code)
+    {
+        var currency = code?.Trim().ToUpperInvariant() switch
+        {
+            "VNĐ" or "₫" or "Đ" => "VND",
+            "US$" => "USD",
+            var standard => standard
+        };
+        return currency is not null && SupportedCurrencies.Contains(currency) ? currency : null;
+    }
+
+    internal sealed record Instruction(string Query, string Currency, DateOnly? AsOf, string? Error);
+    internal sealed record Resolved(ExchangeRate? Entry, string? Error);
+
+    internal static Instruction? ParseInstruction(string text)
+    {
+        var candidates = TargetCandidate().Matches(text).Cast<Match>()
+            .Where(match => NormalizeCurrency(match.Groups["code"].Value) is not null).ToArray();
+        if (candidates.Length == 0) return null;
+        var first = candidates[0];
+        var query = text[..first.Index].TrimEnd();
+        if (!StructuredTableQueryService.HasFxTableIntent(query)) return null;
+        var currency = NormalizeCurrency(first.Groups["code"].Value)!;
+        var match = ExplicitTarget().Match(text);
+        if (candidates.Length != 1 || !match.Success || match.Index != first.Index)
+            return new(query, currency, null, "invalid_fx_syntax: put the FX target last, e.g. SUM(Price) in VND as of 2026-12-29.");
+        var date = match.Groups["date"];
+        var valid = DateOnly.TryParseExact(date.Value, "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.None, out var parsed);
+        return new(query, currency, valid ? parsed : null, date.Success && !valid ? "invalid_fx_date: use YYYY-MM-DD." : null);
+    }
+
+    internal async Task<Resolved> ResolveAsync(string from, Instruction target, CancellationToken ct)
+    {
+        var asOf = target.AsOf ?? DateOnly.FromDateTime(TimeZoneInfo.ConvertTime(clock.GetUtcNow(), BusinessZone).DateTime);
+        var rate = await store.FindDirectAsync(from, target.Currency, asOf, ct);
+        if (rate is null || rate.Rate <= 0 || rate.EffectiveDate > asOf) return new(null, "missing_rate");
+        if (asOf.DayNumber - rate.EffectiveDate.DayNumber > 7) return new(rate, "stale_rate");
+        return new(rate, null);
+    }
+
+    [GeneratedRegex(@"\s+(?:in|into|sang|theo)\s+(?<code>[A-Z]{3}|VNĐ|₫)(?:\s+(?:as\s+of|on|ngày|ngay)\s+(?<date>\S+?))?[?.!]?\s*$",
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.NonBacktracking)]
+    private static partial Regex ExplicitTarget();
+
+    [GeneratedRegex(@"\s+(?:in|into|sang|theo)\s+(?<code>[A-Z]{3}\b|VNĐ\b|₫)",
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.NonBacktracking)]
+    private static partial Regex TargetCandidate();
+}

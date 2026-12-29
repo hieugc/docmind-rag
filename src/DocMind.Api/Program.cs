@@ -183,6 +183,7 @@ if (app.Environment.IsDevelopment() || app.Configuration.GetValue<bool>("OpenApi
 }
 
 app.MapAuthAndAdminEndpoints();
+app.MapExchangeRateEndpoints();
 app.MapAdminSettingsEndpoints();
 app.MapAdminOcrInspectorEndpoints();
 app.MapOperationalProbes();
