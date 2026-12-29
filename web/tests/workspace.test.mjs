@@ -804,3 +804,26 @@ test("library questions use the same origin and never send an invitation to the 
   assert.equal(init.credentials, "include");
   assert.deepEqual(JSON.parse(init.body), {question:"a question",document:"finance"});
 });
+
+test("library conversation sends bounded history to the same-origin POST stream and rejects incomplete replies", async t => {
+  const client = await import("../lib/libraryClient.ts");
+  assert.equal(typeof client.streamLibrary, "function");
+  const signal = new AbortController().signal;
+  const turns = Array.from({length:7},(_,i)=>({question:"Q"+i,answer:"A"+i,sources:[{content:"omitted"}]}));
+  const events = [{type:"sources",sources:[]},{type:"token",delta:"Xin chào"},{type:"done"}];
+  const fetch = t.mock.method(globalThis, "fetch", async () => new Response(events.map(e=>"data: "+JSON.stringify(e)+"\n\n").join("")));
+  const seen = [];
+  await client.streamLibrary("còn gì?", "freight", turns, signal, e=>seen.push(e));
+  assert.deepEqual(seen, events);
+  const [url, init] = fetch.mock.calls[0].arguments;
+  assert.equal(url,"/api/library/ask");
+  assert.equal(init.method,"POST");
+  assert.equal(new Headers(init.headers).get("accept"),"text/event-stream");
+  assert.equal(init.signal, signal);
+  assert.equal(init.credentials, "include");
+  const body=JSON.parse(init.body);
+  assert.equal(body.history.length,4);
+  assert.deepEqual(body.history[0],{question:"Q3",answer:"A3"});
+  events.pop();
+  await assert.rejects(client.streamLibrary("test","",[],signal,()=>{}), /interrupted/);
+});

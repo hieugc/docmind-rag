@@ -28,6 +28,9 @@
     ]
   },
   "ai": { "binding": "AI" },
+  "vectorize": [
+    { "binding": "VECTORS", "index_name": "docmind-library-v1" }
+  ],
   "d1_databases": [
     {
       "binding": "LIBRARY",

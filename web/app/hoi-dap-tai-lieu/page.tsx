@@ -22,10 +22,10 @@ export default function LibraryPage() {
           </Link>
         </div>
       </header>
-      <div className="mx-auto max-w-3xl px-5 py-10 sm:py-16">
+      <div className="mx-auto max-w-3xl px-5 py-6 sm:py-9">
         <h1 className="text-3xl font-semibold tracking-tight sm:text-4xl">Hỏi đáp tài liệu</h1>
         <p className="mt-3 max-w-xl text-sm leading-6 text-ws-muted sm:text-base">
-          Hỏi AI về 6 tài liệu PDF, Excel và XML có sẵn. Đối chiếu câu trả lời với trích dẫn từ từng nguồn.
+          Hỏi AI về PDF, Excel và XML có sẵn. Bạn có thể hỏi tiếp và mở từng trích dẫn để đối chiếu.
         </p>
         <Library />
       </div>

@@ -87,10 +87,24 @@ Each code allows 20 questions per UTC day, subject to 50 questions per day
 across all codes. Each accepted request counts, including unsuccessful searches.
 Sessions last at most 24 hours and end when a code expires or is revoked.
 D1 stores code and session hashes and daily usage records. It keeps no message
-history. The Worker uses D1 full-text search, selected field extraction and SQL
-totals for sales, profit and units. Other matched questions and their excerpts
-go to Workers AI. If inference fails, the page shows excerpts with a notice.
-Avoid entering private information. Review [Workers AI usage and pricing](https://developers.cloudflare.com/workers-ai/platform/pricing/).
+history. The page keeps completed turns in memory until a reload, source change,
+new conversation or logout. It sends up to four recent questions and answers
+(500 and 800 characters each) to Workers AI to resolve follow-ups. Stopping a
+reply restores the question and leaves that turn out of subsequent context.
+An accepted request still counts against quota.
+
+`POST /api/library/ask` accepts `question`, optional `document` and optional
+`history` (an array of question/answer pairs). JSON remains the default.
+`Accept: text/event-stream` requests sources, text deltas and a final `done`.
+An error or missing `done` means the reply was interrupted.
+Recognized catalog and financial aggregates use D1 directly. Other searches
+combine D1 FTS5 and multilingual BGE-M3 vectors using reciprocal rank fusion.
+The Worker checks vector hits against current D1 content and scope, reranks
+candidates and returns up to five excerpts. Some fields are extracted directly.
+Workers AI generates other answers from the excerpts. Check cited text before
+using an answer, especially when retrieval is degraded. Avoid private information.
+Review [Workers AI usage](https://developers.cloudflare.com/workers-ai/platform/pricing/)
+and [Vectorize usage](https://developers.cloudflare.com/vectorize/platform/pricing/).
 
 To refresh the sample snapshot, review the allowlist and run the following
 commands from the repository root. The export reads the local Admin demo
@@ -107,6 +121,15 @@ less "$snapshot"
 pnpm --dir cloudflare exec wrangler d1 execute docmind-demo-library --remote --file library.sql
 pnpm --dir cloudflare exec wrangler d1 execute docmind-demo-library --remote --file "$snapshot"
 ```
+
+After a remote import, run `node cloudflare/scripts/index-library.mjs --remote`
+and check `pnpm --dir cloudflare exec wrangler vectorize info docmind-library-v1`
+after asynchronous indexing completes. This step uses Workers AI and Vectorize
+quota. For initial provisioning only, create a 1024-dimensional cosine index and
+its string metadata index on `document` before inserting vectors. Reindexing the
+same snapshot upserts the same IDs. Changed or removed passages leave stale
+vectors that are rejected at read time but still use storage and candidate slots.
+For a replacement dataset, build a fresh index and switch the binding after validation.
 
 ### Build and check locally
 

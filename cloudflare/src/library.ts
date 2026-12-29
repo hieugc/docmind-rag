@@ -1,5 +1,14 @@
 import { answerQuestion, documents } from "./librarySearch.ts";
 
+import { streamQuestion } from "./libraryStream.ts";
+import type { Turn } from "./libraryRetrieval.ts";
+
+function isHistory(value: unknown): value is Turn[] {
+  return Array.isArray(value) && value.length <= 4 && value.every(turn =>
+    typeof turn?.question === "string" && turn.question.length <= 500 &&
+    typeof turn?.answer === "string" && turn.answer.length <= 800);
+}
+
 const cookieName = "dm_library";
 const cookieFlags = "Path=/api/library; Secure; HttpOnly; SameSite=Strict";
 
@@ -40,7 +49,7 @@ async function route(request: Request, env: Env) {
   let input: Record<string, unknown> = {};
   if (action !== "session") {
     if (request.headers.get("Content-Type")?.split(";")[0] !== "application/json") return json({}, 415);
-    if (Number(request.headers.get("Content-Length") ?? 0) > 4096) return json({}, 413);
+    if (Number(request.headers.get("Content-Length") ?? 0) > (action === "ask" ? 24576 : 4096)) return json({}, 413);
     const body = await request.json().catch(() => null);
     if (!body || typeof body !== "object" || Array.isArray(body)) return json({}, 400);
     input = body as Record<string, unknown>;
@@ -65,13 +74,19 @@ async function route(request: Request, env: Env) {
   if (!question || question.length > 500 || typeof document !== "string" || (document && !documents.includes(document))) {
     return json({ error: "Chọn nguồn hợp lệ và nhập câu hỏi tối đa 500 ký tự." }, 400);
   }
+  const history = input.history ?? [];
+  if (!isHistory(history)) return json({ error: "Ngữ cảnh hội thoại không hợp lệ." }, 400);
+  const turns = history.map(({question, answer}) => ({question, answer}));
   // Record no question text. One write serializes both daily limits across Worker instances.
   const slot = await db.prepare(`INSERT INTO questions(day,invite)
     SELECT date('now'),? WHERE (SELECT count(*) FROM questions WHERE day=date('now')) < 50
     AND (SELECT count(*) FROM questions WHERE day=date('now') AND invite=?) < 20 RETURNING day`)
     .bind(invite.id, invite.id).first();
   if (!slot) return json({ error: "Đã hết lượt hỏi hôm nay. Vui lòng thử lại sau 07:00 giờ Việt Nam." }, 429);
-  return json(await answerQuestion(env, question, document));
+  if (request.headers.get("Accept")?.includes("text/event-stream")) {
+    return streamQuestion(env, question, document, turns);
+  }
+  return json(await answerQuestion(env, question, document, turns));
 }
 
 export async function handleLibrary(request: Request, env: Env): Promise<Response> {
