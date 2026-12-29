@@ -76,7 +76,8 @@ public sealed partial class PostgresDocumentStore
                 OcrConfidence: x.OcrConfidence,
                 NeedsReview: x.NeedsReview,
                 NodeId: x.NodeId,
-                SourceMeta: DocumentSourceMeta.Deserialize(x.SourceMetaJson)))
+                SourceMeta: DocumentSourceMeta.Deserialize(x.SourceMetaJson),
+                VectorRanked: true))
                 .ToList();
         }
 

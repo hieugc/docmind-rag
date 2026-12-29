@@ -112,12 +112,15 @@ public static class ChatAndEvalEndpoints
         app.MapGet("/api/sessions/{sessionId:guid}/messages", async (
             Guid sessionId,
             IDocumentStore store,
+            IChatFeedbackStore feedbackStore,
             CancellationToken ct) =>
         {
             var session = await store.GetChatSessionAsync(sessionId, ct);
             if (session is null) return Results.NotFound();
 
             var msgs = await store.ListChatMessagesAsync(sessionId, ct);
+            var assistantIds = msgs.Where(m => m.Role == "assistant").Select(m => m.Id).ToArray();
+            var feedbackByMessage = await feedbackStore.ListMessageFeedbackAsync(assistantIds, ct);
             var jsonOpts = new JsonSerializerOptions(JsonSerializerDefaults.Web);
             return Results.Ok(msgs.Select(m => new
             {
@@ -131,6 +134,7 @@ public static class ChatAndEvalEndpoints
                 metrics = string.IsNullOrWhiteSpace(m.MetricsJson)
                     ? null
                     : JsonSerializer.Deserialize<RetrievalMetrics>(m.MetricsJson, jsonOpts),
+                feedback = m.Role == "assistant" ? feedbackByMessage.GetValueOrDefault(m.Id) : null,
                 m.CreatedAtUtc
             }));
         });

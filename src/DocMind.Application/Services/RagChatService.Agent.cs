@@ -124,7 +124,15 @@ public sealed partial class RagChatService
             {
                 var branches = await Task.WhenAll(queries.Select(q => parallel.SearchAsync(q, target, topK, ct)));
                 var fused = branches.SelectMany(b => b.Hits.Select((hit, i) => (hit, score: 1d / (61 + i))))
-                    .GroupBy(t => t.hit.ChunkId).Select(g => g.First().hit with { RrfScore = g.Sum(x => x.score) })
+                    .GroupBy(t => t.hit.ChunkId).Select(g => g.First().hit with
+                    {
+                        RrfScore = g.Sum(x => x.score),
+                        VectorRanked = g.Any(x => x.hit.VectorRanked),
+                        LexicalRanked = g.Any(x => x.hit.LexicalRanked),
+                        VectorScore = g.Max(x => x.hit.VectorScore),
+                        LexicalScore = g.Max(x => x.hit.LexicalScore),
+                        RerankScore = g.Max(x => x.hit.RerankScore)
+                    })
                     .OrderByDescending(h => h.RrfScore).ToArray();
                 AddUnique(ReciprocalRankFusion.DiverseTop(fused, topK));
                 foreach (var branch in branches) metrics = MergeMetrics(metrics, branch.Metrics);
