@@ -1,7 +1,6 @@
 import {
   API_URL as ADMIN_API_URL,
   AdminApiError,
-  adminHeaders,
   adminJson,
   adminRequest,
 } from "../../../lib/httpClient.ts";
@@ -57,10 +56,9 @@ export interface ProvisionAccountPayload {
   maxTotalOcrPages: number;
 }
 
-export { ADMIN_API_URL, AdminApiError, adminHeaders, adminJson, adminRequest };
+export { ADMIN_API_URL, AdminApiError, adminJson, adminRequest };
 
 export async function fetchInspectorDocuments(
-  adminKey: string,
   filters: { tenantId?: string; notebookId?: string; status?: string },
   signal?: AbortSignal,
 ): Promise<AdminInspectorListResponse> {
@@ -69,70 +67,61 @@ export async function fetchInspectorDocuments(
   if (filters.notebookId) params.set("notebookId", filters.notebookId);
   if (filters.status) params.set("status", filters.status);
   const query = params.toString();
-  const res = await adminRequest(`/api/admin/ocr-inspector/documents${query ? `?${query}` : ""}`, adminKey, { signal });
+  const res = await adminRequest(`/api/admin/ocr-inspector/documents${query ? `?${query}` : ""}`, { signal });
   return res.json();
 }
 
 export async function fetchInspectorPage(
-  adminKey: string,
   documentId: string,
   pageNumber: number,
   signal?: AbortSignal,
 ): Promise<AdminInspectorPageResponse> {
   const res = await adminRequest(
     `/api/admin/ocr-inspector/documents/${documentId}/pages/${pageNumber}`,
-    adminKey,
     { signal },
   );
   return res.json();
 }
 
 export async function fetchPreviewBlob(
-  adminKey: string,
   documentId: string,
   pageNumber: number,
   signal?: AbortSignal,
 ): Promise<Blob> {
   const res = await adminRequest(
     `/api/admin/ocr-inspector/documents/${documentId}/pages/${pageNumber}/preview`,
-    adminKey,
     { signal },
   );
   return res.blob();
 }
 
 export async function adminReOcrPage(
-  adminKey: string,
   documentId: string,
   pageNumber: number,
 ): Promise<{ confidence: number; chunks: AdminInspectorChunk[] }> {
   const res = await adminRequest(
     `/api/admin/ocr-inspector/documents/${documentId}/pages/${pageNumber}/re-ocr`,
-    adminKey,
     { method: "POST" },
   );
   return res.json();
 }
 
 export async function adminReprocessDocument(
-  adminKey: string,
   documentId: string,
   fromStage: IngestionStageName = "auto",
 ): Promise<{ id: string; version: number; jobId: string; status: string; startStage?: string }> {
   const res = await adminRequest(
     `/api/admin/ocr-inspector/documents/${documentId}/reprocess?fromStage=${encodeURIComponent(fromStage)}`,
-    adminKey,
     { method: "POST" },
   );
   return res.json();
 }
 
 export async function adminSaveChunk(
-  adminKey: string,
   chunkId: string,
   content: string,
 ): Promise<AdminInspectorChunk> {
-  const res = await adminRequest(`/api/admin/ocr-inspector/chunks/${chunkId}`, adminKey, {
+  const res = await adminRequest(`/api/admin/ocr-inspector/chunks/${chunkId}`, {
     method: "PATCH",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ content, markReviewed: true }),
@@ -141,18 +130,16 @@ export async function adminSaveChunk(
 }
 
 export async function fetchAdminSettings(
-  adminKey: string,
   signal?: AbortSignal,
 ): Promise<SystemSettingsSnapshot> {
-  const res = await adminRequest("/api/admin/settings", adminKey, { signal });
+  const res = await adminRequest("/api/admin/settings", { signal });
   return res.json();
 }
 
 export async function updateAdminSettings(
-  adminKey: string,
   patch: Partial<SystemSettingsOverrides>,
 ): Promise<SystemSettingsSnapshot> {
-  const res = await adminRequest("/api/admin/settings", adminKey, {
+  const res = await adminRequest("/api/admin/settings", {
     method: "PUT",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(patch),
@@ -160,33 +147,31 @@ export async function updateAdminSettings(
   return res.json();
 }
 
-export async function resetAdminSettings(adminKey: string): Promise<SystemSettingsSnapshot> {
-  const res = await adminRequest("/api/admin/settings/reset", adminKey, { method: "POST" });
+export async function resetAdminSettings(): Promise<SystemSettingsSnapshot> {
+  const res = await adminRequest("/api/admin/settings/reset", { method: "POST" });
   return res.json();
 }
 
-export async function testAdminAiConfig(adminKey: string): Promise<AdminAiDiagnosticsResult> {
-  const res = await adminRequest("/api/admin/settings/test-ai", adminKey, { method: "POST" });
+export async function testAdminAiConfig(): Promise<AdminAiDiagnosticsResult> {
+  const res = await adminRequest("/api/admin/settings/test-ai", { method: "POST" });
   return res.json();
 }
 
-export async function adminPurgeDocument(adminKey: string, documentId: string): Promise<void> {
-  await adminRequest(`/api/admin/ocr-inspector/documents/${documentId}`, adminKey, { method: "DELETE" });
+export async function adminPurgeDocument(documentId: string): Promise<void> {
+  await adminRequest(`/api/admin/ocr-inspector/documents/${documentId}`, { method: "DELETE" });
 }
 
 export async function listProvisionedAccounts(
-  adminKey: string,
   signal?: AbortSignal,
 ): Promise<AdminProvisionedAccount[]> {
-  const res = await adminRequest("/api/admin/accounts", adminKey, { signal });
+  const res = await adminRequest("/api/admin/accounts", { signal });
   return res.json();
 }
 
 export async function provisionAccount(
-  adminKey: string,
   payload: ProvisionAccountPayload,
 ): Promise<{ inviteToken: string }> {
-  const res = await adminRequest("/api/admin/accounts", adminKey, {
+  const res = await adminRequest("/api/admin/accounts", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(payload),
@@ -195,11 +180,10 @@ export async function provisionAccount(
 }
 
 export async function patchProvisionedAccount(
-  adminKey: string,
   id: string,
   patch: UpdateAccountPatch,
 ): Promise<AdminProvisionedAccount> {
-  const res = await adminRequest(`/api/admin/accounts/${id}`, adminKey, {
+  const res = await adminRequest(`/api/admin/accounts/${id}`, {
     method: "PATCH",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(patch),
@@ -208,7 +192,6 @@ export async function patchProvisionedAccount(
 }
 
 export async function purgeAccountData(
-  adminKey: string,
   id: string,
 ): Promise<{
   accountId: string;
@@ -218,7 +201,7 @@ export async function purgeAccountData(
   deletedSessions: number;
   revoked: boolean;
 }> {
-  const res = await adminRequest(`/api/admin/accounts/${id}/data`, adminKey, {
+  const res = await adminRequest(`/api/admin/accounts/${id}/data`, {
     method: "DELETE",
   });
   return res.json();

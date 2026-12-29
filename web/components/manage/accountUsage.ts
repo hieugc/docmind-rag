@@ -84,13 +84,11 @@ export interface UpdateAccountPatch {
 
 export async function updateProvisionedAccount(
   apiUrl: string,
-  adminKey: string,
   id: string,
   patch: UpdateAccountPatch,
 ): Promise<Response> {
   return httpRequest(`/api/admin/accounts/${id}`, {
     baseUrl: apiUrl,
-    adminKey,
     method: "PATCH",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(patch),

@@ -306,6 +306,62 @@ public sealed class PromptRegistryTests
         await Run(publisher, $"publish chat.answer 3 1 {Guid.NewGuid()} --reviewed {failed}", "", 1);
     }
 
+    [Fact]
+    public async Task PromptSession_DoesNotPoisonSession_WhenFirstCallerCancelsOrFails()
+    {
+        var seed = FixedPromptSource.FromSeed();
+        var calls = 0;
+        var source = new DelegatingPromptSource(async ct =>
+        {
+            if (Interlocked.Increment(ref calls) == 1)
+                throw new TimeoutException("Transient DB timeout");
+            return await seed.ReadAsync(ct);
+        });
+        var session = Pin(source);
+
+        await Assert.ThrowsAsync<TimeoutException>(() => session.PinAsync("query.rewrite", CancellationToken.None));
+
+        var recovered = await session.PinAsync("chat.answer", CancellationToken.None);
+        Assert.Equal("chat.answer", recovered.Task);
+    }
+
+    [PostgresFact]
+    public async Task PostgresPromptSource_ServesStaleSnapshotWithinGraceWindow_WhenRefreshFails()
+    {
+        using var database = TestPostgresDatabase.Create();
+        var clock = new Clock();
+        using var healthy = new PostgresPromptSource(database.ConnectionString, clock, 1, NullLogger<PostgresPromptSource>.Instance);
+        var initial = await healthy.ReadAsync(CancellationToken.None);
+        Assert.True(initial.ContainsKey("chat.answer"));
+
+        // Simulate transient DB failure after TTL expires by dropping the schema/table or using a source that swapped connection
+        // Here we test PostgresPromptSource via a failing connection string after priming? Better: drop/rename or use a bad host?
+        // Actually we can rename table temporarily or revoke, OR even simpler: test with a bad host? No, initial load needs real DB.
+        // We can drop docmind_prompts.active view temporarily, read stale, then recreate!
+        await using var adminConn = new NpgsqlConnection(database.ConnectionString);
+        await adminConn.OpenAsync();
+        await ExecuteAsync(adminConn, "ALTER VIEW docmind_prompts.active RENAME TO active_hidden");
+        try
+        {
+            clock.Advance(35); // Past 1s TTL, well within 15m grace window
+            var stale = await healthy.ReadAsync(CancellationToken.None);
+            Assert.True(stale.ContainsKey("chat.answer"));
+
+            clock.Advance(16 * 60); // Past 15m grace window
+            var expired = await healthy.ReadAsync(CancellationToken.None);
+            Assert.Empty(expired);
+        }
+        finally
+        {
+            await ExecuteAsync(adminConn, "ALTER VIEW docmind_prompts.active_hidden RENAME TO active");
+        }
+    }
+
+    private sealed class DelegatingPromptSource(Func<CancellationToken, Task<FrozenDictionary<string, PromptVersion>>> fn) : IPromptSource
+    {
+        public Task<FrozenDictionary<string, PromptVersion>> ReadAsync(CancellationToken ct) => fn(ct);
+    }
+
     private static PromptSession Pin(IPromptSource source) => new(source, NullLogger<PromptSession>.Instance, "Mock", "Mock");
 
     private static async Task<string> Run(string connection, string command, string input = "", int? expected = 0)

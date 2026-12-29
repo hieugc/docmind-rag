@@ -469,19 +469,15 @@ public sealed partial class PostgresDocumentStore(
         if (entry.TenantId == Guid.Empty)
             entry.TenantId = tenantContext.TenantId;
 
-        var existing = await db.OcrCacheEntries
-            .FirstOrDefaultAsync(x => x.TenantId == entry.TenantId && x.ImageHash == entry.ImageHash && x.Provider == entry.Provider && x.Model == entry.Model, ct);
-        if (existing is null)
-        {
-            db.OcrCacheEntries.Add(entry);
-        }
-        else
-        {
-            existing.MarkdownText = entry.MarkdownText;
-            existing.Confidence = entry.Confidence;
-            existing.Warning = entry.Warning;
-        }
-        await db.SaveChangesAsync(ct);
+        var id = entry.Id == Guid.Empty ? Guid.NewGuid() : entry.Id;
+        await db.Database.ExecuteSqlInterpolatedAsync($"""
+            INSERT INTO ocr_cache_entries ("Id", "TenantId", "ImageHash", "Provider", "Model", "MarkdownText", "Confidence", "Warning", "CreatedAtUtc")
+            VALUES ({id}, {entry.TenantId}, {entry.ImageHash}, {entry.Provider}, {entry.Model}, {entry.MarkdownText}, {entry.Confidence}, {entry.Warning}, {entry.CreatedAtUtc})
+            ON CONFLICT ("TenantId", "ImageHash", "Provider", "Model") DO UPDATE SET
+                "MarkdownText" = EXCLUDED."MarkdownText",
+                "Confidence" = EXCLUDED."Confidence",
+                "Warning" = EXCLUDED."Warning"
+            """, ct);
     }
 
     public async Task SaveJobAsync(IngestionJob job, CancellationToken ct = default)

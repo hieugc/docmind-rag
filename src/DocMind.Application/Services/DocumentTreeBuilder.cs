@@ -68,6 +68,8 @@ public sealed class DocumentTreeBuilder(KnowledgeDocument document)
                 new DocumentSourceMeta(Page: page));
             if (meta?.FigureIndex is int figure)
                 return [pageBranch, new DocumentBranch($"figure-{figure}", DocumentNodeType.Figure, title, meta)];
+            if (meta?.Sheet is { } pageSheet)
+                return [pageBranch, new DocumentBranch($"table-{pageSheet}-{index}", DocumentNodeType.Table, title, meta)];
             return [pageBranch, new DocumentBranch(segment.IsOcr ? "ocr" : $"section-{index}", DocumentNodeType.Section, title, meta)];
         }
         if (meta?.Sheet is { } sheet)

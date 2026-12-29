@@ -30,17 +30,10 @@ export const ApiError = HttpError;
 export const AdminApiError = HttpError;
 
 export interface HttpRequestOptions extends RequestInit {
-  adminKey?: string;
   baseUrl?: string;
   statusMessages?: Partial<Record<number, string>>;
   preferServerErrorOnAuth?: boolean;
   defaultErrorPrefix?: string;
-}
-
-export function adminHeaders(adminKey: string, extra?: HeadersInit): Headers {
-  const headers = new Headers(extra);
-  if (adminKey.trim()) headers.set("X-Admin-Key", adminKey.trim());
-  return headers;
 }
 
 export function jsonBody(body: unknown, method = "POST"): RequestInit {
@@ -53,7 +46,6 @@ export function jsonBody(body: unknown, method = "POST"): RequestInit {
 
 export async function httpRequest(path: string, options: HttpRequestOptions = {}): Promise<Response> {
   const {
-    adminKey,
     baseUrl = API_URL,
     statusMessages,
     preferServerErrorOnAuth = true,
@@ -62,10 +54,9 @@ export async function httpRequest(path: string, options: HttpRequestOptions = {}
     ...init
   } = options;
 
-  const headers = adminKey !== undefined ? adminHeaders(adminKey, extraHeaders) : extraHeaders;
   const response = await fetch(`${baseUrl}${path}`, {
     ...init,
-    ...(headers ? { headers } : {}),
+    ...(extraHeaders ? { headers: extraHeaders } : {}),
     credentials: "include",
   });
   if (response.ok) return response;
@@ -110,22 +101,21 @@ export async function apiJson<T>(path: string, init?: HttpRequestOptions): Promi
   return parseJsonResponse<T>(response);
 }
 
-export async function adminRequest(path: string, adminKey: string, init: RequestInit = {}): Promise<Response> {
+export async function adminRequest(path: string, init: RequestInit = {}): Promise<Response> {
   return httpRequest(path, {
     ...init,
-    adminKey,
     preferServerErrorOnAuth: false,
     defaultErrorPrefix: "Inspector request failed",
     statusMessages: {
-      401: "Admin authentication required. Enter X-Admin-Key or sign in.",
+      401: "Admin authentication required. Please sign in as Admin.",
       403: "Admin role required to inspect cross-tenant OCR diagnostics.",
       429: "OCR or request rate limit reached.",
     },
   });
 }
 
-export async function adminJson<T>(path: string, adminKey: string, init: RequestInit = {}): Promise<T> {
-  const response = await adminRequest(path, adminKey, init);
+export async function adminJson<T>(path: string, init: RequestInit = {}): Promise<T> {
+  const response = await adminRequest(path, init);
   return parseJsonResponse<T>(response);
 }
 

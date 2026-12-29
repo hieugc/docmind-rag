@@ -27,8 +27,11 @@ public sealed partial class QuoteCurrencyConversion(IExchangeRateStore store, Ti
     {
         var currency = code?.Trim().ToUpperInvariant() switch
         {
-            "VNĐ" or "₫" or "Đ" => "VND",
+            "VNĐ" or "₫" or "Đ" or "ĐỒNG" or "DONG" => "VND",
             "US$" => "USD",
+            "S$" => "SGD",
+            "CA$" => "CAD",
+            "A$" => "AUD",
             var standard => standard
         };
         return currency is not null && SupportedCurrencies.Contains(currency) ? currency : null;

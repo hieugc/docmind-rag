@@ -6,7 +6,7 @@
   "scripts": {
     "dev": "next dev",
     "build": "next build",
-    "build:cloudflare": "NEXT_PUBLIC_API_URL= NEXT_PUBLIC_DEV_ADMIN_KEY= DOCMIND_STATIC_EXPORT=1 next build",
+    "build:cloudflare": "NEXT_PUBLIC_API_URL= DOCMIND_STATIC_EXPORT=1 next build",
     "start": "next start",
     "lint": "eslint --max-warnings 0",
     "typecheck": "next typegen && tsc --noEmit",

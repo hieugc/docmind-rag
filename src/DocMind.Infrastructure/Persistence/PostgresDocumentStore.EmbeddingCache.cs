@@ -61,41 +61,22 @@ public sealed partial class PostgresDocumentStore
             .Select(g => g.Last())
             .ToArray();
 
-        for (var attempt = 0; attempt < 2; attempt++)
+        await using var tx = db.Database.CurrentTransaction is null
+            ? await db.Database.BeginTransactionAsync(ct)
+            : null;
+        foreach (var entry in deduped)
         {
-            var hashes = deduped.Select(e => e.TextHash).Distinct(StringComparer.Ordinal).ToArray();
-            var existing = await db.EmbeddingCacheEntries
-                .IgnoreQueryFilters()
-                .Where(x => x.TenantId == tenantId && hashes.Contains(x.TextHash))
-                .ToListAsync(ct);
-
-            var map = existing.ToDictionary(x => (x.TextHash, x.Provider, x.Model, x.Dimensions));
-            foreach (var entry in deduped)
-            {
-                entry.TenantId = tenantId;
-                var key = (entry.TextHash, entry.Provider, entry.Model, entry.Dimensions);
-                if (map.TryGetValue(key, out var current))
-                {
-                    current.Embedding = entry.Embedding;
-                    current.LastAccessedAtUtc = entry.LastAccessedAtUtc;
-                }
-                else
-                {
-                    db.EmbeddingCacheEntries.Add(entry);
-                }
-            }
-
-            try
-            {
-                await db.SaveChangesAsync(ct);
-                return;
-            }
-            catch (DbUpdateException ex) when (attempt == 0 && ex.InnerException is PostgresException { SqlState: PostgresErrorCodes.UniqueViolation })
-            {
-                foreach (var tracked in db.ChangeTracker.Entries<EmbeddingCacheEntry>().ToArray())
-                    tracked.State = EntityState.Detached;
-            }
+            var id = entry.Id == Guid.Empty ? Guid.NewGuid() : entry.Id;
+            await db.Database.ExecuteSqlInterpolatedAsync($"""
+                INSERT INTO embedding_cache_entries ("Id", "TenantId", "TextHash", "Provider", "Model", "Dimensions", "Embedding", "CreatedAtUtc", "LastAccessedAtUtc")
+                VALUES ({id}, {tenantId}, {entry.TextHash}, {entry.Provider}, {entry.Model}, {entry.Dimensions}, {entry.Embedding}, {entry.CreatedAtUtc}, {entry.LastAccessedAtUtc})
+                ON CONFLICT ("TenantId", "TextHash", "Provider", "Model", "Dimensions") DO UPDATE SET
+                    "Embedding" = EXCLUDED."Embedding",
+                    "LastAccessedAtUtc" = EXCLUDED."LastAccessedAtUtc"
+                """, ct);
         }
+        if (tx is not null)
+            await tx.CommitAsync(ct);
     }
 
     public async Task<int> PruneExpiredAsync(

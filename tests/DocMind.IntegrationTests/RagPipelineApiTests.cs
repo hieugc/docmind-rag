@@ -42,7 +42,8 @@ public sealed class RagPipelineApiTests : IClassFixture<DocMindWebFactory>
         using var factory = new EnforcedAuthWebFactory().WithWebHostBuilder(builder =>
         {
             builder.UseEnvironment(environment)
-                .UseSetting("Auth:SigningKey", "api-reference-integration-test-signing-key");
+                .UseSetting("Auth:SigningKey", "api-reference-integration-test-signing-key")
+                .UseSetting("Auth:AdminApiKey", "api-reference-integration-test-admin-key-24b");
             if (enabled is not null) builder.UseSetting("OpenApi:Enabled", enabled);
         });
         using var client = factory.CreateClient();

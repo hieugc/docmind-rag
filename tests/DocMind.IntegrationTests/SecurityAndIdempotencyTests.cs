@@ -138,10 +138,63 @@ public sealed class SecurityAndIdempotencyTests
             {
                 ["Auth:Mode"] = "Enforced",
                 ["Auth:SigningKey"] = "prod-signing-key-at-least-32-characters-long!",
-                ["Auth:AdminApiKey"] = "prod-admin-key-123"
+                ["Auth:AdminApiKey"] = "prod-admin-key-at-least-24-bytes!",
+                ["ConnectionStrings:DefaultConnection"] = "Host=db;Database=docmind;Username=docmind;Password=prod_strong_db_password_123!",
+                ["Cors:AllowedOrigins:0"] = "https://docmind.example.com"
             })
             .Build();
         Program.ValidateProductionSecurity(validProdCfg, prodEnv);
+
+        foreach (var badMode in new[] { "Enforce", "", "Strict" })
+        {
+            var badModeCfg = new ConfigurationBuilder()
+                .AddInMemoryCollection(new Dictionary<string, string?>
+                {
+                    ["Auth:Mode"] = badMode,
+                    ["Auth:SigningKey"] = "prod-signing-key-at-least-32-characters-long!",
+                    ["Auth:AdminApiKey"] = "prod-admin-key-at-least-24-bytes!",
+                    ["ConnectionStrings:DefaultConnection"] = "Host=db;Database=docmind;Username=docmind;Password=prod_strong_db_password_123!",
+                    ["Cors:AllowedOrigins:0"] = "https://docmind.example.com"
+                })
+                .Build();
+            Assert.Throws<InvalidOperationException>(() => Program.ValidateProductionSecurity(badModeCfg, prodEnv));
+        }
+
+        var shortSigningCfg = new ConfigurationBuilder()
+            .AddInMemoryCollection(new Dictionary<string, string?>
+            {
+                ["Auth:Mode"] = "Enforced",
+                ["Auth:SigningKey"] = "too-short-key",
+                ["Auth:AdminApiKey"] = "prod-admin-key-at-least-24-bytes!",
+                ["ConnectionStrings:DefaultConnection"] = "Host=db;Database=docmind;Username=docmind;Password=prod_strong_db_password_123!",
+                ["Cors:AllowedOrigins:0"] = "https://docmind.example.com"
+            })
+            .Build();
+        Assert.Throws<InvalidOperationException>(() => Program.ValidateProductionSecurity(shortSigningCfg, prodEnv));
+
+        var shortAdminCfg = new ConfigurationBuilder()
+            .AddInMemoryCollection(new Dictionary<string, string?>
+            {
+                ["Auth:Mode"] = "Enforced",
+                ["Auth:SigningKey"] = "prod-signing-key-at-least-32-characters-long!",
+                ["Auth:AdminApiKey"] = "short-admin-key",
+                ["ConnectionStrings:DefaultConnection"] = "Host=db;Database=docmind;Username=docmind;Password=prod_strong_db_password_123!",
+                ["Cors:AllowedOrigins:0"] = "https://docmind.example.com"
+            })
+            .Build();
+        Assert.Throws<InvalidOperationException>(() => Program.ValidateProductionSecurity(shortAdminCfg, prodEnv));
+
+        var localhostCorsCfg = new ConfigurationBuilder()
+            .AddInMemoryCollection(new Dictionary<string, string?>
+            {
+                ["Auth:Mode"] = "Enforced",
+                ["Auth:SigningKey"] = "prod-signing-key-at-least-32-characters-long!",
+                ["Auth:AdminApiKey"] = "prod-admin-key-at-least-24-bytes!",
+                ["ConnectionStrings:DefaultConnection"] = "Host=db;Database=docmind;Username=docmind;Password=prod_strong_db_password_123!",
+                ["Cors:AllowedOrigins:0"] = "http://localhost:3000"
+            })
+            .Build();
+        Assert.Throws<InvalidOperationException>(() => Program.ValidateProductionSecurity(localhostCorsCfg, prodEnv));
     }
 
     [Fact]

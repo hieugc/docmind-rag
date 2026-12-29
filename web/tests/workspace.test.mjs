@@ -415,14 +415,14 @@ test("summarizeAccountTelemetry and updateProvisionedAccount enforce two-way PAT
     return Response.json({ id: "acc-1", isRevoked: true });
   });
 
-  await updateProvisionedAccount("http://127.0.0.1:5080", "adm-123", "acc-1", {
+  await updateProvisionedAccount("http://127.0.0.1:5080", "acc-1", {
     isRevoked: true,
     extendHours: 48,
   });
   assert.equal(calls[0].url, "http://127.0.0.1:5080/api/admin/accounts/acc-1");
   assert.equal(calls[0].init.method, "PATCH");
   assert.equal(calls[0].init.credentials, "include");
-  assert.equal(new Headers(calls[0].init.headers).get("X-Admin-Key"), "adm-123");
+  assert.equal(new Headers(calls[0].init.headers).get("X-Admin-Key"), null);
   assert.deepEqual(JSON.parse(calls[0].init.body), { isRevoked: true, extendHours: 48 });
 });
 

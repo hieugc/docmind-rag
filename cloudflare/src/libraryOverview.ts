@@ -34,9 +34,10 @@ function lastList(history: Turn[]) {
 
 export function overviewRequest(q: string, history: Turn[], document: string): Scope {
   const text = q.replace(/[^a-z0-9]+/g, " ").trim();
-  const ordinal = /\b(?:tai lieu|file|tep|nguon|cai|muc|document|source) (?:(?:thu |so |number )?(\d{1,2})|thu (nhat|hai|ba|tu|bon|nam|sau)|(dau tien))\b/.exec(text);
+  const named = documents.filter(id => text.includes(normalize(catalog[id].title).replace(/[^a-z0-9]+/g, " ")));
+  const ordinal = /\b(?:tai lieu|file|tep|nguon|cai|document|source) (?:(?:thu |so |number )?(\d{1,2})|thu (nhat|hai|ba|tu|bon|nam|sau)|(dau tien))\b/.exec(text);
   const list = lastList(history);
-  if (ordinal) {
+  if (ordinal && !named.length) {
     const words: Record<string, number> = { nhat: 1, "dau tien": 1, hai: 2, ba: 3, tu: 4, bon: 4, nam: 5, sau: 6 };
     const referenced = list.get(ordinal[1] ? Number(ordinal[1]) : words[ordinal[2] ?? ordinal[3]]);
     if (!referenced || (document && document !== referenced)) return { kind: "clarify" };
@@ -46,11 +47,23 @@ export function overviewRequest(q: string, history: Turn[], document: string): S
   const english = /\b(?:summari[sz]e|describe|overview|summar(?:y|ies))\b/.test(text);
   const summary = english || /\b(?:tom tat|mo ta|tong quan|gioi thieu|noi dung chinh|noi (?:ve )?gi|tom luoc|khai quat)\b/.test(text);
   const detail = { kind: "detail" as const, document };
-  const shortReference = ordinal && /^(?:con )?#(?: thi sao)?$/.test(text.replace(ordinal[0], "#"));
+  const shortReference = ordinal && !named.length && /^(?:con )?#(?: thi sao)?$/.test(text.replace(ordinal[0], "#"));
   if (!summary && !shortReference) return detail;
   // A topic searched across the library still needs ranked passages about that topic.
   if (/\b(?:tom tat|mo ta|summari[sz]e|describe) .+ (?:trong|tu|across|in|from) (?:tat ca|cac|toan bo|all)\b/.test(text) ||
       /\b(?:tai lieu|tep|files?|documents?) (?:ve|lien quan|co chua|about|containing)\b/.test(text)) return detail;
+
+  // Specific sections/articles/topics inside a document (e.g. "Tóm tắt Điều 5 của Nghị định 141") need detail retrieval.
+  if (named.length && !shortReference) {
+    let remainder = text;
+    for (const id of named) {
+      remainder = remainder.replaceAll(normalize(catalog[id].title).replace(/[^a-z0-9]+/g, " "), " ");
+    }
+    remainder = remainder
+      .replace(/\b(?:tom tat|mo ta|tong quan|gioi thieu|noi dung chinh|noi (?:ve )?gi|tom luoc|khai quat|summari[sz]e|describe|overview|summar(?:y|ies)|ngan gon|so luoc|briefly|cua|trong|ve|la|gi|nao|cho|toi|giup|the|of|in|for|from|this|that|tai lieu|file|tep|nguon|document|source|pdf|excel|xlsx|xml)\b/g, " ")
+      .replace(/\s+/g, " ").trim();
+    if (remainder.length > 0) return detail;
+  }
 
   const formats = new Set(text.replace(/\bxlsx\b/g, "excel").match(/\b(?:pdf|excel|xml)\b/g) ?? []);
   const collection = /\b(?:tai lieu|tep|files?|nguon|documents?|sources?)\b/.test(text);
@@ -59,10 +72,9 @@ export function overviewRequest(q: string, history: Turn[], document: string): S
   const group = /\b(?:cac|nhung|tung|moi|documents|files|sources)\b/.test(text);
   const brief = /^(?:tom tat|mo ta|gioi thieu|summari[sz]e|describe)(?: ngan gon| so luoc| briefly)?$/.test(text);
   const previous = brief || (all && !collection) || /\b(?:tung|moi|chung|tren|vua|nay|do|trong so|each|them|these|those)\b/.test(text);
-  const named = documents.filter(id => text.includes(normalize(catalog[id].title).replace(/[^a-z0-9]+/g, " ")));
   let ids = documents;
   if (named.length) ids = named;
-  else if (!ordinal && !formats.size && !library && !(all && collection) && previous && !document) {
+  else if ((!ordinal || document === "") && !formats.size && !library && !(all && collection) && previous && !document) {
     if (list.size) {
       if (list.size > 1 && !group && /\b(?:tai lieu|file|nguon) (?:do|nay)\b/.test(text)) return { kind: "clarify" };
       ids = [...new Set(list.values())];

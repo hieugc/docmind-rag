@@ -53,7 +53,6 @@ interface PageDetectionCanvasProps {
   documentId: string;
   pageNumber: number;
   hasPreview: boolean;
-  adminKey: string;
   diagnostics: OcrPageDiagnostics;
   selectedKey: string | null;
   onSelectBox: (box: OverlayBox) => void;
@@ -71,7 +70,6 @@ export function PageDetectionCanvas({
   documentId,
   pageNumber,
   hasPreview,
-  adminKey,
   diagnostics,
   selectedKey,
   onSelectBox,
@@ -114,7 +112,7 @@ export function PageDetectionCanvas({
     const controller = new AbortController();
     let objectUrl: string | undefined;
 
-    void fetchPreviewBlob(adminKey, documentId, pageNumber, controller.signal)
+    void fetchPreviewBlob(documentId, pageNumber, controller.signal)
       .then((blob) => {
         if (controller.signal.aborted) return;
         objectUrl = URL.createObjectURL(blob);
@@ -149,7 +147,7 @@ export function PageDetectionCanvas({
       controller.abort();
       if (objectUrl) URL.revokeObjectURL(objectUrl);
     };
-  }, [adminKey, documentId, hasPreview, pageNumber]);
+  }, [documentId, hasPreview, pageNumber]);
 
   const aspectRatio =
     diagnostics.imageWidth > 0 && diagnostics.imageHeight > 0

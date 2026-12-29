@@ -4,7 +4,14 @@ import json
 import re
 import sqlite3
 import subprocess
+import unicodedata
 from collections import Counter
+
+
+def normalize_search(text):
+    nfd = unicodedata.normalize("NFD", text.lower())
+    stripped = "".join(ch for ch in nfd if unicodedata.category(ch) != "Mn")
+    return stripped.replace("đ", "d")
 
 FILES = {
     "01_nghi-dinh-141-2026.pdf": "decree",
@@ -78,7 +85,7 @@ for file, doc_id, index, page, title, value in sorted(map(json.loads, rows)):
     if re.search(r"\S+@\S+\.\w+|\b\d{3}-\d{2}-\d{4}\b|\b(?:sk|dm|dl)_[\w-]{12,}", text):
         raise ValueError(f"Review {file} entry {index} before export")
     counts[key] += 1
-    insert("passages", [key, location, text])
+    insert("passages", [key, location, text, normalize_search(text)])
 
 if counts.keys() != set(FILES.values()) or counts["finance"] != 700:
     raise ValueError("Incomplete demo library")

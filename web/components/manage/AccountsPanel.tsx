@@ -2,7 +2,7 @@
 
 import Link from "next/link";
 import { useCallback, useEffect, useRef, useState } from "react";
-import { Ban, CheckCircle2, Clock, Copy, KeyRound, RotateCcw, ShieldAlert, Trash2, UserPlus } from "lucide-react";
+import { Ban, CheckCircle2, Clock, Copy, RotateCcw, ShieldAlert, Trash2, UserPlus } from "lucide-react";
 import { useAdminAuth } from "@/lib/useAdminAuth";
 import { summarizeAccountTelemetry, type UpdateAccountPatch } from "./accountUsage";
 import {
@@ -14,7 +14,7 @@ import {
 } from "./ocr-inspector/adminApi";
 
 export function AccountsPanel() {
-  const { isDemoBypass, isAdminSession, adminKey, setAdminKey } = useAdminAuth();
+  const { isDemoBypass, isAdminSession } = useAdminAuth();
   const [accounts, setAccounts] = useState<AdminProvisionedAccount[]>([]);
   const [label, setLabel] = useState("");
   const [email, setEmail] = useState("");
@@ -38,7 +38,7 @@ export function AccountsPanel() {
 
   const loadAccounts = useCallback(async (signal?: AbortSignal) => {
     try {
-      const data = await listProvisionedAccounts(adminKey, signal);
+      const data = await listProvisionedAccounts(signal);
       if (signal?.aborted) return;
       setAccounts(data);
       setNowMs(Date.now());
@@ -48,11 +48,11 @@ export function AccountsPanel() {
         setError(e instanceof Error ? e.message : "Failed to load accounts");
       }
     }
-  }, [adminKey]);
+  }, []);
 
   useEffect(() => {
     const controller = new AbortController();
-    void listProvisionedAccounts(adminKey, controller.signal)
+    void listProvisionedAccounts(controller.signal)
       .then((data) => {
         if (controller.signal.aborted) return;
         setAccounts(data);
@@ -68,7 +68,7 @@ export function AccountsPanel() {
       controller.abort();
       window.clearTimeout(copyTimerRef.current);
     };
-  }, [adminKey]);
+  }, []);
 
   const handleProvision = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -76,7 +76,7 @@ export function AccountsPanel() {
     setIsLoading(true);
     setError(null);
     try {
-      const body = await provisionAccount(adminKey, {
+      const body = await provisionAccount({
         label: label.trim(),
         email: email.trim() || null,
         password: password || null,
@@ -105,7 +105,7 @@ export function AccountsPanel() {
     setError(null);
     setNotice(null);
     try {
-      await patchProvisionedAccount(adminKey, id, patch);
+      await patchProvisionedAccount(id, patch);
       await loadAccounts();
     } catch (e) {
       setError(e instanceof Error ? e.message : "Failed to update account");
@@ -120,7 +120,7 @@ export function AccountsPanel() {
     setNotice(null);
     setPurgingId(account.id);
     try {
-      const result = await purgeAccountData(adminKey, account.id);
+      const result = await purgeAccountData(account.id);
       setNotice(
         `Purged workspace data for ${account.label}: ${result.deletedDocuments} docs, ${result.deletedNotebooks} notebooks, ${result.deletedSessions} sessions.`,
       );
@@ -157,20 +157,9 @@ export function AccountsPanel() {
               {isAdminSession ? "Admin session active" : "DemoBypass active"}
             </span>
           ) : (
-            <>
-              <KeyRound className="h-3.5 w-3.5 text-ws-muted" />
-              <input
-                type="password"
-                value={adminKey}
-                onChange={(e) => setAdminKey(e.target.value)}
-                placeholder="X-Admin-Key"
-                aria-label="Admin key"
-                className="dm-field w-44 py-1.5 font-mono text-xs"
-              />
-              <Link href="/login?tab=admin&next=/manage?tab=accounts" className="dm-button">
-                Admin Login
-              </Link>
-            </>
+            <Link href="/login?tab=admin&next=/manage?tab=accounts" className="dm-button">
+              Admin Login
+            </Link>
           )}
           <button
             type="button"

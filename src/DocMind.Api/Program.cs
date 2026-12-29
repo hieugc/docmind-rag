@@ -1,4 +1,6 @@
 using System.Net;
+using System.Security.Cryptography;
+using System.Text;
 using System.Threading.RateLimiting;
 using DocMind.Api.Endpoints;
 using DocMind.Api.Middleware;
@@ -159,14 +161,25 @@ app.UseForwardedHeaders();
 
 if (apiOptions.TrustCloudflareHeaders)
 {
+    var expectedEdgeSecretHash = string.IsNullOrWhiteSpace(apiOptions.EdgeSharedSecret)
+        ? null
+        : SHA256.HashData(Encoding.UTF8.GetBytes(apiOptions.EdgeSharedSecret));
+
     app.Use(async (context, next) =>
     {
         if (context.Items.TryGetValue("DocMind.TrustedProxyPeer", out var rawTrusted)
             && rawTrusted is true
-            && context.Request.Headers.TryGetValue("CF-Connecting-IP", out var cfHeader)
-            && IPAddress.TryParse(cfHeader.ToString().Split(',')[0].Trim(), out var cfIp))
+            && EdgeSecretMatches(context.Request.Headers, expectedEdgeSecretHash))
         {
-            context.Connection.RemoteIpAddress = cfIp;
+            var clientIpRaw = context.Request.Headers.TryGetValue("X-DocMind-Client-IP", out var edgeHeader)
+                && !string.IsNullOrWhiteSpace(edgeHeader)
+                ? edgeHeader.ToString()
+                : context.Request.Headers["CF-Connecting-IP"].ToString();
+
+            if (IPAddress.TryParse(clientIpRaw.Split(',')[0].Trim(), out var cfIp))
+            {
+                context.Connection.RemoteIpAddress = cfIp;
+            }
         }
         await next();
     });
@@ -213,6 +226,16 @@ public partial class Program
         return false;
     }
 
+    private static bool EdgeSecretMatches(IHeaderDictionary headers, byte[]? expectedSecretHash)
+    {
+        if (expectedSecretHash is null) return true;
+        if (!headers.TryGetValue("X-DocMind-Edge-Secret", out var provided) || string.IsNullOrWhiteSpace(provided))
+            return false;
+
+        var providedHash = SHA256.HashData(Encoding.UTF8.GetBytes(provided.ToString()));
+        return CryptographicOperations.FixedTimeEquals(providedHash, expectedSecretHash);
+    }
+
     public static void ValidateProductionSecurity(IConfiguration configuration, IHostEnvironment environment)
     {
         if (environment.IsDevelopment())
@@ -222,13 +245,29 @@ public partial class Program
         var auth = new AuthOptions();
         configuration.GetSection(AuthOptions.SectionName).Bind(auth);
 
-        if (auth.Mode.Equals("DemoBypass", StringComparison.OrdinalIgnoreCase))
-            throw new InvalidOperationException("Auth:Mode cannot be 'DemoBypass' outside Development.");
+        if (!auth.Mode.Equals("Enforced", StringComparison.OrdinalIgnoreCase))
+            throw new InvalidOperationException("Auth:Mode must be 'Enforced' outside Development.");
 
-        if (string.IsNullOrWhiteSpace(auth.SigningKey) || auth.SigningKey == defaults.SigningKey)
-            throw new InvalidOperationException("Auth:SigningKey must be overridden with a production secret outside Development.");
+        if (string.IsNullOrWhiteSpace(auth.SigningKey)
+            || auth.SigningKey == defaults.SigningKey
+            || Encoding.UTF8.GetByteCount(auth.SigningKey) < 32)
+            throw new InvalidOperationException("Auth:SigningKey must be overridden with a production secret of at least 32 UTF-8 bytes outside Development.");
 
-        if (string.IsNullOrWhiteSpace(auth.AdminApiKey) || auth.AdminApiKey == defaults.AdminApiKey)
-            throw new InvalidOperationException("Auth:AdminApiKey must be overridden with a production secret outside Development.");
+        if (string.IsNullOrWhiteSpace(auth.AdminApiKey)
+            || auth.AdminApiKey == defaults.AdminApiKey
+            || Encoding.UTF8.GetByteCount(auth.AdminApiKey) < 24)
+            throw new InvalidOperationException("Auth:AdminApiKey must be overridden with a production secret of at least 24 UTF-8 bytes outside Development.");
+
+        var corsOrigins = configuration.GetSection("Cors:AllowedOrigins").Get<string[]>();
+        if (corsOrigins is { Length: > 0 } && corsOrigins.All(IsLocalhostOrigin))
+            throw new InvalidOperationException("Cors:AllowedOrigins cannot contain only localhost origins outside Development.");
+    }
+
+    private static bool IsLocalhostOrigin(string origin)
+    {
+        if (!Uri.TryCreate(origin, UriKind.Absolute, out var uri)) return false;
+        return uri.Host.Equals("localhost", StringComparison.OrdinalIgnoreCase)
+            || uri.Host.Equals("127.0.0.1", StringComparison.Ordinal)
+            || uri.Host.Equals("::1", StringComparison.Ordinal);
     }
 }

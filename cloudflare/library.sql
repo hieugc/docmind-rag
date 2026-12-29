@@ -10,7 +10,7 @@ CREATE TABLE IF NOT EXISTS questions (
 );
 CREATE INDEX IF NOT EXISTS daily_questions ON questions(day, invite);
 CREATE VIRTUAL TABLE IF NOT EXISTS passages USING fts5(
-  document UNINDEXED, location UNINDEXED, content, tokenize='unicode61 remove_diacritics 2'
+  document UNINDEXED, location UNINDEXED, content UNINDEXED, search_content, tokenize='unicode61 remove_diacritics 2'
 );
 CREATE TABLE IF NOT EXISTS sales (
   row_number INTEGER PRIMARY KEY, segment TEXT, country TEXT, product TEXT,

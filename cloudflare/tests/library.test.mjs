@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
+import { normalize } from "../src/libraryOverview.ts";
 import worker from "../src/worker.ts";
 
 const code = "dl_" + "a".repeat(64);
@@ -60,7 +61,7 @@ test("a library session respects scope, source citations, logout and revocation"
   assert.equal((await request("login", { code })).status, 401);
   assert.equal((await request("login", { code }, "", "https://other.example")).status, 403);
   const cookie = await login(f);
-  db.exec("INSERT INTO passages VALUES('freight','Trang 1','Northwind invoice terms Net 30')");
+  db.exec("INSERT INTO passages(document,location,content,search_content) VALUES('freight','Trang 1','Northwind invoice terms Net 30','northwind invoice terms net 30')");
   const ask = document => request("ask", { question: "Northwind invoice terms?", document }, cookie);
   assert.equal((await ask("internal")).status, 400);
   assert.equal((await (await ask("ubl")).json()).sources.length, 0);
@@ -85,8 +86,8 @@ test("shared document questions count distinct indexed sources, not matching pas
     assert.equal(response.status, 200);
     return response.json();
   };
-  const insert = db.prepare("INSERT INTO passages VALUES(?, 'Trang 1', ?)");
-  for (const id of ["irs", "irs", "decree", "decree"]) insert.run(id, "chia se");
+  const insert = db.prepare("INSERT INTO passages(document,location,content,search_content) VALUES(?, 'Trang 1', ?, ?)");
+  for (const id of ["irs", "irs", "decree", "decree"]) insert.run(id, "chia se", "chia se");
   const question = "Có bao nhiêu tài liệu được chia sẻ";
   const two = await ask(question);
   assert.match(two.answer, /2 tài liệu/);
@@ -117,7 +118,7 @@ test("shared document questions count distinct indexed sources, not matching pas
 test("a question about content in one document is not a request for the library inventory", async t => {
   const f = fixture(t);
   const cookie = await login(f);
-  f.db.exec("INSERT INTO passages VALUES('freight','Trang 1','Northwind invoice terms Net 30')");
+  f.db.exec("INSERT INTO passages(document,location,content,search_content) VALUES('freight','Trang 1','Northwind invoice terms Net 30','northwind invoice terms net 30')");
   const response = await f.request("ask", { question: "Tài liệu Northwind có bao nhiêu ngày thanh toán?" }, cookie);
   assert.equal((await response.json()).answer, "Net 30 [1]");
   assert.equal(f.env.AI.run.mock.calls.length, 1);
@@ -145,7 +146,7 @@ test("financial totals use all matching rows and both daily limits are enforced 
 test("AI failure leaves only retrieved evidence and no user transcript in D1", async t => {
   const f = fixture(t);
   const cookie = await login(f);
-  f.db.exec("INSERT INTO passages VALUES('packaging','Trang 1','Recycled corrugated content 82.5%')");
+  f.db.exec("INSERT INTO passages(document,location,content,search_content) VALUES('packaging','Trang 1','Recycled corrugated content 82.5%','recycled corrugated content 82.5%')");
   f.env.AI.run = async () => { throw new Error("unavailable"); };
   const response = await f.request("ask", { question: "Tỷ lệ vật liệu tái chế trong bao bì là bao nhiêu?" }, cookie);
   const body = await response.json();
@@ -157,7 +158,7 @@ test("AI failure leaves only retrieved evidence and no user transcript in D1", a
 test("invoice identifiers and recycling percentages retain the source value without inference", async t => {
   const f = fixture(t);
   const cookie = await login(f);
-  f.db.exec("INSERT INTO passages VALUES('freight','Trang 1','Freight Invoice ID: SAMPLE-123 | Date: today'),('packaging','Trang 1','Recycled Corrugated Content: 63.4% certified')");
+  f.db.exec("INSERT INTO passages(document,location,content,search_content) VALUES('freight','Trang 1','Freight Invoice ID: SAMPLE-123 | Date: today','freight invoice id: sample-123 | date: today'),('packaging','Trang 1','Recycled Corrugated Content: 63.4% certified','recycled corrugated content: 63.4% certified')");
   for (const [question, expected] of [
     ["Mã hóa đơn vận chuyển là gì?", "SAMPLE-123"],
     ["Tỷ lệ vật liệu tái chế trong bao bì là bao nhiêu?", "63.4%"],
@@ -186,7 +187,7 @@ test("hybrid retrieval rewrites follow-ups, scopes vector hits and reranks merge
   ];
   const matches = [];
   for (const [i, row] of rows.entries()) {
-    f.db.prepare("INSERT INTO passages VALUES(?,?,?)").run(...row);
+    f.db.prepare("INSERT INTO passages(document,location,content,search_content) VALUES(?,?,?,?)").run(...row, normalize(row[2]));
     if (i === 3) row[2] = "outdated content";
     matches.push({ id: await hash(i+1, ...row), score: 0.8 });
   }
@@ -214,7 +215,7 @@ test("hybrid retrieval rewrites follow-ups, scopes vector hits and reranks merge
 test("streamed ask sends scoped sources then content only, ignores reasoning and charges once", async t => {
   const f = fixture(t);
   const cookie = await login(f);
-  f.db.exec("INSERT INTO passages VALUES ('freight','p1','Northwind cargo tracking')");
+  f.db.exec("INSERT INTO passages(document,location,content,search_content) VALUES ('freight','p1','Northwind cargo tracking','northwind cargo tracking')");
   f.env.AI.run = async () => new Response([
     'data: {"choices":[{"delta":{"reasoning_content":"private"}}]}',
     'data: {"choices":[{"delta":{"content":"Giao "}}]}',
@@ -243,7 +244,7 @@ test("history is bounded and invalid requests consume no quota", async t => {
 test("vector and reranker outages preserve scoped keyword evidence", async t => {
   const f = fixture(t);
   const cookie = await login(f);
-  f.db.exec("INSERT INTO passages VALUES ('freight','p1','Northwind cargo'),('freight','p2','Northwind terms'),('irs','p1','Northwind outside')");
+  f.db.exec("INSERT INTO passages(document,location,content,search_content) VALUES ('freight','p1','Northwind cargo','northwind cargo'),('freight','p2','Northwind terms','northwind terms'),('irs','p1','Northwind outside','northwind outside')");
   f.env.VECTORS = { query: async () => { throw Error("unavailable"); } };
   f.env.AI.run = async model => {
     if (model.endsWith("bge-m3")) return { data: [Array(1024).fill(0)] };
@@ -260,7 +261,7 @@ test("vector and reranker outages preserve scoped keyword evidence", async t => 
 test("a truncated provider stream never completes the turn or exposes provider errors", async t => {
   const f = fixture(t);
   const cookie = await login(f);
-  f.db.exec("INSERT INTO passages VALUES ('freight','p1','Northwind')");
+  f.db.exec("INSERT INTO passages(document,location,content,search_content) VALUES ('freight','p1','Northwind','northwind')");
   const bytes = new TextEncoder().encode('data: {"choices":[{"delta":{"content":"chưa đủ"}}]}\n\n');
   f.env.AI.run = async () => new ReadableStream({
     start(controller) {
@@ -277,10 +278,10 @@ test("a truncated provider stream never completes the turn or exposes provider e
 
 function overviewFixture(t) {
   const f = fixture(t);
-  const insert = f.db.prepare("INSERT INTO passages VALUES(?,?,?)");
+  const insert = f.db.prepare("INSERT INTO passages(document,location,content,search_content) VALUES(?,?,?,?)");
   const ids = ["decree", "finance", "freight", "irs", "packaging", "ubl"];
-  for (let n = 0; n < 20; n++) insert.run("decree", "Trang 1", "Mô tả ngắn gọn " + n);
-  for (const id of ids) insert.run(id, "p2", "Evidence for " + id);
+  for (let n = 0; n < 20; n++) insert.run("decree", "Trang 1", "Mô tả ngắn gọn " + n, normalize("Mô tả ngắn gọn " + n));
+  for (const id of ids) insert.run(id, "p2", "Evidence for " + id, normalize("Evidence for " + id));
   f.env.AI.run = t.mock.fn(async (_, args) => {
     const { documents } = JSON.parse(args.messages[1].content);
     const content = documents
@@ -367,7 +368,7 @@ test("an overview preserves the next turn's references even with long or incompl
 test("specific questions with summary language keep the detailed query path", async t => {
   const f = fixture(t);
   const cookie = await login(f);
-  f.db.exec("INSERT INTO passages VALUES ('freight','p1','Northwind terms Net 30'),('irs','p1','Tax form')");
+  f.db.exec("INSERT INTO passages(document,location,content,search_content) VALUES ('freight','p1','Northwind terms Net 30','northwind terms net 30'),('irs','p1','Tax form','tax form')");
   const question = "Tóm tắt điều khoản thanh toán của Northwind trong tất cả tài liệu";
   const body = await (await f.request("ask", { question }, cookie)).json();
   assert.equal(body.answer, "Net 30 [1]");
@@ -384,4 +385,59 @@ test("an implicit group and a short numbered follow-up keep the prior subset", a
     assert.deepEqual((await ask(follow, history)).sources.map(s => s.document), ["decree", "freight", "irs", "packaging"]);
   }
   assert.deepEqual((await ask("Còn tài liệu thứ 2 thì sao?", history)).sources.map(s => s.document), ["freight"]);
+});
+
+test("Vietnamese đ/Đ FTS5 lexical search finds accented decree passages", async t => {
+  const f = fixture(t);
+  const cookie = await login(f);
+  const text = "Nghị định 141/2026 về hóa đơn điện tử và đồng Việt Nam";
+  f.db.prepare("INSERT INTO passages(document,location,content,search_content) VALUES(?,?,?,?)")
+    .run("decree", "Trang 1", text, normalize(text));
+  const body = await (await f.request("ask", { question: "điện đồng" }, cookie)).json();
+  assert.equal(body.retrieval.keyword, 1);
+  assert.equal(body.sources[0].document, "decree");
+});
+
+test("Mục 1 and Tóm tắt Điều 5 route to detail retrieval, and English 'my' does not match Mỹ", async t => {
+  const f = overviewFixture(t);
+  const cookie = await login(f);
+  const text = "Nghị định 141 Mục 1 Điều 5 quy định hóa đơn điện tử unrelated rewrite";
+  f.db.prepare("INSERT INTO passages(document,location,content,search_content) VALUES(?,?,?,?)")
+    .run("decree", "Trang 2", text, normalize(text));
+  const ask = async (question, history = []) => (await f.request("ask", { question, history }, cookie)).json();
+  const listAnswer = (await ask("Liệt kê tài liệu")).answer;
+  const history = [{ question: "Liệt kê tài liệu", answer: listAnswer }];
+
+  const muc1 = await ask("Mục 1 của Nghị định 141 nói về gì?", history);
+  assert.equal(muc1.sources[0].document, "decree");
+  assert.equal(muc1.answer, "unrelated rewrite");
+
+  const dieu5 = await ask("Tóm tắt Điều 5 của Nghị định 141", history);
+  assert.equal(dieu5.sources[0].document, "decree");
+  assert.equal(dieu5.answer, "unrelated rewrite");
+
+  f.db.exec("INSERT INTO sales VALUES(1,'Government','Canada','Paseo',2025,10,100,20),(2,'Government','United States of America','Paseo',2025,10,999,200)");
+  const canada = await ask("What are my sales in Canada?");
+  assert.match(canada.answer, /Canada/);
+  assert.doesNotMatch(canada.answer, /United States of America/);
+});
+
+test("streamed request body exceeding 24 KiB without Content-Length returns 413", async t => {
+  const f = fixture(t);
+  const cookie = await login(f);
+  const bigQuestion = "x".repeat(25000);
+  const payload = JSON.stringify({ question: bigQuestion });
+  const stream = new ReadableStream({
+    start(c) {
+      c.enqueue(new TextEncoder().encode(payload));
+      c.close();
+    },
+  });
+  const res = await worker.fetch(new Request(origin + "/api/library/ask", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", cookie, origin },
+    body: stream,
+    duplex: "half",
+  }), f.env);
+  assert.equal(res.status, 413);
 });

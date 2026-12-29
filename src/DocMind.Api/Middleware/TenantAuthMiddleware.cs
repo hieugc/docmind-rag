@@ -72,7 +72,7 @@ public static class TenantAuthMiddlewareExtensions
                 context.Items[AuthItemKeys.Claims] = claims;
             }
 
-            var isEnforced = authOpts.Mode.Equals("Enforced", StringComparison.OrdinalIgnoreCase);
+            var isEnforced = !authOpts.Mode.Equals("DemoBypass", StringComparison.OrdinalIgnoreCase);
             var isPublic = path.Equals("/api/health", StringComparison.OrdinalIgnoreCase)
                 || path.Equals("/api/auth/redeem", StringComparison.OrdinalIgnoreCase)
                 || path.Equals("/api/auth/login", StringComparison.OrdinalIgnoreCase)

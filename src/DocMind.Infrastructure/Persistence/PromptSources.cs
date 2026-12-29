@@ -42,9 +42,11 @@ public sealed class PostgresPromptSource(string connectionString, TimeProvider c
     ILogger<PostgresPromptSource> logger) : IPromptSource, IDisposable
 {
     private sealed record Snapshot(long Started, FrozenDictionary<string, PromptVersion> Versions);
+    private static readonly TimeSpan StaleGrace = TimeSpan.FromMinutes(15);
     private readonly TimeSpan lifetime = TimeSpan.FromSeconds(Math.Clamp(refreshSeconds, 1, 30));
     private readonly SemaphoreSlim refresh = new(1, 1);
     private volatile Snapshot? current;
+    private volatile Snapshot? lastGood;
 
     public async Task<FrozenDictionary<string, PromptVersion>> ReadAsync(CancellationToken ct)
     {
@@ -64,7 +66,10 @@ public sealed class PostgresPromptSource(string connectionString, TimeProvider c
                 var versions = await LoadAsync(connection, deadline.Token);
                 if (clock.GetElapsedTime(started) >= lifetime)
                     throw new TimeoutException();
-                current = new Snapshot(started, versions);
+                var snap = new Snapshot(started, versions);
+                current = snap;
+                if (versions.Count > 0)
+                    lastGood = snap;
                 return versions;
             }
             finally { refresh.Release(); }
@@ -73,6 +78,12 @@ public sealed class PostgresPromptSource(string connectionString, TimeProvider c
             or InvalidOperationException or InvalidCastException or ArgumentException or IOException)
         {
             ct.ThrowIfCancellationRequested();
+            if (ex is not PostgresException { SqlState: PostgresErrorCodes.InsufficientPrivilege }
+                && lastGood is { } stale && clock.GetElapsedTime(stale.Started) < lifetime + StaleGrace)
+            {
+                logger.LogWarning("Prompt refresh failed ({FailureType}); serving stale snapshot within grace window.", ex.GetType().Name);
+                return stale.Versions;
+            }
             logger.LogWarning("Prompt refresh failed ({FailureType})", ex.GetType().Name);
             return FrozenDictionary<string, PromptVersion>.Empty;
         }

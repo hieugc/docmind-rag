@@ -10,7 +10,42 @@ function isHistory(value: unknown): value is Turn[] {
 }
 
 const cookieName = "dm_library";
-const cookieFlags = "Path=/api/library; Secure; HttpOnly; SameSite=Strict";
+const cookieFlags = "Path=/api/library/; Secure; HttpOnly; SameSite=Strict";
+
+class PayloadTooLargeError extends Error {}
+
+async function readBoundedJson(request: Request, maxBytes: number): Promise<Record<string, unknown> | null> {
+  const declared = Number(request.headers.get("Content-Length") ?? 0);
+  if (Number.isFinite(declared) && declared > maxBytes) throw new PayloadTooLargeError();
+  if (!request.body) return null;
+  const reader = request.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.byteLength;
+    if (total > maxBytes) {
+      await reader.cancel();
+      throw new PayloadTooLargeError();
+    }
+    chunks.push(value);
+  }
+  const merged = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    merged.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  try {
+    const parsed = JSON.parse(new TextDecoder().decode(merged));
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed)
+      ? parsed as Record<string, unknown>
+      : null;
+  } catch {
+    return null;
+  }
+}
 
 function json(body: unknown, status = 200, cookie?: string) {
   const headers = new Headers({ "Cache-Control": "no-store", "X-Robots-Tag": "noindex" });
@@ -49,10 +84,16 @@ async function route(request: Request, env: Env) {
   let input: Record<string, unknown> = {};
   if (action !== "session") {
     if (request.headers.get("Content-Type")?.split(";")[0] !== "application/json") return json({}, 415);
-    if (Number(request.headers.get("Content-Length") ?? 0) > (action === "ask" ? 24576 : 4096)) return json({}, 413);
-    const body = await request.json().catch(() => null);
-    if (!body || typeof body !== "object" || Array.isArray(body)) return json({}, 400);
-    input = body as Record<string, unknown>;
+    const maxBytes = action === "ask" ? 24576 : 4096;
+    let body: Record<string, unknown> | null;
+    try {
+      body = await readBoundedJson(request, maxBytes);
+    } catch (err) {
+      if (err instanceof PayloadTooLargeError) return json({}, 413);
+      throw err;
+    }
+    if (!body) return json({}, 400);
+    input = body;
   }
   if (action === "login") return login(db, input.code);
   const session = request.headers.get("Cookie")?.split(";").map(c => c.trim())

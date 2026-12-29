@@ -128,5 +128,8 @@ export async function redeemInviteToken(inviteToken: string): Promise<{ role: st
 
 export async function logoutSession(): Promise<void> {
   globalUploadStore.stopAll();
+  if (typeof window !== "undefined") {
+    window.sessionStorage.removeItem("docmind.adminKey");
+  }
   await apiRequest("/api/auth/logout", { method: "POST" });
 }

@@ -9,6 +9,7 @@ public sealed class ApiOptions
     public int AuthRedeemRateLimitPermitsPerMinute { get; set; } = 10;
     public string[] TrustedProxies { get; set; } = [];
     public string[] TrustedNetworks { get; set; } = [];
-    public bool TrustCloudflareHeaders { get; set; } = true;
+    public bool TrustCloudflareHeaders { get; set; } = false;
+    public string EdgeSharedSecret { get; set; } = string.Empty;
     public int ForwardLimit { get; set; } = 1;
 }

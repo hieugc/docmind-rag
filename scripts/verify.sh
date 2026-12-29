@@ -52,6 +52,7 @@ echo "==> [3/4] Linting and building Next.js frontend (web/)..."
   pnpm typecheck
   pnpm test:contracts
   pnpm build
+  pnpm build:cloudflare
 )
 
 echo "==> [4/4] Running Modern Web Guidance legacy-scan (web/)..."
@@ -65,5 +66,14 @@ node -e '
     process.exit(1);
   }
 ' "$SCAN_JSON"
+
+if [[ -d "$ROOT_DIR/cloudflare/node_modules" ]]; then
+  echo "==> [5/5] Verifying Cloudflare Worker (cloudflare/)..."
+  (
+    cd "$ROOT_DIR/cloudflare"
+    npx tsc --noEmit
+    npm test
+  )
+fi
 
 echo "==> Verification passed ($scope)!"

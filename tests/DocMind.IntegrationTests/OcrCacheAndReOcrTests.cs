@@ -632,4 +632,109 @@ public sealed class OcrCacheAndReOcrTests
         public object? GetService(Type serviceType, object? serviceKey = null) => null;
         public void Dispose() { }
     }
+
+    [PostgresFact]
+    public async Task OcrCacheStore_ConcurrentSetSameKey_DoesNotThrowUniqueViolation()
+    {
+        using var testDb = TestPostgresDatabase.Create();
+        var tenantId = Guid.NewGuid();
+        var services = new ServiceCollection();
+        services.AddScoped<ITenantContext>(_ =>
+        {
+            var ctx = new MutableTenantContext();
+            ctx.Set(tenantId, null, "Admin", true);
+            return ctx;
+        });
+        TestPostgresDatabase.AddPostgresStores(services, testDb.ConnectionString);
+        await using var provider = services.BuildServiceProvider();
+
+        using var barrier = new Barrier(8);
+        var tasks = Enumerable.Range(0, 8).Select(i => Task.Run(async () =>
+        {
+            using var scope = provider.CreateScope();
+            var cache = scope.ServiceProvider.GetRequiredService<IOcrCacheStore>();
+            barrier.SignalAndWait();
+            await cache.SetAsync(new OcrCacheEntry
+            {
+                TenantId = tenantId,
+                ImageHash = "shared-logo-hash",
+                Provider = "OpenAI",
+                Model = "gpt-4o",
+                MarkdownText = $"# Logo {i}",
+                Confidence = 0.99
+            }, CancellationToken.None);
+        })).ToArray();
+
+        await Task.WhenAll(tasks);
+
+        using var verifyScope = provider.CreateScope();
+        var store = verifyScope.ServiceProvider.GetRequiredService<IOcrCacheStore>();
+        var saved = await store.GetAsync(tenantId, "shared-logo-hash", "OpenAI", "gpt-4o", CancellationToken.None);
+        Assert.NotNull(saved);
+    }
+
+    [PostgresFact]
+    public async Task EmbeddingCache_ConflictDoesNotPoisonCallerChangeTracker()
+    {
+        using var testDb = TestPostgresDatabase.Create();
+        var tenantId = Guid.NewGuid();
+        var services = new ServiceCollection();
+        services.AddScoped<ITenantContext>(_ =>
+        {
+            var ctx = new MutableTenantContext();
+            ctx.Set(tenantId, null, "Admin", true);
+            return ctx;
+        });
+        TestPostgresDatabase.AddPostgresStores(services, testDb.ConnectionString);
+        await using var provider = services.BuildServiceProvider();
+
+        var now = DateTimeOffset.UtcNow;
+        var vec = Enumerable.Repeat(0.1f, 1536).ToArray();
+
+        using (var seedScope = provider.CreateScope())
+        {
+            var embedCache = seedScope.ServiceProvider.GetRequiredService<IEmbeddingCacheStore>();
+            await embedCache.SetManyAsync(tenantId,
+            [
+                new EmbeddingCacheEntry
+                {
+                    TenantId = tenantId,
+                    TextHash = "dup-hash",
+                    Provider = "OpenAI",
+                    Model = "text-embedding-3-small",
+                    Dimensions = 1536,
+                    Embedding = vec,
+                    CreatedAtUtc = now,
+                    LastAccessedAtUtc = now
+                }
+            ], CancellationToken.None);
+        }
+
+        using var callerScope = provider.CreateScope();
+        var db = callerScope.ServiceProvider.GetRequiredService<DocMindDbContext>();
+        var embedStore = callerScope.ServiceProvider.GetRequiredService<IEmbeddingCacheStore>();
+
+        // Stage an unrelated entity in ChangeTracker before calling SetManyAsync
+        var nb = new Notebook { Id = Guid.NewGuid(), TenantId = tenantId, Title = "Caller Notebook" };
+        db.Notebooks.Add(nb);
+
+        // Concurrent/duplicate insert should upsert cleanly without poisoning db.ChangeTracker
+        await embedStore.SetManyAsync(tenantId,
+        [
+            new EmbeddingCacheEntry
+            {
+                TenantId = tenantId,
+                TextHash = "dup-hash",
+                Provider = "OpenAI",
+                Model = "text-embedding-3-small",
+                Dimensions = 1536,
+                Embedding = vec,
+                CreatedAtUtc = now,
+                LastAccessedAtUtc = now
+            }
+        ], CancellationToken.None);
+
+        await db.SaveChangesAsync();
+        Assert.NotNull(await db.Notebooks.FindAsync(nb.Id));
+    }
 }

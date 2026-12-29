@@ -32,7 +32,8 @@ public sealed class PostgresIngestionSecurityTests
                 TestPostgresDatabase.ConfigureEnforcedDefaults(builder);
                 builder.UseEnvironment("Production")
                     .UseSetting("ConnectionStrings:DefaultConnection", settings.ConnectionString)
-                    .UseSetting("Auth:SigningKey", "isolated-integration-test-signing-key");
+                    .UseSetting("Auth:SigningKey", "isolated-integration-test-signing-key")
+                    .UseSetting("Auth:AdminApiKey", "isolated-integration-test-admin-key-24b");
             });
             using var client = factory.CreateClient();
             Assert.Equal(HttpStatusCode.OK, (await client.GetAsync("/health/live")).StatusCode);

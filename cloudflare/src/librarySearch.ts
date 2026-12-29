@@ -43,10 +43,11 @@ async function inventory(db: D1Database, question: string, document: string, lan
 const countries: Record<string, string> = {
   canada: "Canada", germany: "Germany", duc: "Germany", france: "France", phap: "France",
   mexico: "Mexico", "united states": "United States of America", usa: "United States of America",
-  "hoa ky": "United States of America", my: "United States of America",
+  "hoa ky": "United States of America", "nuoc my": "United States of America",
+  "tai my": "United States of America", "o my": "United States of America", "cua my": "United States of America",
 };
 
-async function totals(db: D1Database, question: string) {
+async function totals(db: D1Database, question: string, rawInput: string) {
   const metric = /loi nhuan|profit/.test(question) ? "profit"
     : /units sold|so luong ban/.test(question) ? "units" : "sales";
   const label = { sales: "Doanh số", profit: "Lợi nhuận", units: "Số lượng bán" }[metric];
@@ -55,7 +56,14 @@ async function totals(db: D1Database, question: string) {
   const filters: string[] = [];
   const values: (string | number)[] = [];
   const matches = (word: string) => new RegExp("\\b" + word + "\\b").test(question);
-  const selected = Object.entries(countries).filter(([key]) => matches(key)).map(([, value]) => value);
+  const selectedSet = new Set(
+    Object.entries(countries).filter(([key]) => matches(key)).map(([, value]) => value),
+  );
+  // Only match accented Vietnamese "mỹ" so English possessive "my" never maps to USA.
+  if (/(?:^|[^\p{L}])mỹ(?:$|[^\p{L}])/iu.test(rawInput)) {
+    selectedSet.add("United States of America");
+  }
+  const selected = [...selectedSet];
   const products = ["Carretera", "Montana", "Paseo", "Velo", "VTT", "Amarilla"].filter(x => matches(x.toLowerCase()));
   const segments = ["Government", "Midmarket", "Channel Partners", "Enterprise", "Small Business"].filter(x => matches(x.toLowerCase()));
   const years = question.match(/\b20\d{2}\b/g) ?? [];
@@ -149,8 +157,9 @@ export async function prepareQuestion(env: Env, input: string, document: string,
   }
   const missing = { answer: "Không tìm thấy thông tin phù hợp. Hãy chọn một tài liệu hoặc thêm từ khóa cụ thể.", sources: [] };
   if ((!document || document === "finance") && /doanh so|doanh thu|sales|loi nhuan|profit|units sold|so luong ban/.test(q)
-      && !/nghi dinh|ho kinh doanh|hoa don|thue/.test(q)) {
-    return await totals(env.LIBRARY, q) ?? missing;
+      && !/nghi dinh|ho kinh doanh|hoa don|thue/.test(q)
+      && !/\b(?:trung binh|average|avg|min|max|thap nhat|cao nhat)\b/.test(q)) {
+    return await totals(env.LIBRARY, q, question) ?? missing;
   }
   const { sources, retrieval } = await retrieve(env, question, searchTerms(q), document);
   if (!sources.length) return { ...missing, retrieval };

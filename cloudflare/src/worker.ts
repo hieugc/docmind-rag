@@ -2,6 +2,13 @@ import { handleLibrary } from "./library.ts";
 
 interface DemoEnv extends Env {
   TUNNEL_ORIGIN_URL?: string;
+  EDGE_SHARED_SECRET?: string;
+}
+
+function stripCookie(cookieHeader: string | null, name: string): string | null {
+  if (!cookieHeader) return null;
+  const kept = cookieHeader.split(";").map(c => c.trim()).filter(c => c && !c.startsWith(name + "="));
+  return kept.length ? kept.join("; ") : null;
 }
 
 function offline(env: DemoEnv): Response {
@@ -26,7 +33,7 @@ function endToEndHeaders(source: Headers): Headers {
 
 export async function handleProxyRequest(request: Request, env: DemoEnv): Promise<Response> {
   const url = new URL(request.url);
-  if (url.pathname.startsWith("/api/library/")) {
+  if (url.pathname === "/api/library" || url.pathname.startsWith("/api/library/")) {
     return handleLibrary(request, env);
   }
   if (!url.pathname.startsWith("/api/") && !url.pathname.startsWith("/health")) {
@@ -45,6 +52,14 @@ export async function handleProxyRequest(request: Request, env: DemoEnv): Promis
   headers.delete("Host");
   headers.delete("Forwarded");
   headers.delete("X-Forwarded-For");
+  headers.delete("X-DocMind-Edge-Secret");
+  headers.delete("X-DocMind-Client-IP");
+  const filteredCookie = stripCookie(headers.get("Cookie"), "dm_library");
+  if (filteredCookie) headers.set("Cookie", filteredCookie);
+  else headers.delete("Cookie");
+  const clientIp = request.headers.get("CF-Connecting-IP");
+  if (clientIp) headers.set("X-DocMind-Client-IP", clientIp);
+  if (env.EDGE_SHARED_SECRET) headers.set("X-DocMind-Edge-Secret", env.EDGE_SHARED_SECRET);
   headers.set("X-Forwarded-Proto", "https");
   headers.set("X-Forwarded-Host", url.host);
 

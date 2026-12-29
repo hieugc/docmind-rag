@@ -39,18 +39,26 @@ public sealed class AuthLoginTests
     [PostgresFact]
     public async Task AuthRateLimiter_HonorsTrustedProxyAndCloudflareIp_ButIgnoresUntrustedSpoofedHeaders()
     {
-        using var root = new EnforcedAuthWebFactory().WithWebHostBuilder(b => b.ConfigureServices(s =>
-            s.AddSingleton<IStartupFilter, TestClientIpStartupFilter>()));
+        using var root = new EnforcedAuthWebFactory().WithWebHostBuilder(b =>
+        {
+            b.UseSetting("Api:TrustCloudflareHeaders", "true");
+            b.UseSetting("Api:EdgeSharedSecret", "edge-secret-for-test-only-32bytes!");
+            b.ConfigureServices(s => s.AddSingleton<IStartupFilter, TestClientIpStartupFilter>());
+        });
 
-        // Loopback proxy (e.g. cloudflared) forwarding distinct real edge client IPs via CF-Connecting-IP / X-Forwarded-For
+        // Loopback proxy (e.g. cloudflared) forwarding distinct real edge client IPs via X-DocMind-Client-IP + X-DocMind-Edge-Secret
         using var cfClient1 = root.CreateClient();
         cfClient1.DefaultRequestHeaders.Add("X-Test-Client-Ip", "127.0.0.1");
+        cfClient1.DefaultRequestHeaders.Add("X-DocMind-Edge-Secret", "edge-secret-for-test-only-32bytes!");
+        cfClient1.DefaultRequestHeaders.Add("X-DocMind-Client-IP", "203.0.113.101");
         cfClient1.DefaultRequestHeaders.Add("CF-Connecting-IP", "203.0.113.101");
         cfClient1.DefaultRequestHeaders.Add("X-Forwarded-For", "203.0.113.101");
         cfClient1.DefaultRequestHeaders.Add("X-Forwarded-Proto", "https");
 
         using var cfClient2 = root.CreateClient();
         cfClient2.DefaultRequestHeaders.Add("X-Test-Client-Ip", "127.0.0.1");
+        cfClient2.DefaultRequestHeaders.Add("X-DocMind-Edge-Secret", "edge-secret-for-test-only-32bytes!");
+        cfClient2.DefaultRequestHeaders.Add("X-DocMind-Client-IP", "203.0.113.202");
         cfClient2.DefaultRequestHeaders.Add("CF-Connecting-IP", "203.0.113.202");
         cfClient2.DefaultRequestHeaders.Add("X-Forwarded-For", "203.0.113.202");
 
@@ -88,6 +96,36 @@ public sealed class AuthLoginTests
         throttledSpoof.Headers.Add("CF-Connecting-IP", "192.0.2.250");
         throttledSpoof.Headers.Add("X-Forwarded-For", "192.0.2.250");
         Assert.Equal(HttpStatusCode.TooManyRequests, (await spoofer.SendAsync(throttledSpoof)).StatusCode);
+
+        // Trusted loopback proxy without valid X-DocMind-Edge-Secret must NOT honor spoofed client IP headers
+        using var missingSecretClient = root.CreateClient();
+        missingSecretClient.DefaultRequestHeaders.Add("X-Test-Client-Ip", "127.0.0.1");
+        missingSecretClient.DefaultRequestHeaders.Add("X-DocMind-Edge-Secret", "wrong-secret");
+        for (var i = 0; i < 10; i++)
+        {
+            using var req = new HttpRequestMessage(HttpMethod.Post, "/api/auth/login")
+            {
+                Content = JsonContent.Create(new { email = "nosecret@example.com", password = "wrong" })
+            };
+            req.Headers.Add("X-DocMind-Client-IP", $"198.51.100.{i + 1}");
+            req.Headers.Add("CF-Connecting-IP", $"198.51.100.{i + 1}");
+            Assert.Equal(HttpStatusCode.Unauthorized, (await missingSecretClient.SendAsync(req)).StatusCode);
+        }
+        using var throttledNoSecret = new HttpRequestMessage(HttpMethod.Post, "/api/auth/login")
+        {
+            Content = JsonContent.Create(new { email = "nosecret@example.com", password = "wrong" })
+        };
+        throttledNoSecret.Headers.Add("X-DocMind-Client-IP", "198.51.100.250");
+        Assert.Equal(HttpStatusCode.TooManyRequests, (await missingSecretClient.SendAsync(throttledNoSecret)).StatusCode);
+    }
+
+    [PostgresFact]
+    public async Task AuthMiddleware_FailsClosed_WhenAuthModeIsMisspelled()
+    {
+        using var root = new EnforcedAuthWebFactory().WithWebHostBuilder(b => b.UseSetting("Auth:Mode", "Enforce"));
+        using var client = root.CreateClient();
+        var res = await client.GetAsync("/api/notebooks");
+        Assert.Equal(HttpStatusCode.Unauthorized, res.StatusCode);
     }
 
     private sealed class TestClientIpStartupFilter : IStartupFilter

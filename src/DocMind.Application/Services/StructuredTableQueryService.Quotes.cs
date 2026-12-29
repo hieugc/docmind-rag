@@ -42,7 +42,8 @@ public sealed partial class StructuredTableQueryService
 
     internal static bool CurrencyMatchesAmount(string text, string currency)
     {
-        var hint = string.Concat(text.Where(character => char.IsLetter(character) || character is '$' or '₫' or '€' or '£' or '¥' or '%'));
+        var withoutExponent = System.Text.RegularExpressions.Regex.Replace(text, @"(?<=\d)[eE][+-]?\d+", string.Empty);
+        var hint = string.Concat(withoutExponent.Where(character => char.IsLetter(character) || character is '$' or '₫' or '€' or '£' or '¥' or '%'));
         return hint switch
         {
             "" => true,

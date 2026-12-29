@@ -30,26 +30,26 @@ const {
   "../components/manage/settings/settingsSchema.ts"
 );
 
-test("adminReprocessDocument sends selected fromStage query and X-Admin-Key", async (t) => {
+test("adminReprocessDocument sends selected fromStage query and cookies without X-Admin-Key", async (t) => {
   const fetchMock = t.mock.method(globalThis, "fetch", async () =>
     Response.json({ id: "doc-v2", version: 2, jobId: "job-v2", status: "Queued", startStage: "ocr" }, { status: 202 }));
 
-  const res = await adminReprocessDocument("adm-1", "doc-v1", "ocr");
+  const res = await adminReprocessDocument("doc-v1", "ocr");
   assert.equal(res.startStage, "ocr");
   const [url, init] = fetchMock.mock.calls[0].arguments;
   assert.equal(url, origin + "/api/admin/ocr-inspector/documents/doc-v1/reprocess?fromStage=ocr");
   assert.equal(init.method, "POST");
   assert.equal(init.credentials, "include");
-  assert.equal(new Headers(init.headers).get("X-Admin-Key"), "adm-1");
+  assert.equal(new Headers(init.headers).get("X-Admin-Key"), null);
 });
 
-test("adminRequest sends X-Admin-Key, cookies, and handles 401/403/429", async (t) => {
+test("adminRequest sends cookies without X-Admin-Key and handles 401/403/429", async (t) => {
   const fetch = t.mock.method(globalThis, "fetch", async () => Response.json({ documents: [] }));
-  await adminRequest("/api/admin/ocr-inspector/documents", "secret-admin-key");
+  await adminRequest("/api/admin/ocr-inspector/documents");
   const [url, options] = fetch.mock.calls[0].arguments;
   assert.equal(url, origin + "/api/admin/ocr-inspector/documents");
   assert.equal(options.credentials, "include");
-  assert.equal(new Headers(options.headers).get("X-Admin-Key"), "secret-admin-key");
+  assert.equal(new Headers(options.headers).get("X-Admin-Key"), null);
 
   for (const [status, regex] of [
     [401, /authentication/i],
@@ -57,7 +57,7 @@ test("adminRequest sends X-Admin-Key, cookies, and handles 401/403/429", async (
     [429, /rate limit/i],
   ]) {
     t.mock.method(globalThis, "fetch", async () => Response.json({ resetAtUtc: "2026-12-25T00:00:00Z" }, { status }));
-    await assert.rejects(adminRequest("/api/admin/ocr-inspector/documents", ""), (err) => {
+    await assert.rejects(adminRequest("/api/admin/ocr-inspector/documents"), (err) => {
       assert.equal(err.status, status);
       assert.match(err.message, regex);
       return true;
@@ -161,7 +161,7 @@ test("buildOverlayBoxes maps XyCut vs raw ONNX order and toggles abandon noise",
   assert.equal(stages[5].status, "warning");
 });
 
-test("admin settings API helpers use centralized origin, X-Admin-Key, and preserve patches", async (t) => {
+test("admin settings API helpers use centralized origin, cookies, and preserve patches", async (t) => {
   const sampleSnapshot = {
     settings: { renderScalePx: 2000 },
     defaults: { renderScalePx: 2000 },
@@ -170,46 +170,46 @@ test("admin settings API helpers use centralized origin, X-Admin-Key, and preser
   };
   const fetchMock = t.mock.method(globalThis, "fetch", async () => Response.json(sampleSnapshot));
 
-  const fetched = await fetchAdminSettings("k1");
+  const fetched = await fetchAdminSettings();
   assert.equal(fetched.baseline.embeddingModel, "text-embedding-3-small");
   assert.equal(fetchMock.mock.calls[0].arguments[0], origin + "/api/admin/settings");
 
-  await updateAdminSettings("k1", { renderScalePx: 1600, inspectorListLimit: null });
+  await updateAdminSettings({ renderScalePx: 1600, inspectorListLimit: null });
   const [putUrl, putInit] = fetchMock.mock.calls[1].arguments;
   assert.equal(putUrl, origin + "/api/admin/settings");
   assert.equal(putInit.method, "PUT");
   assert.deepEqual(JSON.parse(putInit.body), { renderScalePx: 1600, inspectorListLimit: null });
 
-  await resetAdminSettings("k1");
+  await resetAdminSettings();
   const [resetUrl, resetInit] = fetchMock.mock.calls[2].arguments;
   assert.equal(resetUrl, origin + "/api/admin/settings/reset");
   assert.equal(resetInit.method, "POST");
 
-  await testAdminAiConfig("k1");
+  await testAdminAiConfig();
   const [probeUrl, probeInit] = fetchMock.mock.calls[3].arguments;
   assert.equal(probeUrl, origin + "/api/admin/settings/test-ai");
   assert.equal(probeInit.method, "POST");
-  assert.equal(new Headers(probeInit.headers).get("X-Admin-Key"), "k1");
+  assert.equal(new Headers(probeInit.headers).get("X-Admin-Key"), null);
 
   t.mock.method(globalThis, "fetch", async () => new Response(null, { status: 204 }));
-  await adminPurgeDocument("k1", "doc-99");
+  await adminPurgeDocument("doc-99");
   assert.equal(globalThis.fetch.mock.calls[0].arguments[0], origin + "/api/admin/ocr-inspector/documents/doc-99");
   assert.equal(globalThis.fetch.mock.calls[0].arguments[1].method, "DELETE");
 });
 
-test("account admin helpers reuse adminRequest with X-Admin-Key and credentials", async (t) => {
+test("account admin helpers reuse adminRequest with credentials and no X-Admin-Key", async (t) => {
   const fetchMock = t.mock.method(globalThis, "fetch", async (url, init) => {
     if (init?.method === "POST") return Response.json({ inviteToken: "dm_tok" });
     if (init?.method === "PATCH") return Response.json({ id: "acc-1", isRevoked: true });
     return Response.json([{ id: "acc-1", label: "Demo User" }]);
   });
 
-  const list = await listProvisionedAccounts("k-acct");
+  const list = await listProvisionedAccounts();
   assert.equal(list.length, 1);
   assert.equal(fetchMock.mock.calls[0].arguments[0], origin + "/api/admin/accounts");
-  assert.equal(new Headers(fetchMock.mock.calls[0].arguments[1].headers).get("X-Admin-Key"), "k-acct");
+  assert.equal(new Headers(fetchMock.mock.calls[0].arguments[1].headers).get("X-Admin-Key"), null);
 
-  const created = await provisionAccount("k-acct", {
+  const created = await provisionAccount({
     label: "Tester",
     email: null,
     password: null,
@@ -224,7 +224,7 @@ test("account admin helpers reuse adminRequest with X-Admin-Key and credentials"
   });
   assert.equal(created.inviteToken, "dm_tok");
 
-  const patched = await patchProvisionedAccount("k-acct", "acc-1", { isRevoked: true });
+  const patched = await patchProvisionedAccount("acc-1", { isRevoked: true });
   assert.equal(patched.isRevoked, true);
   assert.equal(fetchMock.mock.calls[2].arguments[0], origin + "/api/admin/accounts/acc-1");
 });
@@ -333,7 +333,7 @@ test("frontend modules route all HTTP calls through web/lib/httpClient.ts and Pd
   assert.equal(adminRequest, httpCore.adminRequest);
 });
 
-test("purgeAccountData sends DELETE /api/admin/accounts/{id}/data with X-Admin-Key", async (t) => {
+test("purgeAccountData sends DELETE /api/admin/accounts/{id}/data with cookies and no X-Admin-Key", async (t) => {
   const fetchMock = t.mock.method(globalThis, "fetch", async () => Response.json({
     accountId: "acct-1",
     tenantId: "ten-1",
@@ -343,13 +343,13 @@ test("purgeAccountData sends DELETE /api/admin/accounts/{id}/data with X-Admin-K
     revoked: false,
   }));
 
-  const res = await purgeAccountData("adm-secret", "acct-1");
+  const res = await purgeAccountData("acct-1");
   assert.equal(res.deletedDocuments, 3);
   const [url, init] = fetchMock.mock.calls[0].arguments;
   assert.equal(url, origin + "/api/admin/accounts/acct-1/data");
   assert.equal(init.method, "DELETE");
   assert.equal(init.credentials, "include");
-  assert.equal(new Headers(init.headers).get("X-Admin-Key"), "adm-secret");
+  assert.equal(new Headers(init.headers).get("X-Admin-Key"), null);
 });
 
 test("account reset requires explicit confirmation of permanent file and workspace deletion", async () => {

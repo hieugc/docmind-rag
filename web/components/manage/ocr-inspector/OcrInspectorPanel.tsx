@@ -30,7 +30,7 @@ interface OcrInspectorPanelProps {
 }
 
 export function OcrInspectorPanel({ initialDocumentId, initialPage }: OcrInspectorPanelProps) {
-  const { isDemoBypass, isAdminSession, adminKey, setAdminKey } = useAdminAuth();
+  const { isDemoBypass, isAdminSession } = useAdminAuth();
   const [tenantFilter, setTenantFilter] = useState("");
   const [notebookFilter, setNotebookFilter] = useState("");
   const [statusFilter, setStatusFilter] = useState("");
@@ -79,7 +79,6 @@ export function OcrInspectorPanel({ initialDocumentId, initialPage }: OcrInspect
     setError,
     refreshInspector,
   } = useInspectorPolling({
-    adminKey,
     tenantFilter,
     notebookFilter,
     statusFilter,
@@ -117,7 +116,7 @@ export function OcrInspectorPanel({ initialDocumentId, initialPage }: OcrInspect
     setError(null);
     setActionFeedback(null);
     try {
-      const result = await adminReOcrPage(adminKey, selectedDocId, pageNumber);
+      const result = await adminReOcrPage(selectedDocId, pageNumber);
       setActionFeedback(`Re-OCR Page ${pageNumber} completed (${Math.round(result.confidence * 100)}% confidence).`);
       refreshInspector(true);
     } catch (err) {
@@ -133,7 +132,7 @@ export function OcrInspectorPanel({ initialDocumentId, initialPage }: OcrInspect
     setError(null);
     setActionFeedback(null);
     try {
-      const res = await adminReprocessDocument(adminKey, selectedDocId, reprocessStage);
+      const res = await adminReprocessDocument(selectedDocId, reprocessStage);
       setSelectedDocId(res.id);
       setPageNumber(1);
       setActionFeedback(`Queued v${res.version} (${reprocessStage} · ${res.status}). Refreshing pipeline trace…`);
@@ -151,7 +150,7 @@ export function OcrInspectorPanel({ initialDocumentId, initialPage }: OcrInspect
     setError(null);
     setActionFeedback(null);
     try {
-      const updated = await adminSaveChunk(adminKey, matchedChunk.id, draftMarkdown.trim());
+      const updated = await adminSaveChunk(matchedChunk.id, draftMarkdown.trim());
       setPageData((prev) =>
         prev
           ? { ...prev, chunks: prev.chunks.map((c) => (c.id === updated.id ? updated : c)) }
@@ -171,7 +170,7 @@ export function OcrInspectorPanel({ initialDocumentId, initialPage }: OcrInspect
     setError(null);
     setActionFeedback(null);
     try {
-      await adminPurgeDocument(adminKey, selectedDocId);
+      await adminPurgeDocument(selectedDocId);
       setPageData(null);
       setSelectedDocId("");
       setActionFeedback("Permanently purged document and retained OCR logs.");
@@ -209,7 +208,6 @@ export function OcrInspectorPanel({ initialDocumentId, initialPage }: OcrInspect
         workingAction={workingAction}
         isDemoBypass={isDemoBypass}
         isAdminSession={isAdminSession}
-        adminKey={adminKey}
         onTenantFilterChange={(value) => {
           setTenantFilter(value);
           setNotebookFilter("");
@@ -229,7 +227,6 @@ export function OcrInspectorPanel({ initialDocumentId, initialPage }: OcrInspect
           setLoadingPage(true);
           setActionFeedback(null);
         }}
-        onAdminKeyChange={setAdminKey}
         onPageChange={setPageNumber}
         onReprocessStageChange={setReprocessStage}
         onReprocess={() => void handleReprocess()}
@@ -315,7 +312,6 @@ export function OcrInspectorPanel({ initialDocumentId, initialPage }: OcrInspect
                 documentId={pageData.document.documentId}
                 pageNumber={pageData.pageNumber}
                 hasPreview={pageData.hasPreview}
-                adminKey={adminKey}
                 diagnostics={pageData.pageDiagnostics}
                 selectedKey={selectedBox?.key ?? null}
                 onSelectBox={handleSelectBox}

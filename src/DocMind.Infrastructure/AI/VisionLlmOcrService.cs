@@ -311,7 +311,7 @@ public sealed class VisionLlmOcrService(
                                     && !string.IsNullOrWhiteSpace(escResult.MarkdownText)
                                     && escResult.Warning != "Unstructured Vision OCR response")
                                 {
-                                    await cache.SetAsync(new OcrCacheEntry
+                                    await TryWriteCacheAsync(cache, new OcrCacheEntry
                                     {
                                         TenantId = tenantId,
                                         ImageHash = item.Hash,
@@ -366,7 +366,7 @@ public sealed class VisionLlmOcrService(
                     && !string.IsNullOrWhiteSpace(result.MarkdownText)
                     && result.Warning != "Unstructured Vision OCR response")
                 {
-                    await cache.SetAsync(new OcrCacheEntry
+                    await TryWriteCacheAsync(cache, new OcrCacheEntry
                     {
                         TenantId = tenantId,
                         ImageHash = item.Hash,
@@ -663,6 +663,18 @@ public sealed class VisionLlmOcrService(
             }
         }
         return trimmed;
+    }
+
+    private async Task TryWriteCacheAsync(IOcrCacheStore cache, OcrCacheEntry entry, CancellationToken ct)
+    {
+        try
+        {
+            await cache.SetAsync(entry, ct);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested)
+        {
+            logger?.LogWarning(ex, "OCR cache write failed ({FailureType}); continuing with OCR result.", ex.GetType().Name);
+        }
     }
 
     private static OcrResult ToResult(OcrJsonPayload payload)

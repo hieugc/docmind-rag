@@ -275,6 +275,12 @@ public sealed class OcrTableSheetExtractorTests
     [InlineData("1.250.000 đ", 1250000)]
     [InlineData("1.250.000,50 VND", 1250000.50)]
     [InlineData("($450.00)", -450)]
+    [InlineData("-$10.50", -10.50)]
+    [InlineData("US$10", 10)]
+    [InlineData("10 VNĐ", 10)]
+    [InlineData("S$25.50", 25.50)]
+    [InlineData("CA$100", 100)]
+    [InlineData("A$50", 50)]
     [InlineData("15%", 15)]
     [InlineData("25,000,000 USD", 25000000)]
     public void ParseCell_NormalizesCurrencyAndThousands(string raw, double expected)
@@ -282,6 +288,99 @@ public sealed class OcrTableSheetExtractorTests
         var cell = SpreadsheetProfiles.ParseCell(raw);
         Assert.Equal(raw.Trim(), cell.Text);
         Assert.Equal((decimal)expected, cell.Number);
+    }
+
+    [Fact]
+    public void SpreadsheetProfiles_Create_InfersDotThousandsForVndAndGroupedColumn()
+    {
+        var doc = new KnowledgeDocument
+        {
+            Id = Guid.NewGuid(),
+            TenantId = Guid.NewGuid(),
+            NotebookId = Guid.NewGuid(),
+            FileName = "vnd-quote.xlsx",
+            ContentType = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            ContentHash = "hash-vnd",
+            Status = DocumentStatus.Indexed
+        };
+        var node = Guid.NewGuid();
+        doc.Chunks.Add(new DocumentChunk
+        {
+            DocumentId = doc.Id,
+            NodeId = node,
+            Content = "Quote",
+            SourceMetaJson = DocumentSourceMeta.Serialize(new DocumentSourceMeta(Sheet: "Quote", RowStart: 2, RowEnd: 3))
+        });
+
+        var sheets = new[]
+        {
+            new ParsedSheet("Quote",
+            [
+                new ParsedTableRow(1, ["Item", "Price", "Currency", "GroupedNoCurrency"]),
+                new ParsedTableRow(2, ["A", "1.250.000", "VND", "1.250.000"]),
+                new ParsedTableRow(3, ["B", "500.000", "VND", "500.000"])
+            ])
+        };
+
+        var profile = Assert.Single(SpreadsheetProfiles.Create(doc, sheets));
+        Assert.Equal(1_250_000m, SpreadsheetProfiles.ReadCells(profile.Rows[0])[1].Number);
+        Assert.Equal(500_000m, SpreadsheetProfiles.ReadCells(profile.Rows[1])[1].Number);
+        Assert.Equal(500_000m, SpreadsheetProfiles.ReadCells(profile.Rows[1])[3].Number);
+    }
+
+    [Fact]
+    public void SpreadsheetProfiles_Create_HandlesMixedOcrTextAndTableOnSamePage()
+    {
+        var doc = new KnowledgeDocument
+        {
+            Id = Guid.NewGuid(),
+            TenantId = Guid.NewGuid(),
+            NotebookId = Guid.NewGuid(),
+            FileName = "mixed-ocr.pdf",
+            ContentType = "application/pdf",
+            ContentHash = "hash-mixed",
+            Status = DocumentStatus.Indexed
+        };
+        var textSeg = new ParsedSegment("Intro paragraph on page 1.", PageNumber: 1, SectionTitle: "Intro", IsOcr: true,
+            SourceMeta: new DocumentSourceMeta(Page: 1));
+        var tableMeta = new DocumentSourceMeta(Page: 1, Sheet: "Page 1 Table 1", RowStart: 1, RowEnd: 2);
+        var tableSeg = new ParsedSegment("| Item | Price |\n| --- | --- |\n| Bolt | 100 |", PageNumber: 1, SectionTitle: "Page 1 Table 1", IsOcr: true,
+            SourceMeta: tableMeta);
+
+        var tree = new DocumentTreeBuilder(doc);
+        var textNode = tree.Add(textSeg, 0);
+        var tableNode = tree.Add(tableSeg, 1);
+        Assert.NotEqual(textNode, tableNode);
+
+        doc.Chunks.Add(new DocumentChunk
+        {
+            DocumentId = doc.Id,
+            NodeId = textNode,
+            ChunkIndex = 0,
+            Content = textSeg.Text,
+            SourceMetaJson = DocumentSourceMeta.Serialize(textSeg.SourceMeta)
+        });
+        doc.Chunks.Add(new DocumentChunk
+        {
+            DocumentId = doc.Id,
+            NodeId = tableNode,
+            ChunkIndex = 1,
+            Content = tableSeg.Text,
+            SourceMetaJson = DocumentSourceMeta.Serialize(tableMeta)
+        });
+
+        var sheets = new[]
+        {
+            new ParsedSheet("Page 1 Table 1",
+            [
+                new ParsedTableRow(1, ["Item", "Price"]),
+                new ParsedTableRow(2, ["Bolt", "100"])
+            ])
+        };
+
+        var profile = Assert.Single(SpreadsheetProfiles.Create(doc, sheets));
+        Assert.Single(profile.Rows);
+        Assert.Equal(tableNode, profile.Rows[0].NodeId);
     }
 
     [Theory]

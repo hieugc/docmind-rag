@@ -148,3 +148,32 @@ test("preserves auth, quota and redirect responses", async (t) => {
     assert.equal(response.headers.get("Location"), "/login");
   }
 });
+
+test("blocks /api/library without trailing slash from proxying, strips dm_library cookie, and forwards Edge Secret + Client IP", async (t) => {
+  let proxiedCalled = false;
+  let capturedHeaders;
+  t.mock.method(globalThis, "fetch", async (_input, init) => {
+    proxiedCalled = true;
+    capturedHeaders = new Headers(init.headers);
+    return new Response("ok", { status: 200 });
+  });
+
+  const exactLib = await worker.fetch(new Request("https://demo.example/api/library"), createEnv({ LIBRARY: {} }));
+  assert.equal(proxiedCalled, false);
+  assert.equal(exactLib.status, 404);
+
+  const apiReq = new Request("https://demo.example/api/notebooks", {
+    headers: {
+      Cookie: "docmind_token=abc; dm_library=secret-lib-cookie; theme=dark",
+      "CF-Connecting-IP": "203.0.113.55",
+      "X-DocMind-Edge-Secret": "spoofed",
+      "X-DocMind-Client-IP": "1.2.3.4",
+    },
+  });
+  await worker.fetch(apiReq, createEnv({ EDGE_SHARED_SECRET: "real-edge-secret" }));
+  assert.equal(proxiedCalled, true);
+  assert.equal(capturedHeaders.get("X-DocMind-Edge-Secret"), "real-edge-secret");
+  assert.equal(capturedHeaders.get("X-DocMind-Client-IP"), "203.0.113.55");
+  assert.ok(!capturedHeaders.get("Cookie").includes("dm_library"));
+  assert.ok(capturedHeaders.get("Cookie").includes("docmind_token=abc"));
+});

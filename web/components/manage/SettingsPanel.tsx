@@ -2,7 +2,7 @@
 
 import Link from "next/link";
 import { useEffect, useMemo, useState } from "react";
-import { KeyRound, RotateCcw, Save } from "lucide-react";
+import { RotateCcw, Save } from "lucide-react";
 import { useAdminAuth } from "@/lib/useAdminAuth";
 import { fetchAdminSettings, resetAdminSettings, testAdminAiConfig, updateAdminSettings } from "./ocr-inspector/adminApi";
 import type { AdminAiDiagnosticsResult, SystemSettingsSnapshot } from "./ocr-inspector/types";
@@ -21,7 +21,7 @@ import {
 } from "./settings/settingsSchema";
 
 export function SettingsPanel() {
-  const { isDemoBypass, isAdminSession, adminKey, setAdminKey } = useAdminAuth();
+  const { isDemoBypass, isAdminSession } = useAdminAuth();
   const [snapshot, setSnapshot] = useState<SystemSettingsSnapshot | null>(null);
   const [drafts, setDrafts] = useState<Record<NumericSettingKey, string>>({} as Record<NumericSettingKey, string>);
   const [clearedKeys, setClearedKeys] = useState<Set<NumericSettingKey>>(new Set());
@@ -46,7 +46,7 @@ export function SettingsPanel() {
 
   useEffect(() => {
     const controller = new AbortController();
-    void fetchAdminSettings(adminKey, controller.signal)
+    void fetchAdminSettings(controller.signal)
       .then((data) => {
         if (controller.signal.aborted) return;
         setSnapshot(data);
@@ -64,7 +64,7 @@ export function SettingsPanel() {
         }
       });
     return () => controller.abort();
-  }, [adminKey]);
+  }, []);
 
   const providersList = useMemo(() => resolveProviderCapabilities(snapshot), [snapshot]);
 
@@ -142,7 +142,7 @@ export function SettingsPanel() {
     setStatusMessage(null);
     try {
       const patch = buildSettingsPatch(snapshot, drafts, clearedKeys, routing, clearedRouting);
-      const updated = await updateAdminSettings(adminKey, patch);
+      const updated = await updateAdminSettings(patch);
       setSnapshot(updated);
       setDrafts(snapshotToDraft(updated));
       setRouting(snapshotToRouting(updated));
@@ -161,7 +161,7 @@ export function SettingsPanel() {
     setError(null);
     setStatusMessage(null);
     try {
-      const reset = await resetAdminSettings(adminKey);
+      const reset = await resetAdminSettings();
       setSnapshot(reset);
       setDrafts(snapshotToDraft(reset));
       setRouting(snapshotToRouting(reset));
@@ -179,7 +179,7 @@ export function SettingsPanel() {
     setTestingAi(true);
     setError(null);
     try {
-      const result = await testAdminAiConfig(adminKey);
+      const result = await testAdminAiConfig();
       setAiProbe(result);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to run AI & Embedding connectivity test.");
@@ -207,23 +207,9 @@ export function SettingsPanel() {
               {isAdminSession ? "Admin session active" : "DemoBypass active"}
             </span>
           ) : (
-            <div className="flex flex-wrap items-center gap-2">
-              <label className="inline-flex h-9 items-center gap-2 rounded-md border border-ws-line bg-background px-3 text-xs text-ws-muted">
-                <KeyRound className="size-3.5 shrink-0 text-tone-amber" />
-                <span>X-Admin-Key</span>
-                <input
-                  type="password"
-                  aria-label="X-Admin-Key"
-                  value={adminKey}
-                  onChange={(e) => setAdminKey(e.target.value)}
-                  placeholder="Enter admin key"
-                  className="w-36 bg-transparent font-mono text-xs text-foreground focus:outline-none"
-                />
-              </label>
-              <Link href="/login?tab=admin&next=/manage?tab=settings" className="dm-button">
-                Admin Login
-              </Link>
-            </div>
+            <Link href="/login?tab=admin&next=/manage?tab=settings" className="dm-button">
+              Admin Login
+            </Link>
           )}
 
           <span className="inline-flex items-center rounded border border-indigo-500/40 bg-indigo-500/15 px-2.5 py-1 font-mono text-xs text-tone-indigo tabular-nums">

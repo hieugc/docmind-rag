@@ -1,6 +1,7 @@
 "use client";
 
-import { ChevronLeft, ChevronRight, History, KeyRound, RefreshCw, RotateCcw, Trash2 } from "lucide-react";
+import Link from "next/link";
+import { ChevronLeft, ChevronRight, History, RefreshCw, RotateCcw, Trash2 } from "lucide-react";
 import { REPROCESS_STAGE_OPTIONS } from "../PipelineStagePills";
 import type {
   AdminInspectedDocumentSummary,
@@ -24,12 +25,10 @@ interface InspectorFilterToolbarProps {
   workingAction: string | null;
   isDemoBypass: boolean;
   isAdminSession: boolean;
-  adminKey: string;
   onTenantFilterChange: (value: string) => void;
   onNotebookFilterChange: (value: string) => void;
   onStatusFilterChange: (value: string) => void;
   onSelectDoc: (docId: string) => void;
-  onAdminKeyChange: (key: string) => void;
   onPageChange: (page: number) => void;
   onReprocessStageChange: (stage: IngestionStageName) => void;
   onReprocess: () => void;
@@ -53,12 +52,10 @@ export function InspectorFilterToolbar({
   workingAction,
   isDemoBypass,
   isAdminSession,
-  adminKey,
   onTenantFilterChange,
   onNotebookFilterChange,
   onStatusFilterChange,
   onSelectDoc,
-  onAdminKeyChange,
   onPageChange,
   onReprocessStageChange,
   onReprocess,
@@ -147,18 +144,9 @@ export function InspectorFilterToolbar({
             {isAdminSession ? "Admin session active" : "DemoBypass active"}
           </span>
         ) : (
-          <label className="inline-flex h-8 max-w-full items-center gap-1.5 rounded-md border border-ws-line bg-background px-2.5 text-xs text-ws-muted">
-            <KeyRound className="size-3.5 shrink-0 text-tone-amber" />
-            <span className="sr-only">Admin Key</span>
-            <input
-              type="password"
-              aria-label="Admin Key"
-              value={adminKey}
-              onChange={(e) => onAdminKeyChange(e.target.value)}
-              placeholder="Admin Key"
-              className="w-24 min-w-0 bg-transparent font-mono text-xs text-foreground focus:outline-none"
-            />
-          </label>
+          <Link href="/login?tab=admin&next=/manage?tab=ocr-inspector" className="dm-button h-8 text-xs">
+            Admin Login
+          </Link>
         )}
       </div>
 

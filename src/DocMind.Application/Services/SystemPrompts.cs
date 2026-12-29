@@ -83,7 +83,15 @@ public sealed class PromptSession(
     {
         ct.ThrowIfCancellationRequested();
         Task<FrozenDictionary<string, PromptVersion>> snapshot;
-        lock (sync) snapshot = pinned ??= source.ReadAsync(ct);
+        lock (sync)
+        {
+            if (pinned is null || pinned.IsFaulted || pinned.IsCanceled
+                || (pinned.IsCompletedSuccessfully && pinned.Result.Count == 0))
+            {
+                pinned = source.ReadAsync(CancellationToken.None);
+            }
+            snapshot = pinned;
+        }
         var versions = await snapshot.WaitAsync(ct);
         var activeProvider = provider;
         var activeModel = model;

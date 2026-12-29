@@ -7,7 +7,6 @@ import type {
 } from "./types";
 
 interface UseInspectorPollingArgs {
-  adminKey: string;
   tenantFilter: string;
   notebookFilter: string;
   statusFilter: string;
@@ -17,7 +16,6 @@ interface UseInspectorPollingArgs {
 }
 
 export function useInspectorPolling({
-  adminKey,
   tenantFilter,
   notebookFilter,
   statusFilter,
@@ -46,7 +44,6 @@ export function useInspectorPolling({
   useEffect(() => {
     const controller = new AbortController();
     void fetchInspectorDocuments(
-      adminKey,
       {
         tenantId: tenantFilter || undefined,
         notebookId: notebookFilter || undefined,
@@ -74,12 +71,12 @@ export function useInspectorPolling({
       });
 
     return () => controller.abort();
-  }, [adminKey, tenantFilter, notebookFilter, statusFilter, listTick]);
+  }, [tenantFilter, notebookFilter, statusFilter, listTick]);
 
   useEffect(() => {
     if (!selectedDocId) return;
     const controller = new AbortController();
-    void fetchInspectorPage(adminKey, selectedDocId, pageNumber, controller.signal)
+    void fetchInspectorPage(selectedDocId, pageNumber, controller.signal)
       .then((data) => {
         if (controller.signal.aborted) return;
         setPageData(data);
@@ -95,7 +92,7 @@ export function useInspectorPolling({
       });
 
     return () => controller.abort();
-  }, [adminKey, pageNumber, selectedDocId, pageTick, onPageSynced]);
+  }, [pageNumber, selectedDocId, pageTick, onPageSynced]);
 
   const selectedDoc = useMemo(
     () => pageData?.document ?? documents.find((d) => d.documentId === selectedDocId) ?? null,

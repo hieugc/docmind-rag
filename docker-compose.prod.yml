@@ -17,11 +17,10 @@ services:
       Auth__SigningKey: ${DOCMIND_SIGNING_KEY:-}
       Auth__AdminApiKey: ${DOCMIND_ADMIN_API_KEY:-}
       Api__TrustCloudflareHeaders: "true"
+      Api__EdgeSharedSecret: ${DOCMIND_EDGE_SHARED_SECRET:-}
       Api__ForwardLimit: ${DOCMIND_FORWARD_LIMIT:-1}
       Api__TrustedProxies__0: ${DOCMIND_TRUSTED_PROXY_IP:-127.0.0.1}
-      Api__TrustedNetworks__0: ${DOCMIND_CLOUDFLARED_CIDR:-172.16.0.0/12}
-      Api__TrustedNetworks__1: 192.168.0.0/16
-      Api__TrustedNetworks__2: 10.0.0.0/8
+      Api__TrustedNetworks__0: ${DOCMIND_CLOUDFLARED_CIDR:-172.30.0.0/28}
       Cors__AllowedOrigins__0: ${DOCMIND_PUBLIC_WEB_URL:-http://localhost:3000}
       Cors__AllowedOrigins__1: ${DOCMIND_PUBLIC_WEB_URL_ALT:-http://127.0.0.1:3000}
     healthcheck:

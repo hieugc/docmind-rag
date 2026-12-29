@@ -14,9 +14,9 @@ public static class SpreadsheetProfiles
         IReadOnlyList<DocumentChunk>? evidence = null)
     {
         var chunks = (evidence ?? document.Chunks).Where(chunk => chunk.NodeId.HasValue)
-            .DistinctBy(chunk => chunk.NodeId)
             .Select(chunk => (Node: chunk.NodeId!.Value, Source: DocumentSourceMeta.Deserialize(chunk.SourceMetaJson)))
             .Where(info => info.Source?.Sheet is not null)
+            .DistinctBy(info => (info.Node, info.Source!.Sheet!, info.Source.RowStart, info.Source.RowEnd))
             .ToLookup(info => info.Source!.Sheet!, StringComparer.Ordinal);
 
         var profiles = new List<SpreadsheetSheet>();
@@ -26,12 +26,14 @@ public static class SpreadsheetProfiles
             var width = sheet.Rows.Max(row => row.Cells.Count);
             if (width > 16_384) throw new InvalidDataException("Spreadsheet exceeds the column limit.");
 
+            var dataRows = sheet.Rows.Skip(1).ToList();
+            var dotIsThousands = InferDotThousandsColumns(header, dataRows, width);
             var columns = new SpreadsheetValueType[width];
             var batches = chunks[sheet.Name].OrderBy(info => info.Source!.RowStart).ToArray();
             var sheetId = Guid.NewGuid();
             var rows = new List<SpreadsheetRow>();
             var batch = 0;
-            foreach (var row in sheet.Rows.Skip(1))
+            foreach (var row in dataRows)
             {
                 while (batch < batches.Length && row.RowNumber > batches[batch].Source!.RowEnd) batch++;
                 if (batch == batches.Length || row.RowNumber < batches[batch].Source!.RowStart)
@@ -41,7 +43,7 @@ public static class SpreadsheetProfiles
                 for (var col = 0; col < width; col++)
                 {
                     var value = col < row.Cells.Count ? row.Cells[col] : string.Empty;
-                    cells[col] = ParseCell(value);
+                    cells[col] = ParseCell(value, dotIsThousands[col]);
                     var type = cells[col] switch
                     {
                         { Number: not null } => SpreadsheetValueType.Number,
@@ -84,34 +86,102 @@ public static class SpreadsheetProfiles
         => JsonSerializer.Deserialize<SpreadsheetCell[]>(row.CellsJson, JsonOptions) ?? [];
 
     public static SpreadsheetCell ParseCell(string value)
+        => ParseCell(value, dotIsThousands: false);
+
+    private static SpreadsheetCell ParseCell(string value, bool dotIsThousands)
     {
         if (string.IsNullOrWhiteSpace(value)) return new SpreadsheetCell(null, null, null);
         var trimmed = value.Trim();
         return new SpreadsheetCell(trimmed,
-            TryParseNumber(trimmed, out var number) ? number : null,
+            TryParseNumber(trimmed, out var number, dotIsThousands) ? number : null,
             bool.TryParse(trimmed, out var boolean) ? boolean : null);
     }
 
-    private static bool TryParseNumber(string trimmed, out decimal number)
+    private static bool[] InferDotThousandsColumns(ParsedTableRow header, IReadOnlyList<ParsedTableRow> dataRows, int width)
     {
-        if (decimal.TryParse(trimmed, NumberStyles.Float, CultureInfo.InvariantCulture, out number))
-            return true;
+        var currencyCols = new List<int>();
+        for (var col = 0; col < Math.Min(width, header.Cells.Count); col++)
+        {
+            var h = header.Cells[col].Trim();
+            if (h.Contains("currency", StringComparison.OrdinalIgnoreCase)
+                || h.Contains("tiền", StringComparison.OrdinalIgnoreCase)
+                || h.Contains("ccy", StringComparison.OrdinalIgnoreCase))
+            {
+                currencyCols.Add(col);
+            }
+        }
 
-        if (trimmed.Contains('/') || trimmed.Contains(':') || trimmed.Count(c => c == '-') > 1)
-            return false;
+        var hasZeroDecimalCurrencyInSheet = dataRows.Any(row => currencyCols.Any(c =>
+            c < row.Cells.Count && QuoteCurrencyConversion.NormalizeCurrency(row.Cells[c]) is "VND" or "JPY" or "KRW"));
 
-        var span = trimmed.AsSpan();
-        var isNegative = false;
+        var result = new bool[width];
+        for (var col = 0; col < width; col++)
+        {
+            var sawGroupedDot = false;
+            var sawUsDecimal = false;
+            var sawZeroDecimalRowCurrency = false;
+
+            foreach (var row in dataRows)
+            {
+                if (col >= row.Cells.Count) continue;
+                var raw = row.Cells[col].Trim();
+                if (raw.Length == 0) continue;
+
+                var hasVnd = false;
+                var stripped = StripSignAndCurrency(raw.AsSpan(), out _, ref hasVnd).ToString();
+                if (hasVnd || (hasZeroDecimalCurrencyInSheet && currencyCols.Any(c =>
+                    c < row.Cells.Count && QuoteCurrencyConversion.NormalizeCurrency(row.Cells[c]) is "VND" or "JPY" or "KRW")))
+                {
+                    sawZeroDecimalRowCurrency = true;
+                }
+
+                if (stripped.Contains('.') && !stripped.Contains(',') && !stripped.Contains(' '))
+                {
+                    if (IsGroupedThousands(stripped, '.', out _))
+                    {
+                        if (stripped.Count(c => c == '.') >= 2)
+                            sawGroupedDot = true;
+                    }
+                    else if (decimal.TryParse(stripped, NumberStyles.AllowDecimalPoint, CultureInfo.InvariantCulture, out _))
+                    {
+                        sawUsDecimal = true;
+                    }
+                }
+                else if (stripped.Contains(',') && stripped.Contains('.') && stripped.LastIndexOf('.') > stripped.LastIndexOf(','))
+                {
+                    sawUsDecimal = true;
+                }
+            }
+
+            if (!sawUsDecimal && (sawGroupedDot || sawZeroDecimalRowCurrency))
+                result[col] = true;
+        }
+
+        return result;
+    }
+
+    private static ReadOnlySpan<char> StripSignAndCurrency(ReadOnlySpan<char> span, out bool isNegative, ref bool hasVndCurrency)
+    {
+        isNegative = false;
+        span = span.Trim();
         if (span.Length >= 3 && span[0] == '(' && span[^1] == ')')
         {
             isNegative = true;
             span = span[1..^1].Trim();
         }
 
-        var hasVndCurrency = false;
+        if (span.Length > 0 && span[0] == '-')
+        {
+            isNegative = !isNegative;
+            span = span[1..].Trim();
+        }
+        else if (span.Length > 0 && span[0] == '+')
+        {
+            span = span[1..].Trim();
+        }
+
         span = StripCurrencyOrPercent(span, ref hasVndCurrency);
-        if (span.IsEmpty)
-            return false;
+        if (span.IsEmpty) return span;
 
         if (span[0] == '-')
         {
@@ -123,8 +193,25 @@ public static class SpreadsheetProfiles
             span = span[1..].Trim();
         }
 
-        if (span.IsEmpty)
+        return span;
+    }
+
+    private static bool TryParseNumber(string trimmed, out decimal number, bool dotIsThousands = false)
+    {
+        number = 0;
+        if (trimmed.Contains('/') || trimmed.Contains(':') || trimmed.Count(c => c == '-') > 1)
             return false;
+
+        if (!dotIsThousands && decimal.TryParse(trimmed, NumberStyles.Float, CultureInfo.InvariantCulture, out number))
+            return true;
+
+        var hasVndCurrency = false;
+        var span = StripSignAndCurrency(trimmed.AsSpan(), out var isNegative, ref hasVndCurrency);
+        if (span.IsEmpty)
+        {
+            number = 0;
+            return false;
+        }
 
         var text = span.ToString();
         var hasDigit = false;
@@ -188,7 +275,7 @@ public static class SpreadsheetProfiles
         else if (hasDot)
         {
             var dotCount = text.Count(c => c == '.');
-            if (dotCount >= 2 || hasVndCurrency)
+            if (dotCount >= 2 || hasVndCurrency || (dotIsThousands && IsGroupedThousands(text, '.', out _)))
             {
                 if (!IsGroupedThousands(text, '.', out normalized))
                     return false;
@@ -217,23 +304,23 @@ public static class SpreadsheetProfiles
         if (span.EndsWith("%"))
             span = span[..^1].Trim();
 
-        string[] prefixes = ["USD", "VND", "EUR", "JPY", "GBP", "AUD", "CAD", "SGD", "CNY", "KRW", "THB", "$", "€", "£", "¥", "₫", "đ"];
+        string[] prefixes = ["VNĐ", "VND", "USD", "EUR", "JPY", "GBP", "AUD", "CAD", "SGD", "CNY", "KRW", "THB", "US$", "CA$", "A$", "S$", "đồng", "dong", "$", "€", "£", "¥", "₫", "đ"];
         foreach (var p in prefixes)
         {
             if (span.StartsWith(p, StringComparison.OrdinalIgnoreCase))
             {
-                if (p is "VND" or "₫" or "đ") hasVndCurrency = true;
+                if (p is "VNĐ" or "VND" or "₫" or "đ" or "đồng" or "dong") hasVndCurrency = true;
                 span = span[p.Length..].Trim();
                 break;
             }
         }
 
-        string[] suffixes = ["VND", "USD", "EUR", "JPY", "GBP", "AUD", "CAD", "SGD", "CNY", "KRW", "THB", "₫", "đ", "$", "€", "£", "¥"];
+        string[] suffixes = ["VNĐ", "VND", "USD", "EUR", "JPY", "GBP", "AUD", "CAD", "SGD", "CNY", "KRW", "THB", "US$", "CA$", "A$", "S$", "đồng", "dong", "₫", "đ", "$", "€", "£", "¥"];
         foreach (var s in suffixes)
         {
             if (span.EndsWith(s, StringComparison.OrdinalIgnoreCase))
             {
-                if (s is "VND" or "₫" or "đ") hasVndCurrency = true;
+                if (s is "VNĐ" or "VND" or "₫" or "đ" or "đồng" or "dong") hasVndCurrency = true;
                 span = span[..^s.Length].Trim();
                 break;
             }

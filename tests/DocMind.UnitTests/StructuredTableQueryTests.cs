@@ -172,6 +172,8 @@ public sealed class StructuredTableQueryTests
     [InlineData("$10", "VND", false)]
     [InlineData("-10.25", "USD", true)]
     [InlineData("-US$10.25", "USD", true)]
+    [InlineData("1.5E+06", "USD", true)]
+    [InlineData("10 đồng", "VND", true)]
     [InlineData("", "USD", true)]
     public void CurrencyMatchesAmount_ChecksOnlyTheCurrencyHint(string amount, string currency, bool expected)
     {
