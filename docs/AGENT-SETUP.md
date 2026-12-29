@@ -66,6 +66,68 @@ Keep the active tool set small. Unused MCP servers and skills bloat context and 
 - **Antigravity App:** interactive `/plan`, Stitch UI, browser checks, and final review.
 - **Headless CLI (`codex exec`):** autonomous backend tasks run by the Outer Harness below.
 
+## Safe multi-agent orchestration
+
+This is the operating design for Codex and Antigravity; the checks below are
+manual unless the outer harness or CI enforces them. It does not add another
+agent service, change the RAG runtime, or replace [AGENTS.md](../AGENTS.md).
+
+```text
+Owner approves scope → one implementer in an isolated worktree
+  → deterministic Red → minimal Green → freeze candidate
+  → independent read-only review + verification of the same candidate
+  → owner-approved integration / release
+```
+
+| Role | Authority |
+| --- | --- |
+| Owner / coordinator (Hiếu or Dot acting on his behalf) | Record the base SHA, acceptance cases, dependencies, allowed paths, expected gate, and write owner. Do not broaden the task or release without the required approval. |
+| Implementer (normally Codex) | The only writer for the task. Work in a dedicated task branch/worktree when coordinating multiple agents. Reproduce the defect before editing production code; keep local changes and follow the commit rules for the active mode. |
+| Independent reviewer (normally Antigravity) | Start fresh with the approved task, base and frozen candidate, not the implementer's verdict. Read-only by default. If a test must be prototyped, use a separate disposable worktree; pass the observation back, not an overlapping edit. |
+| Gate (harness or coordinator) | Check the allowed diff, run the specified tests, and record the commands, exits, pass/fail/skip and candidate identity. Only the approved integration step can write to the target branch. |
+
+**Task contract:** use the existing [task template](loop-templates/tasks.example.json).
+Record the observed failure, the expected behavior, at least one negative
+control, exact allowed paths, and the tests and gate needed to accept the work.
+Give each task one write owner. Run tasks sequentially when they touch a shared
+contract or write to the same database, branch, or worktree. Parallelize only
+isolated work, with separate test namespaces and service ports where used.
+
+**Candidate and acceptance:** pin the base SHA and candidate SHA. In loop mode,
+where the harness commits after review, review the frozen patch first and
+confirm the committed diff matches it before accepting. Any code change after
+review invalidates the review and gate evidence unless both are repeated on
+the new candidate. For backend-only work, the normal gate is
+`bash scripts/verify.sh backend` against local PostgreSQL; use the full gate
+for cross-layer work under root rules. Record RED by failing the expected
+assertion, not by failing compilation; record GREEN by passing the same test.
+Docs-only work can record RED as N/A. A required skipped check, failed gate,
+unresolved finding, or missing evidence blocks acceptance. Optional skips
+must be identified explicitly. Do not push or deploy without separate approval.
+
+**Quota, crash, or handoff:** mark the task `blocked` and do not launch another
+writer until the former session and its task-owned commands have stopped.
+Do not kill unrelated processes. Record task ID, base and candidate SHA (when
+available), branch/worktree, dirty paths, what the tests actually did, logs
+without secrets, and the exact next command. The new owner rechecks `git status`,
+the diff and local dependencies before writing. Preserve uncommitted edits;
+do not reset, clean, stash or rebase someone else's work. If either writer
+status or ownership is uncertain, stop and ask rather than writing around it.
+
+### First rollout: three separate RAG acceptance tasks
+
+These are pending regression cases, not claims that fixes already shipped.
+
+| Task | Required acceptance | Negative control |
+| --- | --- | --- |
+| RAG-PRICE-COMPAT | Compare the same SKU/spec across two Excel quotes and one PDF quote; retain each source, original amount, currency, unit and VAT basis. Separate or flag incomparable rows and unknown values. | Do not add or rank incomparable prices, use missing as zero, or collapse quotes from different vendors. Test mixed VND/USD, item/box and inclusive/exclusive VAT. |
+| RAG-EXPLICIT-TABLE | With `SUM(Price)` and no sheet named, aggregate eligible price sheets from all three sources, preserve citations and ignore an unrelated `Notes` sheet. | An explicitly selected sheet without `Price` must not silently switch to other sheets. No valid sheet means no fabricated total. |
+| RAG-PAGE-COVERAGE | For a multi-source request requiring page 5 of B, a repair may search once within the missing source and required page; otherwise report that page as missing. | A hit from page 1 of B cannot satisfy page 5. Do not widen selected tenant, notebook, document or subtree; a single-source lookup with evidence must not trigger unrelated repair. |
+
+Run these tasks one at a time, starting with price comparability. Keep real
+OCR/LLM acceptance separate from deterministic fixtures and report it as not
+run until it is explicitly authorized and measured.
+
 ## Outer harness loop
 
 Autonomous runs use `[LOOP_MODE]` from [AGENTS.md §1](../AGENTS.md#1-execution-modes).
