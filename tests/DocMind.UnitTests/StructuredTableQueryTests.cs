@@ -158,6 +158,154 @@ public sealed class StructuredTableQueryTests
         }
     }
 
+    [Theory]
+    [InlineData("US$10", "USD", true)]
+    [InlineData("US$10", "CAD", false)]
+    [InlineData("10 VNĐ", "VND", true)]
+    [InlineData("10₫", "VND", true)]
+    [InlineData("€10", "USD", false)]
+    [InlineData("€10", "EUR", true)]
+    [InlineData("$10", "USD", true)]
+    [InlineData("$10", "CAD", true)]
+    [InlineData("$10", "AUD", true)]
+    [InlineData("$10", "SGD", true)]
+    [InlineData("$10", "VND", false)]
+    [InlineData("-10.25", "USD", true)]
+    [InlineData("-US$10.25", "USD", true)]
+    [InlineData("", "USD", true)]
+    public void CurrencyMatchesAmount_ChecksOnlyTheCurrencyHint(string amount, string currency, bool expected)
+    {
+        Assert.Equal(expected, StructuredTableQueryService.CurrencyMatchesAmount(amount, currency));
+    }
+
+    [Fact]
+    public async Task QuotePriceWithMissingRawText_IsExcludedEvenWhenStoredNumberExists()
+    {
+        var doc = new KnowledgeDocument
+        {
+            Id = Guid.NewGuid(), FileName = "quote.xlsx", ContentType = "test", ContentHash = "quote"
+        };
+        var node = Guid.NewGuid();
+        var meta = new DocumentSourceMeta(Sheet: "Quote", RowStart: 2, RowEnd: 2);
+        var chunk = new DocumentChunk
+        {
+            DocumentId = doc.Id, NodeId = node, Content = "Quote", SourceMetaJson = DocumentSourceMeta.Serialize(meta)
+        };
+        doc.Chunks.Add(chunk);
+        var sheet = Assert.Single(SpreadsheetProfiles.Create(doc, [new ParsedSheet("Quote",
+            [new ParsedTableRow(1, ["SKU", "Price", "Currency", "Unit", "VAT Basis", "Scale"]),
+             new ParsedTableRow(2, ["001", "10", "USD", "item", "exclusive", "1"])])]));
+        var row = new SpreadsheetRow
+        {
+            SheetId = sheet.Id, RowNumber = 2, NodeId = node,
+            CellsJson = """
+                [{"text":"001"},{"text":null,"number":10},{"text":"USD"},
+                {"text":"item"},{"text":"exclusive"},{"text":"1","number":1}]
+                """
+        };
+        var quote = new TableSheetEvidence(sheet, doc.FileName, [row],
+            [new(chunk.Id, doc.Id, doc.FileName, 0, "Quote", "Quote", null, 0, 0, 0, NodeId: node, SourceMeta: meta)]);
+        var service = new StructuredTableQueryService(new FakeStructuredTableStore(new(true, false, [quote])));
+
+        var result = await service.TryAnswerAsync("SUM(Price)", new(null, null, [doc.Id], null));
+
+        Assert.NotNull(result);
+        Assert.Contains("original missing USD", result.Text);
+        Assert.Contains("Incomplete coverage: 1 row(s) excluded", result.Text);
+        Assert.DoesNotContain("SUM(Price) =", result.Text);
+        Assert.Single(result.Evidence);
+    }
+
+    [Fact]
+    public async Task Quotes_ExplicitFxWithPriceAliasesAndAuxiliarySheet_SkipsNonPriceAndResolvesAliases()
+    {
+        var rates = new FixedRateStore(new ExchangeRate
+        {
+            BaseCurrency = "USD", QuoteCurrency = "VND", Rate = 25000m,
+            EffectiveDate = new DateOnly(2026, 12, 29), Source = "test bulletin",
+            CreatedAtUtc = DateTimeOffset.UnixEpoch
+        });
+        var toc = BuildSheet("canplas_price_list.pdf", "TOC",
+            ["TABLE OF CONTENTS", "Page"], [["Tees", "3"]]);
+        var tigre = BuildSheet("tigre_100-3189.pdf", "Page 1 — table",
+            ["SKU", "List Price", "Currency", "Unit", "VAT Basis", "Scale"],
+            [["100-3190", "3.83", "USD", "item", "exclusive", "1"]]);
+        var canplas = BuildSheet("canplas_price_list.pdf", "Page 3 — table",
+            ["SKU", "PRICE EACH", "Currency", "Unit", "VAT Basis", "Scale"],
+            [["202152", "30.10", "USD", "item", "exclusive", "1"]]);
+
+        var service = new StructuredTableQueryService(
+            new FakeStructuredTableStore(new(true, false, [toc, tigre, canplas])),
+            currencyConversion: new QuoteCurrencyConversion(rates, new FixedClock(new DateTimeOffset(2026, 12, 29, 0, 0, 0, TimeSpan.Zero))));
+
+        var result = await service.TryAnswerAsync("SUM(Price) in VND as of 2026-12-29", new(null, null, null, null));
+
+        Assert.NotNull(result);
+        Assert.Contains("SUM(Price) = 95750 · 100-3190 · VND/item · VAT exclusive", result.Text);
+        Assert.Contains("SUM(Price) = 752500 · 202152 · VND/item · VAT exclusive", result.Text);
+        Assert.DoesNotContain("TABLE OF CONTENTS", result.Text);
+    }
+
+    [Fact]
+    public async Task Quotes_MoreThanHundredRows_AggregatesDeterministicallyWithCappedRowTrace()
+    {
+        var rates = new FixedRateStore(new ExchangeRate
+        {
+            BaseCurrency = "USD", QuoteCurrency = "VND", Rate = 25000m,
+            EffectiveDate = new DateOnly(2026, 12, 29), Source = "test bulletin",
+            CreatedAtUtc = DateTimeOffset.UnixEpoch
+        });
+        var rows = Enumerable.Range(1, 105)
+            .Select(_ => new[] { "001", "1", "USD", "item", "exclusive", "1" })
+            .ToArray();
+        var quote = BuildSheet("catalog.xlsx", "Quote",
+            ["SKU", "Price", "Currency", "Unit", "VAT Basis", "Scale"], rows);
+
+        var service = new StructuredTableQueryService(
+            new FakeStructuredTableStore(new(true, false, [quote])),
+            currencyConversion: new QuoteCurrencyConversion(rates, new FixedClock(new DateTimeOffset(2026, 12, 29, 0, 0, 0, TimeSpan.Zero))));
+
+        var result = await service.TryAnswerAsync("SUM(Price) in VND as of 2026-12-29", new(null, null, null, null));
+
+        Assert.NotNull(result);
+        Assert.Contains("SUM(Price) = 2625000 · 001 · VND/item · VAT exclusive", result.Text);
+        Assert.Contains("5 additional quote row(s)", result.Text);
+    }
+
+    private static TableSheetEvidence BuildSheet(string file, string sheetName, string[] headers, string[][] dataRows)
+    {
+        var doc = new KnowledgeDocument
+        {
+            Id = Guid.NewGuid(), FileName = file, ContentType = "test", ContentHash = file
+        };
+        var node = Guid.NewGuid();
+        var meta = new DocumentSourceMeta(Sheet: sheetName, RowStart: 2, RowEnd: dataRows.Length + 1);
+        var chunk = new DocumentChunk
+        {
+            DocumentId = doc.Id, NodeId = node, Content = sheetName, SourceMetaJson = DocumentSourceMeta.Serialize(meta)
+        };
+        doc.Chunks.Add(chunk);
+        var parsedRows = dataRows.Select((cells, i) => new ParsedTableRow(i + 2, cells))
+            .Prepend(new ParsedTableRow(1, headers)).ToArray();
+        var sheet = Assert.Single(SpreadsheetProfiles.Create(doc, [new ParsedSheet(sheetName, parsedRows)]));
+        return new TableSheetEvidence(sheet, doc.FileName, sheet.Rows,
+            [new(chunk.Id, doc.Id, doc.FileName, 0, sheetName, sheetName, null, 0, 0, 0, NodeId: node, SourceMeta: meta)]);
+    }
+
+    private sealed class FixedRateStore(ExchangeRate rate) : IExchangeRateStore
+    {
+        public Task<ExchangeRate?> FindDirectAsync(string from, string to, DateOnly asOf, CancellationToken ct = default)
+            => Task.FromResult<ExchangeRate?>(from == rate.BaseCurrency && to == rate.QuoteCurrency && rate.EffectiveDate <= asOf ? rate : null);
+
+        public Task<ExchangeRate?> PublishGlobalAsync(ExchangeRate candidate, CancellationToken ct = default)
+            => throw new NotSupportedException();
+    }
+
+    private sealed class FixedClock(DateTimeOffset now) : TimeProvider
+    {
+        public override DateTimeOffset GetUtcNow() => now;
+    }
+
     private static FakeStructuredTableStore CreateSalesTableStore(out RetrievalScope scope)
     {
         var tenantId = Guid.NewGuid();

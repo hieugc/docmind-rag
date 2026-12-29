@@ -1,6 +1,7 @@
 using System.Net;
 using System.Text.RegularExpressions;
 using DocMind.Application.Abstractions;
+using DocMind.Domain.Entities;
 using DocMind.Domain.Models;
 
 namespace DocMind.Application.Services;
@@ -111,14 +112,29 @@ public static partial class OcrTableSheetExtractor
                         {
                             var current = updated[segIdx];
                             var baseMeta = current.SourceMeta ?? new DocumentSourceMeta(Page: current.PageNumber);
+                            var updatedMeta = baseMeta with
+                            {
+                                Sheet = sheetName,
+                                RowStart = rowStart,
+                                RowEnd = rowEnd
+                            };
+                            // Preserve distinct per-page child nodes under the shared cross-page branch so
+                            // SpreadsheetProfiles and citation provenance keep exact per-page row ranges and bboxes.
+                            var treePath = groupCount > 1 && current.TreePath is [{ } parentBranch]
+                                ? new[]
+                                {
+                                    parentBranch,
+                                    new DocumentBranch(
+                                        $"page-{current.PageNumber ?? segIdx}-{segIdx}",
+                                        DocumentNodeType.Table,
+                                        current.PageNumber is int page ? $"Page {page}" : $"Segment {segIdx + 1}",
+                                        updatedMeta)
+                                }
+                                : current.TreePath;
                             updated[segIdx] = current with
                             {
-                                SourceMeta = baseMeta with
-                                {
-                                    Sheet = sheetName,
-                                    RowStart = rowStart,
-                                    RowEnd = rowEnd
-                                }
+                                SourceMeta = updatedMeta,
+                                TreePath = treePath
                             };
                         }
                         sheets.Add(new ParsedSheet(sheetName, allRows));

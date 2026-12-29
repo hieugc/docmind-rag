@@ -130,6 +130,71 @@ public sealed class OcrTableSheetExtractorTests
         Assert.Equal(doc.Chunks[1].NodeId, profile.Rows[3].NodeId);
     }
 
+    [Fact]
+    public void ExtractAndBind_CrossPageLinkedTables_WithDocumentTreeBuilder_PreservesPerPageNodesAndRowRanges()
+    {
+        const string page4Html = """
+            <table>
+              <tr><th>SKU</th><th>List Price</th></tr>
+              <tr><td>100-3189</td><td>2.79</td></tr>
+              <tr><td>100-3190</td><td>3.83</td></tr>
+            </table>
+            """;
+
+        const string page5Html = """
+            <table>
+              <tr><th>SKU</th><th>List Price</th></tr>
+              <tr><td>100-3191</td><td>13.33</td></tr>
+              <tr><td>100-3192</td><td>22.65</td></tr>
+            </table>
+            """;
+
+        var linked = DocumentTextPostProcessor.LinkCrossPageTables([
+            new ParsedSegment(page4Html, PageNumber: 4, SectionTitle: "Page 4 — table", IsOcr: true,
+                SourceMeta: new DocumentSourceMeta(Page: 4, Bbox: [10, 20, 30, 40], RegionType: "table")),
+            new ParsedSegment(page5Html, PageNumber: 5, SectionTitle: "Page 5 — table", IsOcr: true,
+                SourceMeta: new DocumentSourceMeta(Page: 5, Bbox: [50, 60, 70, 80], RegionType: "table"))
+        ]);
+
+        var result = OcrTableSheetExtractor.ExtractAndBind(linked);
+        var doc = new KnowledgeDocument
+        {
+            Id = Guid.NewGuid(),
+            TenantId = Guid.NewGuid(),
+            NotebookId = Guid.NewGuid(),
+            FileName = "tigre.pdf",
+            ContentType = "application/pdf",
+            ContentHash = "hash-tigre",
+            Status = DocumentStatus.Indexed
+        };
+        var builder = new DocumentTreeBuilder(doc);
+        for (var i = 0; i < result.Segments.Count; i++)
+        {
+            var seg = result.Segments[i];
+            var nodeId = builder.Add(seg, i);
+            doc.Chunks.Add(new DocumentChunk
+            {
+                Id = Guid.NewGuid(),
+                DocumentId = doc.Id,
+                ChunkIndex = i,
+                NodeId = nodeId,
+                Content = seg.Text,
+                PageNumber = seg.PageNumber,
+                SectionTitle = seg.SectionTitle,
+                IsOcr = seg.IsOcr,
+                SourceMetaJson = DocumentSourceMeta.Serialize(seg.SourceMeta)
+            });
+        }
+        doc.Nodes.AddRange(builder.Build());
+
+        var profile = Assert.Single(SpreadsheetProfiles.Create(doc, result.Sheets));
+        Assert.Equal(4, profile.Rows.Count);
+        Assert.Equal(doc.Chunks[0].NodeId, profile.Rows[0].NodeId);
+        Assert.Equal(doc.Chunks[1].NodeId, profile.Rows[2].NodeId);
+        Assert.NotEqual(doc.Chunks[0].NodeId, doc.Chunks[1].NodeId);
+        Assert.Contains(doc.Nodes, n => n.NodeType == DocumentNodeType.Table && n.Depth == 1);
+    }
+
     [Theory]
     [InlineData("<table><tr><th>A</th><th>B</th></tr><tr><td rowspan=\"2\">X</td><td>1</td></tr><tr><td>2</td></tr></table>")]
     [InlineData("<table><tr><th>A</th><th>B</th></tr><tr><td><table><tr><td>nested</td></tr></table></td><td>1</td></tr></table>")]

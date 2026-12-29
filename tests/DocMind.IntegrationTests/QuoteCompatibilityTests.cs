@@ -142,6 +142,44 @@ public sealed class QuoteCompatibilityTests
         }
     }
 
+    [Theory]
+    [InlineData("SUM", "SUM(Price) = 50001", true)]
+    [InlineData("AVG", "AVG(Price) = 25000", false)]
+    public async Task Fx_RoundsFinalAggregateAndReportsLineRoundingDifferenceOnlyForSum(
+        string operation, string expected, bool reportDifference)
+    {
+        var rates = new FixedRates(new ExchangeRate
+        {
+            BaseCurrency = "USD", QuoteCurrency = "VND", Rate = 25000.40m,
+            EffectiveDate = new DateOnly(2026, 12, 29), Source = "test bulletin",
+            CreatedAtUtc = DateTimeOffset.UnixEpoch
+        });
+        using var workbook = Workbook(["001", "1", "USD", "item", "exclusive", "1"],
+            ["001", "1", "USD", "item", "exclusive", "1"]);
+        var parsed = await new SpreadsheetDocumentParser().ParseSpreadsheetAsync(workbook, "rounding.xlsx");
+        var service = new StructuredTableQueryService(
+            new Tables(Evidence("rounding.xlsx", parsed.Segments, parsed.Sheets).ToArray()),
+            currencyConversion: new QuoteCurrencyConversion(rates, new FixedClock(
+                new DateTimeOffset(2026, 12, 28, 18, 0, 0, TimeSpan.Zero))));
+
+        var result = await service.TryAnswerAsync($"{operation}(Price) in VND", new(null, null, null, null));
+
+        Assert.NotNull(result);
+        Assert.Contains(expected, result.Text);
+        Assert.Contains("Converted 25000.4 VND before rounding", result.Text);
+        Assert.Equal(1, rates.Calls);
+        const string note = "Rounding difference versus sum of rounded lines:";
+        if (reportDifference)
+            Assert.Contains($"{note} 1 VND.", result.Text);
+        else
+            Assert.DoesNotContain(note, result.Text);
+    }
+
+    private sealed class FixedClock(DateTimeOffset now) : TimeProvider
+    {
+        public override DateTimeOffset GetUtcNow() => now;
+    }
+
     [Fact]
     public async Task Fx_ColumnIdCannotConvertQuantityInOtherWorkbook()
     {
@@ -221,6 +259,85 @@ public sealed class QuoteCompatibilityTests
         Assert.Equal(HttpStatusCode.BadRequest, invalid.StatusCode);
         using var written = await client.PutAsJsonAsync("/api/admin/fx-rates", payload);
         Assert.Equal(HttpStatusCode.OK, written.StatusCode);
+    }
+
+    [Fact]
+    public async Task OcrCrossPageLinkedQuoteTable_PreservesPage2CitationBboxThroughTreeBuilder()
+    {
+        const string p1 = """
+            <table>
+              <tr><th>SKU</th><th>List Price</th><th>Currency</th><th>Unit</th><th>VAT Basis</th><th>Scale</th></tr>
+              <tr><td>100-3189</td><td>2.79</td><td>USD</td><td>item</td><td>exclusive</td><td>1</td></tr>
+            </table>
+            """;
+        const string p2 = """
+            <table>
+              <tr><th>SKU</th><th>List Price</th><th>Currency</th><th>Unit</th><th>VAT Basis</th><th>Scale</th></tr>
+              <tr><td>100-3190</td><td>3.83</td><td>USD</td><td>item</td><td>exclusive</td><td>1</td></tr>
+            </table>
+            """;
+        var linked = DocumentTextPostProcessor.LinkCrossPageTables([
+            new ParsedSegment(p1, PageNumber: 1, SectionTitle: "Page 1 — table", IsOcr: true,
+                SourceMeta: new DocumentSourceMeta(Page: 1, Bbox: [10, 20, 30, 40], RegionType: "table")),
+            new ParsedSegment(p2, PageNumber: 2, SectionTitle: "Page 2 — table", IsOcr: true,
+                SourceMeta: new DocumentSourceMeta(Page: 2, Bbox: [50, 60, 70, 80], RegionType: "table"))
+        ]);
+        var ocr = OcrTableSheetExtractor.ExtractAndBind(linked);
+        var doc = new KnowledgeDocument
+        {
+            Id = Guid.NewGuid(), FileName = "tigre_100-3189.pdf", ContentType = "application/pdf", ContentHash = "tigre"
+        };
+        var builder = new DocumentTreeBuilder(doc);
+        for (var i = 0; i < ocr.Segments.Count; i++)
+        {
+            var seg = ocr.Segments[i];
+            var nodeId = builder.Add(seg, i);
+            doc.Chunks.Add(new DocumentChunk
+            {
+                DocumentId = doc.Id, NodeId = nodeId, Content = seg.Text,
+                PageNumber = seg.PageNumber, SectionTitle = seg.SectionTitle, IsOcr = seg.IsOcr,
+                SourceMetaJson = DocumentSourceMeta.Serialize(seg.SourceMeta)
+            });
+        }
+        doc.Nodes.AddRange(builder.Build());
+        var evidence = doc.Chunks.Select(chunk => DocumentTreeContext.AsEvidence(doc, chunk)).ToArray();
+        var sheets = SpreadsheetProfiles.Create(doc, ocr.Sheets)
+            .Select(profile => new TableSheetEvidence(profile, doc.FileName, profile.Rows, evidence)).ToArray();
+
+        var service = new StructuredTableQueryService(new Tables(sheets));
+        var result = await service.TryAnswerAsync("SUM(Price) WHERE SKU = '100-3190'", new(null, null, null, null));
+
+        Assert.NotNull(result);
+        Assert.Contains("SUM(Price) = 3.83 · 100-3190 · USD/item · VAT exclusive", result.Text);
+        var hit = Assert.Single(result.Evidence);
+        Assert.Equal(2, hit.SourceMeta?.Page);
+        Assert.Equal(new double[] { 50, 60, 70, 80 }, hit.SourceMeta?.Bbox);
+    }
+
+    [Fact]
+    public async Task Quotes_ExplicitFxWithMissingSheetOrMissingPriceColumn_NeverReturnsNullToLlm()
+    {
+        using var a = Workbook(["001", "10", "USD", "item", "exclusive", "1"]);
+        using var b = Workbook(["002", "20", "USD", "item", "exclusive", "1"]);
+        var parser = new SpreadsheetDocumentParser();
+        var first = await parser.ParseSpreadsheetAsync(a, "a.xlsx");
+        var second = await parser.ParseSpreadsheetAsync(b, "b.xlsx");
+        var rates = new FixedRates(new ExchangeRate
+        {
+            BaseCurrency = "USD", QuoteCurrency = "VND", Rate = 25000m,
+            EffectiveDate = new DateOnly(2026, 12, 29), Source = "test bulletin",
+            CreatedAtUtc = DateTimeOffset.UnixEpoch
+        });
+        var service = new StructuredTableQueryService(
+            new Tables([.. Evidence("a.xlsx", first.Segments, first.Sheets), .. Evidence("b.xlsx", second.Segments, second.Sheets)]),
+            currencyConversion: new QuoteCurrencyConversion(rates, TimeProvider.System));
+
+        var missingSheet = await service.TryAnswerAsync("SUM(Price) FROM MissingSheet in VND as of 2026-12-29", new(null, null, null, null));
+        var missingCol = await service.TryAnswerAsync("SUM(UnknownCol) in VND as of 2026-12-29", new(null, null, null, null));
+
+        Assert.NotNull(missingSheet);
+        Assert.NotNull(missingCol);
+        Assert.Equal(0, rates.Calls);
     }
 
     private sealed class FixedRates(ExchangeRate rate) : IExchangeRateStore

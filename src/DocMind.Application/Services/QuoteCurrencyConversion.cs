@@ -7,11 +7,21 @@ namespace DocMind.Application.Services;
 
 public sealed partial class QuoteCurrencyConversion(IExchangeRateStore store, TimeProvider clock)
 {
-    private static readonly TimeZoneInfo BusinessZone = TimeZoneInfo.FindSystemTimeZoneById("Asia/Ho_Chi_Minh");
+    private static readonly Lazy<TimeZoneInfo> BusinessZone = new(FindBusinessZone);
     private static readonly HashSet<string> SupportedCurrencies = new(StringComparer.Ordinal)
     {
         "USD", "VND", "EUR", "JPY", "CAD", "GBP", "AUD", "CHF", "CNY", "SGD"
     };
+
+    private static TimeZoneInfo FindBusinessZone()
+    {
+        if (TimeZoneInfo.TryFindSystemTimeZoneById("Asia/Ho_Chi_Minh", out var zone)
+            || TimeZoneInfo.TryFindSystemTimeZoneById("SE Asia Standard Time", out zone))
+            return zone;
+
+        throw new TimeZoneNotFoundException(
+            "Quote FX could not find the business time zone. Install time zone data for 'Asia/Ho_Chi_Minh' or 'SE Asia Standard Time', or provide an explicit as-of date.");
+    }
 
     public static string? NormalizeCurrency(string? code)
     {
@@ -46,7 +56,7 @@ public sealed partial class QuoteCurrencyConversion(IExchangeRateStore store, Ti
 
     internal async Task<Resolved> ResolveAsync(string from, Instruction target, CancellationToken ct)
     {
-        var asOf = target.AsOf ?? DateOnly.FromDateTime(TimeZoneInfo.ConvertTime(clock.GetUtcNow(), BusinessZone).DateTime);
+        var asOf = target.AsOf ?? DateOnly.FromDateTime(TimeZoneInfo.ConvertTime(clock.GetUtcNow(), BusinessZone.Value).DateTime);
         var rate = await store.FindDirectAsync(from, target.Currency, asOf, ct);
         if (rate is null || rate.Rate <= 0 || rate.EffectiveDate > asOf) return new(null, "missing_rate");
         if (asOf.DayNumber - rate.EffectiveDate.DayNumber > 7) return new(rate, "stale_rate");

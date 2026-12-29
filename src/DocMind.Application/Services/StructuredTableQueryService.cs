@@ -57,7 +57,10 @@ public sealed partial class StructuredTableQueryService(
             {
                 var request = Parse(query);
                 var candidates = SelectSheets(sheets, request.Sheet);
-                if (candidates.Count == 0) return null;
+                if (candidates.Count == 0)
+                    return targetCurrency is not null
+                        ? Unavailable($"No spreadsheet or table matches '{request.Sheet}'.")
+                        : null;
                 return await ExecuteAsync(request, candidates, targetCurrency, ct);
             }
 
@@ -84,7 +87,9 @@ public sealed partial class StructuredTableQueryService(
         }
         catch (InvalidDataException ex)
         {
-            return hasExplicitSyntax && selection.Sheets.Count == 1 ? Unavailable(ex.Message) : null;
+            return hasExplicitSyntax && (selection.Sheets.Count == 1 || targetCurrency is not null)
+                ? Unavailable(ex.Message)
+                : null;
         }
         catch (OverflowException)
         {
