@@ -134,7 +134,8 @@ public sealed record SystemSettingsPatch(
     OptionalPatch<int?> ChatMaxOutputTokens = default,
     OptionalPatch<int?> FullContextMaxTokens = default,
     OptionalPatch<string?> EmbeddingProvider = default,
-    OptionalPatch<string?> EmbeddingModel = default);
+    OptionalPatch<string?> EmbeddingModel = default,
+    bool ConfirmReindex = false);
 
 public interface IAiProviderCatalog
 {

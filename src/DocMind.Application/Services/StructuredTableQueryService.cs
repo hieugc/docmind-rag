@@ -87,7 +87,7 @@ public sealed partial class StructuredTableQueryService(
         }
         catch (InvalidDataException ex)
         {
-            return hasExplicitSyntax && (selection.Sheets.Count == 1 || targetCurrency is not null)
+            return (ParenthesizedAggregate().IsMatch(query) && selection.Sheets.Count == 1) || targetCurrency is not null
                 ? Unavailable(ex.Message)
                 : null;
         }
@@ -115,7 +115,15 @@ public sealed partial class StructuredTableQueryService(
             return columns.Any(column => (MatchName(column.Name, request.Column)
                 || column.Id.Equals(request.Column, StringComparison.OrdinalIgnoreCase)) && IsQuoteAmount(column.Name));
         });
-        if (anyQuoteAmount && request.Operation is not (Operation.Count or Operation.Rows))
+        var hasQuoteContext = target is not null
+            || sheets.Count > 1
+            || sheets.Any(sheet =>
+            {
+                var cols = SpreadsheetProfiles.ReadColumns(sheet.Profile);
+                return cols.Any(c => Key(c.Name) is "currency" or "ccy" or "tiente" or "loaitien"
+                    or "unit" or "uom" or "donvi" or "vat" or "vatbasis" or "taxbasis" or "scale");
+            });
+        if (anyQuoteAmount && hasQuoteContext && request.Operation is not (Operation.Count or Operation.Rows))
             return await ExecuteQuotedAmountsAsync(request, sheets, target, ct);
         if (target is not null && request.Operation is not (Operation.Count or Operation.Rows))
             return Unavailable("FX applies only to identified price columns.");

@@ -321,6 +321,11 @@ namespace DocMind.Infrastructure.Persistence.Migrations
 
                     b.HasKey("Id");
 
+                    b.HasIndex("NotebookId");
+
+                    b.HasIndex("DocumentId", "CreatedAtUtc")
+                        .IsDescending(false, true);
+
                     b.HasIndex("TenantId", "Status");
 
                     b.HasIndex("Status", "LockedUntilUtc", "CreatedAtUtc");
@@ -355,6 +360,10 @@ namespace DocMind.Infrastructure.Persistence.Migrations
 
                     b.Property<DateTimeOffset?>("DeletedFromWorkspaceAtUtc")
                         .HasColumnType("timestamp with time zone");
+
+                    b.Property<string>("EmbeddingSignature")
+                        .HasMaxLength(192)
+                        .HasColumnType("character varying(192)");
 
                     b.Property<string>("ErrorMessage")
                         .HasColumnType("text");
@@ -398,6 +407,15 @@ namespace DocMind.Infrastructure.Persistence.Migrations
                     b.Property<int>("Status")
                         .HasColumnType("integer");
 
+                    b.Property<int>("SummaryAttempts")
+                        .HasColumnType("integer");
+
+                    b.Property<Guid?>("SummaryLeaseId")
+                        .HasColumnType("uuid");
+
+                    b.Property<DateTimeOffset?>("SummaryLockedUntilUtc")
+                        .HasColumnType("timestamp with time zone");
+
                     b.Property<bool>("SummaryPending")
                         .HasColumnType("boolean");
 
@@ -414,6 +432,11 @@ namespace DocMind.Infrastructure.Persistence.Migrations
                         .HasDefaultValue(1);
 
                     b.HasKey("Id");
+
+                    b.HasIndex("SummaryPending")
+                        .HasFilter("\"SummaryPending\" = true");
+
+                    b.HasIndex("TenantId", "ContentHash");
 
                     b.HasIndex("TenantId", "NotebookId", "DeletedFromWorkspaceAtUtc");
 
@@ -783,6 +806,10 @@ namespace DocMind.Infrastructure.Persistence.Migrations
                     b.Property<int>("Id")
                         .HasColumnType("integer");
 
+                    b.Property<string>("ActiveEmbeddingSignature")
+                        .HasMaxLength(192)
+                        .HasColumnType("character varying(192)");
+
                     b.Property<int?>("ChatContextWindowTokens")
                         .HasColumnType("integer");
 
@@ -964,6 +991,8 @@ namespace DocMind.Infrastructure.Persistence.Migrations
                     b.HasKey("Id");
 
                     b.HasIndex("DocumentId");
+
+                    b.HasIndex("DocumentId", "ChunkIndex");
 
                     b.HasIndex("DocumentId", "NodeId");
 

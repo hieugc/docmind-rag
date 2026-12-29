@@ -235,7 +235,8 @@ public static class AdminSettingsEndpoints
             ReadOptionalInt(root, "chatMaxOutputTokens"),
             ReadOptionalInt(root, "fullContextMaxTokens"),
             ReadOptionalString(root, "embeddingProvider"),
-            ReadOptionalString(root, "embeddingModel"));
+            ReadOptionalString(root, "embeddingModel"),
+            TryGetPropertyIgnoreCase(root, "confirmReindex", out var cr) && cr.ValueKind == JsonValueKind.True);
 
     private static OptionalPatch<string?> ReadOptionalString(JsonElement root, string name)
     {

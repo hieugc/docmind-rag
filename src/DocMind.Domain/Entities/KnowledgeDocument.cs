@@ -35,4 +35,8 @@ public sealed class KnowledgeDocument
     public List<SpreadsheetSheet> Sheets { get; init; } = [];
     public long TreeRevision { get; set; }
     public bool SummaryPending { get; set; }
+    public string? EmbeddingSignature { get; set; }
+    public Guid? SummaryLeaseId { get; set; }
+    public DateTimeOffset? SummaryLockedUntilUtc { get; set; }
+    public int SummaryAttempts { get; set; }
 }

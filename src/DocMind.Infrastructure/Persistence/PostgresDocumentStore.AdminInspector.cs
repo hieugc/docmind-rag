@@ -23,6 +23,26 @@ public sealed partial class PostgresDocumentStore
         var docsQuery = db.Documents.IgnoreQueryFilters().AsNoTracking();
         if (tenantId.HasValue) docsQuery = docsQuery.Where(d => d.TenantId == tenantId.Value);
         if (notebookId.HasValue) docsQuery = docsQuery.Where(d => d.NotebookId == notebookId.Value);
+        if (!string.IsNullOrWhiteSpace(status))
+        {
+            var trimmedStatus = status.Trim();
+            var matchedDocStatus = Enum.TryParse<DocumentStatus>(trimmedStatus, true, out var ds) ? ds : (DocumentStatus?)null;
+            var matchedJobStatus = Enum.TryParse<IngestionJobStatus>(trimmedStatus, true, out var js) ? js : (IngestionJobStatus?)null;
+            if (matchedDocStatus is null && matchedJobStatus is null)
+            {
+                docsQuery = docsQuery.Where(_ => false);
+            }
+            else
+            {
+                docsQuery = docsQuery.Where(d =>
+                    (matchedDocStatus.HasValue && d.Status == matchedDocStatus.Value)
+                    || (matchedJobStatus.HasValue && db.IngestionJobs.IgnoreQueryFilters()
+                        .Where(j => j.DocumentId == d.Id)
+                        .OrderByDescending(j => j.CreatedAtUtc)
+                        .Select(j => (IngestionJobStatus?)j.Status)
+                        .FirstOrDefault() == matchedJobStatus.Value));
+            }
+        }
 
         var limit = settingsProvider is not null
             ? Math.Clamp((await settingsProvider.GetCurrentAsync(ct)).InspectorListLimit, 1, 1000)

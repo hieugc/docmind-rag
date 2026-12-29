@@ -201,6 +201,7 @@ public sealed partial class PostgresDocumentStore : IDurableIngestionStore
         {
             await db.Documents.Where(doc => doc.Id == active.Id)
                 .ExecuteUpdateAsync(set => set.SetProperty(doc => doc.IsActive, false), ct);
+            await NullStaleVectorsForDocumentAsync(active.Id, ct);
         }
 
         document.Status = DocumentStatus.Indexed;

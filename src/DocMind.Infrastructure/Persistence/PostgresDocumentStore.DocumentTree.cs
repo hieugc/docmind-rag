@@ -66,7 +66,10 @@ public sealed partial class PostgresDocumentStore
     {
         await using var tx = await db.Database.BeginTransactionAsync(ct);
         if (await db.Documents.Where(d => d.Id == documentId && d.TreeRevision == revision && d.SummaryPending)
-            .ExecuteUpdateAsync(set => set.SetProperty(d => d.SummaryPending, false), ct) != 1)
+            .ExecuteUpdateAsync(set => set
+                .SetProperty(d => d.SummaryPending, false)
+                .SetProperty(d => d.SummaryLeaseId, (Guid?)null)
+                .SetProperty(d => d.SummaryLockedUntilUtc, (DateTimeOffset?)null), ct) != 1)
         {
             return false;
         }
@@ -85,10 +88,40 @@ public sealed partial class PostgresDocumentStore
     }
 
     public async Task<IReadOnlyList<PendingDocumentTree>> ListPendingSummariesAsync(CancellationToken ct = default)
-        => await db.Documents.IgnoreQueryFilters().AsNoTracking()
-            .Where(d => d.SummaryPending && d.Status == DocumentStatus.Indexed && d.DeletedFromWorkspaceAtUtc == null)
-            .OrderBy(d => d.CreatedAtUtc).Take(32)
-            .Select(d => new PendingDocumentTree(d.TenantId, d.Id)).ToListAsync(ct);
+    {
+        const int maxSummaryAttempts = 5;
+        await db.Database.ExecuteSqlInterpolatedAsync($"""
+            UPDATE documents
+            SET "SummaryPending" = false,
+                "SummaryLeaseId" = NULL,
+                "SummaryLockedUntilUtc" = NULL
+            WHERE "SummaryPending" = true
+              AND "SummaryAttempts" >= {maxSummaryAttempts}
+              AND ("SummaryLockedUntilUtc" IS NULL OR "SummaryLockedUntilUtc" <= clock_timestamp())
+            """, ct);
+
+        var leaseId = Guid.NewGuid();
+        var claimed = await db.Database.SqlQuery<PendingDocumentTree>($"""
+            WITH candidate AS (
+                SELECT "Id" FROM documents
+                WHERE "SummaryPending" = true
+                  AND "Status" = {(int)DocumentStatus.Indexed}
+                  AND "DeletedFromWorkspaceAtUtc" IS NULL
+                  AND "SummaryAttempts" < {maxSummaryAttempts}
+                  AND ("SummaryLockedUntilUtc" IS NULL OR "SummaryLockedUntilUtc" <= clock_timestamp())
+                ORDER BY "CreatedAtUtc", "Id"
+                LIMIT 16
+                FOR UPDATE SKIP LOCKED
+            )
+            UPDATE documents d
+            SET "SummaryLeaseId" = {leaseId},
+                "SummaryLockedUntilUtc" = clock_timestamp() + interval '5 minutes'
+            FROM candidate
+            WHERE d."Id" = candidate."Id"
+            RETURNING d."TenantId", d."Id" AS "DocumentId"
+            """).ToListAsync(ct);
+        return claimed;
+    }
 
     public async Task<bool> IsValidSelectionAsync(RetrievalScope scope, CancellationToken ct = default)
     {

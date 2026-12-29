@@ -131,6 +131,7 @@ public interface IDocumentStore
 
     Task<KnowledgeDocument?> FindByHashAsync(string contentHash, Guid notebookId, CancellationToken ct = default);
     Task<KnowledgeDocument?> GetAsync(Guid id, CancellationToken ct = default);
+    Task<KnowledgeDocument?> GetMetadataAsync(Guid id, CancellationToken ct = default) => GetAsync(id, ct);
     Task<IReadOnlyList<KnowledgeDocument>> ListAsync(Guid? notebookId = null, CancellationToken ct = default);
     Task<int> CountLogicalDocumentsAsync(CancellationToken ct = default);
     Task SaveAsync(KnowledgeDocument document, CancellationToken ct = default);

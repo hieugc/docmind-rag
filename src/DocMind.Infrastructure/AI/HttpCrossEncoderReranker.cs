@@ -40,7 +40,7 @@ public sealed partial class HttpCrossEncoderReranker(IHttpClientFactory clients,
             response.EnsureSuccessStatusCode();
             using var json = JsonDocument.Parse(await response.Content.ReadAsByteArrayAsync(deadline.Token));
             var rows = tei ? json.RootElement : json.RootElement.GetProperty("results");
-            if (rows.GetArrayLength() < count || rows.GetArrayLength() > candidates.Count)
+            if (rows.GetArrayLength() > candidates.Count)
                 throw new InvalidDataException();
             var scores = new Dictionary<int, double>();
             foreach (var row in rows.EnumerateArray())

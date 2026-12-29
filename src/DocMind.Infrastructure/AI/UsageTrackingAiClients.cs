@@ -36,19 +36,25 @@ internal sealed class UsageTrackingChatClient(
     {
         long inputTokens = 0;
         long outputTokens = 0;
-        await foreach (var update in base.GetStreamingResponseAsync(messages, options, cancellationToken))
+        try
         {
-            foreach (var usage in update.Contents.OfType<UsageContent>())
+            await foreach (var update in base.GetStreamingResponseAsync(messages, options, cancellationToken))
             {
-                if (usage.Details.InputTokenCount is long i && i > 0) inputTokens = Math.Max(inputTokens, i);
-                if (usage.Details.OutputTokenCount is long o && o > 0) outputTokens = Math.Max(outputTokens, o);
+                foreach (var usage in update.Contents.OfType<UsageContent>())
+                {
+                    if (usage.Details.InputTokenCount is long i && i > 0) inputTokens = Math.Max(inputTokens, i);
+                    if (usage.Details.OutputTokenCount is long o && o > 0) outputTokens = Math.Max(outputTokens, o);
+                }
+                yield return update;
             }
-            yield return update;
         }
-        using var flushTimeout = new CancellationTokenSource(TimeSpan.FromSeconds(2));
-        await UsageTelemetryRecorder.RecordAsync(
-            scopes, httpContextAccessor, clock, AiUsageCategory.Chat,
-            inputTokens, outputTokens, flushTimeout.Token);
+        finally
+        {
+            using var flushTimeout = new CancellationTokenSource(TimeSpan.FromSeconds(2));
+            await UsageTelemetryRecorder.RecordAsync(
+                scopes, httpContextAccessor, clock, AiUsageCategory.Chat,
+                inputTokens, outputTokens, flushTimeout.Token);
+        }
     }
 }
 

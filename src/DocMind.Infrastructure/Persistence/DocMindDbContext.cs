@@ -91,10 +91,13 @@ public sealed class DocMindDbContext(
             entity.Property(x => x.Version).HasDefaultValue(1);
             entity.Property(x => x.IsActive).HasDefaultValue(true).HasSentinel(true);
             entity.Property(x => x.OriginalObjectKey).HasMaxLength(512);
+            entity.Property(x => x.EmbeddingSignature).HasMaxLength(192);
             entity.HasIndex(x => new { x.TenantId, x.NotebookId, x.LogicalDocKey, x.Version }).IsUnique();
             entity.HasIndex(x => new { x.TenantId, x.NotebookId, x.LogicalDocKey }).IsUnique().HasFilter("\"IsActive\"");
             entity.HasIndex(x => new { x.TenantId, x.NotebookId, x.LogicalDocKey, x.ContentHash });
             entity.HasIndex(x => new { x.TenantId, x.NotebookId, x.DeletedFromWorkspaceAtUtc });
+            entity.HasIndex(x => new { x.TenantId, x.ContentHash });
+            entity.HasIndex(x => x.SummaryPending).HasFilter("\"SummaryPending\" = true");
             entity.Ignore(x => x.Chunks);
             entity.Ignore(x => x.Nodes);
             entity.Ignore(x => x.Sheets);
@@ -155,6 +158,7 @@ public sealed class DocMindDbContext(
             entity.Property(x => x.Embedding).HasColumnType("vector(1536)");
             entity.Property(x => x.SourceMetaJson).HasColumnType("jsonb");
             entity.HasIndex(x => x.DocumentId);
+            entity.HasIndex(x => new { x.DocumentId, x.ChunkIndex });
             entity.HasOne(x => x.Node).WithMany()
                 .HasForeignKey(x => new { x.DocumentId, x.NodeId })
                 .HasPrincipalKey(x => new { x.DocumentId, x.Id })
@@ -198,6 +202,8 @@ public sealed class DocMindDbContext(
             entity.Property(x => x.CurrentStage).HasMaxLength(16);
             entity.HasIndex(x => new { x.TenantId, x.Status });
             entity.HasIndex(x => new { x.Status, x.LockedUntilUtc, x.CreatedAtUtc });
+            entity.HasIndex(x => new { x.DocumentId, x.CreatedAtUtc }).IsDescending(false, true);
+            entity.HasIndex(x => x.NotebookId);
             entity.HasQueryFilter(x => x.TenantId == tenantContext.TenantId);
         });
 
@@ -304,6 +310,7 @@ public sealed class DocMindDbContext(
             entity.Property(x => x.ChatModel).HasMaxLength(128);
             entity.Property(x => x.EmbeddingProvider).HasMaxLength(32);
             entity.Property(x => x.EmbeddingModel).HasMaxLength(128);
+            entity.Property(x => x.ActiveEmbeddingSignature).HasMaxLength(192);
         });
     }
 }

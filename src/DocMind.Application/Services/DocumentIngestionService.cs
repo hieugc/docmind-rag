@@ -335,10 +335,16 @@ public sealed partial class DocumentIngestionService(
                     NodeId = draft.NodeId,
                     Content = draft.Content
                 }).ToArray();
-                var summarized = await summaryService.SummarizeAsync(doc.Nodes, summaryDrafts, ct);
+                var deferChildSummaries = doc.Nodes.Count(n =>
+                    n.NodeType is DocumentNodeType.Chapter or DocumentNodeType.Sheet or DocumentNodeType.Page) > 6;
+                var summarized = deferChildSummaries
+                    ? await summaryService.SummarizeRootOnlyAsync(doc.Nodes, summaryDrafts, ct)
+                    : await summaryService.SummarizeAsync(doc.Nodes, summaryDrafts, ct);
                 doc.Nodes.Clear();
                 doc.Nodes.AddRange(summarized);
-                doc.SummaryPending = false;
+                doc.SummaryPending = deferChildSummaries && summarized.Any(n =>
+                    n.NodeType is DocumentNodeType.Chapter or DocumentNodeType.Sheet or DocumentNodeType.Page
+                    && n.SummaryText is null);
             }
             catch (Exception ex) when (ex is not OperationCanceledException)
             {
@@ -350,59 +356,17 @@ public sealed partial class DocumentIngestionService(
             doc.Nodes.FirstOrDefault(n => n.NodeType == DocumentNodeType.Document)?.SourceMetaJson);
 
         var embedSw = Stopwatch.StartNew();
-        var stage3Ref = stageContext?.ResolvedStage3ConfigHash ?? hash;
-        var stage4Hash = ComputeStage4ConfigHash(stage3Ref, maxChars, overlapChars, embeddingPolicy);
-        var activeStageStore = stageContext?.StageStore ?? stageStore;
         var embedInputs = drafts.Select(d => EmbeddingText(doc.FileName, d, rootMeta)).ToArray();
-        var inputHashes = embedInputs.Select(HashTextHex).ToArray();
 
         stageContext?.Tracker.UpdateEmbed("Processing", 0, drafts.Count, 0, 0);
         if (stageContext is not null)
             await stageContext.ReportAsync(stage3FinalProgress, ct);
 
-        var cachedByChunk = new Dictionary<(int ChunkIndex, string InputHash), float[]>();
-        if (activeStageStore is not null)
-        {
-            var cachedStage4 = await activeStageStore.TryGetStage4Async(tenantId, hash, stage4Hash, ct);
-            if (cachedStage4 is not null)
-            {
-                foreach (var entry in cachedStage4.Chunks)
-                    cachedByChunk[(entry.ChunkIndex, entry.InputSha256)] = entry.Embedding;
-            }
-        }
-
-        var embeddings = new float[drafts.Count][];
-        var missingIndices = new List<int>();
-        var missingInputs = new List<string>();
-        for (var i = 0; i < drafts.Count; i++)
-        {
-            if (cachedByChunk.TryGetValue((i, inputHashes[i]), out var hit))
-                embeddings[i] = hit;
-            else
-            {
-                missingIndices.Add(i);
-                missingInputs.Add(embedInputs[i]);
-            }
-        }
-
-        if (missingInputs.Count > 0)
-        {
-            var generated = await EmbeddingBatchExecutor.GenerateInBatchesAsync(
-                embeddingGenerator, missingInputs, embeddingPolicy, ct);
-            for (var k = 0; k < missingIndices.Count; k++)
-                embeddings[missingIndices[k]] = generated[k];
-        }
-
-        var cachedEmbedCount = drafts.Count - missingInputs.Count;
-        if (activeStageStore is not null && drafts.Count > 0)
-        {
-            var vectors = Enumerable.Range(0, drafts.Count)
-                .Select(i => new Stage4ChunkVector(i, inputHashes[i], embeddings[i]))
-                .ToArray();
-            await activeStageStore.SaveStage4Async(
-                tenantId, hash, stage4Hash,
-                new Stage4EmbedManifest(stage3Ref, stage4Hash, DateTimeOffset.UtcNow, vectors), ct);
-        }
+        var embeddings = drafts.Count > 0
+            ? await EmbeddingBatchExecutor.GenerateInBatchesAsync(embeddingGenerator, embedInputs, embeddingPolicy, ct)
+            : [];
+        var cachedEmbedCount = 0;
+        doc.EmbeddingSignature = embeddingPolicy?.ModelSignature;
 
         for (var i = 0; i < drafts.Count; i++)
         {
@@ -434,18 +398,6 @@ public sealed partial class DocumentIngestionService(
         }
         return doc;
     }
-
-    private static string ComputeStage4ConfigHash(
-        string stage3Hash, int maxChars, int overlapChars, EmbeddingPolicy? policy)
-    {
-        var modelSig = policy?.ModelSignature ?? "default";
-        var prefix = policy?.ContextualPrefix ?? false;
-        var raw = FormattableString.Invariant($"s4|v1|{stage3Hash}|{maxChars}|{overlapChars}|{prefix}|{modelSig}");
-        return HashTextHex(raw)[..32];
-    }
-
-    private static string HashTextHex(string text)
-        => Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(text)));
 
     private static PageProgress BuildStage3SummaryProgress(Stage3SegmentsManifest manifest)
     {

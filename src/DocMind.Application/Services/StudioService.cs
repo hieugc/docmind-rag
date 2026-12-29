@@ -100,7 +100,8 @@ public sealed partial class StudioService(
     IAudioSpeechSynthesizer audioSynthesizer,
     StudioAudioCache audioCache,
     ITenantContext tenantContext,
-    PromptSession prompts)
+    PromptSession prompts,
+    IObjectStorage? objectStorage = null)
 {
 
     public async Task<StudioArtifact> GenerateArtifactAsync(
@@ -191,11 +192,11 @@ public sealed partial class StudioService(
             for (var index = 0; index < script.Count; index++)
             {
                 var clipId = Guid.NewGuid();
-                audioCache.Set(tenantContext.TenantId, clipId, clips[index]);
+                await StoreAudioBytesAsync(clipId, clips[index], ct);
                 withAudio[index] = script[index] with { AudioUrl = $"/api/audio/{clipId}.mp3" };
                 await combined.WriteAsync(clips[index], ct);
             }
-            audioCache.Set(tenantContext.TenantId, id, combined.ToArray());
+            await StoreAudioBytesAsync(id, combined.ToArray(), ct);
             script = withAudio;
             audioUrl = $"/api/audio/{id}.mp3";
             mode = "OpenAITts";
@@ -218,6 +219,32 @@ public sealed partial class StudioService(
 
     public byte[]? GetAudioBytes(Guid audioId)
         => audioCache.Get(tenantContext.TenantId, audioId);
+
+    public async Task<byte[]?> GetAudioBytesAsync(Guid audioId, CancellationToken ct = default)
+    {
+        if (audioCache.Get(tenantContext.TenantId, audioId) is { } cached)
+            return cached;
+        if (objectStorage is null) return null;
+
+        await using var stored = await objectStorage.OpenReadAsync(AudioObjectKey(tenantContext.TenantId, audioId), ct: ct);
+        if (stored is null) return null;
+        await using var ms = new MemoryStream();
+        await stored.Stream.CopyToAsync(ms, ct);
+        var bytes = ms.ToArray();
+        audioCache.Set(tenantContext.TenantId, audioId, bytes);
+        return bytes;
+    }
+
+    private async Task StoreAudioBytesAsync(Guid audioId, byte[] bytes, CancellationToken ct)
+    {
+        audioCache.Set(tenantContext.TenantId, audioId, bytes);
+        if (objectStorage is null) return;
+        await using var ms = new MemoryStream(bytes, writable: false);
+        await objectStorage.PutAsync(AudioObjectKey(tenantContext.TenantId, audioId), ms, "audio/mpeg", ct: ct);
+    }
+
+    private static string AudioObjectKey(Guid tenantId, Guid audioId)
+        => $"tenants/{tenantId:N}/audio/{audioId:N}.mp3";
 
     private static ChatMessage BuildSourceContext(IReadOnlyList<DocumentChunk> chunks)
     {
@@ -248,7 +275,7 @@ public sealed partial class StudioService(
             }
         }
 
-        if (turns.Count >= 2) return turns;
+        if (turns.Count >= 2) return turns.Take(12).ToArray();
 
         // Deterministic 2-host fallback when running with MockChatClient or non-formatted output.
         var snippet1 = fallbackChunks[0].Content;

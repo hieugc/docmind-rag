@@ -14,10 +14,10 @@ public static partial class AccentInsensitiveText
         "my", "of", "on", "or", "our", "please", "should", "tell", "that", "the", "their", "there", "these",
         "this", "those", "to", "us", "was", "we", "were", "what", "when", "where", "which", "who", "whom",
         "whose", "why", "will", "with", "would", "you", "your",
-        // Vietnamese conservative unaccented fillers (exclude ambiguous content syllables like bao/co/do/de/vi)
-        "ai", "biet", "cac", "cho", "cua", "cung", "da", "dang", "dau", "duoc", "gi", "giup", "hay",
-        "hoac", "hoi", "khi", "khong", "la", "long", "ma", "minh", "nao", "nay", "neu", "nhu", "nhung",
-        "qua", "sao", "sau", "se", "tai", "theo", "thi", "toi", "trong", "truoc", "va", "vao", "ve",
+        // Vietnamese conservative unaccented fillers (exclude ambiguous content nouns like bao/co/do/de/vi/ma/tai/duoc)
+        "ai", "biet", "cac", "cho", "cua", "cung", "da", "dang", "dau", "gi", "giup", "hay",
+        "hoac", "hoi", "khi", "khong", "la", "long", "minh", "nao", "nay", "neu", "nhu", "nhung",
+        "qua", "sao", "sau", "se", "theo", "thi", "toi", "trong", "truoc", "va", "vao", "ve",
         "voi", "vui", "xin"
     };
 

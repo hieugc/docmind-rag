@@ -85,9 +85,9 @@ public sealed partial class RagChatService(
         var session = existing ?? await CreateSessionAsync(request, ct);
 
         IReadOnlyList<ChatTurn> history = request.History ?? [];
-        if (history.Count == 0 && session is not null)
+        if (existing is not null || (history.Count == 0 && session is not null))
         {
-            var persisted = await store.ListChatMessagesAsync(session.Id, ct);
+            var persisted = await store.ListChatMessagesAsync(session!.Id, ct);
             history = persisted.Select(m => new ChatTurn(m.Role, m.Content)).ToList();
         }
 
@@ -247,8 +247,9 @@ public sealed partial class RagChatService(
         var topRerankScore = reranked.TopScore;
         var filteredByCutoffCount = reranked.FilteredCount;
         var scoreMap = reranked.Scores;
-        // Only re-score summaries for corroborated lexical matches. A failed re-score cannot override a hard cutoff.
-        if (useTree && reranked.CutoffApplied && evidence.Count == 0 && rawHits.Any(h => h.LexicalScore > 0)
+        // Only re-score summaries for corroborated lexical matches or strong semantic hits.
+        if (useTree && reranked.CutoffApplied && evidence.Count == 0
+            && rawHits.Any(h => h.LexicalScore > 0 || h.VectorScore >= 0.72)
             && store is IAgentDocumentStore catalog)
         {
             var overview = await ReadOverviewAsync(query, scope, catalog, ct);

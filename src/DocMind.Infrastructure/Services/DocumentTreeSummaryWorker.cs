@@ -86,6 +86,7 @@ internal sealed class DocumentTreeSummaryWorker(
                 : RetryPolicy.TryGetRetryAfter(ex, _time)
                     ?? TimeSpan.FromSeconds(Math.Min(120, 15 * (1 << Math.Clamp(_rateLimitStreak - 1, 0, 3))));
             _cooldownUntilUtc = _time.GetUtcNow() + cooldown;
+            await ReleaseSummaryLeaseAsync(services, item.DocumentId, incrementAttempt: false, ct);
             logger.LogWarning(ex,
                 "Rate limited while refreshing summaries for document {DocumentId}; cooling down for {CooldownSeconds:F1}s.",
                 item.DocumentId, cooldown.TotalSeconds);
@@ -93,8 +94,21 @@ internal sealed class DocumentTreeSummaryWorker(
         }
         catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested)
         {
+            await ReleaseSummaryLeaseAsync(services, item.DocumentId, incrementAttempt: true, ct);
             logger.LogWarning(ex, "Unable to refresh summaries for document {DocumentId}.", item.DocumentId);
             return true;
         }
+    }
+
+    private static async Task ReleaseSummaryLeaseAsync(
+        IServiceProvider services, Guid documentId, bool incrementAttempt, CancellationToken ct)
+    {
+        var db = services.GetService<DocMindDbContext>();
+        if (db is null) return;
+        await db.Documents.Where(d => d.Id == documentId)
+            .ExecuteUpdateAsync(s => s
+                .SetProperty(d => d.SummaryLeaseId, (Guid?)null)
+                .SetProperty(d => d.SummaryLockedUntilUtc, (DateTimeOffset?)null)
+                .SetProperty(d => d.SummaryAttempts, d => incrementAttempt ? d.SummaryAttempts + 1 : d.SummaryAttempts), ct);
     }
 }

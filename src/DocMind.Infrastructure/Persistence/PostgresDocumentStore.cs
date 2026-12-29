@@ -97,6 +97,8 @@ public sealed partial class PostgresDocumentStore(
                 .SetProperty(d => d.IsSelected, false)
                 .SetProperty(d => d.SummaryPending, false), ct);
 
+        await NullStaleVectorsForNotebookAsync(id, ct);
+
         await db.IngestionJobs
             .Where(job => job.NotebookId == id && (job.Status == IngestionJobStatus.Queued
                 || job.Status == IngestionJobStatus.Uploading || job.Status == IngestionJobStatus.Processing))
@@ -125,6 +127,9 @@ public sealed partial class PostgresDocumentStore(
     public Task<KnowledgeDocument?> FindByHashAsync(string contentHash, Guid notebookId, CancellationToken ct = default)
         => db.Documents.AsNoTracking().FirstOrDefaultAsync(
             d => d.NotebookId == notebookId && d.ContentHash == contentHash && d.DeletedFromWorkspaceAtUtc == null, ct);
+
+    public Task<KnowledgeDocument?> GetMetadataAsync(Guid id, CancellationToken ct = default)
+        => db.Documents.AsNoTracking().FirstOrDefaultAsync(d => d.Id == id && d.DeletedFromWorkspaceAtUtc == null, ct);
 
     public async Task<KnowledgeDocument?> GetAsync(Guid id, CancellationToken ct = default)
     {
@@ -183,6 +188,7 @@ public sealed partial class PostgresDocumentStore(
             existing.ChunkCount = document.ChunkCount;
             existing.OriginalPageCount = document.OriginalPageCount ?? existing.OriginalPageCount;
             existing.IndexedPageCount = document.IndexedPageCount ?? existing.IndexedPageCount;
+            existing.EmbeddingSignature = document.EmbeddingSignature ?? existing.EmbeddingSignature;
             existing.ErrorMessage = document.ErrorMessage;
             existing.IsSelected = document.IsSelected;
             existing.TreeRevision = document.TreeRevision;
@@ -256,6 +262,8 @@ public sealed partial class PostgresDocumentStore(
             return false;
         }
 
+        await NullStaleVectorsForDocumentAsync(id, ct);
+
         // Preserve job rows and diagnostics for Admin OCR Inspector while cancelling active background work.
         await db.IngestionJobs
             .Where(job => job.DocumentId == id && (job.Status == IngestionJobStatus.Queued
@@ -298,10 +306,11 @@ public sealed partial class PostgresDocumentStore(
     {
         var query = ScopedChunks(new RetrievalScope(notebookId, null, documentIds, selectedNodeIds));
 
-        return await query
-            .OrderBy(c => c.DocumentId)
-            .ThenBy(c => c.ChunkIndex)
-            .Take(limit)
+        var poolLimit = Math.Clamp(limit * 4, limit, 160);
+        var pool = await query
+            .OrderBy(c => c.ChunkIndex)
+            .ThenBy(c => c.DocumentId)
+            .Take(poolLimit)
             .Select(c => new DocumentChunk
             {
                 Id = c.Id,
@@ -318,6 +327,20 @@ public sealed partial class PostgresDocumentStore(
                 NeedsReview = c.NeedsReview
             })
             .ToListAsync(ct);
+
+        if (pool.Count <= limit) return pool;
+        var queues = pool.GroupBy(c => c.DocumentId).Select(g => new Queue<DocumentChunk>(g)).ToList();
+        var balanced = new List<DocumentChunk>(limit);
+        while (balanced.Count < limit && queues.Count > 0)
+        {
+            for (var i = 0; i < queues.Count && balanced.Count < limit; i++)
+            {
+                if (queues[i].Count > 0)
+                    balanced.Add(queues[i].Dequeue());
+            }
+            queues.RemoveAll(q => q.Count == 0);
+        }
+        return balanced;
     }
 
     public async Task<IReadOnlyList<DocumentChunk>> ListChunksByDocumentAsync(Guid documentId, CancellationToken ct = default)
@@ -544,4 +567,25 @@ public sealed partial class PostgresDocumentStore(
             .OrderBy(j => j.CreatedAtUtc)
             .Take(MaxListResults)
             .ToListAsync(ct);
+
+    private async Task NullStaleVectorsForDocumentAsync(Guid documentId, CancellationToken ct)
+    {
+        await db.Database.ExecuteSqlInterpolatedAsync(
+            $"""UPDATE document_chunks SET "Embedding" = NULL WHERE "DocumentId" = {documentId} AND "Embedding" IS NOT NULL""", ct);
+        await db.Database.ExecuteSqlInterpolatedAsync(
+            $"""UPDATE document_nodes SET "SummaryEmbedding" = NULL WHERE "DocumentId" = {documentId} AND "SummaryEmbedding" IS NOT NULL""", ct);
+    }
+
+    private async Task NullStaleVectorsForNotebookAsync(Guid notebookId, CancellationToken ct)
+    {
+        await db.Database.ExecuteSqlInterpolatedAsync(
+            $"""
+            UPDATE document_chunks c SET "Embedding" = NULL
+            FROM documents d
+            WHERE c."DocumentId" = d."Id" AND d."NotebookId" = {notebookId}
+              AND d."TenantId" = {tenantContext.TenantId} AND c."Embedding" IS NOT NULL
+            """, ct);
+        await db.Database.ExecuteSqlInterpolatedAsync(
+            $"""UPDATE document_nodes SET "SummaryEmbedding" = NULL WHERE "NotebookId" = {notebookId} AND "TenantId" = {tenantContext.TenantId} AND "SummaryEmbedding" IS NOT NULL""", ct);
+    }
 }

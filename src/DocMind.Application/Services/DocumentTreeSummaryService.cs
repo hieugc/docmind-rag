@@ -31,8 +31,16 @@ public sealed class DocumentTreeSummaryService(
         "General"
     ];
 
-    public async Task<IReadOnlyList<DocumentNode>> SummarizeAsync(
+    public Task<IReadOnlyList<DocumentNode>> SummarizeAsync(
         IReadOnlyList<DocumentNode> nodes, IReadOnlyList<DocumentChunk> chunks, CancellationToken ct = default)
+        => SummarizeCoreAsync(nodes, chunks, rootOnly: false, ct);
+
+    public Task<IReadOnlyList<DocumentNode>> SummarizeRootOnlyAsync(
+        IReadOnlyList<DocumentNode> nodes, IReadOnlyList<DocumentChunk> chunks, CancellationToken ct = default)
+        => SummarizeCoreAsync(nodes, chunks, rootOnly: true, ct);
+
+    private async Task<IReadOnlyList<DocumentNode>> SummarizeCoreAsync(
+        IReadOnlyList<DocumentNode> nodes, IReadOnlyList<DocumentChunk> chunks, bool rootOnly, CancellationToken ct)
     {
         var children = nodes.ToLookup(node => node.ParentId);
         var directEvidence = chunks.ToLookup(chunk => chunk.NodeId);
@@ -50,10 +58,10 @@ public sealed class DocumentTreeSummaryService(
                 AppendBounded(evidence, evidenceByNode[child.Id]);
 
             var preparedNode = node;
-            if (IsSummaryNode(node) && evidence.Length > 0 && (node.SummaryText is null || node.SummaryEmbedding is null))
+            var isRoot = node.NodeType == DocumentNodeType.Document;
+            if ((!rootOnly || isRoot) && IsSummaryNode(node) && evidence.Length > 0 && (node.SummaryText is null || node.SummaryEmbedding is null))
             {
                 var effectiveMock = isMockResolver is not null ? await isMockResolver(ct) : useMock;
-                var isRoot = node.NodeType == DocumentNodeType.Document;
                 string summary;
                 string? category = null;
                 string[]? tags = null;
@@ -117,8 +125,8 @@ public sealed class DocumentTreeSummaryService(
     }
 
     private static bool IsSummaryNode(DocumentNode node)
-        => node.NodeType is DocumentNodeType.Document or DocumentNodeType.Chapter or DocumentNodeType.Section
-            or DocumentNodeType.Sheet or DocumentNodeType.Page;
+        => (node.NodeType is DocumentNodeType.Document or DocumentNodeType.Chapter or DocumentNodeType.Sheet or DocumentNodeType.Page)
+           || (node.NodeType == DocumentNodeType.Section && !node.Title.Equals("ocr", StringComparison.OrdinalIgnoreCase));
 
     private static string BuildSummaryEmbeddingText(string summary, string? category, string[]? tags)
     {
@@ -193,24 +201,30 @@ public sealed class DocumentTreeSummaryService(
 
     private async Task<string> GenerateSummaryAsync(string title, string evidence, bool isRoot, CancellationToken ct)
     {
-        var prompt = $"""
-            <reference_data>
-            {JsonSerializer.Serialize(new { title, evidence })}
-            </reference_data>
-            """;
         var policy = await prompts.GetAsync("tree.summary", ct);
+        var userContent = isRoot
+            ? $"""
+                <reference_data>
+                {JsonSerializer.Serialize(new { title, evidence })}
+                </reference_data>
+                Return a JSON object with fields: summary (string), category (one of: "Legal/Compliance", "Finance/Accounting", "Technical/Hardware", "Research/Academic", "Operations/Invoice", "Forms/Tax", "General"), and tags (array of up to 5 short lowercase topic tags).
+                """
+            : $"""
+                <reference_data>
+                {JsonSerializer.Serialize(new { title, evidence })}
+                </reference_data>
+                """;
         var maxTokens = ragPolicy?.TreeSummaryMaxOutputTokens ?? 300;
-        var expectsJson = isRoot && policy.Body.Contains("JSON", StringComparison.OrdinalIgnoreCase);
         if (isRoot && maxTokens < 800) maxTokens = 800;
         var chatOptions = new ChatOptions
         {
             MaxOutputTokens = Math.Clamp(maxTokens, 64, 4096),
-            ResponseFormat = expectsJson ? ChatResponseFormat.Json : null
+            ResponseFormat = isRoot ? ChatResponseFormat.Json : null
         };
         ChatMessage[] messages =
         [
             new ChatMessage(ChatRole.System, policy.Body),
-            new ChatMessage(ChatRole.User, prompt)
+            new ChatMessage(ChatRole.User, userContent)
         ];
 
         ChatResponse response;
@@ -218,7 +232,9 @@ public sealed class DocumentTreeSummaryService(
         {
             try
             {
-                response = await chat.GetResponseAsync(messages, chatOptions, ct);
+                using var callTimeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                callTimeout.CancelAfter(TimeSpan.FromSeconds(30));
+                response = await chat.GetResponseAsync(messages, chatOptions, callTimeout.Token);
                 break;
             }
             catch (Exception ex) when (!ct.IsCancellationRequested

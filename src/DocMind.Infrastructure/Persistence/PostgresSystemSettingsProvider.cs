@@ -127,6 +127,17 @@ public sealed class PostgresSystemSettingsProvider(
             var candidate = ResolvedEmbeddingSettings.Resolve(aiOptions.Value, embeddingOptions.Value, providersOptions?.Value,
                 entity.EmbeddingProvider, entity.EmbeddingModel);
             await ValidateEmbeddingAsync(candidate, scope.ServiceProvider, db, ct);
+            var newSig = $"{candidate.Provider}:{candidate.Model}:{candidate.Dimensions}";
+            var hasMismatchedDocs = await db.Documents.IgnoreQueryFilters()
+                .AnyAsync(d => d.IsActive && d.DeletedFromWorkspaceAtUtc == null
+                    && d.Status == DocumentStatus.Indexed
+                    && d.EmbeddingSignature != null && d.EmbeddingSignature != newSig, ct);
+            if (hasMismatchedDocs && !normalized.ConfirmReindex)
+            {
+                throw new InvalidOperationException(
+                    "Switching embedding model requires confirmReindex=true because existing indexed documents use a different vector space.");
+            }
+            entity.ActiveEmbeddingSignature = newSig;
         }
 
         entity.UpdatedAtUtc = timeProvider.GetUtcNow();
@@ -143,6 +154,8 @@ public sealed class PostgresSystemSettingsProvider(
         var entity = await db.SystemSettings.FirstOrDefaultAsync(x => x.Id == SystemSettings.SingletonId, ct);
         if (entity is not null)
         {
+            var baseline = ResolvedEmbeddingSettings.Resolve(aiOptions.Value, embeddingOptions.Value, providersOptions?.Value);
+            await ValidateEmbeddingAsync(baseline, scope.ServiceProvider, db, ct);
             entity.RenderScalePx = null;
             entity.PopplerTimeoutSeconds = null;
             entity.LayoutConfidenceThreshold = null;
@@ -166,6 +179,7 @@ public sealed class PostgresSystemSettingsProvider(
             entity.FullContextMaxTokens = null;
             entity.EmbeddingProvider = null;
             entity.EmbeddingModel = null;
+            entity.ActiveEmbeddingSignature = $"{baseline.Provider}:{baseline.Model}:{baseline.Dimensions}";
             entity.UpdatedAtUtc = timeProvider.GetUtcNow();
             await db.SaveChangesAsync(ct);
         }

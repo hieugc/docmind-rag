@@ -22,7 +22,7 @@ public static class DocumentContentEndpoints
     private static async Task StreamOriginalAsync(Guid id, HttpContext http, IDocumentStore store, IObjectStorage objects,
         CancellationToken ct)
     {
-        var doc = await store.GetAsync(id, ct);
+        var doc = await store.GetMetadataAsync(id, ct);
         if (doc?.OriginalObjectKey is not { } key || key != DocumentObjectKeys.Original(doc.TenantId, doc.Id) || await store.GetNotebookAsync(doc.NotebookId, ct) is null
             || await objects.GetInfoAsync(key, ct) is not { } info)
         {
@@ -61,7 +61,7 @@ public static class DocumentContentEndpoints
     private static async Task StreamAssetAsync(Guid id, string assetName, HttpContext http,
         IDocumentStore store, ObjectOcrPageStorage images, CancellationToken ct)
     {
-        var doc = await store.GetAsync(id, ct);
+        var doc = await store.GetMetadataAsync(id, ct);
         if (doc is null || await store.GetNotebookAsync(doc.NotebookId, ct) is null
             || await images.OpenPublishedAssetAsync(doc, assetName, ct) is not { } asset)
         {

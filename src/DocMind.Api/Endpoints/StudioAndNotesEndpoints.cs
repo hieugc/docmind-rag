@@ -97,9 +97,9 @@ public static class StudioAndNotesEndpoints
             }
         }).RequireRateLimiting("rag-api");
 
-        app.MapGet("/api/audio/{id:guid}.mp3", (Guid id, StudioService studio) =>
+        app.MapGet("/api/audio/{id:guid}.mp3", async (Guid id, StudioService studio, CancellationToken ct) =>
         {
-            var bytes = studio.GetAudioBytes(id);
+            var bytes = await studio.GetAudioBytesAsync(id, ct);
             return bytes is null ? Results.NotFound() : Results.File(bytes, "audio/mpeg", enableRangeProcessing: true);
         });
 

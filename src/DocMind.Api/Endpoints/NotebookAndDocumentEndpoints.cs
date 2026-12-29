@@ -210,7 +210,7 @@ public static class NotebookAndDocumentEndpoints
         {
             if (!IngestionStageExtensions.TryParseWire(fromStage, out var stage))
                 return Results.BadRequest(new { error = "Invalid fromStage. Expected auto, render, layout, ocr, or embed.", code = "invalid_stage" });
-            var source = await store.GetAsync(id, ct);
+            var source = await store.GetMetadataAsync(id, ct);
             if (source is null || await store.GetNotebookAsync(source.NotebookId, ct) is null) return Results.NotFound();
             var quota = await quotaService.GetCurrentQuotaAsync(ct);
             if (source.FileSizeBytes > Math.Min(limits.Value.MaxFileSizeBytes, quota is { IsBypass: false } ? quota.MaxFileSizeBytes : long.MaxValue))
@@ -280,7 +280,7 @@ public static class NotebookAndDocumentEndpoints
             IDurableIngestionStore durableStore, IOcrPageStorage pageStorage, IPdfStageStore stageStore,
             ITenantContext tenantContext, bool preserveLogs = false, CancellationToken ct = default) =>
         {
-            var existing = await store.GetAsync(id, ct);
+            var existing = await store.GetMetadataAsync(id, ct);
             if (preserveLogs || !tenantContext.IsAdmin)
             {
                 if (!await store.DismissFromWorkspaceAsync(id, ct))
@@ -361,7 +361,7 @@ public static class NotebookAndDocumentEndpoints
             IOcrPageStorage pageStorage,
             CancellationToken ct) =>
         {
-            var doc = await store.GetAsync(documentId, ct);
+            var doc = await store.GetMetadataAsync(documentId, ct);
             if (doc is null) return Results.NotFound();
 
             var pages = await pageStorage.ListStoredPageNumbersAsync(documentId, ct);

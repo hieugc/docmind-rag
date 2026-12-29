@@ -228,7 +228,7 @@ public sealed partial class ObjectOcrPageStorage(
     private async Task<ImageLocation[]> GetManifestAsync(string prefix, CancellationToken ct)
     {
         await using var file = await objects.OpenReadAsync(prefix + "manifest.json", ct: ct);
-        if (file is null || file.Length > 64 * 1024) return [];
+        if (file is null || file.Length > 2 * 1024 * 1024) return [];
         return await JsonSerializer.DeserializeAsync<ImageLocation[]>(file.Stream, Json, ct) ?? [];
     }
 

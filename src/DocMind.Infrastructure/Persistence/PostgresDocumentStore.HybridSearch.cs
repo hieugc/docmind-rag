@@ -1,6 +1,7 @@
 using System.Linq.Expressions;
 using DocMind.Application.Abstractions;
 using DocMind.Application.Services;
+using DocMind.Domain.Entities;
 using DocMind.Domain.Models;
 using Microsoft.EntityFrameworkCore;
 using NpgsqlTypes;
@@ -37,10 +38,27 @@ public sealed partial class PostgresDocumentStore
         var routedDocIds = routed.Select(r => r.DocumentId).ToArray();
         var docBoosts = routed.Count > 0 ? routed.ToDictionary(r => r.DocumentId, r => r.Score) : null;
 
+        var activeEmbSig = await db.SystemSettings.AsNoTracking()
+            .Where(s => s.Id == SystemSettings.SingletonId)
+            .Select(s => s.ActiveEmbeddingSignature)
+            .FirstOrDefaultAsync(ct);
+
         async Task<List<RetrievalResult>> QueryVectorAsync(IQueryable<DocumentChunkEntity> source, int limit)
         {
-            var rows = await source
-                .Where(c => c.Embedding != null)
+            var filtered = source.Where(c => c.Embedding != null);
+            if (!string.IsNullOrWhiteSpace(activeEmbSig))
+            {
+                filtered = filtered.Where(c =>
+                    c.Document!.EmbeddingSignature == null || c.Document.EmbeddingSignature == activeEmbSig);
+            }
+
+            await using var hnswTx = db.Database.CurrentTransaction is null
+                ? await db.Database.BeginTransactionAsync(ct)
+                : null;
+            await db.Database.ExecuteSqlRawAsync(
+                "SET LOCAL hnsw.iterative_scan = relaxed_order; SET LOCAL hnsw.ef_search = 100;", ct);
+
+            var rows = await filtered
                 .Select(c => new
                 {
                     c.Id,
@@ -60,6 +78,9 @@ public sealed partial class PostgresDocumentStore
                 .OrderBy(x => x.Distance)
                 .Take(limit)
                 .ToListAsync(ct);
+
+            if (hnswTx is not null)
+                await hnswTx.CommitAsync(ct);
 
             return rows.Select(x => new RetrievalResult(
                 x.Id,
@@ -90,6 +111,7 @@ public sealed partial class PostgresDocumentStore
             vectorResults = routedVector
                 .Concat(globalVector)
                 .DistinctBy(x => x.ChunkId)
+                .OrderByDescending(x => x.VectorScore)
                 .Take(candidateLimit)
                 .ToList();
         }
@@ -115,6 +137,7 @@ public sealed partial class PostgresDocumentStore
             lexicalResults = routedLexical
                 .Concat(globalLexical)
                 .DistinctBy(x => x.ChunkId)
+                .OrderByDescending(x => x.LexicalScore)
                 .Take(candidateLimit)
                 .ToList();
         }

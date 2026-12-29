@@ -28,5 +28,6 @@ public sealed class SystemSettings
     public int? FullContextMaxTokens { get; set; }
     public string? EmbeddingProvider { get; set; }
     public string? EmbeddingModel { get; set; }
+    public string? ActiveEmbeddingSignature { get; set; }
     public DateTimeOffset? UpdatedAtUtc { get; set; }
 }

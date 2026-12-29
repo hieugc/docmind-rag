@@ -142,7 +142,8 @@ public static class DependencyInjection
         services.AddSingleton<IDocumentParser, ImageDocumentParser>();
         services.AddSingleton<ITextChunker, MarkdownAwareTextChunker>();
         services.AddScoped<DocumentIngestionService>();
-        services.AddScoped<RagChatService>();
+        services.AddScoped(sp => ActivatorUtilities.CreateInstance<RagChatService>(
+            sp, sp.GetRequiredKeyedService<IChatClient>("bounded-retry")));
         services.AddScoped<IParallelRetrieval, ParallelRetrieval>();
         services.AddScoped(sp =>
         {
@@ -155,9 +156,11 @@ public static class DependencyInjection
         services.AddScoped<IExchangeRateStore, PostgresExchangeRateStore>();
         services.AddScoped<QuoteCurrencyConversion>();
         services.AddScoped<IStructuredTableQueryService, StructuredTableQueryService>();
-        services.AddScoped<RetrievalEvaluator>();
+        services.AddScoped(sp => ActivatorUtilities.CreateInstance<RetrievalEvaluator>(
+            sp, sp.GetRequiredKeyedService<IChatClient>("bounded-retry")));
         services.AddSingleton<StudioAudioCache>();
-        services.AddScoped<StudioService>();
+        services.AddScoped(sp => ActivatorUtilities.CreateInstance<StudioService>(
+            sp, sp.GetRequiredKeyedService<IChatClient>("bounded-retry")));
 
         RegisterRoutedAiClients(services, aiOptions, chatOptions, embeddingOptions, providersOptions);
 
