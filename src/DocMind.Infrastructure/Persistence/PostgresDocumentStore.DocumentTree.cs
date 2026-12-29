@@ -190,7 +190,10 @@ public sealed partial class PostgresDocumentStore
     public async Task<IReadOnlyList<RetrievalResult>> SearchSummariesAsync(
         float[] queryEmbedding, RetrievalScope scope, int topK, CancellationToken ct = default)
     {
+        var activeEmbSig = await GetActiveEmbeddingSignatureAsync(ct);
         var scopedDocuments = ScopedDocuments(scope);
+        if (!string.IsNullOrWhiteSpace(activeEmbSig))
+            scopedDocuments = scopedDocuments.Where(doc => doc.EmbeddingSignature == activeEmbSig);
         var nodes = db.Nodes.AsNoTracking().Where(node => scopedDocuments.Any(doc => doc.Id == node.DocumentId));
         var candidates = nodes.Where(node => node.SummaryEmbedding != null && node.SummaryText != null
             && (node.NodeType == DocumentNodeType.Document || node.NodeType == DocumentNodeType.Chapter));
@@ -268,9 +271,14 @@ public sealed partial class PostgresDocumentStore
         var totalDocs = await scopedDocuments.CountAsync(ct);
         if (totalDocs <= 3) return [];
 
+        var activeEmbSig = await GetActiveEmbeddingSignatureAsync(ct);
+        var vectorDocuments = string.IsNullOrWhiteSpace(activeEmbSig)
+            ? scopedDocuments
+            : scopedDocuments.Where(doc => doc.EmbeddingSignature == activeEmbSig);
+
         var embedding = new Vector(queryEmbedding);
         var roots = await db.Nodes.AsNoTracking()
-            .Where(node => scopedDocuments.Any(doc => doc.Id == node.DocumentId)
+            .Where(node => vectorDocuments.Any(doc => doc.Id == node.DocumentId)
                 && node.NodeType == DocumentNodeType.Document
                 && node.SummaryEmbedding != null)
             .Select(node => new

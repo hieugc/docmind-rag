@@ -1,3 +1,4 @@
+using System.Data.Common;
 using System.Net;
 using System.Net.Http.Json;
 using System.Security.Cryptography;
@@ -11,6 +12,7 @@ using DocMind.Infrastructure.AI;
 using DocMind.Infrastructure.Auth;
 using DocMind.Infrastructure.Persistence;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Diagnostics;
 using Microsoft.EntityFrameworkCore.Infrastructure;
 using Microsoft.EntityFrameworkCore.Migrations;
 using Microsoft.Extensions.DependencyInjection;
@@ -415,8 +417,11 @@ public sealed class DocumentTreeTests
         using var testDb = TestPostgresDatabase.Create();
         var tenant = new MutableTenantContext();
         tenant.Set(Guid.NewGuid(), null, "Admin", true);
+        var interceptor = new RecordingHnswCommandInterceptor();
         var options = new DbContextOptionsBuilder<DocMindDbContext>()
-            .UseNpgsql(testDb.ConnectionString, npgsql => npgsql.UseVector()).Options;
+            .UseNpgsql(testDb.ConnectionString, npgsql => npgsql.UseVector())
+            .AddInterceptors(interceptor)
+            .Options;
         await using var db = new DocMindDbContext(options, tenant);
         var store = new PostgresDocumentStore(db, tenant);
         var notebook = await store.EnsureDefaultNotebookAsync();
@@ -424,26 +429,179 @@ public sealed class DocumentTreeTests
         var extVersion = await db.Database
             .SqlQueryRaw<string>("SELECT extversion AS \"Value\" FROM pg_extension WHERE extname = 'vector'")
             .SingleAsync();
-        if (PostgresDocumentStore.IsPgvectorAtLeast08(extVersion))
-        {
-            await using var tx = await db.Database.BeginTransactionAsync();
-            await db.Database.ExecuteSqlRawAsync("SET LOCAL hnsw.iterative_scan = relaxed_order; SET LOCAL hnsw.ef_search = 100;");
-            var mode = await db.Database
-                .SqlQueryRaw<string>("SELECT current_setting('hnsw.iterative_scan') AS \"Value\"")
-                .SingleAsync();
-            var efSearch = await db.Database
-                .SqlQueryRaw<string>("SELECT current_setting('hnsw.ef_search') AS \"Value\"")
-                .SingleAsync();
-            Assert.Equal("relaxed_order", mode);
-            Assert.Equal("100", efSearch);
-            await tx.CommitAsync();
-        }
+        var expectIterativeScan = PostgresDocumentStore.IsPgvectorAtLeast08(extVersion);
 
         var doc = await BuildDocumentAsync(tenant.TenantId, notebook.Id);
         await store.SaveAsync(doc);
+        interceptor.Reset();
+
         var targetNodeId = doc.Nodes[1].Id;
         var hits = await store.HybridSearchAsync("Wednesday", doc.Chunks[0].Embedding!, 5,
             notebookId: notebook.Id, selectedNodeIds: [targetNodeId], vectorOnly: true);
+
         Assert.Equal(doc.Chunks[0].Id, Assert.Single(hits).ChunkId);
+        Assert.Equal(1, interceptor.ExtVersionLookups);
+        var setLocal = Assert.Single(interceptor.SetLocalCommands);
+        Assert.True(setLocal.HasTransaction, "SET LOCAL must execute inside an active DB transaction.");
+        Assert.Contains("SET LOCAL hnsw.ef_search = 100;", setLocal.Sql, StringComparison.Ordinal);
+        if (expectIterativeScan)
+            Assert.Contains("SET LOCAL hnsw.iterative_scan = relaxed_order;", setLocal.Sql, StringComparison.Ordinal);
+        else
+            Assert.DoesNotContain("hnsw.iterative_scan", setLocal.Sql, StringComparison.Ordinal);
+        Assert.True(interceptor.VectorQueriesInTransaction >= 1);
+        Assert.Equal(0, interceptor.VectorQueriesOutsideTransaction);
+    }
+
+    [PostgresFact]
+    public async Task HnswSession_AppliesSetLocalAndRecoversMissingSourcesInMultiDocHybridSearch()
+    {
+        using var testDb = TestPostgresDatabase.Create();
+        var tenant = new MutableTenantContext();
+        tenant.Set(Guid.NewGuid(), null, "Admin", true);
+        var interceptor = new RecordingHnswCommandInterceptor();
+        var options = new DbContextOptionsBuilder<DocMindDbContext>()
+            .UseNpgsql(testDb.ConnectionString, npgsql => npgsql.UseVector())
+            .AddInterceptors(interceptor)
+            .Options;
+        await using var db = new DocMindDbContext(options, tenant);
+        var store = new PostgresDocumentStore(db, tenant);
+        var notebook = await store.EnsureDefaultNotebookAsync();
+
+        var extVersion = await db.Database
+            .SqlQueryRaw<string>("SELECT extversion AS \"Value\" FROM pg_extension WHERE extname = 'vector'")
+            .SingleAsync();
+        var expectIterativeScan = PostgresDocumentStore.IsPgvectorAtLeast08(extVersion);
+
+        var queryVector = new float[1536];
+        queryVector[0] = 1f;
+
+        // Dominant long document (18 chunks > candidateLimit=15 for topK=5) saturates the global top-15 vector window.
+        var dominantDoc = BuildVectorDocument(tenant.TenantId, notebook.Id, "dominant-policy.md", chunkCount: 18, queryVector,
+            i => $"Dominant corporate handbook clause {i}");
+
+        // Two absent sources with orthogonal/weaker similarity so neither enters the global top-15 candidate window.
+        var absentVectorB = new float[1536];
+        absentVectorB[0] = 0.25f;
+        absentVectorB[1] = 0.968f;
+        var absentDocB = BuildVectorDocument(tenant.TenantId, notebook.Id, "absent-annex-b.md", chunkCount: 2, absentVectorB,
+            i => $"Warehouse inspection appendix B section {i}");
+
+        var absentVectorC = new float[1536];
+        absentVectorC[0] = 0.20f;
+        absentVectorC[2] = 0.980f;
+        var absentDocC = BuildVectorDocument(tenant.TenantId, notebook.Id, "absent-annex-c.md", chunkCount: 2, absentVectorC,
+            i => $"Emergency escalation annex C section {i}");
+
+        await store.SaveAsync(dominantDoc);
+        await store.SaveAsync(absentDocB);
+        await store.SaveAsync(absentDocC);
+        interceptor.Reset();
+
+        // Run full HybridSearch (vectorOnly: false) with topK=5 so the missing-source recovery branch runs on PostgreSQL.
+        var hits = await store.HybridSearchAsync("unmatchedtokenxyz", queryVector, topK: 5,
+            notebookId: notebook.Id, vectorOnly: false);
+
+        Assert.Contains(hits, h => h.DocumentId == dominantDoc.Id);
+        Assert.Contains(hits, h => h.DocumentId == absentDocB.Id);
+        Assert.Contains(hits, h => h.DocumentId == absentDocC.Id);
+
+        // First HNSW session serves the primary vector search; second HNSW session serves the missing-source recovery loop.
+        Assert.Equal(1, interceptor.ExtVersionLookups);
+        Assert.Equal(2, interceptor.SetLocalCommands.Count);
+        Assert.All(interceptor.SetLocalCommands, cmd =>
+        {
+            Assert.True(cmd.HasTransaction, "Every SET LOCAL HNSW command must run inside an active DB transaction.");
+            Assert.Contains("SET LOCAL hnsw.ef_search = 100;", cmd.Sql, StringComparison.Ordinal);
+            if (expectIterativeScan)
+                Assert.Contains("SET LOCAL hnsw.iterative_scan = relaxed_order;", cmd.Sql, StringComparison.Ordinal);
+            else
+                Assert.DoesNotContain("hnsw.iterative_scan", cmd.Sql, StringComparison.Ordinal);
+        });
+        // 1 global vector query + 2 per-missing-document recovery vector queries, all inside HNSW transactions.
+        Assert.Equal(3, interceptor.VectorQueriesInTransaction);
+        Assert.Equal(0, interceptor.VectorQueriesOutsideTransaction);
+    }
+
+    private static KnowledgeDocument BuildVectorDocument(
+        Guid tenantId,
+        Guid notebookId,
+        string fileName,
+        int chunkCount,
+        float[] embedding,
+        Func<int, string> contentFactory)
+    {
+        var doc = new KnowledgeDocument
+        {
+            TenantId = tenantId,
+            NotebookId = notebookId,
+            FileName = fileName,
+            ContentType = "text/markdown",
+            ContentHash = Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes($"{fileName}:{Guid.NewGuid()}"))),
+            Status = DocumentStatus.Indexed,
+            ChunkCount = chunkCount
+        };
+        var tree = new DocumentTreeBuilder(doc);
+        for (var i = 0; i < chunkCount; i++)
+        {
+            var text = contentFactory(i);
+            var nodeId = tree.Add(new ParsedSegment(text, null, $"Section {i}"), i);
+            doc.Chunks.Add(new DocumentChunk
+            {
+                DocumentId = doc.Id,
+                ChunkIndex = i,
+                NodeId = nodeId,
+                Content = text,
+                SectionTitle = $"Section {i}",
+                Embedding = embedding.ToArray()
+            });
+        }
+        doc.Nodes.AddRange(tree.Build());
+        return doc;
+    }
+
+    private sealed class RecordingHnswCommandInterceptor : DbCommandInterceptor
+    {
+        public List<(string Sql, bool HasTransaction)> SetLocalCommands { get; } = [];
+        public int ExtVersionLookups { get; private set; }
+        public int VectorQueriesInTransaction { get; private set; }
+        public int VectorQueriesOutsideTransaction { get; private set; }
+
+        public void Reset()
+        {
+            SetLocalCommands.Clear();
+            ExtVersionLookups = 0;
+            VectorQueriesInTransaction = 0;
+            VectorQueriesOutsideTransaction = 0;
+        }
+
+        private void Record(DbCommand command)
+        {
+            var sql = command.CommandText ?? string.Empty;
+            var hasTx = command.Transaction is not null;
+            if (sql.Contains("SET LOCAL hnsw.", StringComparison.OrdinalIgnoreCase))
+                SetLocalCommands.Add((sql, hasTx));
+            if (sql.Contains("FROM pg_extension", StringComparison.OrdinalIgnoreCase)
+                && sql.Contains("'vector'", StringComparison.OrdinalIgnoreCase))
+                ExtVersionLookups++;
+            if (sql.Contains("<=>", StringComparison.Ordinal))
+            {
+                if (hasTx) VectorQueriesInTransaction++;
+                else VectorQueriesOutsideTransaction++;
+            }
+        }
+
+        public override ValueTask<InterceptionResult<int>> NonQueryExecutingAsync(
+            DbCommand command, CommandEventData eventData, InterceptionResult<int> result, CancellationToken cancellationToken = default)
+        {
+            Record(command);
+            return base.NonQueryExecutingAsync(command, eventData, result, cancellationToken);
+        }
+
+        public override ValueTask<InterceptionResult<DbDataReader>> ReaderExecutingAsync(
+            DbCommand command, CommandEventData eventData, InterceptionResult<DbDataReader> result, CancellationToken cancellationToken = default)
+        {
+            Record(command);
+            return base.ReaderExecutingAsync(command, eventData, result, cancellationToken);
+        }
     }
 }

@@ -71,7 +71,10 @@ internal sealed class DocumentTreeSummaryWorker(
             var snapshot = await store.GetTreeAsync(item.DocumentId, ct);
             if (snapshot is null || !snapshot.Document.SummaryPending) return true;
             var summaryService = services.GetRequiredService<DocumentTreeSummaryService>();
-            var nodes = await summaryService.SummarizeAsync(snapshot.Nodes, snapshot.Chunks, ct);
+            var resolver = services.GetService<IEmbeddingTargetResolver>();
+            var pinned = resolver is not null ? await resolver.PinAsync(ct) : null;
+            var nodes = await summaryService.SummarizeAsync(
+                snapshot.Nodes, snapshot.Chunks, ct, pinned?.Generator, pinned?.Policy);
             await store.PublishSummariesAsync(item.DocumentId, snapshot.Document.TreeRevision, nodes, ct);
             _rateLimitStreak = 0;
             _cooldownUntilUtc = DateTimeOffset.MinValue;

@@ -34,15 +34,28 @@ public sealed class DocumentTreeSummaryService(
     ];
 
     public Task<IReadOnlyList<DocumentNode>> SummarizeAsync(
-        IReadOnlyList<DocumentNode> nodes, IReadOnlyList<DocumentChunk> chunks, CancellationToken ct = default)
-        => SummarizeCoreAsync(nodes, chunks, rootOnly: false, ct);
+        IReadOnlyList<DocumentNode> nodes,
+        IReadOnlyList<DocumentChunk> chunks,
+        CancellationToken ct = default,
+        IEmbeddingGenerator<string, Embedding<float>>? embeddingOverride = null,
+        EmbeddingPolicy? policyOverride = null)
+        => SummarizeCoreAsync(nodes, chunks, rootOnly: false, embeddingOverride, policyOverride, ct);
 
     public Task<IReadOnlyList<DocumentNode>> SummarizeRootOnlyAsync(
-        IReadOnlyList<DocumentNode> nodes, IReadOnlyList<DocumentChunk> chunks, CancellationToken ct = default)
-        => SummarizeCoreAsync(nodes, chunks, rootOnly: true, ct);
+        IReadOnlyList<DocumentNode> nodes,
+        IReadOnlyList<DocumentChunk> chunks,
+        CancellationToken ct = default,
+        IEmbeddingGenerator<string, Embedding<float>>? embeddingOverride = null,
+        EmbeddingPolicy? policyOverride = null)
+        => SummarizeCoreAsync(nodes, chunks, rootOnly: true, embeddingOverride, policyOverride, ct);
 
     private async Task<IReadOnlyList<DocumentNode>> SummarizeCoreAsync(
-        IReadOnlyList<DocumentNode> nodes, IReadOnlyList<DocumentChunk> chunks, bool rootOnly, CancellationToken ct)
+        IReadOnlyList<DocumentNode> nodes,
+        IReadOnlyList<DocumentChunk> chunks,
+        bool rootOnly,
+        IEmbeddingGenerator<string, Embedding<float>>? embeddingOverride,
+        EmbeddingPolicy? policyOverride,
+        CancellationToken ct)
     {
         var children = nodes.ToLookup(node => node.ParentId);
         var directEvidence = chunks.ToLookup(chunk => chunk.NodeId);
@@ -113,9 +126,9 @@ public sealed class DocumentTreeSummaryService(
         if (pendingEmbeddings.Count > 0)
         {
             var vectors = await EmbeddingBatchExecutor.GenerateInBatchesAsync(
-                embeddings,
+                embeddingOverride ?? embeddings,
                 pendingEmbeddings.Select(item => item.EmbedText).ToArray(),
-                embeddingPolicy,
+                policyOverride ?? embeddingPolicy,
                 ct);
             for (var i = 0; i < pendingEmbeddings.Count; i++)
             {

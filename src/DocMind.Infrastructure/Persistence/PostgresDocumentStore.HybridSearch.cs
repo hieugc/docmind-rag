@@ -13,6 +13,12 @@ namespace DocMind.Infrastructure.Persistence;
 
 public sealed partial class PostgresDocumentStore
 {
+    private Task<string?> GetActiveEmbeddingSignatureAsync(CancellationToken ct)
+        => db.SystemSettings.AsNoTracking()
+            .Where(s => s.Id == SystemSettings.SingletonId)
+            .Select(s => s.ActiveEmbeddingSignature)
+            .FirstOrDefaultAsync(ct);
+
     private static readonly ConcurrentDictionary<string, bool> IterativeScanSupportByConnection = new(StringComparer.Ordinal);
 
     private async Task<bool> SupportsHnswIterativeScanAsync(CancellationToken ct)
@@ -64,18 +70,14 @@ public sealed partial class PostgresDocumentStore
         var routedDocIds = routed.Select(r => r.DocumentId).ToArray();
         var docBoosts = routed.Count > 0 ? routed.ToDictionary(r => r.DocumentId, r => r.Score) : null;
 
-        var activeEmbSig = await db.SystemSettings.AsNoTracking()
-            .Where(s => s.Id == SystemSettings.SingletonId)
-            .Select(s => s.ActiveEmbeddingSignature)
-            .FirstOrDefaultAsync(ct);
+        var activeEmbSig = await GetActiveEmbeddingSignatureAsync(ct);
 
         async Task<List<RetrievalResult>> QueryVectorAsync(IQueryable<DocumentChunkEntity> source, int limit)
         {
             var filtered = source.Where(c => c.Embedding != null);
             if (!string.IsNullOrWhiteSpace(activeEmbSig))
             {
-                filtered = filtered.Where(c =>
-                    c.Document!.EmbeddingSignature == null || c.Document.EmbeddingSignature == activeEmbSig);
+                filtered = filtered.Where(c => c.Document!.EmbeddingSignature == activeEmbSig);
             }
 
             var rows = await filtered

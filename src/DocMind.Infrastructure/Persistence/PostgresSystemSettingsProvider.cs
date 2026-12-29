@@ -157,7 +157,7 @@ public sealed class PostgresSystemSettingsProvider(
             var hasMismatchedDocs = await db.Documents.IgnoreQueryFilters()
                 .AnyAsync(d => d.IsActive && d.DeletedFromWorkspaceAtUtc == null
                     && d.Status == DocumentStatus.Indexed
-                    && d.EmbeddingSignature != null && d.EmbeddingSignature != newSig, ct);
+                    && (d.EmbeddingSignature == null || d.EmbeddingSignature != newSig), ct);
             if (hasMismatchedDocs && !normalized.ConfirmReindex)
             {
                 throw new InvalidOperationException(
@@ -273,7 +273,7 @@ public sealed class PostgresSystemSettingsProvider(
                 ? await db.Documents.IgnoreQueryFilters()
                     .CountAsync(d => d.IsActive && d.DeletedFromWorkspaceAtUtc == null
                         && d.Status == DocumentStatus.Indexed
-                        && d.EmbeddingSignature != null && d.EmbeddingSignature != sig, ct)
+                        && (d.EmbeddingSignature == null || d.EmbeddingSignature != sig), ct)
                 : 0;
 
             var refreshed = new CachedOverrides(

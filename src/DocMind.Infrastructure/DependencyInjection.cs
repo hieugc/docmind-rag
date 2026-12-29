@@ -244,18 +244,7 @@ public static class DependencyInjection
 
         var resolvedEmb = ResolvedEmbeddingSettings.Resolve(aiOptions, embeddingOptions, providersOptions);
         var modelSig = $"{resolvedEmb.Provider}:{resolvedEmb.Model}:{resolvedEmb.Dimensions}";
-        var isGeminiEmb = resolvedEmb.Provider.Equals("Gemini", StringComparison.OrdinalIgnoreCase);
-        var maxBatchInputs = Math.Clamp(embeddingOptions.MaxBatchInputs, 1, isGeminiEmb ? 100 : EmbeddingBatchExecutor.ApiMaxBatchInputs);
-        var maxInputTokens = Math.Clamp(embeddingOptions.MaxInputTokens, 256, isGeminiEmb ? 2_000 : EmbeddingBatchExecutor.ApiMaxInputTokens);
-        var maxBatchTokens = Math.Max(
-            maxInputTokens,
-            Math.Clamp(embeddingOptions.MaxBatchTokens, 1_000, EmbeddingBatchExecutor.ApiMaxBatchTokens));
-        services.AddSingleton(new EmbeddingPolicy(
-            embeddingOptions.ContextualPrefix,
-            maxBatchInputs,
-            maxBatchTokens,
-            maxInputTokens,
-            modelSig));
+        services.AddSingleton(BuildEmbeddingPolicy(embeddingOptions, resolvedEmb, modelSig));
         services.AddSingleton(sp =>
         {
             var settingsProvider = sp.GetRequiredService<ISystemSettingsProvider>();
@@ -344,6 +333,7 @@ public static class DependencyInjection
                 var resolved = await sp.GetRequiredService<AiModelRouter>().ResolveEmbeddingSettingsAsync(ct);
                 return (resolved.Provider, resolved.Model, resolved.Dimensions, resolved.IsMock);
             });
+        services.AddScoped<IEmbeddingTargetResolver, RoutedEmbeddingTargetResolver>();
         services.AddSingleton<IChatClient>(
             sp => new UsageTrackingChatClient(
                 new DynamicAiRoleChatClient(sp.GetRequiredService<AiModelRouter>(), AiRoutingRole.Chat, boundedNoSdkRetry: false),
@@ -433,6 +423,7 @@ public static class DependencyInjection
 
     private static void RegisterEmbeddingGenerator(IServiceCollection services, ResolvedEmbeddingSettings emb)
     {
+        var signature = $"{emb.Provider}:{emb.Model}:{emb.Dimensions}";
         if (emb.IsMock)
         {
             services.AddKeyedSingleton<IEmbeddingGenerator<string, Embedding<float>>>("uncached-embedding",
@@ -442,6 +433,7 @@ public static class DependencyInjection
                     sp.GetRequiredService<Microsoft.AspNetCore.Http.IHttpContextAccessor>(),
                     sp.GetRequiredService<TimeProvider>()));
             RegisterCachedScopedEmbeddingGenerator(services, (_, _) => ValueTask.FromResult((emb.Provider, emb.Model, emb.Dimensions, emb.IsMock)));
+            RegisterStaticEmbeddingTargetResolver(services, emb, signature);
             return;
         }
 
@@ -450,6 +442,7 @@ public static class DependencyInjection
             services.AddScoped<IEmbeddingGenerator<string, Embedding<float>>>(
                 _ => new UnavailableEmbeddingGenerator(
                     $"Embedding:ApiKey is required for embedding provider '{emb.Provider}' when Ai:Provider uses a different endpoint."));
+            RegisterStaticEmbeddingTargetResolver(services, emb, signature);
             return;
         }
 
@@ -467,6 +460,80 @@ public static class DependencyInjection
                 sp.GetRequiredService<Microsoft.AspNetCore.Http.IHttpContextAccessor>(),
                 sp.GetRequiredService<TimeProvider>()));
         RegisterCachedScopedEmbeddingGenerator(services, (_, _) => ValueTask.FromResult((emb.Provider, emb.Model, emb.Dimensions, emb.IsMock)));
+        RegisterStaticEmbeddingTargetResolver(services, emb, signature);
+    }
+
+    internal static EmbeddingPolicy BuildEmbeddingPolicy(
+        EmbeddingOptions embeddingOptions,
+        ResolvedEmbeddingSettings resolved,
+        string signature)
+    {
+        var isGemini = resolved.Provider.Equals("Gemini", StringComparison.OrdinalIgnoreCase);
+        var maxBatchInputs = Math.Clamp(embeddingOptions.MaxBatchInputs, 1, isGemini ? 100 : EmbeddingBatchExecutor.ApiMaxBatchInputs);
+        var maxInputTokens = Math.Clamp(embeddingOptions.MaxInputTokens, 256, isGemini ? 2_000 : EmbeddingBatchExecutor.ApiMaxInputTokens);
+        var maxBatchTokens = Math.Max(
+            maxInputTokens,
+            Math.Clamp(embeddingOptions.MaxBatchTokens, 1_000, EmbeddingBatchExecutor.ApiMaxBatchTokens));
+        return new EmbeddingPolicy(
+            embeddingOptions.ContextualPrefix,
+            maxBatchInputs,
+            maxBatchTokens,
+            maxInputTokens,
+            signature);
+    }
+
+    private static void RegisterStaticEmbeddingTargetResolver(
+        IServiceCollection services,
+        ResolvedEmbeddingSettings emb,
+        string signature)
+    {
+        services.AddScoped<IEmbeddingTargetResolver>(sp =>
+        {
+            var opts = sp.GetRequiredService<Microsoft.Extensions.Options.IOptions<EmbeddingOptions>>().Value;
+            return new StaticEmbeddingTargetResolver(
+                sp.GetRequiredService<IEmbeddingGenerator<string, Embedding<float>>>(),
+                signature,
+                BuildEmbeddingPolicy(opts, emb, signature));
+        });
+    }
+
+    private sealed class StaticEmbeddingTargetResolver(
+        IEmbeddingGenerator<string, Embedding<float>> generator,
+        string signature,
+        EmbeddingPolicy policy) : IEmbeddingTargetResolver
+    {
+        public ValueTask<PinnedEmbeddingTarget> PinAsync(CancellationToken ct = default)
+            => ValueTask.FromResult(new PinnedEmbeddingTarget(generator, signature, policy));
+    }
+
+    private sealed class RoutedEmbeddingTargetResolver(
+        AiModelRouter router,
+        ITenantContext tenantContext,
+        IEmbeddingCacheStore cacheStore,
+        Microsoft.Extensions.Options.IOptions<EmbeddingOptions> embeddingOptions,
+        IServiceScopeFactory scopeFactory,
+        Microsoft.AspNetCore.Http.IHttpContextAccessor httpContextAccessor,
+        TimeProvider clock,
+        Microsoft.Extensions.Logging.ILogger<CachingEmbeddingGenerator>? cacheLogger = null) : IEmbeddingTargetResolver
+    {
+        public async ValueTask<PinnedEmbeddingTarget> PinAsync(CancellationToken ct = default)
+        {
+            var resolved = await router.ResolveEmbeddingSettingsAsync(ct);
+            var signature = $"{resolved.Provider}:{resolved.Model}:{resolved.Dimensions}";
+            var policy = BuildEmbeddingPolicy(embeddingOptions.Value, resolved, signature);
+            var pinnedRaw = router.GetEmbeddingGenerator(resolved);
+            var tracked = new UsageTrackingEmbeddingGenerator(pinnedRaw, scopeFactory, httpContextAccessor, clock);
+            var target = (resolved.Provider, resolved.Model, resolved.Dimensions, resolved.IsMock);
+            var cached = new CachingEmbeddingGenerator(
+                tracked,
+                tenantContext,
+                cacheStore,
+                embeddingOptions,
+                clock,
+                cacheLogger,
+                _ => ValueTask.FromResult(target));
+            return new PinnedEmbeddingTarget(cached, signature, policy);
+        }
     }
 
     private static void RegisterCachedScopedEmbeddingGenerator(

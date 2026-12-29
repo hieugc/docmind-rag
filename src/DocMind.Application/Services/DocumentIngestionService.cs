@@ -30,7 +30,8 @@ public sealed partial class DocumentIngestionService(
     ISystemSettingsProvider? settingsProvider = null,
     IPdfStageStore? stageStore = null,
     ILogger<DocumentIngestionService>? logger = null,
-    IOcrPageDiagnosticsStore? diagnosticsStore = null)
+    IOcrPageDiagnosticsStore? diagnosticsStore = null,
+    IEmbeddingTargetResolver? embeddingTargetResolver = null)
 {
     public async Task<IngestionOutcome> IngestAsync(
         Stream content,
@@ -324,6 +325,14 @@ public sealed partial class DocumentIngestionService(
         doc.Nodes.AddRange(builder.Build());
         doc.ChunkCount = drafts.Count;
 
+        // Lock one concrete embedding model + signature + batch policy for the entire job so
+        // mid-job settings updates cannot mix vector spaces across summaries and chunk batches.
+        var pinnedEmbedding = embeddingTargetResolver is not null
+            ? await embeddingTargetResolver.PinAsync(ct)
+            : null;
+        var activeEmbeddingGenerator = pinnedEmbedding?.Generator ?? embeddingGenerator;
+        var activeEmbeddingPolicy = pinnedEmbedding?.Policy ?? embeddingPolicy;
+
         if (summaryService is not null)
         {
             try
@@ -337,8 +346,8 @@ public sealed partial class DocumentIngestionService(
                 }).ToArray();
                 var deferChildSummaries = doc.Nodes.Count(DocumentTreeSummaryService.IsDeferredSummaryNode) > 6;
                 var summarized = deferChildSummaries
-                    ? await summaryService.SummarizeRootOnlyAsync(doc.Nodes, summaryDrafts, ct)
-                    : await summaryService.SummarizeAsync(doc.Nodes, summaryDrafts, ct);
+                    ? await summaryService.SummarizeRootOnlyAsync(doc.Nodes, summaryDrafts, ct, activeEmbeddingGenerator, activeEmbeddingPolicy)
+                    : await summaryService.SummarizeAsync(doc.Nodes, summaryDrafts, ct, activeEmbeddingGenerator, activeEmbeddingPolicy);
                 doc.Nodes.Clear();
                 doc.Nodes.AddRange(summarized);
                 doc.SummaryPending = deferChildSummaries && summarized.Any(n =>
@@ -355,22 +364,19 @@ public sealed partial class DocumentIngestionService(
             doc.Nodes.FirstOrDefault(n => n.NodeType == DocumentNodeType.Document)?.SourceMetaJson);
 
         var embedSw = Stopwatch.StartNew();
-        var embedInputs = drafts.Select(d => EmbeddingText(doc.FileName, d, rootMeta)).ToArray();
+        var embedInputs = drafts.Select(d => EmbeddingText(doc.FileName, d, rootMeta, activeEmbeddingPolicy)).ToArray();
 
         stageContext?.Tracker.UpdateEmbed("Processing", 0, drafts.Count, 0, 0);
         if (stageContext is not null)
             await stageContext.ReportAsync(stage3FinalProgress, ct);
 
-        var activeSig = settingsProvider is not null
-            ? await settingsProvider.GetActiveEmbeddingSignatureAsync(ct)
-            : null;
         var embeddings = drafts.Count > 0
-            ? await EmbeddingBatchExecutor.GenerateInBatchesAsync(embeddingGenerator, embedInputs, embeddingPolicy, ct)
+            ? await EmbeddingBatchExecutor.GenerateInBatchesAsync(activeEmbeddingGenerator, embedInputs, activeEmbeddingPolicy, ct)
             : [];
         var cachedEmbedCount = 0;
-        doc.EmbeddingSignature = !string.IsNullOrWhiteSpace(activeSig)
-            ? activeSig
-            : embeddingPolicy?.ModelSignature;
+        doc.EmbeddingSignature = !string.IsNullOrWhiteSpace(pinnedEmbedding?.Signature)
+            ? pinnedEmbedding.Signature
+            : activeEmbeddingPolicy?.ModelSignature;
 
         for (var i = 0; i < drafts.Count; i++)
         {
@@ -509,8 +515,8 @@ public sealed partial class DocumentIngestionService(
                 DocumentSourceMeta.Serialize(meta with { FigureUrl = null }));
     }
 
-    private string EmbeddingText(string fileName, ChunkDraft draft, DocumentSourceMeta? rootMeta = null)
-        => embeddingPolicy?.ContextualPrefix == true
+    private string EmbeddingText(string fileName, ChunkDraft draft, DocumentSourceMeta? rootMeta = null, EmbeddingPolicy? policyOverride = null)
+        => (policyOverride ?? embeddingPolicy)?.ContextualPrefix == true
             ? new EmbeddingContext(
                 fileName, draft.PageNumber, draft.SectionTitle, rootMeta?.Category, rootMeta?.Tags)
                 .Prefix(draft.Content)
@@ -526,14 +532,20 @@ public sealed partial class DocumentIngestionService(
         if (string.IsNullOrWhiteSpace(normalized))
             throw new InvalidOperationException("Chunk content cannot be empty.");
 
+        var pinned = embeddingTargetResolver is not null
+            ? await embeddingTargetResolver.PinAsync(ct)
+            : null;
+        var activeGenerator = pinned?.Generator ?? embeddingGenerator;
+        var activePolicy = pinned?.Policy ?? embeddingPolicy;
+
         var input = normalized;
-        if (embeddingPolicy?.ContextualPrefix == true)
+        if (activePolicy?.ContextualPrefix == true)
         {
             var context = await store.GetEmbeddingContextAsync(chunkId, ct);
             if (context is null) return null;
             input = context.Prefix(normalized);
         }
-        var embedding = await EmbeddingBatchExecutor.GenerateSingleAsync(embeddingGenerator, input, embeddingPolicy, ct);
+        var embedding = await EmbeddingBatchExecutor.GenerateSingleAsync(activeGenerator, input, activePolicy, ct);
         var tokenEstimate = Math.Max(1, (int)Math.Ceiling(normalized.Length / 4.0));
         return await store.UpdateChunkAsync(chunkId, normalized, embedding, tokenEstimate, !markReviewed, ct);
     }
@@ -594,10 +606,15 @@ public sealed partial class DocumentIngestionService(
         if (drafts.Count == 0)
             throw new InvalidOperationException($"No chunks generated after Re-OCR for page {pageNumber}.");
 
+        var pinned = embeddingTargetResolver is not null
+            ? await embeddingTargetResolver.PinAsync(ct)
+            : null;
+        var activeGenerator = pinned?.Generator ?? embeddingGenerator;
+        var activePolicy = pinned?.Policy ?? embeddingPolicy;
         var embeddings = await EmbeddingBatchExecutor.GenerateInBatchesAsync(
-            embeddingGenerator,
-            drafts.Select(d => EmbeddingText(doc.FileName, d)).ToArray(),
-            embeddingPolicy,
+            activeGenerator,
+            drafts.Select(d => EmbeddingText(doc.FileName, d, policyOverride: activePolicy)).ToArray(),
+            activePolicy,
             ct);
 
         var newChunks = new List<DocumentChunk>(drafts.Count);

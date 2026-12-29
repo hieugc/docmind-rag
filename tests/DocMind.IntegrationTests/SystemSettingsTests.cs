@@ -1,10 +1,13 @@
+using System.Collections.Concurrent;
 using System.Net;
 using System.Net.Http.Headers;
 using System.Net.Http.Json;
+using System.Net.Sockets;
 using System.Text;
 using System.Text.Json;
 using DocMind.Application.Abstractions;
 using DocMind.Domain.Models;
+using DocMind.Infrastructure.Auth;
 using DocMind.Infrastructure.Persistence;
 using DocMind.Infrastructure.Options;
 using Microsoft.EntityFrameworkCore;
@@ -418,20 +421,20 @@ public sealed class SystemSettingsTests
             Assert.True(snapshot.GetProperty("pendingReindexCount").GetInt32() >= 1);
         }
 
-        // Simulate a live non-startup ActiveEmbeddingSignature in system_settings to prove
-        // DocumentIngestionService resolves it dynamically instead of using the startup singleton.
+        // Altering ActiveEmbeddingSignature out-of-band without changing the actual pinned generator
+        // must NOT cause ingestion to stamp a mismatched signature onto Mock-generated vectors.
         await using (var sigScope = root.Services.CreateAsyncScope())
         {
             var sigDb = sigScope.ServiceProvider.GetRequiredService<DocMindDbContext>();
             await sigDb.SystemSettings
                 .Where(s => s.Id == DocMind.Domain.Entities.SystemSettings.SingletonId)
-                .ExecuteUpdateAsync(s => s.SetProperty(x => x.ActiveEmbeddingSignature, "Custom:live-switched:1536"));
+                .ExecuteUpdateAsync(s => s.SetProperty(x => x.ActiveEmbeddingSignature, "Custom:out-of-band:1536"));
             sigScope.ServiceProvider.GetRequiredService<ISystemSettingsProvider>().Invalidate();
         }
 
         Guid secondDocId;
         using (var form2 = new MultipartFormDataContent())
-        using (var content2 = new ByteArrayContent(Encoding.UTF8.GetBytes("# After Switch\n\nIndexed under live switched embedding.")))
+        using (var content2 = new ByteArrayContent(Encoding.UTF8.GetBytes("# After Switch\n\nIndexed under pinned Mock embedding.")))
         {
             content2.Headers.ContentType = new MediaTypeHeaderValue("text/markdown");
             form2.Add(content2, "file", "after-switch.md");
@@ -448,7 +451,334 @@ public sealed class SystemSettingsTests
             .Where(d => d.Id == secondDocId)
             .Select(d => d.EmbeddingSignature)
             .SingleAsync();
-        Assert.Equal("Custom:live-switched:1536", savedSig);
+        Assert.Equal("Mock:Mock:1536", savedSig);
+    }
+
+    [PostgresFact]
+    public async Task MidJobEmbeddingModelSwitch_LocksOriginalModelAndSignatureForEntireJob()
+    {
+        using var server = new LoopbackEmbeddingServer();
+        using var factory = new RoutedEmbeddingWebFactory(server.BaseUrl);
+        using var client = factory.CreateClient();
+
+        var switchCompleted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var switchTriggered = 0;
+        var smallNonProbeCalls = 0;
+        var largeNonProbeCallsDuringJob1 = 0;
+        var job1Complete = 0;
+        server.OnRequestAsync = async (model, inputs) =>
+        {
+            var isDimensionProbe = inputs.Length == 1 && inputs[0] == "dimension check";
+            if (isDimensionProbe) return;
+
+            if (model == "text-embedding-3-small")
+            {
+                var callNum = Interlocked.Increment(ref smallNonProbeCalls);
+                // Trigger a live switch from small -> large AFTER the first embedding batch has run
+                // and BEFORE subsequent chunk batches run inside Job 1.
+                if (callNum == 2 && Interlocked.Exchange(ref switchTriggered, 1) == 0)
+                {
+                    using var switchRes = await client.PutAsJsonAsync("/api/admin/settings", new
+                    {
+                        embeddingProvider = "OpenAI",
+                        embeddingModel = "text-embedding-3-large",
+                        confirmReindex = true
+                    });
+                    Assert.Equal(HttpStatusCode.OK, switchRes.StatusCode);
+                    switchCompleted.TrySetResult();
+                }
+            }
+            else if (model == "text-embedding-3-large" && Volatile.Read(ref job1Complete) == 0)
+            {
+                Interlocked.Increment(ref largeNonProbeCallsDuringJob1);
+            }
+        };
+
+        var markdown1 = string.Join("\n\n",
+            "# Alpha\n\nALPHA-SECTION " + new string('a', 600),
+            "# Beta\n\nBETA-SECTION " + new string('b', 600),
+            "# Gamma\n\nGAMMA-SECTION " + new string('c', 600));
+
+        Guid doc1Id;
+        using (var form = new MultipartFormDataContent())
+        using (var content = new ByteArrayContent(Encoding.UTF8.GetBytes(markdown1)))
+        {
+            content.Headers.ContentType = new MediaTypeHeaderValue("text/markdown");
+            form.Add(content, "file", "mid-job-switch-1.md");
+            var upload = await client.PostAsync("/api/documents", form);
+            Assert.Equal(HttpStatusCode.Accepted, upload.StatusCode);
+            var body = await upload.Content.ReadFromJsonAsync<JsonElement>();
+            doc1Id = body.GetProperty("id").GetGuid();
+            await WaitForJobReadyAsync(client, body.GetProperty("jobId").GetString()!);
+        }
+
+        await switchCompleted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        Volatile.Write(ref job1Complete, 1);
+        Assert.True(smallNonProbeCalls >= 4, $"Expected >= 4 small-model batch calls in Job 1, got {smallNonProbeCalls}.");
+        Assert.Equal(0, largeNonProbeCallsDuringJob1);
+
+        await using (var scope1 = factory.Services.CreateAsyncScope())
+        {
+            var db1 = scope1.ServiceProvider.GetRequiredService<DocMindDbContext>();
+            var doc1 = await db1.Documents.IgnoreQueryFilters().SingleAsync(d => d.Id == doc1Id);
+            var doc1Chunks = await db1.Chunks.IgnoreQueryFilters().Where(c => c.DocumentId == doc1Id).ToListAsync();
+            var doc1Nodes = await db1.Nodes.IgnoreQueryFilters().Where(n => n.DocumentId == doc1Id).ToListAsync();
+
+            Assert.Equal("OpenAI:text-embedding-3-small:1536", doc1.EmbeddingSignature);
+            Assert.True(doc1Chunks.Count >= 3, $"Expected >= 3 chunks to span multiple batches, got {doc1Chunks.Count}.");
+            Assert.All(doc1Chunks, c =>
+            {
+                var vec = c.Embedding!.ToArray();
+                Assert.Equal(1f, vec[0]);
+                Assert.Equal(0f, vec[1]);
+            });
+            Assert.All(doc1Nodes.Where(n => n.SummaryEmbedding is not null), n =>
+            {
+                var vec = n.SummaryEmbedding!.ToArray();
+                Assert.Equal(1f, vec[0]);
+                Assert.Equal(0f, vec[1]);
+            });
+        }
+
+        // Next job started AFTER the live switch must pin text-embedding-3-large and store its vectors + signature.
+        Guid doc2Id;
+        using (var form2 = new MultipartFormDataContent())
+        using (var content2 = new ByteArrayContent(Encoding.UTF8.GetBytes("# Post Switch\n\nDELTA-SECTION post-switch content.")))
+        {
+            content2.Headers.ContentType = new MediaTypeHeaderValue("text/markdown");
+            form2.Add(content2, "file", "mid-job-switch-2.md");
+            var upload2 = await client.PostAsync("/api/documents", form2);
+            Assert.Equal(HttpStatusCode.Accepted, upload2.StatusCode);
+            var body2 = await upload2.Content.ReadFromJsonAsync<JsonElement>();
+            doc2Id = body2.GetProperty("id").GetGuid();
+            await WaitForJobReadyAsync(client, body2.GetProperty("jobId").GetString()!);
+        }
+
+        await using var scope2 = factory.Services.CreateAsyncScope();
+        var db2 = scope2.ServiceProvider.GetRequiredService<DocMindDbContext>();
+        var doc2 = await db2.Documents.IgnoreQueryFilters().SingleAsync(d => d.Id == doc2Id);
+        var doc2Chunks = await db2.Chunks.IgnoreQueryFilters().Where(c => c.DocumentId == doc2Id).ToListAsync();
+        Assert.Equal("OpenAI:text-embedding-3-large:1536", doc2.EmbeddingSignature);
+        Assert.NotEmpty(doc2Chunks);
+        Assert.All(doc2Chunks, c =>
+        {
+            var vec = c.Embedding!.ToArray();
+            Assert.Equal(0f, vec[0]);
+            Assert.Equal(1f, vec[1]);
+        });
+    }
+
+    [PostgresFact]
+    public async Task UnsignedLegacyDocument_RequiresConfirmReindex_AndExcludedFromVectorSearchOnceActiveSignatureSet()
+    {
+        using var root = new DocMindWebFactory();
+        using var client = root.CreateClient();
+
+        Guid legacyDocId;
+        Guid signedDocId;
+        var extraDocIds = new List<Guid>();
+
+        async Task<Guid> UploadAsync(string name, string text)
+        {
+            using var form = new MultipartFormDataContent();
+            using var content = new ByteArrayContent(Encoding.UTF8.GetBytes(text));
+            content.Headers.ContentType = new MediaTypeHeaderValue("text/markdown");
+            form.Add(content, "file", name);
+            var res = await client.PostAsync("/api/documents", form);
+            Assert.Equal(HttpStatusCode.Accepted, res.StatusCode);
+            var body = await res.Content.ReadFromJsonAsync<JsonElement>();
+            await WaitForJobReadyAsync(client, body.GetProperty("jobId").GetString()!);
+            return body.GetProperty("id").GetGuid();
+        }
+
+        legacyDocId = await UploadAsync("legacy-unsigned.md", "# Legacy\n\nLegacy unsigned vector policy.");
+        signedDocId = await UploadAsync("signed-active.md", "# Signed\n\nActive signed vector policy.");
+        // Add 2 more signed docs so RouteDocumentScoresAsync (> 3 docs) is also exercised.
+        extraDocIds.Add(await UploadAsync("extra-1.md", "# Extra 1\n\nAdditional reference alpha."));
+        extraDocIds.Add(await UploadAsync("extra-2.md", "# Extra 2\n\nAdditional reference beta."));
+
+        // Simulate legacy pre-migration state: EmbeddingSignature = NULL on legacyDocId, ActiveEmbeddingSignature = NULL.
+        Guid notebookId;
+        float[] queryVector;
+        await using (var setupScope = root.Services.CreateAsyncScope())
+        {
+            var db = setupScope.ServiceProvider.GetRequiredService<DocMindDbContext>();
+            await db.Documents.IgnoreQueryFilters()
+                .Where(d => d.Id == legacyDocId)
+                .ExecuteUpdateAsync(s => s.SetProperty(d => d.EmbeddingSignature, (string?)null));
+            var legacyChunk = await db.Chunks.IgnoreQueryFilters()
+                .Include(c => c.Document)
+                .FirstAsync(c => c.DocumentId == legacyDocId);
+            notebookId = legacyChunk.Document!.NotebookId;
+            queryVector = legacyChunk.Embedding!.ToArray();
+
+            // Before any switch (ActiveEmbeddingSignature == null), unsigned legacy docs stay searchable.
+            var store = setupScope.ServiceProvider.GetRequiredService<IDocumentStore>();
+            var beforeHits = await store.HybridSearchAsync("Legacy unsigned", queryVector, 5,
+                notebookId: notebookId, vectorOnly: true);
+            Assert.Contains(beforeHits, h => h.DocumentId == legacyDocId);
+        }
+
+        // Switching/locking active embedding model must reject without confirmReindex because unsigned doc exists.
+        using (var blockedRes = await client.PutAsJsonAsync("/api/admin/settings", new
+        {
+            embeddingProvider = "Mock",
+            embeddingModel = "Mock",
+            confirmReindex = false
+        }))
+        {
+            Assert.Equal(HttpStatusCode.BadRequest, blockedRes.StatusCode);
+        }
+
+        using (var okRes = await client.PutAsJsonAsync("/api/admin/settings", new
+        {
+            embeddingProvider = "Mock",
+            embeddingModel = "Mock",
+            confirmReindex = true
+        }))
+        {
+            Assert.Equal(HttpStatusCode.OK, okRes.StatusCode);
+            var snapshot = await okRes.Content.ReadFromJsonAsync<JsonElement>();
+            Assert.Equal("Mock:Mock:1536", snapshot.GetProperty("activeEmbeddingSignature").GetString());
+            Assert.True(snapshot.GetProperty("pendingReindexCount").GetInt32() >= 1);
+        }
+
+        // Once ActiveEmbeddingSignature is set, unsigned legacy docs must be excluded from ALL vector search paths.
+        await using (var verifyScope = root.Services.CreateAsyncScope())
+        {
+            var store = verifyScope.ServiceProvider.GetRequiredService<IDocumentStore>();
+            var treeStore = verifyScope.ServiceProvider.GetRequiredService<IDocumentTreeStore>();
+            var vectorHits = await store.HybridSearchAsync("Legacy unsigned", queryVector, 5,
+                notebookId: notebookId, vectorOnly: true);
+            Assert.DoesNotContain(vectorHits, h => h.DocumentId == legacyDocId);
+            Assert.Contains(vectorHits, h => h.DocumentId == signedDocId || extraDocIds.Contains(h.DocumentId));
+
+            var summaryHits = await treeStore.SearchSummariesAsync(queryVector, new RetrievalScope(notebookId, null, null, null), 5);
+            Assert.DoesNotContain(summaryHits, h => h.DocumentId == legacyDocId);
+
+            var routed = await treeStore.RouteDocumentScoresAsync("Legacy unsigned", queryVector,
+                new RetrievalScope(notebookId, null, null, null), 4);
+            Assert.DoesNotContain(routed, r => r.DocumentId == legacyDocId);
+        }
+    }
+
+    private sealed class RoutedEmbeddingWebFactory(string openAiBaseUrl) : WebApplicationFactory<Program>
+    {
+        protected override void ConfigureWebHost(IWebHostBuilder builder)
+        {
+            TestPostgresDatabase.ConfigureWebHost(builder, enforcedAuth: false);
+            builder.UseSetting("Providers:OpenAI:ApiKey", "test-openai-key");
+            builder.UseSetting("Providers:OpenAI:BaseUrl", $"{openAiBaseUrl}/v1");
+            builder.UseSetting("Embedding:Provider", "OpenAI");
+            builder.UseSetting("Embedding:Model", "text-embedding-3-small");
+            builder.UseSetting("Embedding:MaxBatchInputs", "1");
+            builder.UseSetting("Embedding:Dimensions", "1536");
+        }
+    }
+
+    private sealed class LoopbackEmbeddingServer : IDisposable
+    {
+        private readonly HttpListener _listener;
+        private readonly CancellationTokenSource _cts = new();
+        private readonly Task _loop;
+        public string BaseUrl { get; }
+        public Func<string, string[], Task>? OnRequestAsync { get; set; }
+
+        public LoopbackEmbeddingServer()
+        {
+            int port;
+            using (var tcp = new TcpListener(IPAddress.Loopback, 0))
+            {
+                tcp.Start();
+                port = ((IPEndPoint)tcp.LocalEndpoint).Port;
+            }
+
+            BaseUrl = $"http://127.0.0.1:{port}";
+            _listener = new HttpListener();
+            _listener.Prefixes.Add($"{BaseUrl}/");
+            _listener.Start();
+            _loop = Task.Run(ServeAsync);
+        }
+
+        private async Task ServeAsync()
+        {
+            while (!_cts.IsCancellationRequested)
+            {
+                HttpListenerContext ctx;
+                try { ctx = await _listener.GetContextAsync(); }
+                catch (HttpListenerException) { break; }
+                catch (ObjectDisposedException) { break; }
+
+                // Dispatch concurrently so OnRequestAsync can call PUT /api/admin/settings,
+                // which triggers a dimension probe request back to this loopback server.
+                _ = Task.Run(() => HandleContextAsync(ctx));
+            }
+        }
+
+        private async Task HandleContextAsync(HttpListenerContext ctx)
+        {
+            try
+            {
+                using var reader = new StreamReader(ctx.Request.InputStream, Encoding.UTF8);
+                var body = await reader.ReadToEndAsync(_cts.Token);
+                using var json = JsonDocument.Parse(body);
+                var model = json.RootElement.TryGetProperty("model", out var m) ? m.GetString() ?? "" : "";
+                var inputs = new List<string>();
+                if (json.RootElement.TryGetProperty("input", out var inputEl))
+                {
+                    if (inputEl.ValueKind == JsonValueKind.Array)
+                    {
+                        foreach (var item in inputEl.EnumerateArray())
+                            inputs.Add(item.ValueKind == JsonValueKind.String ? item.GetString() ?? "" : item.GetRawText());
+                    }
+                    else if (inputEl.ValueKind == JsonValueKind.String)
+                    {
+                        inputs.Add(inputEl.GetString() ?? "");
+                    }
+                }
+
+                if (OnRequestAsync is not null)
+                    await OnRequestAsync(model, inputs.ToArray());
+
+                var isLarge = model.Contains("large", StringComparison.OrdinalIgnoreCase);
+                var vector = new float[1536];
+                if (isLarge) vector[1] = 1f;
+                else vector[0] = 1f;
+
+                var data = inputs.Select((_, idx) => new
+                {
+                    @object = "embedding",
+                    index = idx,
+                    embedding = vector
+                }).ToArray();
+
+                var payload = JsonSerializer.Serialize(new
+                {
+                    @object = "list",
+                    data,
+                    model,
+                    usage = new { prompt_tokens = inputs.Count * 8, total_tokens = inputs.Count * 8 }
+                });
+                var bytes = Encoding.UTF8.GetBytes(payload);
+                ctx.Response.StatusCode = 200;
+                ctx.Response.ContentType = "application/json";
+                ctx.Response.ContentLength64 = bytes.Length;
+                await ctx.Response.OutputStream.WriteAsync(bytes, _cts.Token);
+                ctx.Response.Close();
+            }
+            catch
+            {
+                try { ctx.Response.StatusCode = 500; ctx.Response.Close(); } catch { }
+            }
+        }
+
+        public void Dispose()
+        {
+            _cts.Cancel();
+            try { _listener.Stop(); _listener.Close(); } catch { }
+            try { _loop.Wait(TimeSpan.FromSeconds(2)); } catch { }
+            _cts.Dispose();
+        }
     }
 
     private static async Task WaitForJobReadyAsync(HttpClient client, string jobId)
