@@ -15,6 +15,7 @@ DocMind is a document research workspace with scoped retrieval, verifiable citat
   - `0:29` **Adaptive 3-Tier RAG & Citations** ([`docmind-rag-workflow.html`](docs/diagrams/docmind-rag-workflow.html), Form 1040 bbox auto-scroll, Tier-1 natural-language SQL totals, scoped Tier-2 XML XPath, Layer-1 TEI `MinScore` Hard Abstention)
   - `1:03` **Studio Mindmap, Audio Overview & Notes** (`Pin to Note`, Mermaid mindmap, two-host Audio script with Web Speech fallback)
   - `1:14` **Calibrated Eval, Settings & Account Quotas** (`76.0%` Recall@5 · `84.6%` Citation Accuracy · `90.0%` Faithfulness · `100%` Judge Coverage, decoupled providers, `demo.showcase@docmind.local`)
+- **[Live Test V3 Zero-Overlap E2E Walkthrough (MP4, 720p · 112s · 1.58 MB)](docs/images/live-test-v3-walkthrough.mp4)** — 84-frame browser verification across 4 brand-new domains (`23` fresh files, `0` SHA-256 overlap with V1/V2: multi-currency `EUR`/`JPY` FX, `VNI-Times`, skewed/180°/blurred scans & `.png` inline preview, `IRS Form SS-4`, `arXiv ReAct`, `NIST CSF 2.0`, 6 Solar EPC OCR edge cases, and Admin `/manage`)
 - **Verified Demo API Cost (`Dec 2026` OpenAI Ledger):** **`$0.85`** total spend across **`1,574,930` tokens** and **`1,091` requests** (`gpt-4.1-mini` Chat/Vision OCR + `text-embedding-3-small`, `6.8%` prompt cache hit rate; stage/text SHA-256 caching + Tier-1 SQL + Layer-1 TEI abstention + pre-Stage-1 `1..20` PDF page capping).
 
 ## Run the demo
@@ -407,6 +408,35 @@ Calibrated A/B results (`corpus-10-result.json` before routing/prompt/TEI tuning
 
 All `5/5` functional checks and `5/5` unanswerable trap queries passed (`2/5 -> 5/5`), with `0/25` false refusals (`Trap #1` `0.003475` and `Trap #3` `0.002606` triggered Layer-1 Hard Abstention; domain-adjacent traps passed via Layer-2 `chat.answer v2` refusal). [Calibrated 10-corpus results](docs/benchmarks/corpus-10-calibrated-result.json)
 
+### Live E2E Multi-Domain Acceptance Benchmarks (V2 & V3, Dec 2026)
+
+Beyond fixed evaluation suites, end-to-end browser stress runs validate ingestion, OCR edge cases, deterministic FX/SQL tables, streaming UX, and server-side token revocation against live `OpenAI gpt-4.1-mini` + `text-embedding-3-small` + ARM64 TEI (`bge-reranker-v2-m3`) + `doclayout_yolo.onnx` + PostgreSQL 17 `pgvector`.
+
+| Run | Commit | Corpus & Overlap | Indexing | Live Query & Edge-Case Score | Key UX / Security Gates |
+| --- | --- | --- | --- | --- | --- |
+| **Live V2** | `2e30098` | `21` files across 4 domains (HR/TCVN3/USD quotes, scans/password/0-byte, IRS W-9 + Lewis RAG + NIST AI RMF, 6 edge traps) | `20/20` valid `v1 Active` + `2/2` upload guards | `20/24` PASS · `3` PARTIAL · `1` FAIL (`6/6` OCR edge cases) | Surfaced `L1`–`L8` defects (all remediated in `33ff9ca` and re-verified `8/8` PASS) |
+| **Live V3** ([MP4](docs/images/live-test-v3-walkthrough.mp4)) | `33ff9ca` | `23` brand-new files across 4 fresh domains (`0` filename & `0` SHA-256 collisions vs V1/V2) | `21/21` valid `v1 Active` + `2/2` upload guards *(1 batch job stalled on `0x00`, succeeded on retry)* | `21/24` PASS · `3` PARTIAL · `0` FAIL (`TTFT 539–1,747 ms`) | `7/8` V2 remediation gates PASS (`L1`, `L2`, `L4` `5/5` DB revocations, `L5` `282 ms` Stop abort, `L6` `0` literal `<br>`/`---`, `L7` auto-redirect, `L8` collapsed pills) |
+
+**Live V3 Per-Domain Breakdown (`33ff9ca`):**
+
+| Case | Fresh V3 Domain & Sources | Result | Verified Highlights & Observed Gaps |
+| --- | --- | --- | --- |
+| **Case 1** | MedSupply cold-chain (`arXiv:2104.14357 BlockColdChain`, multi-sheet `.xlsx` with `EUR`/`JPY`/`GBP` + blank cell, `VNI-Times` `.docx`, 5-page 45-SKU PDF, JP-VN PDF, adjustment PDF) | **8/8 PASS** | Exact `L1` regional totals (`82M` / `48.5M` with blank cell / `99M` / `40M`); live `L2` DB FX (`EUR 27,800` + `JPY 172` = `82,612,000 VND`, `UK-901` GBP excluded); `VNI-Times` decoded; Multi-SKU 3-page bbox verified; CJK (`温度管理手順`/`校正証明書`) exact. *Gap:* `"Xin chào bạn!"` missed the `0 ms` greeting fast-path (`1,158 ms`). |
+| **Case 2** | Port & customs scans (3.2° skewed 2-page bill, 180° inverted cert, noisy `.png` weighbridge, blurred grayscale manifest, AES-256 password PDF, 0-byte `.csv`) | **4/4 PASS** + **2/2 Guards** | Client blocked `0-byte` CSV with zero API call; password PDF returned friendly error without blocking peers; all 4 scan queries exact (`4,825.60 EUR`, `CERT-2027-K9`/`99.4%`, `24,530 kg` + inline `.png` preview, `SEAL-HP-99105`). *Gap (P1):* one batch job hit `PostgresException 22021` (`0x00` NUL byte in OCR output) and double-failed in its `catch` block before `ChangeTracker.Clear()`. |
+| **Case 3** | Fresh public standards (`IRS Form SS-4 Rev. Dec 2026`, `arXiv:2210.03629 ReAct`, `NIST CSF 2.0`, CSF 2.0 budget `.xlsx`, governance `.md`) | **5/6 PASS**, **1 PARTIAL** | `0` `RepetitionLoop` on dense SS-4 checkboxes; ReAct `+34%`/`+10%` + Abstract PDF bbox; NIST CSF 2.0 6 Functions + Excel↔MD over-budget owners exact; `L6` clean table/`<hr>`/`<ol>` + 👍 persisted across `F5`; `L5` Stop aborted stream in `282 ms`. *Gap (P1):* `Q3.1` retrieved all `5/5` files (`L3`), but an extra planner `search_documents` step flooded `132` chunks so `gpt-4.1-mini` summarized only `2/5` files. |
+| **Case 4 & `/manage`** | 6 Solar EPC OCR edge cases (scale `nghìn VND` + VAT 8% footnote, page 1 `cuộn 100m` vs page 2 `1m`, strikethrough/`SUPERSEDED`, hidden PDF text trap, blank p.2 + rotated 90° p.3 + physical p.4 `Phụ lục C-2`, red stamp + signature + barcode + QR) & Admin Console | **4/6 PASS**, **2 PARTIAL** + **Admin PASS** | Unit shift, hidden-layer trap (`785.000` beat `210.000`), rotated p.3 + physical `Page 4 of 4` citation click, and `4/4` visual elements (red stamp `ĐÃ THẨM ĐỊNH / VERIFIED EPC · 2027`, signature `Lê Minh Tuấn`, barcode `8938509912345`, QR `EPC-2027-VN-088`, `12/12` Inspector regions, `0` noise) all passed; Admin `L7` auto-redirect & `5/5` DB token revocations passed. *Gaps:* bottom-margin VAT 8% footnote (`Q4.1`) dropped as YOLO `abandon`; double-struck `8` in superseded bid read as `9` (`Q4.3`, valid `1.62B` bid exact). |
+
+### Automated Verification Gate (`scripts/verify.sh` on `33ff9ca`)
+
+| Suite | Result | Details |
+| --- | --- | --- |
+| .NET 10 Release Build | **PASS** | `0 Warning(s), 0 Error(s)` |
+| `DocMind.UnitTests` | **226 / 226 PASS** | `0 failed, 0 skipped` (architecture guardrails, XY-Cut, chunking, FX/table logic, VNI/TCVN3) |
+| `DocMind.IntegrationTests` (PostgreSQL 17 `pgvector`) | **356 PASS · 7 SKIP** | `0 failed`; 7 skips are optional external host fixtures (`MinIO`, `LibreOffice`, `AdaptivePdf` x2, `PdfRegion` x2, `TimeClocks`) |
+| Next.js `web/` (`pnpm lint`, `typecheck`, `test:contracts`, `build`, `build:cloudflare`, `legacy-scan`) | **51 / 51 PASS** | `0` ESLint errors/warnings, `0` `modern-web-guidance legacy-scan` findings |
+| Cloudflare Worker (`cloudflare/`) | **31 / 31 PASS** | `tsc --noEmit` + D1/FTS5/Vectorize/proxy contract suite |
+| **Total Automated Tests** | **664 PASS** | `0 failed` across backend, frontend, and edge worker |
+
 ## PostgreSQL migrations
 
 Only Development migrates on startup by default. A missing or empty override
@@ -433,7 +463,7 @@ connectivity and vector availability only. It cannot confirm schema currency.
 ## Documentation and verification
 
 - [System Architecture Diagram (HTML)](docs/diagrams/docmind-architecture.html) · [3-Tier RAG Workflow (HTML)](docs/diagrams/docmind-rag-workflow.html) · [PDF Ingestion Workflow (HTML)](docs/diagrams/docmind-pdf-ingestion.html)
-- [Product Showcase Video (1080p MP4)](docs/images/docmind-showcase.mp4) · [Highlight Preview (GIF)](docs/images/docmind-showcase.gif) · [Demo Script](docs/DEMO-SCRIPT.md)
+- [Product Showcase Video (1080p MP4)](docs/images/docmind-showcase.mp4) · [Live Test V3 Walkthrough (720p MP4)](docs/images/live-test-v3-walkthrough.mp4) · [Highlight Preview (GIF)](docs/images/docmind-showcase.gif) · [Demo Script](docs/DEMO-SCRIPT.md)
 - [Live Feature Inventory (`docs/FEATURES.md`)](docs/FEATURES.md)
 - [Specification](docs/SPEC.md)
 - [Business Specification (v3.1 Invariants)](docs/BUSINESS-SPEC.md)
