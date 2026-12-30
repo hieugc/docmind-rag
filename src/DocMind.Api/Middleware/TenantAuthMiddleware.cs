@@ -117,12 +117,13 @@ public static class TenantAuthMiddlewareExtensions
                     return;
                 }
 
-                // Step 2: Whenever Origin is present, it MUST match host origin or Cors:AllowedOrigins
-                // (never bypassed by Sec-Fetch-Site).
+                // Step 2: Whenever Origin is present, it MUST match host origin or the effective allowed origins
+                // (including the Development localhost:3000 fallback matching Program.cs CORS; never bypassed by Sec-Fetch-Site).
                 if (context.Request.Headers.TryGetValue("Origin", out var originHeader) && !string.IsNullOrWhiteSpace(originHeader))
                 {
                     var config = context.RequestServices.GetRequiredService<IConfiguration>();
-                    var allowed = config.GetSection("Cors:AllowedOrigins").Get<string[]>() ?? [];
+                    var env = context.RequestServices.GetRequiredService<IWebHostEnvironment>();
+                    var allowed = ResolveAllowedOrigins(config, env);
                     var originVal = originHeader.ToString().TrimEnd('/');
                     var hostOrigin = $"{context.Request.Scheme}://{context.Request.Host}";
                     if (!originVal.Equals(hostOrigin, StringComparison.OrdinalIgnoreCase)
@@ -175,4 +176,18 @@ public static class TenantAuthMiddlewareExtensions
 
     private static bool IsStateChangingMethod(string method)
         => HttpMethods.IsPost(method) || HttpMethods.IsPut(method) || HttpMethods.IsPatch(method) || HttpMethods.IsDelete(method);
+
+    /// <summary>
+    /// Resolves effective allowed origins shared by both CORS policy and cookie CSRF origin checks.
+    /// Outside Development, returns an empty list when <c>Cors:AllowedOrigins</c> is unset (fail-closed).
+    /// </summary>
+    internal static string[] ResolveAllowedOrigins(IConfiguration config, IHostEnvironment env)
+    {
+        var configured = config.GetSection("Cors:AllowedOrigins").Get<string[]>();
+        if (configured is { Length: > 0 })
+            return configured;
+        return env.IsDevelopment()
+            ? ["http://localhost:3000", "http://127.0.0.1:3000"]
+            : [];
+    }
 }

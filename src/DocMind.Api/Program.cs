@@ -76,13 +76,7 @@ builder.Services.Configure<FormOptions>(o => o.MultipartBodyLengthLimit = maxUpl
 
 builder.Services.AddOpenApi();
 builder.Services.AddDocMindServices(builder.Configuration);
-var allowedOrigins = builder.Configuration.GetSection("Cors:AllowedOrigins").Get<string[]>();
-if (allowedOrigins is null || allowedOrigins.Length == 0)
-{
-    allowedOrigins = builder.Environment.IsDevelopment()
-        ? ["http://localhost:3000", "http://127.0.0.1:3000"]
-        : [];
-}
+var allowedOrigins = TenantAuthMiddlewareExtensions.ResolveAllowedOrigins(builder.Configuration, builder.Environment);
 
 builder.Services.AddCors(options =>
 {

@@ -212,6 +212,33 @@ public sealed class SecurityWave1HardeningTests
         Assert.Contains("samesite=lax", setCookie, StringComparison.OrdinalIgnoreCase);
     }
 
+    [PostgresFact]
+    public async Task CsrfGuard_DevelopmentFallback_AllowsLocalhost3000Origin_AndBlocksUntrustedOrigin()
+    {
+        using var root = new EnforcedAuthWebFactory().WithWebHostBuilder(b =>
+            b.UseEnvironment(Environments.Development));
+        using var client = root.CreateClient(new WebApplicationFactoryClientOptions { HandleCookies = true });
+
+        var login = await client.PostAsJsonAsync("/api/auth/admin/login", new { adminKey = "test-admin-key" });
+        Assert.Equal(HttpStatusCode.OK, login.StatusCode);
+
+        using var devOriginReq = new HttpRequestMessage(HttpMethod.Post, "/api/notebooks")
+        {
+            Content = JsonContent.Create(new { title = "Dev Origin Notebook" })
+        };
+        devOriginReq.Headers.Add("Origin", "http://localhost:3000");
+        var devOriginResp = await client.SendAsync(devOriginReq);
+        Assert.Equal(HttpStatusCode.Created, devOriginResp.StatusCode);
+
+        using var evilOriginReq = new HttpRequestMessage(HttpMethod.Post, "/api/notebooks")
+        {
+            Content = JsonContent.Create(new { title = "Evil Origin Notebook" })
+        };
+        evilOriginReq.Headers.Add("Origin", "https://evil.example");
+        var evilOriginResp = await client.SendAsync(evilOriginReq);
+        Assert.Equal(HttpStatusCode.Forbidden, evilOriginResp.StatusCode);
+    }
+
     private sealed class TestClientIpStartupFilter : IStartupFilter
     {
         public Action<IApplicationBuilder> Configure(Action<IApplicationBuilder> next) => app =>
