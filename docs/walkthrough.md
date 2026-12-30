@@ -1497,3 +1497,46 @@ Baseline `3bca1e7`. Approved order: A (quote evidence and compatibility), then B
 - **Change scope (Docs & Media only — `Red = N/A`, no runtime code or EF model edits):**
   - Executed Live Test V3 across 4 brand-new isolated accounts (`qa-v3-{medsupply,scans,public,edge}@docmind.local`) and 23 fresh files (`test-corpus/notebooks-v3/`, gitignored, verified `0` filename collisions and `0` SHA-256 collisions against all V1/V2 corpora) with `EUR -> VND = 27,800`, `JPY -> VND = 172` (effective `2027-01-15`), and omitted `GBP/VND`.
   - Copied the 720p 84-frame V3 walkthrough recording to `docs/images/live-test-v3-walkthrough.mp4` (`112s`, `1.58 MB`) and updated `README.md` with Live E2E Multi-Domain Acceptance Benchmarks (V2 & V3), per-case V3 results, the 4 newly identified live findings (`0x00` NUL-byte ingestion job stall, `Q3.1` 132-chunk planner over-fetch, `Q4.1` bottom-margin footnote `abandon`, `Q1.1` `"Xin chào bạn!"` greeting fast-path miss), and the `664`-test `scripts/verify.sh` verification gate summary.
+
+### Live Test V3 remediation — Wave 1 and Wave 2A (2026-12-30)
+
+Base commit `5f9e7f7b3d60e3d194f099507a235ba383e66e55`. Backend only. The chat API, prompt registry, EF model and migrations are unchanged.
+
+- **Ingestion and recovery.** Strip NUL before Unicode composition, summary truncation, numeric inference and JSON serialization. Clean sheet names and section titles on parsed segments as well as tree nodes because chunks store their own copies. After a failed finalization, clear tracked writes before locking the job again. A stale lease still cannot end the job.
+- **Notebook overview.** Check all scoped filenames before applying the planner's 20-source cap. A recognized inventory request goes directly to scoped summaries in filename and document ID order. The answer prompt gets one summary per file, with scoped passage fallback. Citations retain their original proof chunks. Unknown terms, file references and additional questions go through normal planning. Preserve all three steps when a mixed plan is full. Exact standalone greetings now include “Xin chào bạn!” and “Hello there!”.
+- **OCR tables.** Group table regions by page and sheet or figure identity. Read legacy figures with table metadata using the same classification in tree expansion and a case-insensitive PostgreSQL predicate in the scoped planner query. After parallel or serial branch fusion, use only table anchors, count existing evidence against the budget and restore missing rows of the same document and node in reading order. A disabled full-context shortcut retains the existing 4,096-token tree budget.
+
+#### Regression evidence
+
+The following commands used .NET 10 Release builds and disposable PostgreSQL databases. The shell supplied `DOCMIND_TEST_POSTGRES` and the design-time connection through the environment. Chat, embeddings and reranking used deterministic test doubles.
+
+```bash
+dotnet test tests/DocMind.UnitTests --configuration Release --filter "FullyQualifiedName~V3Wave1And2A"
+dotnet test tests/DocMind.IntegrationTests --configuration Release --filter "FullyQualifiedName~V3Wave1And2A"
+dotnet ef migrations has-pending-model-changes --project src/DocMind.Infrastructure --configuration Release --no-build
+bash scripts/verify.sh backend
+git diff --check
+git diff --cached --check
+```
+
+Before the backend edits, both test projects compiled. Unit tests had 8 assertion failures and 2 passes. Integration tests had 11 assertion failures and 1 pass. Neither suite skipped a focused test.
+
+| Regression test | Observed before the fix | Verified result |
+| --- | --- | --- |
+| `FinalizePersistsCleanDecodedSummaryTitleAndSpreadsheet` and `IngestCleansChunkTitleAndSheetAlongsideTreeAndProfile` | PostgreSQL rejected escaped NUL in JSONB with `22P05` and literal NUL in text with `22021`. | The job reached `Ready`. Reads returned clean summary, category, tags, headers, values, titles and sheet metadata. |
+| `FailRecoversAfterRollbackWithoutSavingDirtyEntitiesOrReplacingV1` and `FailCleansErrorForBothJobAndDocument` | Recording failure retried the invalid write, or failed on a NUL in the error itself. | v2 reached `Failed` on attempt 1. v1 stayed active with its original evidence. |
+| `PureInventoryBypassesPlannerRerankerAndFullContextButStillStreamsFiveSummaries` and `NamedOverviewChecksBeyondTwentyPlannerSources` | One planner call for a pure request. The file-21 query returned 21 files. | With 30 chunks and a 40,000-token budget, 5 ordered summaries reached the chat prompt, with citations 1–5, zero planner, table and reranker calls, and 0 ms reranking. The named query returned only file 21. |
+| `OnlyWholeGreetingsTakeTheShortcut` and `GreetingsSkipRetrievalAndGeneration` | Both new greetings missed the shortcut. | Both bypassed retrieval and generation. A greeting followed by a question remained a query. |
+| `LegacyTableHasPriorityAndDoesNotExpandIntoAdjacentProse` and `PlannerAndExpansionRecognizeLegacyTableBeyondOrdinaryRadius` | A prose neighbor consumed the available slot and the planner missed a legacy table. | Table rows took priority. All 12 scoped rows were reachable beyond the prose radius of 8. |
+| `FusionRestoresMissingRowsOfNewTable` and `FusionRestoresMissingRowsOfLegacyFigure` | Three branches at top K 5 produced rows 7 and 6. | Both cases returned 5, 6, 7 exactly once. With a spent budget only the two direct hits remained. |
+
+Two further assertions failed during review. `MixedOverviewDoesNotEvictCalculationFromAFullPlannerSchedule` observed zero calls to the third calculation step. `InventoryCanSpecifySummaryLengthOrLanguageWithoutRequestingSpecificEvidence` observed `FullContext` for a summary length instruction. Both passed after routing changes. `InventoryFallsBackToScopedEvidenceWhenSelectedNodeHasNoSummary` also verified that the root summary and unselected sibling stayed out of the prompt.
+
+#### Final verification
+
+- Focused runs passed all 10 unit and 15 integration tests with zero failures and zero skips. EF reported no changes since the last migration.
+- The final backend gate exited 0. The Release build had 0 warnings and 0 errors. Unit tests had 236 passes, 0 failures and 0 skips. Integration tests had 371 passes, 0 failures and 7 optional skips.
+- The skipped fixtures were MinIO (1), the legacy DOC and soffice converter fixture (5 across ingestion, adaptive PDF and PDF regions), and the local TimeClocks PDF (1).
+- Both Git whitespace checks passed. No credential files were staged.
+
+The 5-file overview and SS-4 row checks demonstrate the inputs sent to a scripted chat model. Live V3 answer quality remains unverified. A new phrasing outside the inventory vocabulary falls back to the planner. Layout and OCR losses, TEI benchmarking and the F5 user experience remain scheduled separately.

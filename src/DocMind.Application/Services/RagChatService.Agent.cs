@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Text.RegularExpressions;
 using DocMind.Application.Abstractions;
 using DocMind.Domain.Models;
 
@@ -31,32 +32,51 @@ public sealed partial class RagChatService
     }
 
     private sealed record Collected(IReadOnlyList<RetrievalResult> Hits, RetrievalMetrics Metrics,
-        StructuredTableAnswer? Exact, IReadOnlyList<string> Missing, string? TableCalculation);
+        StructuredTableAnswer? Exact, IReadOnlyList<string> Missing, string? TableCalculation, bool SummaryOnly = false);
 
     private async Task<Collected> CollectAsync(string query, RetrievalScope scope, int topK, int fullBudget, CancellationToken ct)
     {
         using var activity = DocMindTelemetry.ActivitySource.StartActivity("retrieval.agent");
         var watch = Stopwatch.StartNew();
         var catalog = store as IAgentDocumentStore;
+        var isOverviewIntent = catalog is not null && IsNotebookOverviewQuery(query);
+        var mentionsSpecificFile = false;
+        if (isOverviewIntent && catalog is not null)
+        {
+            // The planner sees only the first 20 files. A name outside that window still narrows the request.
+            mentionsSpecificFile = QueryMentionsSpecificFile(query, await catalog.SourcesAsync(scope, ct));
+            if (!mentionsSpecificFile && IsPureNotebookOverviewQuery(query))
+            {
+                var overview = await ReadOverviewAsync(query, scope, catalog, ct, bypassCutoff: true, skipRerank: true);
+                var inventory = overview.Metrics with { RetrievalMs = watch.ElapsedMilliseconds, ContextStrategy = "Overview" };
+                activity?.SetTag("retrieval.covered", overview.Hits.Count);
+                activity?.SetTag("retrieval.missing", 0);
+                activity?.SetTag("retrieval.table_calculation", false);
+                activity?.SetTag("retrieval.context_strategy", inventory.ContextStrategy);
+                return new(overview.Hits, inventory, null, [], null, SummaryOnly: true);
+            }
+        }
         var plannerEnabled = agentPlanner is not null && await agentPlanner.IsEnabledAsync(ct);
         var plannerSources = catalog is null ? [] : await catalog.PlannerSourcesAsync(scope, ct);
         var planned = !plannerEnabled ? new AgentPlan([])
             : await agentPlanner!.PlanAsync(query, plannerSources, ct);
         var plan = planned.Steps;
-        var isOverviewIntent = catalog is not null && IsNotebookOverviewQuery(query);
-        var mentionsSpecificFile = isOverviewIntent && QueryMentionsSpecificFile(query, plannerSources);
         var automatic = plan.Count == 0;
         if (automatic)
-            plan = isOverviewIntent ? [new("get_document_overview")] : [new("query_tables"), new("search_documents")];
+            plan = (isOverviewIntent, mentionsSpecificFile) switch
+            {
+                (true, true) => [new("get_document_overview")],
+                (true, false) => [new("get_document_overview"), new("query_tables"), new("search_documents")],
+                _ => [new("query_tables"), new("search_documents")]
+            };
         else if (isOverviewIntent && !mentionsSpecificFile)
         {
-            // Whole-notebook inventory queries must coalesce any planner-emitted per-file overview steps
-            // into one unfiltered overview so the 3-tool cap never drops spreadsheets or markdown files.
-            var nonOverview = plan.Where(s => s.Tool != "get_document_overview").Take(2);
-            plan = [new("get_document_overview"), .. nonOverview];
+            // Coalesce per-file overviews without evicting a calculation or search from a full mixed plan.
+            var nonOverview = plan.Where(s => s.Tool != "get_document_overview").ToArray();
+            if (nonOverview.Length < 3) plan = [new("get_document_overview"), .. nonOverview];
         }
-        else if (isOverviewIntent && !plan.Any(s => s.Tool == "get_document_overview"))
-            plan = [new("get_document_overview"), .. plan.Take(2)];
+        else if (isOverviewIntent && plan.Count < 3 && !plan.Any(s => s.Tool == "get_document_overview"))
+            plan = [new("get_document_overview"), .. plan];
         var hits = new List<RetrievalResult>();
         var expected = new Dictionary<Guid, string>();
         var metrics = new RetrievalMetrics(0, 0, 0, "");
@@ -114,7 +134,7 @@ public sealed partial class RagChatService
                 exact = await tableQuery.TryAnswerAsync(tableInput, target, ct);
                 if (exact is null) continue;
                 hits.AddRange(exact.Evidence);
-                if (automatic) break;
+                if (automatic && !isOverviewIntent) break;
             }
             else if (step.Tool == "get_document_overview" && catalog is not null)
             {
@@ -206,33 +226,35 @@ public sealed partial class RagChatService
                 if (splitCodes.Length >= 2)
                     queries = splitCodes;
             }
-            if (queries.Length > 1 && parallel is not null)
+            if (queries.Length == 1)
+            {
+                var found = await RetrieveAsync(queries[0], target, topK, ct);
+                AddUnique(found.Hits);
+                metrics = MergeMetrics(metrics, found.Metrics);
+                return;
+            }
+
+            var branchHits = new List<IReadOnlyList<RetrievalResult>>(queries.Length);
+            if (parallel is not null)
             {
                 var branches = await Task.WhenAll(queries.Select(q => parallel.SearchAsync(q, target, topK, ct)));
-                var fused = FuseMultiBranchHits(branches.Select(b => b.Hits).ToArray(), topK);
-                AddUnique(fused);
-                foreach (var branch in branches) metrics = MergeMetrics(metrics, branch.Metrics);
-            }
-            else if (queries.Length > 1)
-            {
-                var branchHits = new List<IReadOnlyList<RetrievalResult>>(queries.Length);
-                foreach (var q in queries)
+                foreach (var branch in branches)
                 {
-                    var found = await RetrieveAsync(q, target, topK, ct);
-                    branchHits.Add(found.Hits);
-                    metrics = MergeMetrics(metrics, found.Metrics);
+                    branchHits.Add(branch.Hits);
+                    metrics = MergeMetrics(metrics, branch.Metrics);
                 }
-                AddUnique(FuseMultiBranchHits(branchHits, topK));
             }
             else
             {
                 foreach (var q in queries)
                 {
                     var found = await RetrieveAsync(q, target, topK, ct);
-                    AddUnique(found.Hits);
+                    branchHits.Add(found.Hits);
                     metrics = MergeMetrics(metrics, found.Metrics);
                 }
             }
+            var fused = FuseMultiBranchHits(branchHits, topK);
+            AddUnique(await ExpandFusedTablesAsync(fused, hits, target, topK, fullBudget, ct));
         }
 
         void AddUnique(IReadOnlyList<RetrievalResult> results)
@@ -242,12 +264,53 @@ public sealed partial class RagChatService
         }
     }
 
+    private async Task<IReadOnlyList<RetrievalResult>> ExpandFusedTablesAsync(
+        IReadOnlyList<RetrievalResult> fused, IReadOnlyList<RetrievalResult> prior,
+        RetrievalScope scope, int topK, int fullBudget, CancellationToken ct)
+    {
+        if (treeStore is null) return fused;
+        var anchors = fused.Where(h => h.NodeId.HasValue && DocumentTreeContext.IsTableHit(h)).ToArray();
+        if (anchors.Length == 0) return fused;
+
+        // FullContext disabled still permits ordinary tree expansion. Count previous tools and all
+        // reserved branch hits first so a missing row can never displace a direct match.
+        var remaining = fullBudget > 0 ? fullBudget : DocumentTreeContext.DefaultTokenBudget;
+        var seen = new HashSet<Guid>();
+        foreach (var hit in prior.Concat(fused))
+        {
+            if (seen.Add(hit.ChunkId)) remaining -= EvidenceCost(hit);
+        }
+        var tables = anchors.ToLookup(h => (h.DocumentId, h.NodeId));
+        var selected = fused.ToList();
+        if (remaining > 0)
+        {
+            var expanded = await treeStore.ExpandContextAsync(anchors, scope, Math.Clamp(topK * 4, 24, 48), ct);
+            var missing = expanded.Where(h => tables.Contains((h.DocumentId, h.NodeId)) && seen.Add(h.ChunkId))
+                .OrderBy(h => tables[(h.DocumentId, h.NodeId)].Min(a => Math.Abs(a.ChunkIndex - h.ChunkIndex)));
+            foreach (var row in missing)
+            {
+                var cost = EvidenceCost(row);
+                if (cost > remaining) continue;
+                selected.Add(row);
+                remaining -= cost;
+            }
+        }
+
+        return selected.GroupBy(h => (h.DocumentId, h.NodeId, Chunk: tables.Contains((h.DocumentId, h.NodeId)) ? null : (Guid?)h.ChunkId))
+            .SelectMany(group => group.OrderBy(h => h.ChunkIndex)).ToArray();
+
+        static int EvidenceCost(RetrievalResult hit)
+            => EmbeddingBatchExecutor.EstimateTokens(hit.Content)
+                + (hit.ContextExcerpt is { } excerpt ? EmbeddingBatchExecutor.EstimateTokens(excerpt) : 0);
+    }
+
     private async Task<(IReadOnlyList<RetrievalResult> Hits, RetrievalMetrics Metrics)> ReadOverviewAsync(
-        string query, RetrievalScope target, IAgentDocumentStore catalog, CancellationToken ct, bool bypassCutoff = false)
+        string query, RetrievalScope target, IAgentDocumentStore catalog, CancellationToken ct,
+        bool bypassCutoff = false, bool skipRerank = false)
     {
         using var activity = DocMindTelemetry.ActivitySource.StartActivity("retrieval.overview");
         var summaries = await catalog.OverviewAsync(target, ct);
-        if (!reranker.IsEnabled || summaries.Count == 0) return (summaries, new(0, 0, summaries.Count, ""));
+        if (skipRerank || !reranker.IsEnabled || summaries.Count == 0) return (summaries, new(0, 0, summaries.Count, ""));
         var inputs = summaries.Select(h => h with { Content = h.ContextExcerpt ?? h.Content }).ToArray();
         var ranked = await reranker.RerankAsync(query, inputs, inputs.Length, ct);
         var originals = summaries.ToDictionary(h => h.ChunkId);
@@ -276,6 +339,25 @@ public sealed partial class RagChatService
             Abstained: abstained, TopRerankScore: ranked.TopScore,
             FilteredByCutoffCount: bypassCutoff ? 0 : ranked.FilteredCount));
     }
+
+    // Only shortcut a recognized inventory request when every remaining word describes the inventory
+    // or its presentation. Unknown topics, identifiers, calculations and currency codes need the planner.
+    private static readonly HashSet<string> OverviewTerms = AccentInsensitiveText.Terms("""
+        trong các những từng mỗi mọi tất cả toàn bộ file tài liệu notebook nguồn này trên ở đây
+        mình tôi bạn chúng ta của đã vừa mới tải lên đưa vào thêm chọn upload có gì bao gồm nào
+        tóm tắt chủ đề nội dung chính nói về ngắn gọn sơ lược liệt kê danh sách tên tiêu đề tiếng Việt Anh
+        hãy cho biết giúp với được không nhé vui lòng và hay là ra nêu mô tả bằng một câu dòng theo thứ tự
+        what which files documents sources each every all the a an of in my our this these are is there
+        have been were i we uploaded added selected to current can you please me give provide and their with
+        list names titles summarize summary summaries overview brief briefly short main topics contents about
+        one sentence per file english vietnamese
+        """).ToHashSet(StringComparer.Ordinal);
+
+    [GeneratedRegex(@"\btong quan\b|\b[0-9]{1,2}(?:\s*[-–—]\s*[0-9]{1,2})?\s+(?:cau|dong|sentences?|lines?)\b")]
+    private static partial Regex OverviewFormat();
+
+    private static bool IsPureNotebookOverviewQuery(string query)
+        => AccentInsensitiveText.Terms(OverviewFormat().Replace(AccentInsensitiveText.Fold(query), " ")).All(OverviewTerms.Contains);
 
     internal static bool IsNotebookOverviewQuery(string query)
     {

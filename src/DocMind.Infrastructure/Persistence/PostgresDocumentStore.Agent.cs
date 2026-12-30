@@ -48,6 +48,12 @@ public sealed partial class PostgresDocumentStore : IAgentDocumentStore
     {
         var chunks = ScopedChunks(scope);
         var wholeDocuments = scope.NodeIds is not { Count: > 0 } && scope.Filter?.Page is null;
+        // Match DocumentTreeContext.IsTableNode in SQL without loading every legacy figure's JSON.
+        var legacyTables = db.Database.SqlQuery<Guid>($"""
+            SELECT "Id" AS "Value" FROM document_nodes
+            WHERE "TenantId" = {tenantContext.TenantId} AND "NodeType" = {(int)DocumentNodeType.Figure}
+                AND lower("SourceMetaJson" ->> 'regionType') = 'table'
+            """);
         var rows = await ScopedDocuments(scope).Where(d => chunks.Any(c => c.DocumentId == d.Id))
             .OrderBy(d => d.FileName).ThenBy(d => d.Id).Take(20)
             .Select(d => new
@@ -56,7 +62,8 @@ public sealed partial class PostgresDocumentStore : IAgentDocumentStore
                 Meta = db.Nodes.Where(n => n.DocumentId == d.Id && n.NodeType == DocumentNodeType.Document)
                     .Select(n => n.SourceMetaJson).FirstOrDefault(),
                 HasTables = (wholeDocuments && db.Sheets.Any(s => s.DocumentId == d.Id))
-                    || chunks.Any(c => c.DocumentId == d.Id && c.Node != null && c.Node.NodeType == DocumentNodeType.Table)
+                    || chunks.Any(c => c.DocumentId == d.Id && c.Node != null
+                        && (c.Node.NodeType == DocumentNodeType.Table || legacyTables.Contains(c.Node.Id)))
             }).ToListAsync(ct);
         return rows.Select(row =>
         {
@@ -71,7 +78,7 @@ public sealed partial class PostgresDocumentStore : IAgentDocumentStore
         var proofs = await chunks.GroupBy(c => c.DocumentId)
             .Select(group => group.OrderBy(c => c.ChunkIndex).First().Id).ToArrayAsync(ct);
         var rows = await chunks.Where(c => proofs.Contains(c.Id)).Include(c => c.Document)
-            .OrderBy(c => c.DocumentId).ToListAsync(ct);
+            .OrderBy(c => c.Document!.FileName).ThenBy(c => c.DocumentId).ToListAsync(ct);
         var ids = rows.Select(c => c.DocumentId).ToArray();
         var nodes = db.Nodes.AsNoTracking().Where(n => ids.Contains(n.DocumentId) && n.SummaryText != null);
         // A whole-document summary could reveal content outside a selected subtree or page.

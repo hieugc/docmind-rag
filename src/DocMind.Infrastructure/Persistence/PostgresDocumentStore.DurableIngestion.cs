@@ -221,6 +221,9 @@ public sealed partial class PostgresDocumentStore : IDurableIngestionStore
 
     public async Task<bool> FailAsync(IngestionLease lease, string error, CancellationToken ct = default)
     {
+        // A rolled-back FinalizeAsync leaves its pending writes tracked in this worker scope.
+        db.ChangeTracker.Clear();
+        error = TextNormalizer.StripNul(error);
         await using var transaction = await db.Database.BeginTransactionAsync(ct);
         var job = await LockOwnedJobAsync(lease, ct);
         if (job is null) return false;

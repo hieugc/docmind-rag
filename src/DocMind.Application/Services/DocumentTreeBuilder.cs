@@ -19,7 +19,7 @@ public sealed class DocumentTreeBuilder(KnowledgeDocument document)
         NotebookId = document.NotebookId,
         Path = $"doc_{document.Id:N}",
         NodeType = DocumentNodeType.Document,
-        Title = document.FileName,
+        Title = TextNormalizer.StripNul(document.FileName),
         Depth = 0,
         OrderIndex = 0
     };
@@ -46,10 +46,10 @@ public sealed class DocumentTreeBuilder(KnowledgeDocument document)
                     ParentId = node.Id,
                     Path = $"{node.Path}.n_{id:N}",
                     NodeType = branch.Type,
-                    Title = Truncate(branch.Title, 512),
+                    Title = Truncate(TextNormalizer.StripNul(branch.Title), 512),
                     Depth = node.Depth + 1,
                     OrderIndex = _branches.Count + 1,
-                    SourceMetaJson = DocumentSourceMeta.Serialize(branch.SourceMeta)
+                    SourceMetaJson = DocumentSourceMeta.Serialize(SpreadsheetProfiles.CleanSheetMetadata(branch.SourceMeta))
                 };
                 _branches.Add(key, child);
             }
@@ -60,16 +60,21 @@ public sealed class DocumentTreeBuilder(KnowledgeDocument document)
 
     private static IReadOnlyList<DocumentBranch> InferBranches(ParsedSegment segment, int index)
     {
-        var meta = segment.SourceMeta;
+        var meta = SpreadsheetProfiles.CleanSheetMetadata(segment.SourceMeta);
         var title = segment.SectionTitle ?? $"Paragraph {index + 1}";
         if (segment.PageNumber is int page)
         {
             var pageBranch = new DocumentBranch($"page-{page}", DocumentNodeType.Page, $"Page {page}",
                 new DocumentSourceMeta(Page: page));
+            if (meta?.Sheet is { } pageSheet)
+                return [pageBranch, new DocumentBranch($"table-sheet-{pageSheet}", DocumentNodeType.Table, title, meta)];
+            if (DocumentTreeContext.IsTableRegion(meta))
+            {
+                var key = meta?.FigureIndex is int tableFigure ? $"table-fig-{tableFigure}" : $"table-{index}";
+                return [pageBranch, new DocumentBranch(key, DocumentNodeType.Table, title, meta)];
+            }
             if (meta?.FigureIndex is int figure)
                 return [pageBranch, new DocumentBranch($"figure-{figure}", DocumentNodeType.Figure, title, meta)];
-            if (meta?.Sheet is { } pageSheet)
-                return [pageBranch, new DocumentBranch($"table-{pageSheet}-{index}", DocumentNodeType.Table, title, meta)];
             return [pageBranch, new DocumentBranch(segment.IsOcr ? "ocr" : $"section-{index}", DocumentNodeType.Section, title, meta)];
         }
         if (meta?.Sheet is { } sheet)

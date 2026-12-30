@@ -5,6 +5,19 @@ namespace DocMind.Application.Services;
 
 public static class DocumentTreeContext
 {
+    internal const int DefaultTokenBudget = 4096;
+
+    internal static bool IsTableRegion(DocumentSourceMeta? meta)
+        => string.Equals(meta?.RegionType, "table", StringComparison.OrdinalIgnoreCase);
+
+    public static bool IsTableNode(DocumentNode node)
+        => node.NodeType == DocumentNodeType.Table
+            || (node.NodeType == DocumentNodeType.Figure
+                && IsTableRegion(DocumentSourceMeta.Deserialize(node.SourceMetaJson)));
+
+    public static bool IsTableHit(RetrievalResult hit)
+        => hit.SourceMeta?.Sheet is not null || IsTableRegion(hit.SourceMeta);
+
     public static bool IsWithin(string path, string ancestor)
         => path == ancestor || path.StartsWith(ancestor + ".", StringComparison.Ordinal);
 
@@ -23,9 +36,10 @@ public static class DocumentTreeContext
 
     public static IReadOnlyList<RetrievalResult> Expand(
         IReadOnlyList<RetrievalResult> hits, IReadOnlyList<DocumentNode> nodes,
-        IReadOnlyList<RetrievalResult> eligibleNeighbors, int limit, int tokenBudget = 4096)
+        IReadOnlyList<RetrievalResult> eligibleNeighbors, int limit, int tokenBudget = DefaultTokenBudget)
     {
         var lookup = nodes.ToDictionary(node => node.Id);
+        var tableIds = nodes.Where(IsTableNode).Select(n => n.Id).ToHashSet();
         var seen = hits.Select(h => h.ChunkId).ToHashSet();
         var remaining = tokenBudget - hits.Sum(h => EmbeddingBatchExecutor.EstimateTokens(h.Content));
         var neighbors = eligibleNeighbors.ToLookup(h => (h.DocumentId, h.ChunkIndex));
@@ -34,7 +48,7 @@ public static class DocumentTreeContext
         {
             if (limit <= 0 || remaining <= 0) break;
             if (hit.NodeId is not Guid id || !lookup.TryGetValue(id, out var node)) continue;
-            var branch = node.NodeType == DocumentNodeType.Table ? node : lookup.GetValueOrDefault(node.ParentId ?? id);
+            var branch = tableIds.Contains(id) ? node : lookup.GetValueOrDefault(node.ParentId ?? id);
             if (branch is null) continue;
             var segment = new List<RetrievalResult>();
             segments[hit.ChunkId] = segment;
@@ -71,13 +85,12 @@ public static class DocumentTreeContext
         Guid TableId(RetrievalResult hit)
         {
             var node = lookup[hit.NodeId!.Value];
-            return node.ParentId is Guid parent && lookup.GetValueOrDefault(parent)?.NodeType == DocumentNodeType.Table
+            return node.ParentId is Guid parent && tableIds.Contains(parent)
                 ? parent : node.Id;
         }
 
         bool IsTable(RetrievalResult hit) => hit.NodeId is Guid id && lookup.TryGetValue(id, out var node)
-            && (node.NodeType == DocumentNodeType.Table ||
-                node.ParentId is Guid parent && lookup.GetValueOrDefault(parent)?.NodeType == DocumentNodeType.Table);
+            && (tableIds.Contains(id) || node.ParentId is Guid parent && tableIds.Contains(parent));
     }
 
     public static string? BuildBreadcrumb(Guid? nodeId, IReadOnlyDictionary<Guid, DocumentNode> lookup)

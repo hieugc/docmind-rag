@@ -1,0 +1,99 @@
+using DocMind.Application.Abstractions;
+using DocMind.Application.Services;
+using DocMind.Domain.Entities;
+using DocMind.Domain.Models;
+
+namespace DocMind.UnitTests;
+
+public sealed class V3Wave1And2AUnitTests
+{
+    private static KnowledgeDocument Document(string name = "form.pdf")
+        => new() { FileName = name, ContentType = "application/pdf", ContentHash = "fixture" };
+
+    [Fact]
+    public void NormalizeRemovesNulBeforeComposingUnicodeAndKeepsLiteralEscapeText()
+    {
+        Assert.Equal("á\nB\\0", TextNormalizer.Normalize(" a\0\u0301 \r\nB\\0\0 "));
+        Assert.Equal("", TextNormalizer.Normalize("\0 \0"));
+        Assert.Equal("", TextNormalizer.Normalize(null));
+    }
+
+    [Fact]
+    public void TitlesAndSheetMetadataAreCleanBeforeTruncationAndSerialization()
+    {
+        var doc = Document("data\0.xlsx");
+        var tree = new DocumentTreeBuilder(doc);
+        var sheet = new DocumentSourceMeta(Sheet: "Sa\0les", RowStart: 2, RowEnd: 2);
+        var id = tree.Add(new("row", null, new string('a', 511) + "\0Z", SourceMeta: sheet), 0);
+        var nodes = tree.Build();
+        Assert.Equal("data.xlsx", nodes[0].Title);
+        Assert.Equal("Sales", nodes[1].Title);
+        Assert.EndsWith("Z", nodes.Single(n => n.Id == id).Title);
+        Assert.All(nodes.Skip(1), n => Assert.Equal("Sales", DocumentSourceMeta.Deserialize(n.SourceMetaJson)?.Sheet));
+    }
+
+    [Fact]
+    public void SpreadsheetValuesAreCleanBeforeCurrencyAndNumberInference()
+    {
+        var doc = Document();
+        doc.Chunks.Add(new DocumentChunk
+        {
+            DocumentId = doc.Id, NodeId = Guid.NewGuid(), Content = "row",
+            SourceMetaJson = DocumentSourceMeta.Serialize(new(Sheet: "Sa\0les", RowStart: 2, RowEnd: 2))
+        });
+        var sheet = Assert.Single(SpreadsheetProfiles.Create(doc,
+            [new("Sa\0les", [new(1, ["Cur\0rency", "Pr\0ice"]), new(2, ["V\0ND", "1.2\u000050"])])]));
+        Assert.Equal("Sales", sheet.Name);
+        Assert.Equal(["Currency", "Price"], SpreadsheetProfiles.ReadColumns(sheet).Select(c => c.Name));
+        var cells = SpreadsheetProfiles.ReadCells(Assert.Single(sheet.Rows));
+        Assert.Equal("VND", cells[0].Text);
+        Assert.Equal(1250m, cells[1].Number);
+    }
+
+    [Theory]
+    [InlineData("Xin chào bạn!", true)]
+    [InlineData("Hello there!", true)]
+    [InlineData("Xin chào bạn, giá bao nhiêu?", false)]
+    [InlineData("Hello there, list all documents", false)]
+    public void OnlyWholeGreetingsTakeTheShortcut(string text, bool expected)
+        => Assert.Equal(expected, RagChatService.IsStandaloneGreeting(text));
+
+    [Theory]
+    [InlineData("TaBlE", null)]
+    [InlineData(null, "SS4")]
+    public void OcrTablesTakePrecedenceOverFiguresAndKeepOneNodePerPage(string? region, string? sheet)
+    {
+        var tree = new DocumentTreeBuilder(Document());
+        var meta = new DocumentSourceMeta(Page: 1, FigureIndex: 9, Sheet: sheet, RegionType: region);
+        var segment = new ParsedSegment("row", 1, "9a", IsOcr: true, SourceMeta: meta);
+        var id = tree.Add(segment, 5);
+        Assert.Equal(id, tree.Add(segment, 6));
+        Assert.NotEqual(id, tree.Add(segment with { PageNumber = 2, SourceMeta = meta with { Page = 2 } }, 7));
+        var figure = tree.Add(segment with { SourceMeta = new(Page: 1, FigureIndex: 9, RegionType: "figure") }, 8);
+        var nodes = tree.Build().ToDictionary(n => n.Id);
+        Assert.Equal(DocumentNodeType.Table, nodes[id].NodeType);
+        Assert.Equal(DocumentNodeType.Figure, nodes[figure].NodeType);
+        Assert.NotEqual(id, figure);
+    }
+
+    [Fact]
+    public void LegacyTableHasPriorityAndDoesNotExpandIntoAdjacentProse()
+    {
+        var doc = Document();
+        var tree = new DocumentTreeBuilder(doc);
+        var prose = tree.Add(new("text", 1, "Body"), 0);
+        var meta = new DocumentSourceMeta(Page: 1, FigureIndex: 2, RegionType: "Table");
+        var table = tree.Add(new("row", 1, "9a", SourceMeta: meta), 1);
+        var nodes = tree.Build().Select(n => n.Id == table ? n with { NodeType = DocumentNodeType.Figure } : n).ToArray();
+        RetrievalResult Hit(Guid id, int i) => new(Guid.NewGuid(), doc.Id, doc.FileName, i, $"row {i}", null, 1,
+            0, 0, 0, NodeId: id);
+        var last = Hit(table, 7);
+        var first = Hit(table, 5);
+        var middle = Hit(table, 6);
+        var outside = Hit(prose, 4);
+        var prioritized = DocumentTreeContext.Expand([Hit(prose, 3), last, first], nodes, [outside, middle], 1);
+        Assert.Equal([3, 5, 6, 7], prioritized.Select(h => h.ChunkIndex));
+        var scoped = DocumentTreeContext.Expand([last], nodes, [outside, first, middle], 8);
+        Assert.Equal([5, 6, 7], scoped.Select(h => h.ChunkIndex));
+    }
+}

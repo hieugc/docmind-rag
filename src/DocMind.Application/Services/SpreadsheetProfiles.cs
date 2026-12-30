@@ -10,11 +10,19 @@ public static class SpreadsheetProfiles
 {
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web);
 
+    internal static DocumentSourceMeta? CleanSheetMetadata(DocumentSourceMeta? meta)
+        => meta?.Sheet is { } name && name.Contains('\0')
+            ? meta with { Sheet = TextNormalizer.StripNul(name) } : meta;
+
+    private static ParsedTableRow CleanRow(ParsedTableRow row)
+        => row.Cells.Any(cell => cell.Contains('\0'))
+            ? row with { Cells = row.Cells.Select(TextNormalizer.StripNul).ToArray() } : row;
+
     public static IReadOnlyList<SpreadsheetSheet> Create(KnowledgeDocument document, IReadOnlyList<ParsedSheet> sheets,
         IReadOnlyList<DocumentChunk>? evidence = null)
     {
         var chunks = (evidence ?? document.Chunks).Where(chunk => chunk.NodeId.HasValue)
-            .Select(chunk => (Node: chunk.NodeId!.Value, Source: DocumentSourceMeta.Deserialize(chunk.SourceMetaJson)))
+            .Select(chunk => (Node: chunk.NodeId!.Value, Source: CleanSheetMetadata(DocumentSourceMeta.Deserialize(chunk.SourceMetaJson))))
             .Where(info => info.Source?.Sheet is not null)
             .DistinctBy(info => (info.Node, info.Source!.Sheet!, info.Source.RowStart, info.Source.RowEnd))
             .ToLookup(info => info.Source!.Sheet!, StringComparer.Ordinal);
@@ -22,14 +30,15 @@ public static class SpreadsheetProfiles
         var profiles = new List<SpreadsheetSheet>();
         foreach (var sheet in sheets.Where(sheet => sheet.Rows.Count > 0))
         {
-            var header = sheet.Rows[0];
+            var sheetName = TextNormalizer.StripNul(sheet.Name);
+            var header = CleanRow(sheet.Rows[0]);
             var width = sheet.Rows.Max(row => row.Cells.Count);
             if (width > 16_384) throw new InvalidDataException("Spreadsheet exceeds the column limit.");
 
-            var dataRows = sheet.Rows.Skip(1).ToList();
+            var dataRows = sheet.Rows.Skip(1).Select(CleanRow).ToList();
             var dotIsThousands = InferDotThousandsColumns(header, dataRows, width);
             var columns = new SpreadsheetValueType[width];
-            var batches = chunks[sheet.Name].OrderBy(info => info.Source!.RowStart).ToArray();
+            var batches = chunks[sheetName].OrderBy(info => info.Source!.RowStart).ToArray();
             var sheetId = Guid.NewGuid();
             var rows = new List<SpreadsheetRow>();
             var batch = 0;
@@ -73,7 +82,7 @@ public static class SpreadsheetProfiles
             profiles.Add(new SpreadsheetSheet
             {
                 Id = sheetId, TenantId = document.TenantId, NotebookId = document.NotebookId, DocumentId = document.Id,
-                Name = sheet.Name, HeaderRow = header.RowNumber,
+                Name = sheetName, HeaderRow = header.RowNumber,
                 ColumnsJson = JsonSerializer.Serialize(schema, JsonOptions), Rows = rows
             });
         }
@@ -87,7 +96,7 @@ public static class SpreadsheetProfiles
         => JsonSerializer.Deserialize<SpreadsheetCell[]>(row.CellsJson, JsonOptions) ?? [];
 
     public static SpreadsheetCell ParseCell(string value)
-        => ParseCell(value, dotIsThousands: false);
+        => ParseCell(TextNormalizer.StripNul(value), dotIsThousands: false);
 
     private static SpreadsheetCell ParseCell(string value, bool dotIsThousands)
     {

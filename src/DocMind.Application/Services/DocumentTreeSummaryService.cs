@@ -82,7 +82,7 @@ public sealed class DocumentTreeSummaryService(
                 string[]? tags = null;
                 if (effectiveMock)
                 {
-                    summary = DocumentTreeBuilder.Truncate(evidence.ToString(), MaxOutputChars);
+                    summary = DocumentTreeBuilder.Truncate(TextNormalizer.Normalize(evidence.ToString()), MaxOutputChars);
                 }
                 else
                 {

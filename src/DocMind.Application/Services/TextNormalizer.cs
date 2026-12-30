@@ -14,8 +14,12 @@ public static partial class TextNormalizer
     [GeneratedRegex(@"\n{3,}")]
     private static partial Regex ExcessNewlinesRegex();
 
+    public static string StripNul(string? input)
+        => input?.Replace("\0", string.Empty, StringComparison.Ordinal) ?? string.Empty;
+
     public static string Normalize(string? input)
     {
+        input = StripNul(input);
         if (string.IsNullOrWhiteSpace(input)) return string.Empty;
         var text = input.Normalize(NormalizationForm.FormC);
         text = ZeroWidthRegex().Replace(text, string.Empty);

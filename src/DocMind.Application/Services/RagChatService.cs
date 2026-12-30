@@ -174,7 +174,11 @@ public sealed partial class RagChatService(
             if (exact is not null)
                 tableCalculation = exact.Text;
             var prompt = await prompts.GetAsync("chat.answer", ct);
-            var messages = BuildMessages(prompt.Body, request.Query, history, hits, truncatedSources, result.Missing,
+            // Keep the original proof chunk for citations, but send just one scoped summary per file.
+            var promptHits = result.SummaryOnly
+                ? hits.Select(h => h with { Content = h.ContextExcerpt ?? h.Content, ContextExcerpt = null }).ToArray()
+                : hits;
+            var messages = BuildMessages(prompt.Body, request.Query, history, promptHits, truncatedSources, result.Missing,
                 tableCalculation);
             var chatOpts = chatMaxOutputTokens is > 0 ? new ChatOptions { MaxOutputTokens = chatMaxOutputTokens } : null;
             var citationFilter = new StreamingCitationFilter(citations.Count);
@@ -592,9 +596,9 @@ public sealed partial class RagChatService(
 
     private static readonly HashSet<string> StandaloneGreetings = new(StringComparer.Ordinal)
     {
-        "hi", "hello", "hey", "yo", "good morning", "good afternoon", "good evening",
+        "hi", "hello", "hello there", "hey", "yo", "good morning", "good afternoon", "good evening",
         "thanks", "thank you", "ty", "ok", "okay",
-        "xin chao", "chao", "chao ban", "chao ad", "chao tro ly", "alo",
+        "xin chao", "xin chao ban", "chao", "chao ban", "chao ad", "chao tro ly", "alo",
         "cam on", "cam on ban", "cam on nhieu", "oke"
     };
 

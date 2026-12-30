@@ -839,7 +839,10 @@ public sealed partial class DocumentIngestionService(
             if (string.IsNullOrWhiteSpace(normalized) || !normalized.Any(char.IsLetterOrDigit))
                 continue;
 
-            var current = normalized == raw.Text ? raw : raw with { Text = normalized };
+            var title = raw.SectionTitle is null ? null : TextNormalizer.StripNul(raw.SectionTitle);
+            var meta = SpreadsheetProfiles.CleanSheetMetadata(raw.SourceMeta);
+            var current = normalized == raw.Text && title == raw.SectionTitle && meta == raw.SourceMeta
+                ? raw : raw with { Text = normalized, SectionTitle = title, SourceMeta = meta };
             if (consolidated.Count > 0 && CanMergeOcrProse(consolidated[^1], current, maxChars))
             {
                 var prev = consolidated[^1];

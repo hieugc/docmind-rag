@@ -145,22 +145,22 @@ public sealed partial class PostgresDocumentStore
         var nodes = db.Nodes.AsNoTracking().Where(n => scopedDocuments.Any(doc => doc.Id == n.DocumentId));
         var ancestors = await nodes.Where(n => nodes.Any(hit => hitIds.Contains(hit.Id) && hit.Path.IsDescendantOf(n.Path)))
             .ToListAsync(ct);
-        var nodesById = ancestors.ToDictionary(node => node.Id);
+        var nodesById = ancestors.ToDictionary(node => node.Id, node => node.ToDomain());
         var windowParameter = Expression.Parameter(typeof(DocumentChunkEntity), "chunk");
         Expression? eligible = null;
         var maxNeighbors = 0;
         foreach (var hit in hits)
         {
             if (hit.NodeId is not Guid id || !nodesById.TryGetValue(id, out var node)) continue;
-            var branch = node.NodeType == DocumentNodeType.Table ? node
+            var branch = DocumentTreeContext.IsTableNode(node) ? node
                 : nodesById.GetValueOrDefault(node.ParentId ?? id);
             if (branch is null) continue;
 
-            var radius = Math.Min(evidenceLimit, branch.NodeType == DocumentNodeType.Table ? 24 : 8);
+            var radius = Math.Min(evidenceLimit, DocumentTreeContext.IsTableNode(branch) ? 24 : 8);
             if (radius <= 0) break;
             var first = Math.Max(0, hit.ChunkIndex - radius);
             var last = hit.ChunkIndex + radius;
-            var path = branch.Path;
+            var path = new LTree(branch.Path);
             var documentId = branch.DocumentId;
             Expression<Func<DocumentChunkEntity, bool>> window = chunk => chunk.DocumentId == documentId
                 && chunk.ChunkIndex >= first && chunk.ChunkIndex <= last
@@ -171,9 +171,9 @@ public sealed partial class PostgresDocumentStore
         }
 
         var budget = settingsProvider is null ? 0 : (await settingsProvider.GetCurrentAsync(ct)).EffectiveFullContextMaxTokens;
-        var tokens = budget <= 0 ? 4096 : Math.Clamp(budget / 2, 2048, 8192);
+        var tokens = budget <= 0 ? DocumentTreeContext.DefaultTokenBudget : Math.Clamp(budget / 2, 2048, 8192);
         if (eligible is null)
-            return DocumentTreeContext.Expand(hits, ancestors.ConvertAll(node => node.ToDomain()), [], evidenceLimit, tokens);
+            return DocumentTreeContext.Expand(hits, nodesById.Values.ToArray(), [], evidenceLimit, tokens);
 
         var hitChunks = hits.Select(hit => hit.ChunkId).ToArray();
         var predicate = Expression.Lambda<Func<DocumentChunkEntity, bool>>(eligible, windowParameter);
@@ -182,9 +182,9 @@ public sealed partial class PostgresDocumentStore
             .Where(chunk => !hitChunks.Contains(chunk.Id))
             .OrderBy(chunk => chunk.ChunkIndex).ThenBy(chunk => chunk.Id).Take(maxNeighbors)
             .Include(chunk => chunk.Node).Include(chunk => chunk.Document).ToListAsync(ct);
-        var contextNodes = ancestors.Concat(neighbors.Select(chunk => chunk.Node!)).DistinctBy(node => node.Id)
-            .Select(node => node.ToDomain()).ToArray();
-        return DocumentTreeContext.Expand(hits, contextNodes, neighbors.Select(ToEvidence).ToArray(), evidenceLimit, tokens);
+        foreach (var node in neighbors.Select(chunk => chunk.Node!).DistinctBy(node => node.Id))
+            if (!nodesById.ContainsKey(node.Id)) nodesById.Add(node.Id, node.ToDomain());
+        return DocumentTreeContext.Expand(hits, nodesById.Values.ToArray(), neighbors.Select(ToEvidence).ToArray(), evidenceLimit, tokens);
     }
 
     public async Task<IReadOnlyList<RetrievalResult>> SearchSummariesAsync(
