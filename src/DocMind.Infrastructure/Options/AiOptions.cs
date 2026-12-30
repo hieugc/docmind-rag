@@ -13,6 +13,7 @@ public sealed class AiOptions
     public bool RequestEmbeddingDimensions { get; set; }
     public string? OcrEscalationProvider { get; set; }
     public string? OcrEscalationModel { get; set; }
+    public bool LocalOnly { get; set; }
 }
 
 public sealed class ChatModelOptions

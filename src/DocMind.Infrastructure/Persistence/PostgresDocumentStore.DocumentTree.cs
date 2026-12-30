@@ -233,7 +233,7 @@ public sealed partial class PostgresDocumentStore
         if (maxTokens <= 0) return null;
         var chunks = ScopedChunks(scope);
         var totalTokens = await chunks.SumAsync(
-            c => (long)(c.TokenEstimate > 0 ? c.TokenEstimate : Math.Max(1, c.Content.Length / 4)) + 60L, ct);
+            c => (long)(c.TokenEstimate > 0 ? c.TokenEstimate : Math.Max(1, c.Content.Length / 2)) + 60L, ct);
         if (totalTokens <= 0 || totalTokens > maxTokens) return null;
 
         var rows = await chunks

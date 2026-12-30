@@ -14,7 +14,12 @@ public sealed class DbQuotaService(
     public async Task<QuotaCheckResult> TryConsumeRequestAsync(CancellationToken ct = default)
     {
         if (tenantContext.AccountId is Guid accountId)
-            return await store.TryConsumeAccountRequestAsync(accountId, ct);
+        {
+            var result = await store.TryConsumeAccountRequestAsync(accountId, ct);
+            if (!result.Allowed)
+                DocMind.Application.Services.DocMindTelemetry.QuotaRejected.Add(1);
+            return result;
+        }
 
         if (authOptions.Value.Mode.Equals("DemoBypass", StringComparison.OrdinalIgnoreCase)
             || tenantContext.IsAdmin
@@ -23,6 +28,7 @@ public sealed class DbQuotaService(
             return new QuotaCheckResult(true, RemainingToday: int.MaxValue, MaxRequestsPerDay: int.MaxValue);
         }
 
+        DocMind.Application.Services.DocMindTelemetry.QuotaRejected.Add(1);
         return new QuotaCheckResult(false, "unauthorized");
     }
 

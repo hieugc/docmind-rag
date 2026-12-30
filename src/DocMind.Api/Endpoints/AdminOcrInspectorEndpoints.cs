@@ -372,12 +372,17 @@ public static class AdminOcrInspectorEndpoints
     private static IDisposable BeginAdminTenantScope(HttpContext httpContext, MutableTenantContext mutableTenant, Guid tenantId)
     {
         var hadClaims = httpContext.Items.TryGetValue(AuthItemKeys.Claims, out var originalClaims);
+        var origTenantId = mutableTenant.TenantId;
+        var origAccountId = mutableTenant.AccountId;
+        var origRole = mutableTenant.Role;
+        var origAuth = mutableTenant.IsAuthenticated;
         httpContext.Items[AuthItemKeys.Claims] = new AuthClaimPayload(null, tenantId, "Admin", "Admin", DateTimeOffset.UtcNow.AddDays(1));
         mutableTenant.Set(tenantId, null, "Admin", isAuthenticated: true);
         return new ScopeRestore(() =>
         {
             if (hadClaims) httpContext.Items[AuthItemKeys.Claims] = originalClaims;
             else httpContext.Items.Remove(AuthItemKeys.Claims);
+            mutableTenant.Set(origTenantId, origAccountId, origRole, origAuth);
         });
     }
 

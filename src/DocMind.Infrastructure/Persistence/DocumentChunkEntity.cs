@@ -6,6 +6,7 @@ namespace DocMind.Infrastructure.Persistence;
 public sealed class DocumentChunkEntity
 {
     public Guid Id { get; set; }
+    public Guid TenantId { get; set; }
     public Guid DocumentId { get; set; }
     public Guid? NodeId { get; set; }
     internal DocumentNodeEntity? Node { get; set; }

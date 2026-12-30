@@ -29,22 +29,29 @@ public sealed partial class PostgresDocumentStore
                 && x.Dimensions == dimensions
                 && x.LastAccessedAtUtc >= minLastAccessedUtc
                 && distinctHashes.Contains(x.TextHash))
-            .Select(x => new { x.TextHash, x.Embedding })
+            .Select(x => new { x.TextHash, x.Embedding, x.LastAccessedAtUtc })
             .ToListAsync(ct);
 
         if (hits.Count == 0)
             return new Dictionary<string, float[]>();
 
-        var hitHashes = hits.Select(h => h.TextHash).ToArray();
         var now = DateTimeOffset.UtcNow;
-        await db.EmbeddingCacheEntries
-            .IgnoreQueryFilters()
-            .Where(x => x.TenantId == tenantId
-                && x.Provider == provider
-                && x.Model == model
-                && x.Dimensions == dimensions
-                && hitHashes.Contains(x.TextHash))
-            .ExecuteUpdateAsync(s => s.SetProperty(x => x.LastAccessedAtUtc, now), ct);
+        var touchCutoff = now - TimeSpan.FromHours(24);
+        var staleHashes = hits
+            .Where(h => h.LastAccessedAtUtc < touchCutoff)
+            .Select(h => h.TextHash)
+            .ToArray();
+        if (staleHashes.Length > 0)
+        {
+            await db.EmbeddingCacheEntries
+                .IgnoreQueryFilters()
+                .Where(x => x.TenantId == tenantId
+                    && x.Provider == provider
+                    && x.Model == model
+                    && x.Dimensions == dimensions
+                    && staleHashes.Contains(x.TextHash))
+                .ExecuteUpdateAsync(s => s.SetProperty(x => x.LastAccessedAtUtc, now), ct);
+        }
 
         return hits.ToDictionary(h => h.TextHash, h => h.Embedding, StringComparer.Ordinal);
     }
@@ -89,5 +96,22 @@ public sealed partial class PostgresDocumentStore
             .IgnoreQueryFilters()
             .Where(x => x.TenantId == tenantId && x.LastAccessedAtUtc < expiredBeforeUtc)
             .ExecuteDeleteAsync(ct);
+    }
+
+    public async Task<int> PruneExpiredBatchAsync(
+        DateTimeOffset expiredBeforeUtc,
+        int batchSize,
+        CancellationToken ct = default)
+    {
+        var limit = Math.Clamp(batchSize, 1, 5000);
+        return await db.Database.ExecuteSqlInterpolatedAsync($"""
+            DELETE FROM embedding_cache_entries
+            WHERE "Id" IN (
+                SELECT "Id" FROM embedding_cache_entries
+                WHERE "LastAccessedAtUtc" < {expiredBeforeUtc}
+                ORDER BY "LastAccessedAtUtc"
+                LIMIT {limit}
+            )
+            """, ct);
     }
 }

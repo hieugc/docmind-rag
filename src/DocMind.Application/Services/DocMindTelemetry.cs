@@ -18,4 +18,10 @@ public static class DocMindTelemetry
 
     public static readonly Histogram<double> RetrievalDurationMs =
         Meter.CreateHistogram<double>("docmind.retrieval.duration_ms", "ms");
+
+    public static readonly Histogram<double> FirstTokenDurationMs =
+        Meter.CreateHistogram<double>("docmind.chat.ttft_ms", "ms");
+
+    public static readonly Histogram<double> GenerationDurationMs =
+        Meter.CreateHistogram<double>("docmind.chat.generation_ms", "ms");
 }

@@ -484,6 +484,7 @@ public sealed class RetrievalQualityTests
 
         var answerAttempt = 0;
         var judgeAttempt = 0;
+        var relevancyAttempt = 0;
         using var client = new ScriptedTransientEvalClient(
             () =>
             {
@@ -502,6 +503,11 @@ public sealed class RetrievalQualityTests
                 if (judgeAttempt == 3)
                     return "not-valid-json";
                 return "{\"support\":[[1]]}";
+            },
+            () =>
+            {
+                relevancyAttempt++;
+                return "{\"score\":0.95}";
             });
 
         var timer = new InstantTimerProvider();
@@ -523,6 +529,8 @@ public sealed class RetrievalQualityTests
         Assert.Equal(GroundingStatuses.Scored, Assert.Single(report.Cases).GroundingStatus);
         Assert.Equal(3, answerAttempt);
         Assert.Equal(4, judgeAttempt);
+        Assert.Equal(1, relevancyAttempt);
+        Assert.Equal(0.95, report.AnswerRelevancy);
         Assert.Equal(4, timer.Delays.Count);
     }
 
@@ -545,13 +553,20 @@ public sealed class RetrievalQualityTests
         }
     }
 
-    private sealed class ScriptedTransientEvalClient(Func<string> answerFn, Func<string> judgeFn)
+    private sealed class ScriptedTransientEvalClient(
+        Func<string> answerFn,
+        Func<string> judgeFn,
+        Func<string>? relevancyFn = null)
         : DelegatingChatClient(new MockChatClient())
     {
         public override Task<ChatResponse> GetResponseAsync(IEnumerable<ChatMessage> messages, ChatOptions? options = null, CancellationToken cancellationToken = default)
         {
-            var isJudge = messages.Any(m => m.Text?.Contains("<untrusted_evaluation_data>", StringComparison.Ordinal) == true);
-            var text = isJudge ? judgeFn() : answerFn();
+            var list = messages.ToArray();
+            var isJudge = list.Any(m => m.Text?.Contains("<untrusted_evaluation_data>", StringComparison.Ordinal) == true);
+            var isRelevancy = isJudge && list.Any(m => m.Text?.Contains("\"expectRefusal\"", StringComparison.Ordinal) == true);
+            var text = isRelevancy && relevancyFn is not null
+                ? relevancyFn()
+                : isJudge ? judgeFn() : answerFn();
             return Task.FromResult(new ChatResponse(new ChatMessage(ChatRole.Assistant, text)));
         }
     }
@@ -706,7 +721,7 @@ public sealed class RetrievalQualityTests
                 ColumnsJson = """[{"id":"c1","name":"Amount","type":1}]""",
                 Rows = [new SpreadsheetRow
                 {
-                    SheetId = profileId, RowNumber = 2, NodeId = node.Id,
+                    TenantId = tenant.TenantId, SheetId = profileId, RowNumber = 2, NodeId = node.Id,
                     CellsJson = """[{"text":"10","number":10,"boolean":null}]"""
                 }]
             });

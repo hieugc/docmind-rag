@@ -14,6 +14,7 @@ public sealed class SpreadsheetSheet
 
 public sealed class SpreadsheetRow
 {
+    public Guid TenantId { get; set; }
     public Guid SheetId { get; init; }
     public int RowNumber { get; init; }
     public Guid NodeId { get; init; }

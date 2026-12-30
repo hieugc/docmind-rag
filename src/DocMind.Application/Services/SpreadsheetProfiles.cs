@@ -57,6 +57,7 @@ public static class SpreadsheetProfiles
 
                 rows.Add(new SpreadsheetRow
                 {
+                    TenantId = document.TenantId,
                     SheetId = sheetId,
                     RowNumber = row.RowNumber,
                     NodeId = batches[batch].Node,

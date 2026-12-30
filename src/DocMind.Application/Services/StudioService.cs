@@ -17,7 +17,9 @@ public sealed class StudioAudioCache
     private readonly LinkedList<CacheItem> _lru = new();
     private long _currentBytes;
 
-    public void Set(Guid tenantId, Guid id, byte[] bytes)
+    public void Set(Guid tenantId, Guid id, byte[] bytes) => Set(tenantId, id, bytes, null);
+
+    public void Set(Guid tenantId, Guid id, byte[] bytes, Guid? notebookId)
     {
         if (bytes.Length > MaxTotalBytes) return;
 
@@ -43,11 +45,55 @@ public sealed class StudioAudioCache
                 _lru.RemoveLast();
             }
 
-            var node = new LinkedListNode<CacheItem>(new CacheItem(key, bytes, now + SlidingExpiration));
+            var node = new LinkedListNode<CacheItem>(new CacheItem(key, notebookId, bytes, now + SlidingExpiration));
             _lru.AddFirst(node);
             _map[key] = node;
             _currentBytes += bytes.Length;
         }
+    }
+
+    public int EvictNotebook(Guid tenantId, Guid notebookId)
+    {
+        var removed = 0;
+        lock (_lock)
+        {
+            var node = _lru.First;
+            while (node is not null)
+            {
+                var next = node.Next;
+                if (node.Value.Key.TenantId == tenantId && node.Value.NotebookId == notebookId)
+                {
+                    _currentBytes -= node.Value.Bytes.Length;
+                    _map.Remove(node.Value.Key);
+                    _lru.Remove(node);
+                    removed++;
+                }
+                node = next;
+            }
+        }
+        return removed;
+    }
+
+    public int EvictTenant(Guid tenantId)
+    {
+        var removed = 0;
+        lock (_lock)
+        {
+            var node = _lru.First;
+            while (node is not null)
+            {
+                var next = node.Next;
+                if (node.Value.Key.TenantId == tenantId)
+                {
+                    _currentBytes -= node.Value.Bytes.Length;
+                    _map.Remove(node.Value.Key);
+                    _lru.Remove(node);
+                    removed++;
+                }
+                node = next;
+            }
+        }
+        return removed;
     }
 
     public byte[]? Get(Guid tenantId, Guid id)
@@ -86,9 +132,10 @@ public sealed class StudioAudioCache
         }
     }
 
-    private sealed class CacheItem((Guid TenantId, Guid AudioId) key, byte[] bytes, DateTimeOffset expiresAtUtc)
+    private sealed class CacheItem((Guid TenantId, Guid AudioId) key, Guid? notebookId, byte[] bytes, DateTimeOffset expiresAtUtc)
     {
         public (Guid TenantId, Guid AudioId) Key { get; } = key;
+        public Guid? NotebookId { get; } = notebookId;
         public byte[] Bytes { get; } = bytes;
         public DateTimeOffset ExpiresAtUtc { get; set; } = expiresAtUtc;
     }
@@ -192,13 +239,13 @@ public sealed partial class StudioService(
             for (var index = 0; index < script.Count; index++)
             {
                 var clipId = Guid.NewGuid();
-                await StoreAudioBytesAsync(clipId, clips[index], ct);
-                withAudio[index] = script[index] with { AudioUrl = $"/api/audio/{clipId}.mp3" };
+                await StoreAudioBytesAsync(notebookId, clipId, clips[index], ct);
+                withAudio[index] = script[index] with { AudioUrl = $"/api/notebooks/{notebookId}/audio/{clipId}.mp3" };
                 await combined.WriteAsync(clips[index], ct);
             }
-            await StoreAudioBytesAsync(id, combined.ToArray(), ct);
+            await StoreAudioBytesAsync(notebookId, id, combined.ToArray(), ct);
             script = withAudio;
-            audioUrl = $"/api/audio/{id}.mp3";
+            audioUrl = $"/api/notebooks/{notebookId}/audio/{id}.mp3";
             mode = "OpenAITts";
         }
         else
@@ -226,7 +273,7 @@ public sealed partial class StudioService(
             return cached;
         if (objectStorage is null) return null;
 
-        await using var stored = await objectStorage.OpenReadAsync(AudioObjectKey(tenantContext.TenantId, audioId), ct: ct);
+        await using var stored = await objectStorage.OpenReadAsync(DocumentObjectKeys.LegacyAudio(tenantContext.TenantId, audioId), ct: ct);
         if (stored is null) return null;
         await using var ms = new MemoryStream();
         await stored.Stream.CopyToAsync(ms, ct);
@@ -235,16 +282,31 @@ public sealed partial class StudioService(
         return bytes;
     }
 
-    private async Task StoreAudioBytesAsync(Guid audioId, byte[] bytes, CancellationToken ct)
+    public async Task<byte[]?> GetAudioBytesAsync(Guid notebookId, Guid audioId, CancellationToken ct = default)
     {
-        audioCache.Set(tenantContext.TenantId, audioId, bytes);
-        if (objectStorage is null) return;
-        await using var ms = new MemoryStream(bytes, writable: false);
-        await objectStorage.PutAsync(AudioObjectKey(tenantContext.TenantId, audioId), ms, "audio/mpeg", ct: ct);
+        if (audioCache.Get(tenantContext.TenantId, audioId) is { } cached)
+            return cached;
+        if (objectStorage is null) return null;
+
+        await using var stored = await objectStorage.OpenReadAsync(
+                DocumentObjectKeys.NotebookAudio(tenantContext.TenantId, notebookId, audioId), ct: ct)
+            ?? await objectStorage.OpenReadAsync(
+                DocumentObjectKeys.LegacyAudio(tenantContext.TenantId, audioId), ct: ct);
+        if (stored is null) return null;
+        await using var ms = new MemoryStream();
+        await stored.Stream.CopyToAsync(ms, ct);
+        var bytes = ms.ToArray();
+        audioCache.Set(tenantContext.TenantId, audioId, bytes, notebookId);
+        return bytes;
     }
 
-    private static string AudioObjectKey(Guid tenantId, Guid audioId)
-        => $"tenants/{tenantId:N}/audio/{audioId:N}.mp3";
+    private async Task StoreAudioBytesAsync(Guid notebookId, Guid audioId, byte[] bytes, CancellationToken ct)
+    {
+        audioCache.Set(tenantContext.TenantId, audioId, bytes, notebookId);
+        if (objectStorage is null) return;
+        await using var ms = new MemoryStream(bytes, writable: false);
+        await objectStorage.PutAsync(DocumentObjectKeys.NotebookAudio(tenantContext.TenantId, notebookId, audioId), ms, "audio/mpeg", ct: ct);
+    }
 
     private static ChatMessage BuildSourceContext(IReadOnlyList<DocumentChunk> chunks)
     {

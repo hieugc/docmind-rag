@@ -17,6 +17,9 @@ export interface EvalCaseData {
   topRerankScore?: number | null;
   abstained?: boolean;
   filteredByCutoffCount?: number | null;
+  feedbackId?: string | null;
+  tier?: string | null;
+  answerRelevancy?: number | null;
 }
 
 export interface EvalReportData {
@@ -30,6 +33,7 @@ export interface EvalReportData {
   judgedCases?: number | null;
   judgeCoverage?: number | null;
   citationRecall?: number | null;
+  answerRelevancy?: number | null;
 }
 
 export interface EvalCoverageSummary {

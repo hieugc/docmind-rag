@@ -50,6 +50,8 @@ builder.Configuration.GetSection(ApiOptions.SectionName).Bind(apiOptions);
 var maxUploadBytes = Math.Clamp(apiOptions.MaxUploadBytes, 1024L, 512L * 1024 * 1024);
 var ragPermitsPerMin = Math.Clamp(apiOptions.RagRateLimitPermitsPerMinute, 1, 10_000);
 var redeemPermitsPerMin = Math.Clamp(apiOptions.AuthRedeemRateLimitPermitsPerMinute, 1, 1000);
+var adminKeyPermitsPerMin = Math.Clamp(apiOptions.AdminKeyRateLimitPermitsPerMinute, 1, 10_000);
+var preAuthIpPermitsPerMin = Math.Clamp(apiOptions.PreAuthIpRateLimitPermitsPerMinute, 10, 100_000);
 var trustedProxyIps = apiOptions.TrustedProxies
     .Where(v => !string.IsNullOrWhiteSpace(v))
     .Select(v => IPAddress.TryParse(v.Trim(), out var ip) ? ip : throw new InvalidDataException($"Invalid Api:TrustedProxies entry '{v}'."))
@@ -122,6 +124,7 @@ builder.Services.AddRateLimiter(options =>
 
 var app = builder.Build();
 
+ValidateLocalOnlyPolicy(app.Configuration);
 ValidateProductionSecurity(app.Configuration, app.Environment);
 
 const int postgresEmbeddingDimensions = 1536;
@@ -149,43 +152,124 @@ if (app.Environment.IsDevelopment())
     app.UseDeveloperExceptionPage();
 }
 
+// Defense-in-depth security headers for self-hosted deployments (in addition to Cloudflare Edge).
+app.Use(async (context, next) =>
+{
+    context.Response.OnStarting(() =>
+    {
+        context.Response.Headers.TryAdd("X-Frame-Options", "DENY");
+        context.Response.Headers.TryAdd("X-Content-Type-Options", "nosniff");
+        context.Response.Headers.TryAdd("Referrer-Policy", "no-referrer");
+        return Task.CompletedTask;
+    });
+    await next();
+});
+
 var forwardedOptsSnapshot = app.Services.GetRequiredService<IOptions<ForwardedHeadersOptions>>().Value;
+var expectedEdgeSecretHash = string.IsNullOrWhiteSpace(apiOptions.EdgeSharedSecret)
+    ? null
+    : SHA256.HashData(Encoding.UTF8.GetBytes(apiOptions.EdgeSharedSecret));
+var isDevEnv = app.Environment.IsDevelopment();
+
+// Evaluate trusted proxy peer + EdgeSharedSecret BEFORE UseForwardedHeaders so untrusted or unauthenticated
+// proxy hops cannot spoof X-Forwarded-For, X-DocMind-Client-IP, or CF-Connecting-IP.
 if (apiOptions.TrustCloudflareHeaders)
 {
     app.Use(async (context, next) =>
     {
-        context.Items["DocMind.TrustedProxyPeer"] = IsTrustedProxyPeer(context.Connection.RemoteIpAddress, forwardedOptsSnapshot);
+        var trustedPeer = IsTrustedProxyPeer(context.Connection.RemoteIpAddress, forwardedOptsSnapshot);
+        var secretOk = EdgeSecretMatches(context.Request.Headers, expectedEdgeSecretHash, isDevEnv);
+        if (trustedPeer && !secretOk)
+        {
+            app.Logger.LogWarning(
+                "Trusted proxy request from {RemoteIp} ignored for forwarded IP headers due to missing or invalid X-DocMind-Edge-Secret.",
+                context.Connection.RemoteIpAddress);
+        }
+        context.Items["DocMind.EdgeHeadersTrusted"] = trustedPeer && secretOk;
         await next();
     });
+
+    app.UseWhen(
+        context => context.Items.TryGetValue("DocMind.EdgeHeadersTrusted", out var trusted) && trusted is true,
+        branch =>
+        {
+            branch.UseForwardedHeaders();
+            branch.Use(async (context, next) =>
+            {
+                var clientIpRaw = context.Request.Headers.TryGetValue("X-DocMind-Client-IP", out var edgeHeader)
+                    && !string.IsNullOrWhiteSpace(edgeHeader)
+                    ? edgeHeader.ToString()
+                    : context.Request.Headers["CF-Connecting-IP"].ToString();
+
+                if (IPAddress.TryParse(clientIpRaw.Split(',')[0].Trim(), out var cfIp))
+                {
+                    context.Connection.RemoteIpAddress = cfIp;
+                }
+                await next();
+            });
+        });
+}
+else
+{
+    app.UseForwardedHeaders();
 }
 
-app.UseForwardedHeaders();
-
-if (apiOptions.TrustCloudflareHeaders)
+// Tier-1 pre-auth IP rate limiter runs BEFORE UseTenantAuth so X-Admin-Key brute-force attempts
+// are throttled with 429 before TenantAuthMiddleware short-circuits with 401.
+var preAuthAdminKeyLimiter = PartitionedRateLimiter.Create<HttpContext, string>(context =>
 {
-    var expectedEdgeSecretHash = string.IsNullOrWhiteSpace(apiOptions.EdgeSharedSecret)
-        ? null
-        : SHA256.HashData(Encoding.UTF8.GetBytes(apiOptions.EdgeSharedSecret));
-
-    app.Use(async (context, next) =>
+    var ip = context.Connection.RemoteIpAddress?.ToString() ?? "unknown";
+    return RateLimitPartition.GetFixedWindowLimiter($"admin-key:{ip}", _ => new FixedWindowRateLimiterOptions
     {
-        if (context.Items.TryGetValue("DocMind.TrustedProxyPeer", out var rawTrusted)
-            && rawTrusted is true
-            && EdgeSecretMatches(context.Request.Headers, expectedEdgeSecretHash))
-        {
-            var clientIpRaw = context.Request.Headers.TryGetValue("X-DocMind-Client-IP", out var edgeHeader)
-                && !string.IsNullOrWhiteSpace(edgeHeader)
-                ? edgeHeader.ToString()
-                : context.Request.Headers["CF-Connecting-IP"].ToString();
+        PermitLimit = adminKeyPermitsPerMin,
+        Window = TimeSpan.FromMinutes(1),
+        QueueLimit = 0
+    });
+});
+var preAuthIpLimiter = PartitionedRateLimiter.Create<HttpContext, string>(context =>
+{
+    var ip = context.Connection.RemoteIpAddress?.ToString() ?? "unknown";
+    return RateLimitPartition.GetFixedWindowLimiter($"pre-auth-ip:{ip}", _ => new FixedWindowRateLimiterOptions
+    {
+        PermitLimit = preAuthIpPermitsPerMin,
+        Window = TimeSpan.FromMinutes(1),
+        QueueLimit = 0
+    });
+});
+app.Lifetime.ApplicationStopping.Register(() =>
+{
+    preAuthAdminKeyLimiter.Dispose();
+    preAuthIpLimiter.Dispose();
+});
 
-            if (IPAddress.TryParse(clientIpRaw.Split(',')[0].Trim(), out var cfIp))
+app.Use(async (context, next) =>
+{
+    var path = context.Request.Path.Value ?? string.Empty;
+    if (path.StartsWith("/api/", StringComparison.OrdinalIgnoreCase)
+        && !path.Equals("/api/health", StringComparison.OrdinalIgnoreCase))
+    {
+        if (context.Request.Headers.ContainsKey("X-Admin-Key"))
+        {
+            using var adminLease = await preAuthAdminKeyLimiter.AcquireAsync(context, 1, context.RequestAborted);
+            if (!adminLease.IsAcquired)
             {
-                context.Connection.RemoteIpAddress = cfIp;
+                context.Response.StatusCode = StatusCodes.Status429TooManyRequests;
+                await context.Response.WriteAsJsonAsync(new { error = "Too many admin key attempts.", code = "rate_limited" }, context.RequestAborted);
+                return;
             }
         }
-        await next();
-    });
-}
+
+        using var ipLease = await preAuthIpLimiter.AcquireAsync(context, 1, context.RequestAborted);
+        if (!ipLease.IsAcquired)
+        {
+            context.Response.StatusCode = StatusCodes.Status429TooManyRequests;
+            await context.Response.WriteAsJsonAsync(new { error = "Too many requests from this IP.", code = "rate_limited" }, context.RequestAborted);
+            return;
+        }
+    }
+
+    await next();
+});
 
 app.UseCors();
 app.UseTenantAuth();
@@ -197,16 +281,38 @@ if (app.Environment.IsDevelopment() || app.Configuration.GetValue<bool>("OpenApi
     app.MapScalarApiReference();
 }
 
-app.MapAuthAndAdminEndpoints();
-app.MapExchangeRateEndpoints();
-app.MapAdminSettingsEndpoints();
-app.MapAdminOcrInspectorEndpoints();
+// Tier-2 post-auth per-tenant rate limiter convention: every state-changing /api/* endpoint
+// automatically enforces "rag-api" unless it explicitly declares its own policy (e.g. "auth-redeem")
+// or is /api/auth/logout. GET polling/asset/Range endpoints remain exempt from the 60/min mutation cap.
+var apiRoutes = app.MapGroup("");
+((IEndpointConventionBuilder)apiRoutes).Add(endpointBuilder =>
+{
+    if (endpointBuilder is RouteEndpointBuilder route
+        && route.RoutePattern.RawText is { } raw
+        && raw.StartsWith("/api/", StringComparison.OrdinalIgnoreCase)
+        && !raw.Equals("/api/auth/logout", StringComparison.OrdinalIgnoreCase)
+        && !endpointBuilder.Metadata.OfType<EnableRateLimitingAttribute>().Any()
+        && !endpointBuilder.Metadata.OfType<DisableRateLimitingAttribute>().Any())
+    {
+        var methods = endpointBuilder.Metadata.OfType<HttpMethodMetadata>()
+            .SelectMany(m => m.HttpMethods);
+        if (methods.Any(m => HttpMethods.IsPost(m) || HttpMethods.IsPut(m) || HttpMethods.IsPatch(m) || HttpMethods.IsDelete(m)))
+        {
+            endpointBuilder.Metadata.Add(new EnableRateLimitingAttribute("rag-api"));
+        }
+    }
+});
+
+apiRoutes.MapAuthAndAdminEndpoints();
+apiRoutes.MapExchangeRateEndpoints();
+apiRoutes.MapAdminSettingsEndpoints();
+apiRoutes.MapAdminOcrInspectorEndpoints();
 app.MapOperationalProbes();
-app.MapNotebookAndDocumentEndpoints();
-app.MapDocumentTreeEndpoints();
-app.MapDocumentContentEndpoints();
-app.MapChatAndEvalEndpoints();
-app.MapStudioAndNotesEndpoints();
+apiRoutes.MapNotebookAndDocumentEndpoints();
+apiRoutes.MapDocumentTreeEndpoints();
+apiRoutes.MapDocumentContentEndpoints();
+apiRoutes.MapChatAndEvalEndpoints();
+apiRoutes.MapStudioAndNotesEndpoints();
 
 app.Run();
 
@@ -228,9 +334,9 @@ public partial class Program
         return false;
     }
 
-    private static bool EdgeSecretMatches(IHeaderDictionary headers, byte[]? expectedSecretHash)
+    private static bool EdgeSecretMatches(IHeaderDictionary headers, byte[]? expectedSecretHash, bool isDevelopment)
     {
-        if (expectedSecretHash is null) return true;
+        if (expectedSecretHash is null) return isDevelopment;
         if (!headers.TryGetValue("X-DocMind-Edge-Secret", out var provided) || string.IsNullOrWhiteSpace(provided))
             return false;
 
@@ -238,8 +344,49 @@ public partial class Program
         return CryptographicOperations.FixedTimeEquals(providedHash, expectedSecretHash);
     }
 
+    public static void ValidateLocalOnlyPolicy(IConfiguration configuration)
+    {
+        var ai = new AiOptions();
+        configuration.GetSection(AiOptions.SectionName).Bind(ai);
+        if (!ai.LocalOnly)
+            return;
+
+        var chat = new ChatModelOptions();
+        configuration.GetSection(ChatModelOptions.SectionName).Bind(chat);
+        var emb = new EmbeddingOptions();
+        configuration.GetSection(EmbeddingOptions.SectionName).Bind(emb);
+        var providers = new ProvidersOptions();
+        configuration.GetSection(ProvidersOptions.SectionName).Bind(providers);
+
+        var resolvedOcr = ResolvedChatSettings.ResolveOcr(ai, providers);
+        LocalEndpointGuard.EnsureAllowedProvider(true, "OCR", resolvedOcr.Provider, resolvedOcr.IsMock, resolvedOcr.BaseUrl);
+
+        var resolvedChat = ResolvedChatSettings.ResolveChat(ai, chat, providers);
+        LocalEndpointGuard.EnsureAllowedProvider(true, "Chat", resolvedChat.Provider, resolvedChat.IsMock, resolvedChat.BaseUrl);
+
+        var resolvedEsc = ResolvedChatSettings.ResolveOcrEscalation(ai, providers);
+        LocalEndpointGuard.EnsureAllowedProvider(true, "VisionOcrEscalation", resolvedEsc.Provider, resolvedEsc.IsMock, resolvedEsc.BaseUrl);
+
+        var resolvedEmb = ResolvedEmbeddingSettings.Resolve(ai, emb, providers);
+        LocalEndpointGuard.EnsureAllowedProvider(true, "Embedding", resolvedEmb.Provider, resolvedEmb.IsMock, resolvedEmb.BaseUrl);
+
+        var rerankEndpoint = configuration["Rerank:Endpoint"];
+        if (!string.IsNullOrWhiteSpace(rerankEndpoint))
+            LocalEndpointGuard.EnsureAllowedEndpoint(true, "Rerank", rerankEndpoint);
+
+        var storage = configuration.GetSection(ObjectStorageOptions.SectionName).Get<ObjectStorageOptions>() ?? new();
+        if (storage.Provider.Equals("S3", StringComparison.OrdinalIgnoreCase))
+            LocalEndpointGuard.EnsureAllowedEndpoint(true, "Storage (S3)", storage.ServiceUrl);
+
+        var sidecarUrl = configuration["Ingestion:PdfLayoutSidecarUrl"];
+        if (!string.IsNullOrWhiteSpace(sidecarUrl))
+            LocalEndpointGuard.EnsureAllowedEndpoint(true, "PdfLayoutSidecar", sidecarUrl);
+    }
+
     public static void ValidateProductionSecurity(IConfiguration configuration, IHostEnvironment environment)
     {
+        ValidateLocalOnlyPolicy(configuration);
+
         if (environment.IsDevelopment())
             return;
 
@@ -259,6 +406,13 @@ public partial class Program
             || auth.AdminApiKey == defaults.AdminApiKey
             || Encoding.UTF8.GetByteCount(auth.AdminApiKey) < 24)
             throw new InvalidOperationException("Auth:AdminApiKey must be overridden with a production secret of at least 24 UTF-8 bytes outside Development.");
+
+        var api = new ApiOptions();
+        configuration.GetSection(ApiOptions.SectionName).Bind(api);
+        if (api.TrustCloudflareHeaders
+            && (string.IsNullOrWhiteSpace(api.EdgeSharedSecret)
+                || Encoding.UTF8.GetByteCount(api.EdgeSharedSecret) < 32))
+            throw new InvalidOperationException("Api:EdgeSharedSecret must be configured with at least 32 UTF-8 bytes when Api:TrustCloudflareHeaders is enabled outside Development.");
 
         var corsOrigins = configuration.GetSection("Cors:AllowedOrigins").Get<string[]>();
         if (corsOrigins is { Length: > 0 } && corsOrigins.All(IsLocalhostOrigin))

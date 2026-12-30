@@ -180,6 +180,7 @@ export interface SystemSettingsOverrides {
   fullContextMaxTokens?: number | null;
   embeddingProvider?: string | null;
   embeddingModel?: string | null;
+  confirmReindex?: boolean;
 }
 
 export interface ProviderCapabilityStatus {
@@ -247,6 +248,18 @@ export interface SystemSettingsSnapshot {
   baseline: SystemSettingsBaseline;
   updatedAtUtc?: string | null;
   capabilities?: SystemSettingsCapabilities | null;
+  activeEmbeddingSignature?: string | null;
+  pendingReindexCount?: number;
+}
+
+export interface ReembedBatchResult {
+  activeEmbeddingSignature: string;
+  processedDocuments: number;
+  updatedDocuments: number;
+  skippedDocuments: number;
+  failedDocuments: number;
+  remainingPendingCount: number;
+  errors: string[];
 }
 
 export interface AdminSourceMeta {

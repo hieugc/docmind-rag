@@ -4,7 +4,7 @@ import Link from "next/link";
 import { useEffect, useMemo, useState } from "react";
 import { RotateCcw, Save } from "lucide-react";
 import { useAdminAuth } from "@/lib/useAdminAuth";
-import { fetchAdminSettings, resetAdminSettings, testAdminAiConfig, updateAdminSettings } from "./ocr-inspector/adminApi";
+import { fetchAdminSettings, reindexPendingDocuments, resetAdminSettings, testAdminAiConfig, updateAdminSettings } from "./ocr-inspector/adminApi";
 import type { AdminAiDiagnosticsResult, SystemSettingsSnapshot } from "./ocr-inspector/types";
 import { AiProbeCard } from "./settings/AiProbeCard";
 import { AiRoutingSection } from "./settings/AiRoutingSection";
@@ -39,6 +39,8 @@ export function SettingsPanel() {
   const [clearedRouting, setClearedRouting] = useState<Set<RoutingOverrideKey>>(new Set());
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
+  const [reindexing, setReindexing] = useState(false);
+  const [confirmReindex, setConfirmReindex] = useState(false);
   const [testingAi, setTestingAi] = useState(false);
   const [aiProbe, setAiProbe] = useState<AdminAiDiagnosticsResult | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -141,13 +143,14 @@ export function SettingsPanel() {
     setError(null);
     setStatusMessage(null);
     try {
-      const patch = buildSettingsPatch(snapshot, drafts, clearedKeys, routing, clearedRouting);
+      const patch = buildSettingsPatch(snapshot, drafts, clearedKeys, routing, clearedRouting, confirmReindex);
       const updated = await updateAdminSettings(patch);
       setSnapshot(updated);
       setDrafts(snapshotToDraft(updated));
       setRouting(snapshotToRouting(updated));
       setClearedKeys(new Set());
       setClearedRouting(new Set());
+      setConfirmReindex(false);
       setStatusMessage("Saved DB overrides. New OCR/Chat/Embedding models apply immediately without restarting.");
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to save runtime overrides.");
@@ -156,17 +159,41 @@ export function SettingsPanel() {
     }
   }
 
+  async function handleReindexPending() {
+    setReindexing(true);
+    setError(null);
+    setStatusMessage(null);
+    try {
+      const result = await reindexPendingDocuments(10);
+      const refreshed = await fetchAdminSettings();
+      setSnapshot(refreshed);
+      setDrafts(snapshotToDraft(refreshed));
+      setRouting(snapshotToRouting(refreshed));
+      setStatusMessage(
+        `Re-embedded ${result.updatedDocuments}/${result.processedDocuments} document(s) into ${result.activeEmbeddingSignature}. Remaining pending: ${result.remainingPendingCount}.`,
+      );
+      if (result.errors.length > 0) {
+        setError(result.errors.join(" | "));
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to re-embed pending documents.");
+    } finally {
+      setReindexing(false);
+    }
+  }
+
   async function handleResetAll() {
     setSaving(true);
     setError(null);
     setStatusMessage(null);
     try {
-      const reset = await resetAdminSettings();
+      const reset = await resetAdminSettings(confirmReindex);
       setSnapshot(reset);
       setDrafts(snapshotToDraft(reset));
       setRouting(snapshotToRouting(reset));
       setClearedKeys(new Set());
       setClearedRouting(new Set());
+      setConfirmReindex(false);
       setStatusMessage("Cleared all DB overrides. Reverted cleanly to .env / appsettings.json defaults.");
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to reset runtime overrides.");
@@ -250,6 +277,10 @@ export function SettingsPanel() {
             routing={routing}
             clearedRouting={clearedRouting}
             providersList={providersList}
+            confirmReindex={confirmReindex}
+            reindexing={reindexing}
+            onConfirmReindexChange={setConfirmReindex}
+            onReindexPending={() => void handleReindexPending()}
             onProviderChange={handleProviderChange}
             onFieldChange={updateRoutingField}
             onClearRole={handleClearRole}

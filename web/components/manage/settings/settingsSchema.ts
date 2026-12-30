@@ -159,8 +159,12 @@ export function buildSettingsPatch(
   clearedKeys: ReadonlySet<NumericSettingKey>,
   routing: RoutingDrafts,
   clearedRouting: ReadonlySet<RoutingOverrideKey>,
+  confirmReindex = false,
 ): Partial<SystemSettingsOverrides> {
   const patch: Partial<SystemSettingsOverrides> = {};
+  if (confirmReindex) {
+    patch.confirmReindex = true;
+  }
   for (const group of SETTING_GROUPS) {
     for (const field of group.fields) {
       if (clearedKeys.has(field.key)) {

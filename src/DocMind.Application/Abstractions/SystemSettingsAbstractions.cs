@@ -148,8 +148,30 @@ public interface ISystemSettingsProvider
 {
     ValueTask<EffectiveOcrSettings> GetCurrentAsync(CancellationToken ct = default);
     ValueTask<string?> GetActiveEmbeddingSignatureAsync(CancellationToken ct = default) => ValueTask.FromResult<string?>(null);
+    /// <summary>
+    /// Returns the persisted ActiveEmbeddingSignature from the 5s settings cache, preserving null when unset
+    /// so legacy documents with EmbeddingSignature == null remain searchable.
+    /// </summary>
+    ValueTask<string?> GetPersistedActiveEmbeddingSignatureAsync(CancellationToken ct = default) => ValueTask.FromResult<string?>(null);
+    ValueTask<DateTimeOffset?> GetAdminTokensNotBeforeUtcAsync(CancellationToken ct = default) => ValueTask.FromResult<DateTimeOffset?>(null);
+    Task<DateTimeOffset> RevokeAdminTokensAsync(CancellationToken ct = default) => Task.FromResult(DateTimeOffset.UtcNow);
     Task<SystemSettingsSnapshot> GetSnapshotAsync(CancellationToken ct = default);
     Task<SystemSettingsSnapshot> UpdateAsync(SystemSettingsPatch patch, CancellationToken ct = default);
     Task<SystemSettingsSnapshot> ResetToDefaultsAsync(CancellationToken ct = default);
+    Task<SystemSettingsSnapshot> ResetToDefaultsAsync(bool confirmReindex, CancellationToken ct = default) => ResetToDefaultsAsync(ct);
     void Invalidate();
+}
+
+public sealed record ReembedBatchResult(
+    string ActiveEmbeddingSignature,
+    int ProcessedDocuments,
+    int UpdatedDocuments,
+    int SkippedDocuments,
+    int FailedDocuments,
+    int RemainingPendingCount,
+    IReadOnlyList<string> Errors);
+
+public interface IReembedService
+{
+    Task<ReembedBatchResult> ReembedPendingAsync(int maxDocuments = 10, CancellationToken ct = default);
 }

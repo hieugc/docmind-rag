@@ -84,6 +84,7 @@ public sealed class DocMindDbContext(
         {
             entity.ToTable("documents");
             entity.HasKey(x => x.Id);
+            entity.HasAlternateKey(x => new { x.TenantId, x.Id });
             entity.Property(x => x.FileName).HasMaxLength(512).IsRequired();
             entity.Property(x => x.ContentType).HasMaxLength(128).IsRequired();
             entity.Property(x => x.ContentHash).HasMaxLength(128).IsRequired();
@@ -132,13 +133,16 @@ public sealed class DocMindDbContext(
         {
             entity.ToTable("spreadsheet_sheets");
             entity.HasKey(sheet => sheet.Id);
+            entity.HasAlternateKey(sheet => new { sheet.TenantId, sheet.Id });
             entity.Property(sheet => sheet.ColumnsJson).HasColumnType("jsonb");
             entity.HasIndex(sheet => new { sheet.DocumentId, sheet.Name }).IsUnique();
             entity.HasOne<KnowledgeDocument>().WithMany()
                 .HasForeignKey(sheet => new { sheet.TenantId, sheet.NotebookId, sheet.DocumentId })
                 .HasPrincipalKey(doc => new { doc.TenantId, doc.NotebookId, doc.Id }).OnDelete(DeleteBehavior.Cascade);
             entity.HasMany(sheet => sheet.Rows).WithOne()
-                .HasForeignKey(row => row.SheetId).OnDelete(DeleteBehavior.Cascade);
+                .HasForeignKey(row => new { row.TenantId, row.SheetId })
+                .HasPrincipalKey(sheet => new { sheet.TenantId, sheet.Id })
+                .OnDelete(DeleteBehavior.Cascade);
             entity.HasQueryFilter(sheet => sheet.TenantId == tenantContext.TenantId);
         });
         modelBuilder.Entity<SpreadsheetRow>(entity =>
@@ -147,6 +151,8 @@ public sealed class DocMindDbContext(
             entity.HasKey(row => new { row.SheetId, row.RowNumber });
             entity.Property(row => row.CellsJson).HasColumnType("jsonb");
             entity.HasIndex(row => row.NodeId);
+            entity.HasIndex(row => new { row.TenantId, row.SheetId });
+            entity.HasQueryFilter(row => row.TenantId == tenantContext.TenantId);
         });
 
         modelBuilder.Entity<DocumentChunkEntity>(entity =>
@@ -158,6 +164,7 @@ public sealed class DocMindDbContext(
             entity.Property(x => x.Embedding).HasColumnType("vector(1536)");
             entity.Property(x => x.SourceMetaJson).HasColumnType("jsonb");
             entity.HasIndex(x => x.DocumentId);
+            entity.HasIndex(x => new { x.TenantId, x.DocumentId });
             entity.HasIndex(x => new { x.DocumentId, x.ChunkIndex });
             entity.HasOne(x => x.Node).WithMany()
                 .HasForeignKey(x => new { x.DocumentId, x.NodeId })
@@ -166,8 +173,10 @@ public sealed class DocMindDbContext(
 
             entity.HasOne(x => x.Document)
                 .WithMany()
-                .HasForeignKey(x => x.DocumentId)
+                .HasForeignKey(x => new { x.TenantId, x.DocumentId })
+                .HasPrincipalKey(x => new { x.TenantId, x.Id })
                 .OnDelete(DeleteBehavior.Cascade);
+            entity.HasQueryFilter(x => x.TenantId == tenantContext.TenantId);
         });
 
         modelBuilder.Entity<StudioArtifact>(entity =>
@@ -282,6 +291,7 @@ public sealed class DocMindDbContext(
             entity.Property(x => x.MarkdownText).IsRequired();
             entity.Property(x => x.Warning).HasMaxLength(512);
             entity.HasIndex(x => new { x.TenantId, x.ImageHash, x.Provider, x.Model }).IsUnique();
+            entity.HasIndex(x => x.CreatedAtUtc);
             entity.HasQueryFilter(x => x.TenantId == tenantContext.TenantId);
         });
 
@@ -295,6 +305,7 @@ public sealed class DocMindDbContext(
             entity.Property(x => x.Embedding).HasColumnType("real[]").IsRequired();
             entity.HasIndex(x => new { x.TenantId, x.TextHash, x.Provider, x.Model, x.Dimensions }).IsUnique();
             entity.HasIndex(x => new { x.TenantId, x.LastAccessedAtUtc });
+            entity.HasIndex(x => x.LastAccessedAtUtc);
             entity.HasQueryFilter(x => x.TenantId == tenantContext.TenantId);
         });
 
@@ -338,6 +349,8 @@ internal sealed class AccountDailyUsage
     public long ChatOutputTokens { get; init; }
     public int EmbeddingCalls { get; init; }
     public long EmbeddingTokens { get; init; }
+    public int TtsCalls { get; init; }
+    public long TtsCharacters { get; init; }
 }
 
 internal sealed class DesignTimeDocMindDbContextFactory : IDesignTimeDbContextFactory<DocMindDbContext>

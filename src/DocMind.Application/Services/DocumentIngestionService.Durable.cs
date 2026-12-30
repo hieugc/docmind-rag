@@ -9,7 +9,8 @@ public sealed partial class DocumentIngestionService
 {
     public static readonly TimeSpan DefaultLeaseDuration = TimeSpan.FromSeconds(60);
     private static readonly TimeSpan UploadDeadline = TimeSpan.FromMinutes(2);
-    private const long MaxSpoolBytes = 50L * 1024 * 1024;
+    private const long DefaultMaxSpoolBytes = 50L * 1024 * 1024;
+    private long EffectiveMaxSpoolBytes => Math.Clamp(uploadSizeBudget?.MaxBytes ?? DefaultMaxSpoolBytes, 1024L, 512L * 1024 * 1024);
 
     public Task<QueuedIngestionOutcome> ReprocessAsync(KnowledgeDocument source, CancellationToken ct)
         => ReprocessAsync(source, IngestionStage.Auto, ct);
@@ -92,7 +93,15 @@ public sealed partial class DocumentIngestionService
         // The Uploading reservation allows a later reconciliation if object acknowledgement or job publication is interrupted.
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
         deadline.CancelAfter(UploadDeadline);
-        await objectStorage!.PutAsync(key, spool, "application/octet-stream", hash, deadline.Token);
+        try
+        {
+            await objectStorage!.PutAsync(key, spool, "application/octet-stream", hash, deadline.Token);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested)
+        {
+            await durableStore.AbandonUploadAsync(job.Id, "Upload failed while persisting file to storage.", CancellationToken.None);
+            throw;
+        }
         if (!await durableStore.PublishUploadAsync(job.Id, ct))
             throw new DocumentVersionConflictException("The upload reservation is unavailable.");
         job.Status = IngestionJobStatus.Queued;
@@ -278,9 +287,9 @@ public sealed partial class DocumentIngestionService
             FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None, 81920,
             FileOptions.Asynchronous | FileOptions.DeleteOnClose);
 
-    private static async Task<string> SpoolAndHashAsync(Stream input, FileStream spool, long expectedBytes, CancellationToken ct)
+    private async Task<string> SpoolAndHashAsync(Stream input, FileStream spool, long expectedBytes, CancellationToken ct)
     {
-        if (expectedBytes is <= 0 or > MaxSpoolBytes) throw new InvalidDataException("Upload size is outside the supported range.");
+        if (expectedBytes <= 0 || expectedBytes > EffectiveMaxSpoolBytes) throw new InvalidDataException("Upload size is outside the supported range.");
         using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
         var buffer = new byte[81920];
         long size = 0;

@@ -170,7 +170,7 @@ public sealed class PublicDemoRbacAndPurgeTests
         {
             DocumentId = docId, NotebookId = notebookId, TenantId = tenantId, Name = "Data", ColumnsJson = "[]"
         };
-        sheet.Rows.Add(new SpreadsheetRow { SheetId = sheet.Id, NodeId = Guid.NewGuid(), RowNumber = 1, CellsJson = "[]" });
+        sheet.Rows.Add(new SpreadsheetRow { TenantId = tenantId, SheetId = sheet.Id, NodeId = Guid.NewGuid(), RowNumber = 1, CellsJson = "[]" });
         var session = new ChatSession { TenantId = tenantId, NotebookId = notebookId, Title = "Private" };
         using (var seed = root.Services.CreateScope())
         {

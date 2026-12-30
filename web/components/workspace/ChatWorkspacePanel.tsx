@@ -2,10 +2,11 @@
 
 import { TruncatedSourceBanner } from "./TruncatedSourceBanner";
 
-import { Fragment, useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { ArrowUpRight, BookmarkPlus, ChevronDown, Headphones, Send, ShieldAlert, Sparkles, Square, ThumbsDown, ThumbsUp, X } from "lucide-react";
 import { apiJson, formatCitationLabel, jsonBody, partitionReferencedCitations } from "./api";
+import { CitedMarkdown } from "./CitedMarkdown";
 import { Mindmap } from "./Mindmap";
 import type { AudioOverview, Citation, Message, SourceScope, StudioArtifact, WorkspaceFailure } from "./types";
 
@@ -16,24 +17,6 @@ const STUDIO = [
   { title: "Mindmap", type: 3, serverType: "Mindmap" },
 ] as const;
 const PROMPTS = ["What is the remote work policy?", "What is the P1 incident SLA?", "Summarize the selected sources."];
-
-function CitedText({ message, onCitation }: { message: Message; onCitation: (citation: Citation, all: Citation[]) => void }) {
-  const citations = message.citations ?? [];
-  return message.content.split(/(\[\d+\]|`[^`\n]+`|\*\*[^*\n]+\*\*)/g).map((part, index) => {
-    const citation = /^\[(\d+)\]$/.test(part) ? citations.find((item) => item.index === Number(part.slice(1, -1))) : undefined;
-    if (citation) {
-      return <button type="button" key={index} title={formatCitationLabel(citation)} onClick={() => onCitation(citation, citations)}
-        className="mx-0.5 rounded border border-indigo-500/40 bg-indigo-500/10 px-1 font-mono text-xs text-tone-indigo">{part}</button>;
-    }
-    if (part.startsWith("`") && part.endsWith("`") && part.length > 2) {
-      return <code key={index} className="rounded bg-ws-rail px-1 py-0.5 font-mono text-xs">{part.slice(1, -1)}</code>;
-    }
-    if (part.startsWith("**") && part.endsWith("**") && part.length > 4) {
-      return <strong key={index} className="font-semibold">{part.slice(2, -2)}</strong>;
-    }
-    return <Fragment key={index}>{part}</Fragment>;
-  });
-}
 
 export function ChatWorkspacePanel({ notebookId, messages, scope, busy, failure, authReady, onSend, onStop, onDismissFailure, onVote, onCitation, onPin, onAudio, onFailure }: {
   notebookId: string; messages: Message[]; scope: SourceScope; busy: boolean; failure?: WorkspaceFailure;
@@ -140,7 +123,7 @@ export function ChatWorkspacePanel({ notebookId, messages, scope, busy, failure,
               </div>
             </header>
             {artifact ? (selected.serverType === "Mindmap" ? <Mindmap key={artifact.id} content={artifact.content} />
-              : <div className="whitespace-pre-wrap break-words p-4 text-sm leading-relaxed">{artifact.content}</div>)
+              : <div className="p-4"><CitedMarkdown content={artifact.content} /></div>)
               : <p className="p-4 text-sm text-ws-muted">Generate {selected.title} from the selected sources.</p>}
           </section>
         </div>
@@ -181,12 +164,19 @@ export function ChatWorkspacePanel({ notebookId, messages, scope, busy, failure,
                   <TruncatedSourceBanner sources={message.metrics?.truncatedSources} />
                   <article className="ws-card p-3 sm:p-4">
                     <div className="mb-2 flex flex-wrap items-center justify-between gap-1.5">
-                      <span
-                        title={message.metrics ? `${message.metrics.provider} · ${message.metrics.retrievalMs} ms${message.metrics.fullContextUsed ? " · Full context" : message.metrics.reranked ? " · Reranked" : ""}` : "DocMind"}
-                        className="inline-flex items-center gap-1 rounded border border-indigo-500/40 bg-indigo-500/10 px-2 py-0.5 text-[11px] font-medium text-tone-indigo"
-                      >
-                        <Sparkles size={13} /> DocMind
-                      </span>
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span
+                          title={message.metrics ? `${message.metrics.provider} · ${message.metrics.retrievalMs} ms${message.metrics.ttftMs != null ? ` · TTFT ${message.metrics.ttftMs} ms` : ""}${message.metrics.generationMs != null ? ` · Gen ${message.metrics.generationMs} ms` : ""}${message.metrics.fullContextUsed ? " · Full context" : message.metrics.reranked ? " · Reranked" : ""}` : "DocMind"}
+                          className="inline-flex items-center gap-1 rounded border border-indigo-500/40 bg-indigo-500/10 px-2 py-0.5 text-[11px] font-medium text-tone-indigo"
+                        >
+                          <Sparkles size={13} /> DocMind
+                        </span>
+                        {message.metrics?.ttftMs != null && (
+                          <span className="font-mono text-[10px] text-ws-muted tabular-nums">
+                            TTFT {message.metrics.ttftMs} ms
+                          </span>
+                        )}
+                      </div>
                       {message.content && (
                         <div className="flex items-center gap-1">
                           {onVote && !busy && (
@@ -210,8 +200,12 @@ export function ChatWorkspacePanel({ notebookId, messages, scope, busy, failure,
                         </div>
                       )}
                     </div>
-                    <div className="whitespace-pre-wrap break-words text-sm leading-relaxed">
-                      {message.content ? <CitedText message={message} onCitation={onCitation} /> : <span className="text-ws-muted">Preparing an answer…</span>}
+                    <div className="min-w-0">
+                      {message.content ? (
+                        <CitedMarkdown content={message.content} citations={message.citations} onCitation={onCitation} />
+                      ) : (
+                        <span className="text-sm text-ws-muted">Preparing an answer…</span>
+                      )}
                     </div>
                     {!!message.citations?.length && (() => {
                       const isExpanded = expandedCitations.has(message.id);
@@ -275,6 +269,11 @@ export function ChatWorkspacePanel({ notebookId, messages, scope, busy, failure,
               });
             }}>
             <input value={query} onChange={(event) => setQuery(event.target.value)} aria-label="Ask across selected sources"
+              onKeyDown={(event) => {
+                if (event.key === "Enter" && event.nativeEvent.isComposing) {
+                  event.preventDefault();
+                }
+              }}
               disabled={locked || !scope.documentIds.length} placeholder={scope.documentIds.length ? `Ask across ${scope.selectedNodeIds?.length ?? scope.documentIds.length} selected sources…` : "Choose sources to start a chat"}
               className="min-w-0 flex-1 bg-transparent px-1.5 text-sm placeholder:text-ws-muted" />
             {busy && onStop ? (

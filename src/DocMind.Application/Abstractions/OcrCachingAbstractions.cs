@@ -35,7 +35,8 @@ public enum AiUsageCategory
 {
     Ocr = 0,
     Chat = 1,
-    Embedding = 2
+    Embedding = 2,
+    Tts = 3
 }
 
 public sealed record AccountUsageSummary(
@@ -54,7 +55,11 @@ public sealed record AccountUsageSummary(
     int TotalChatCalls,
     long TotalChatInputTokens,
     long TotalChatOutputTokens,
-    long TotalEmbeddingTokens);
+    long TotalEmbeddingTokens,
+    int TtsCallsToday = 0,
+    long TtsCharactersToday = 0,
+    int TotalTtsCalls = 0,
+    long TotalTtsCharacters = 0);
 
 public interface IAccountUsageStore
 {
@@ -86,6 +91,8 @@ public interface IOcrCacheStore
 {
     Task<OcrCacheEntry?> GetAsync(Guid tenantId, string imageHash, string provider, string model, CancellationToken ct = default);
     Task SetAsync(OcrCacheEntry entry, CancellationToken ct = default);
+    Task<int> PruneExpiredBatchAsync(DateTimeOffset expiredBeforeUtc, int batchSize, CancellationToken ct = default)
+        => Task.FromResult(0);
 }
 
 /// <summary>

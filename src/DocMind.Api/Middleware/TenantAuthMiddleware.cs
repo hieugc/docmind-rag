@@ -24,8 +24,10 @@ public static class TenantAuthMiddlewareExtensions
             var authOpts = context.RequestServices.GetRequiredService<IOptions<AuthOptions>>().Value;
             var tokenSvc = context.RequestServices.GetRequiredService<AuthTokenService>();
             var store = context.RequestServices.GetRequiredService<IDocumentStore>();
+            var settingsProvider = context.RequestServices.GetService<ISystemSettingsProvider>();
 
             AuthClaimPayload? claims = null;
+            string? authSource = null;
             var usedCookieAuth = false;
 
             if (context.Request.Headers.TryGetValue("X-Admin-Key", out var adminKeyHeader)
@@ -35,6 +37,7 @@ public static class TenantAuthMiddlewareExtensions
                     SHA256.HashData(Encoding.UTF8.GetBytes(authOpts.AdminApiKey))))
             {
                 claims = new AuthClaimPayload(null, authOpts.DemoTenantId, "Admin", "Admin", DateTimeOffset.UtcNow.AddDays(1));
+                authSource = "AdminKey";
             }
             else
             {
@@ -58,12 +61,24 @@ public static class TenantAuthMiddlewareExtensions
                         if (parsed.AccountId is { } acctId)
                         {
                             var acct = await store.GetAccountByIdAsync(acctId, context.RequestAborted);
-                            if (acct is not null && !acct.IsRevoked && acct.ExpiresAtUtc > DateTimeOffset.UtcNow)
+                            var notRevokedByTime = acct?.TokensNotBeforeUtc is not { } nbf
+                                || (parsed.IssuedAtUtc is { } iat && iat >= nbf);
+                            if (acct is not null && !acct.IsRevoked && acct.ExpiresAtUtc > DateTimeOffset.UtcNow && notRevokedByTime)
+                            {
                                 claims = parsed;
+                                authSource = "SignedToken";
+                            }
                         }
                         else
                         {
-                            claims = parsed;
+                            var adminNotBefore = settingsProvider is not null
+                                ? await settingsProvider.GetAdminTokensNotBeforeUtcAsync(context.RequestAborted)
+                                : null;
+                            if (adminNotBefore is null || (parsed.IssuedAtUtc is { } iat && iat >= adminNotBefore.Value))
+                            {
+                                claims = parsed;
+                                authSource = "SignedToken";
+                            }
                         }
                     }
                 }
@@ -72,6 +87,8 @@ public static class TenantAuthMiddlewareExtensions
             if (claims is not null)
             {
                 context.Items[AuthItemKeys.Claims] = claims;
+                if (authSource is not null)
+                    context.Items[AuthItemKeys.AuthSource] = authSource;
             }
 
             var isEnforced = !authOpts.Mode.Equals("DemoBypass", StringComparison.OrdinalIgnoreCase);
@@ -92,6 +109,7 @@ public static class TenantAuthMiddlewareExtensions
             if (isEnforced && usedCookieAuth && IsStateChangingMethod(context.Request.Method))
             {
                 var secFetchSite = context.Request.Headers["Sec-Fetch-Site"].ToString();
+                // Step 1: Always reject explicit cross-site fetches.
                 if (secFetchSite.Equals("cross-site", StringComparison.OrdinalIgnoreCase))
                 {
                     context.Response.StatusCode = StatusCodes.Status403Forbidden;
@@ -99,6 +117,8 @@ public static class TenantAuthMiddlewareExtensions
                     return;
                 }
 
+                // Step 2: Whenever Origin is present, it MUST match host origin or Cors:AllowedOrigins
+                // (never bypassed by Sec-Fetch-Site).
                 if (context.Request.Headers.TryGetValue("Origin", out var originHeader) && !string.IsNullOrWhiteSpace(originHeader))
                 {
                     var config = context.RequestServices.GetRequiredService<IConfiguration>();
@@ -110,6 +130,21 @@ public static class TenantAuthMiddlewareExtensions
                     {
                         context.Response.StatusCode = StatusCodes.Status403Forbidden;
                         await context.Response.WriteAsJsonAsync(new { error = "Untrusted request origin.", code = "csrf_rejected" });
+                        return;
+                    }
+                }
+                else
+                {
+                    // Step 3: When Origin is absent, accept only Sec-Fetch-Site: same-origin.
+                    // Outside Development (or when Auth:RequireStrictCsrfOrigin=true), fail closed if both headers are absent.
+                    var env = context.RequestServices.GetRequiredService<IWebHostEnvironment>();
+                    var strictCsrf = authOpts.RequireStrictCsrfOrigin ?? !env.IsDevelopment();
+                    var hasFetchSite = !string.IsNullOrWhiteSpace(secFetchSite);
+                    var isSameOriginFetch = secFetchSite.Equals("same-origin", StringComparison.OrdinalIgnoreCase);
+                    if ((hasFetchSite && !isSameOriginFetch) || (!hasFetchSite && strictCsrf))
+                    {
+                        context.Response.StatusCode = StatusCodes.Status403Forbidden;
+                        await context.Response.WriteAsJsonAsync(new { error = "Missing or invalid same-origin CSRF header.", code = "csrf_rejected" });
                         return;
                     }
                 }

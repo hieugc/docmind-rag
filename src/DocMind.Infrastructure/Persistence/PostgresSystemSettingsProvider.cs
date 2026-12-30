@@ -35,12 +35,43 @@ public sealed class PostgresSystemSettingsProvider(
         DateTimeOffset? UpdatedAtUtc,
         DateTimeOffset ExpiresAtUtc,
         string? ActiveEmbeddingSignature = null,
-        int PendingReindexCount = 0);
+        int PendingReindexCount = 0,
+        DateTimeOffset? AdminTokensNotBeforeUtc = null);
 
     public async ValueTask<EffectiveOcrSettings> GetCurrentAsync(CancellationToken ct = default)
     {
         var loaded = await LoadCachedAsync(ct);
         return Merge(GetDefaults(), loaded.Overrides);
+    }
+
+    public async ValueTask<string?> GetPersistedActiveEmbeddingSignatureAsync(CancellationToken ct = default)
+    {
+        var loaded = await LoadCachedAsync(ct);
+        return string.IsNullOrWhiteSpace(loaded.ActiveEmbeddingSignature) ? null : loaded.ActiveEmbeddingSignature;
+    }
+
+    public async ValueTask<DateTimeOffset?> GetAdminTokensNotBeforeUtcAsync(CancellationToken ct = default)
+    {
+        var loaded = await LoadCachedAsync(ct);
+        return loaded.AdminTokensNotBeforeUtc;
+    }
+
+    public async Task<DateTimeOffset> RevokeAdminTokensAsync(CancellationToken ct = default)
+    {
+        var now = timeProvider.GetUtcNow();
+        await using var scope = scopeFactory.CreateAsyncScope();
+        var db = scope.ServiceProvider.GetRequiredService<DocMindDbContext>();
+        var entity = await db.SystemSettings.FirstOrDefaultAsync(x => x.Id == SystemSettings.SingletonId, ct);
+        if (entity is null)
+        {
+            entity = new SystemSettings { Id = SystemSettings.SingletonId };
+            db.SystemSettings.Add(entity);
+        }
+        entity.AdminTokensNotBeforeUtc = now;
+        entity.UpdatedAtUtc = now;
+        await db.SaveChangesAsync(ct);
+        Invalidate();
+        return now;
     }
 
     public async ValueTask<string?> GetActiveEmbeddingSignatureAsync(CancellationToken ct = default)
@@ -52,7 +83,8 @@ public sealed class PostgresSystemSettingsProvider(
         var resolved = ResolvedEmbeddingSettings.Resolve(
             aiOptions.Value, embeddingOptions.Value, providersOptions?.Value,
             merged.EmbeddingProvider, merged.EmbeddingModel);
-        return $"{resolved.Provider}:{resolved.Model}:{resolved.Dimensions}";
+        return EmbeddingSignatureFormatter.Format(
+            resolved.Provider, resolved.Model, resolved.Dimensions, embeddingOptions.Value.ContextualPrefix);
     }
 
     public async Task<SystemSettingsSnapshot> GetSnapshotAsync(CancellationToken ct = default)
@@ -68,7 +100,8 @@ public sealed class PostgresSystemSettingsProvider(
             merged.EmbeddingProvider, merged.EmbeddingModel);
         var activeSignature = !string.IsNullOrWhiteSpace(loaded.ActiveEmbeddingSignature)
             ? loaded.ActiveEmbeddingSignature
-            : $"{resolvedEmb.Provider}:{resolvedEmb.Model}:{resolvedEmb.Dimensions}";
+            : EmbeddingSignatureFormatter.Format(
+                resolvedEmb.Provider, resolvedEmb.Model, resolvedEmb.Dimensions, embeddingOptions.Value.ContextualPrefix);
         return new SystemSettingsSnapshot(
             merged,
             defaults,
@@ -153,7 +186,8 @@ public sealed class PostgresSystemSettingsProvider(
             var candidate = ResolvedEmbeddingSettings.Resolve(aiOptions.Value, embeddingOptions.Value, providersOptions?.Value,
                 entity.EmbeddingProvider, entity.EmbeddingModel);
             await ValidateEmbeddingAsync(candidate, scope.ServiceProvider, db, ct);
-            var newSig = $"{candidate.Provider}:{candidate.Model}:{candidate.Dimensions}";
+            var newSig = EmbeddingSignatureFormatter.Format(
+                candidate.Provider, candidate.Model, candidate.Dimensions, embeddingOptions.Value.ContextualPrefix);
             var hasMismatchedDocs = await db.Documents.IgnoreQueryFilters()
                 .AnyAsync(d => d.IsActive && d.DeletedFromWorkspaceAtUtc == null
                     && d.Status == DocumentStatus.Indexed
@@ -173,7 +207,10 @@ public sealed class PostgresSystemSettingsProvider(
         return await GetSnapshotAsync(ct);
     }
 
-    public async Task<SystemSettingsSnapshot> ResetToDefaultsAsync(CancellationToken ct = default)
+    public Task<SystemSettingsSnapshot> ResetToDefaultsAsync(CancellationToken ct = default)
+        => ResetToDefaultsAsync(confirmReindex: false, ct);
+
+    public async Task<SystemSettingsSnapshot> ResetToDefaultsAsync(bool confirmReindex, CancellationToken ct = default)
     {
         await using var scope = scopeFactory.CreateAsyncScope();
         var db = scope.ServiceProvider.GetRequiredService<DocMindDbContext>();
@@ -182,6 +219,24 @@ public sealed class PostgresSystemSettingsProvider(
         {
             var baseline = ResolvedEmbeddingSettings.Resolve(aiOptions.Value, embeddingOptions.Value, providersOptions?.Value);
             await ValidateEmbeddingAsync(baseline, scope.ServiceProvider, db, ct);
+            var baselineSig = EmbeddingSignatureFormatter.Format(
+                baseline.Provider, baseline.Model, baseline.Dimensions, embeddingOptions.Value.ContextualPrefix);
+            var embeddingChanged = !string.IsNullOrWhiteSpace(entity.EmbeddingProvider)
+                || !string.IsNullOrWhiteSpace(entity.EmbeddingModel)
+                || (!string.IsNullOrWhiteSpace(entity.ActiveEmbeddingSignature)
+                    && !string.Equals(entity.ActiveEmbeddingSignature, baselineSig, StringComparison.Ordinal));
+            if (embeddingChanged && !confirmReindex)
+            {
+                var hasMismatchedDocs = await db.Documents.IgnoreQueryFilters()
+                    .AnyAsync(d => d.IsActive && d.DeletedFromWorkspaceAtUtc == null
+                        && d.Status == DocumentStatus.Indexed
+                        && (d.EmbeddingSignature == null || d.EmbeddingSignature != baselineSig), ct);
+                if (hasMismatchedDocs)
+                {
+                    throw new InvalidOperationException(
+                        "Resetting embedding settings requires confirmReindex=true because existing indexed documents use a different vector space.");
+                }
+            }
             entity.RenderScalePx = null;
             entity.PopplerTimeoutSeconds = null;
             entity.LayoutConfidenceThreshold = null;
@@ -205,7 +260,8 @@ public sealed class PostgresSystemSettingsProvider(
             entity.FullContextMaxTokens = null;
             entity.EmbeddingProvider = null;
             entity.EmbeddingModel = null;
-            entity.ActiveEmbeddingSignature = $"{baseline.Provider}:{baseline.Model}:{baseline.Dimensions}";
+            entity.ActiveEmbeddingSignature = baselineSig;
+            // Preserve AdminTokensNotBeforeUtc across settings resets so logged-out admin sessions stay revoked.
             entity.UpdatedAtUtc = timeProvider.GetUtcNow();
             await db.SaveChangesAsync(ct);
         }
@@ -281,7 +337,8 @@ public sealed class PostgresSystemSettingsProvider(
                 row?.UpdatedAtUtc,
                 now + CacheTtl,
                 row?.ActiveEmbeddingSignature,
-                pendingReindexCount);
+                pendingReindexCount,
+                row?.AdminTokensNotBeforeUtc);
             Volatile.Write(ref _cache, refreshed);
             return refreshed;
         }
@@ -479,14 +536,32 @@ public sealed class PostgresSystemSettingsProvider(
             return;
 
         var providers = providersOptions?.Value;
-        var hasCredentials = role switch
+        string? effectiveBaseUrl;
+        bool isMock;
+        switch (role)
         {
-            "OCR" => !ResolvedChatSettings.ResolveOcr(aiOptions.Value, providers, provider, modelPatch.Value).IsMock,
-            "Chat" => !ResolvedChatSettings.ResolveChat(aiOptions.Value, chatOptions?.Value ?? new ChatModelOptions(), providers, provider, modelPatch.Value).IsMock,
-            "Embedding" => !ResolvedEmbeddingSettings.Resolve(aiOptions.Value, embeddingOptions.Value, providers, provider, modelPatch.Value).IsMock,
-            _ => false
-        };
-        if (!hasCredentials)
+            case "OCR":
+                var ocrRes = ResolvedChatSettings.ResolveOcr(aiOptions.Value, providers, provider, modelPatch.Value);
+                isMock = ocrRes.IsMock;
+                effectiveBaseUrl = ocrRes.BaseUrl;
+                break;
+            case "Chat":
+                var chatRes = ResolvedChatSettings.ResolveChat(aiOptions.Value, chatOptions?.Value ?? new ChatModelOptions(), providers, provider, modelPatch.Value);
+                isMock = chatRes.IsMock;
+                effectiveBaseUrl = chatRes.BaseUrl;
+                break;
+            case "Embedding":
+                var embRes = ResolvedEmbeddingSettings.Resolve(aiOptions.Value, embeddingOptions.Value, providers, provider, modelPatch.Value);
+                isMock = embRes.IsMock;
+                effectiveBaseUrl = embRes.BaseUrl;
+                break;
+            default:
+                isMock = true;
+                effectiveBaseUrl = null;
+                break;
+        }
+        if (isMock)
             throw new InvalidOperationException($"{role} provider '{provider}' requires an API key in Providers:{provider}:ApiKey or .env.local.");
+        LocalEndpointGuard.EnsureAllowedProvider(aiOptions.Value.LocalOnly, role, provider, isMock, effectiveBaseUrl);
     }
 }

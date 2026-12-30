@@ -7,7 +7,8 @@ public sealed record EmbeddingContext(
     int? Page,
     string? Section,
     string? Category = null,
-    IReadOnlyList<string>? Tags = null)
+    IReadOnlyList<string>? Tags = null,
+    string? DocumentEmbeddingSignature = null)
 {
     public string Prefix(string content)
     {
@@ -15,6 +16,17 @@ public sealed record EmbeddingContext(
         var tagsPart = Tags is { Count: > 0 } ? $" | Tags: {string.Join(", ", Tags)}" : "";
         return $"[{Document}{categoryPart}{tagsPart} | {(Page.HasValue ? $"Page {Page}" : "")} | {Section}]\n{content}";
     }
+}
+
+public static class EmbeddingSignatureFormatter
+{
+    /// <summary>
+    /// Appends ':ctx' only when ContextualPrefix is enabled so existing non-contextual signatures remain valid.
+    /// </summary>
+    public static string Format(string provider, string model, int dimensions, bool contextualPrefix)
+        => contextualPrefix
+            ? $"{provider}:{model}:{dimensions}:ctx"
+            : $"{provider}:{model}:{dimensions}";
 }
 
 public sealed record EmbeddingPolicy(
@@ -35,7 +47,9 @@ public sealed record RagContextPolicy(
     bool EnableQueryRewrite = true,
     Func<CancellationToken, ValueTask<(int FullContextMaxTokens, int? ChatMaxOutputTokens)>>? RuntimeBudgetResolver = null,
     int EvaluationAnswerTimeoutMs = 60_000,
-    int GroundingJudgeTimeoutMs = 45_000)
+    int GroundingJudgeTimeoutMs = 45_000,
+    int CloudFirstTokenTimeoutSec = 45,
+    int LocalFirstTokenTimeoutSec = 120)
 {
     public ValueTask<(int FullContextMaxTokens, int? ChatMaxOutputTokens)> ResolveRuntimeBudgetAsync(CancellationToken ct = default)
         => RuntimeBudgetResolver is null
@@ -63,8 +77,15 @@ public static class EmbeddingBatchExecutor
         IReadOnlyList<string> inputs,
         EmbeddingPolicy? policy,
         CancellationToken ct = default)
+        => (await GenerateInBatchesWithStatsAsync(generator, inputs, policy, ct)).Vectors;
+
+    public static async Task<(float[][] Vectors, int CacheHits)> GenerateInBatchesWithStatsAsync(
+        IEmbeddingGenerator<string, Embedding<float>> generator,
+        IReadOnlyList<string> inputs,
+        EmbeddingPolicy? policy,
+        CancellationToken ct = default)
     {
-        if (inputs.Count == 0) return [];
+        if (inputs.Count == 0) return ([], 0);
 
         var maxInputTokens = ClampMaxInputTokens(policy);
         var maxBatchInputs = ClampMaxBatchInputs(policy);
@@ -73,6 +94,7 @@ public static class EmbeddingBatchExecutor
         var results = new List<float[]>(inputs.Count);
         var batch = new List<string>(Math.Min(maxBatchInputs, inputs.Count));
         var batchTokens = 0;
+        var cacheHits = 0;
 
         foreach (var raw in inputs)
         {
@@ -81,7 +103,7 @@ public static class EmbeddingBatchExecutor
 
             if (batch.Count > 0 && (batch.Count >= maxBatchInputs || batchTokens + tokens > maxBatchTokens))
             {
-                await FlushBatchAsync(generator, batch, results, ct);
+                cacheHits += await FlushBatchAsync(generator, batch, results, ct);
                 batch.Clear();
                 batchTokens = 0;
             }
@@ -91,9 +113,9 @@ public static class EmbeddingBatchExecutor
         }
 
         if (batch.Count > 0)
-            await FlushBatchAsync(generator, batch, results, ct);
+            cacheHits += await FlushBatchAsync(generator, batch, results, ct);
 
-        return results.ToArray();
+        return (results.ToArray(), cacheHits);
     }
 
     public static async Task<float[]> GenerateSingleAsync(
@@ -144,7 +166,7 @@ public static class EmbeddingBatchExecutor
         return (sliced, Math.Min(maxInputTokens, EstimateTokens(sliced)));
     }
 
-    internal static int EstimateTokens(string input)
+    public static int EstimateTokens(string input)
     {
         if (string.IsNullOrEmpty(input)) return 1;
         var asciiCount = 0;
@@ -169,7 +191,7 @@ public static class EmbeddingBatchExecutor
     private static int ClampMaxBatchTokens(EmbeddingPolicy? policy, int maxInputTokens)
         => Math.Max(maxInputTokens, Math.Clamp(policy?.MaxBatchTokens ?? DefaultMaxBatchTokens, 1_000, ApiMaxBatchTokens));
 
-    private static async Task FlushBatchAsync(
+    private static async Task<int> FlushBatchAsync(
         IEmbeddingGenerator<string, Embedding<float>> generator,
         List<string> batch,
         List<float[]> destination,
@@ -186,5 +208,10 @@ public static class EmbeddingBatchExecutor
                 throw new InvalidDataException("Embedding generator returned an empty or non-finite vector.");
             destination.Add(vector);
         }
+
+        return generated.AdditionalProperties?.TryGetValue("docmind_cache_hits", out var rawHits) == true
+            && rawHits is int hits
+            ? hits
+            : 0;
     }
 }

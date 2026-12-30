@@ -55,7 +55,15 @@ public static class DocumentTreeContext
                 }
             }
         }
-        var selected = hits.SelectMany(h => (segments.GetValueOrDefault(h.ChunkId) ?? []).OrderBy(x => x.ChunkIndex).Prepend(h));
+        // Keep chunks from the same logical node in strict ascending reading order while placing
+        // cross-section sibling neighbors after the matched node so sibling context cannot hijack citation [1].
+        var selected = hits.SelectMany(h =>
+        {
+            var expanded = segments.GetValueOrDefault(h.ChunkId) ?? [];
+            var sameNode = expanded.Where(x => x.NodeId == h.NodeId).Append(h).OrderBy(x => x.ChunkIndex);
+            var siblingNodes = expanded.Where(x => x.NodeId != h.NodeId).OrderBy(x => x.ChunkIndex);
+            return sameNode.Concat(siblingNodes);
+        });
         return selected.GroupBy(h => (h.DocumentId, Branch: IsTable(h) ? TableId(h) : h.ChunkId))
             .SelectMany(group => group.OrderBy(h => h.ChunkIndex))
             .Select(h => h with { Breadcrumb = BuildBreadcrumb(h.NodeId, lookup) ?? h.Breadcrumb }).ToArray();

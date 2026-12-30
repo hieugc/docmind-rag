@@ -48,7 +48,13 @@ async function readBoundedJson(request: Request, maxBytes: number): Promise<Reco
 }
 
 function json(body: unknown, status = 200, cookie?: string) {
-  const headers = new Headers({ "Cache-Control": "no-store", "X-Robots-Tag": "noindex" });
+  const headers = new Headers({
+    "Cache-Control": "no-store",
+    "X-Robots-Tag": "noindex",
+    "X-Frame-Options": "DENY",
+    "X-Content-Type-Options": "nosniff",
+    "Referrer-Policy": "no-referrer"
+  });
   if (cookie) headers.set("Set-Cookie", cookie);
   return Response.json(body, { status, headers });
 }

@@ -22,4 +22,9 @@ public interface IEmbeddingCacheStore
         Guid tenantId,
         DateTimeOffset expiredBeforeUtc,
         CancellationToken ct = default);
+
+    Task<int> PruneExpiredBatchAsync(
+        DateTimeOffset expiredBeforeUtc,
+        int batchSize,
+        CancellationToken ct = default) => Task.FromResult(0);
 }

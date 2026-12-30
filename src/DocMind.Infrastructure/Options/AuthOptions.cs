@@ -13,4 +13,9 @@ public sealed class AuthOptions
     public Guid DemoTenantId { get; set; } = Guid.Parse("11111111-1111-1111-1111-111111111111");
     public int ExpiredAccountPurgeGraceHours { get; set; } = 24;
     public int ExpiredAccountCleanupIntervalMinutes { get; set; } = 60;
+    /// <summary>
+    /// When null, defaults to true outside Development so cookie-authenticated mutations fail closed
+    /// when both Origin and Sec-Fetch-Site headers are absent.
+    /// </summary>
+    public bool? RequireStrictCsrfOrigin { get; set; }
 }

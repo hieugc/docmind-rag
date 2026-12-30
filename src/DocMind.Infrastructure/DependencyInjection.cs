@@ -15,6 +15,7 @@ using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.AI;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
+using Npgsql;
 using OpenAI;
 
 namespace DocMind.Infrastructure;
@@ -48,6 +49,9 @@ public static class DependencyInjection
 
         var ingestionOptions = new IngestionOptions();
         configuration.GetSection(IngestionOptions.SectionName).Bind(ingestionOptions);
+        var apiOptions = new ApiOptions();
+        configuration.GetSection(ApiOptions.SectionName).Bind(apiOptions);
+        services.AddSingleton(new UploadSizeBudget(Math.Clamp(apiOptions.MaxUploadBytes, 1024L, 512L * 1024 * 1024)));
 
         services.AddHttpClient("ProviderCatalog").ConfigurePrimaryHttpMessageHandler(
             () => new HttpClientHandler { AllowAutoRedirect = false });
@@ -61,8 +65,9 @@ public static class DependencyInjection
         services.AddSingleton<ISystemSettingsProvider, PostgresSystemSettingsProvider>();
         services.AddSingleton<AiModelRouter>();
 
-        var connStr = configuration.GetConnectionString("DefaultConnection")
+        var rawConnStr = configuration.GetConnectionString("DefaultConnection")
             ?? throw new InvalidOperationException("ConnectionStrings:DefaultConnection is required.");
+        var connStr = ApplySafePoolDefaults(rawConnStr);
 
         services.AddSingleton<IPromptSource>(sp => new PostgresPromptSource(connStr,
             sp.GetRequiredService<TimeProvider>(), configuration.GetValue("Prompts:RefreshSeconds", 30),
@@ -81,10 +86,12 @@ public static class DependencyInjection
         services.AddScoped<IDurableIngestionStore>(sp => (PostgresDocumentStore)sp.GetRequiredService<IDocumentStore>());
         services.AddScoped<IStructuredTableStore>(sp => (PostgresDocumentStore)sp.GetRequiredService<IDocumentStore>());
         services.AddScoped<IAdminOcrInspectorStore>(sp => (PostgresDocumentStore)sp.GetRequiredService<IDocumentStore>());
+        services.AddScoped<IReembedService, InPlaceReembedService>();
 
         var storage = configuration.GetSection(ObjectStorageOptions.SectionName).Get<ObjectStorageOptions>() ?? new();
         if (storage.Provider.Equals("S3", StringComparison.OrdinalIgnoreCase))
         {
+            LocalEndpointGuard.EnsureAllowedEndpoint(aiOptions.LocalOnly, "Storage (S3)", storage.ServiceUrl);
             services.AddSingleton<IAmazonS3>(_ =>
             {
                 var config = new AmazonS3Config { ForcePathStyle = storage.ForcePathStyle };
@@ -158,6 +165,7 @@ public static class DependencyInjection
         services.AddScoped<IStructuredTableQueryService, StructuredTableQueryService>();
         services.AddScoped(sp => ActivatorUtilities.CreateInstance<RetrievalEvaluator>(
             sp, sp.GetRequiredKeyedService<IChatClient>("bounded-retry")));
+        services.AddSingleton<EvalExecutionGate>();
         services.AddSingleton<StudioAudioCache>();
         services.AddScoped(sp => ActivatorUtilities.CreateInstance<StudioService>(
             sp, sp.GetRequiredKeyedService<IChatClient>("bounded-retry")));
@@ -243,7 +251,8 @@ public static class DependencyInjection
         }
 
         var resolvedEmb = ResolvedEmbeddingSettings.Resolve(aiOptions, embeddingOptions, providersOptions);
-        var modelSig = $"{resolvedEmb.Provider}:{resolvedEmb.Model}:{resolvedEmb.Dimensions}";
+        var modelSig = EmbeddingSignatureFormatter.Format(
+            resolvedEmb.Provider, resolvedEmb.Model, resolvedEmb.Dimensions, embeddingOptions.ContextualPrefix);
         services.AddSingleton(BuildEmbeddingPolicy(embeddingOptions, resolvedEmb, modelSig));
         services.AddSingleton(sp =>
         {
@@ -263,7 +272,9 @@ public static class DependencyInjection
                     return (eff.EffectiveFullContextMaxTokens, eff.ChatMaxOutputTokens);
                 },
                 Math.Clamp(ragOptions.EvaluationAnswerTimeoutMs, 1000, 600_000),
-                Math.Clamp(ragOptions.GroundingJudgeTimeoutMs, 1000, 300_000));
+                Math.Clamp(ragOptions.GroundingJudgeTimeoutMs, 1000, 300_000),
+                Math.Clamp(ragOptions.CloudFirstTokenTimeoutSec, 5, 600),
+                Math.Clamp(ragOptions.LocalFirstTokenTimeoutSec, 5, 600));
         });
         var provider = configuration["Rerank:Provider"]?.Trim().ToLowerInvariant();
         if (string.IsNullOrEmpty(provider))
@@ -282,6 +293,7 @@ public static class DependencyInjection
                 || api is not ("tei" or "jina" or "cohere") || api != "tei" && string.IsNullOrWhiteSpace(model)
                 || !string.IsNullOrEmpty(key) && endpoint.Scheme != "https" && !endpoint.IsLoopback)
                 throw new InvalidOperationException("Invalid cross-encoder configuration.");
+            LocalEndpointGuard.EnsureAllowedEndpoint(aiOptions.LocalOnly, "Rerank", endpoint.ToString());
             var minScore = configuration.GetValue<double?>("Rerank:MinScore");
             if (minScore.HasValue && !double.IsFinite(minScore.Value))
                 throw new InvalidOperationException("Invalid cross-encoder MinScore configuration.");
@@ -351,13 +363,17 @@ public static class DependencyInjection
         services.AddSingleton<IOcrEscalationResolver, RouterOcrEscalationResolver>();
         services.AddSingleton<IAudioSpeechSynthesizer>(sp => new OpenAiAudioSynthesizer(
             ct => sp.GetRequiredService<AiModelRouter>().GetAudioOpenAiClientAsync(ct),
-            sp.GetService<Microsoft.Extensions.Logging.ILogger<OpenAiAudioSynthesizer>>()));
+            sp.GetService<Microsoft.Extensions.Logging.ILogger<OpenAiAudioSynthesizer>>(),
+            sp.GetRequiredService<IServiceScopeFactory>(),
+            sp.GetRequiredService<Microsoft.AspNetCore.Http.IHttpContextAccessor>(),
+            sp.GetRequiredService<TimeProvider>()));
     }
 
     internal static void RegisterAiClients(IServiceCollection services, AiOptions ai, EmbeddingOptions? emb = null)
     {
-        var resolvedEmb = ResolvedEmbeddingSettings.Resolve(ai, emb ?? new EmbeddingOptions());
-        RegisterEmbeddingGenerator(services, resolvedEmb);
+        var effectiveEmb = emb ?? new EmbeddingOptions();
+        var resolvedEmb = ResolvedEmbeddingSettings.Resolve(ai, effectiveEmb);
+        RegisterEmbeddingGenerator(services, resolvedEmb, effectiveEmb.ContextualPrefix, ai.LocalOnly);
 
         if (ai.Provider.Equals("Mock", StringComparison.OrdinalIgnoreCase) ||
             string.IsNullOrWhiteSpace(ai.ApiKey))
@@ -375,8 +391,12 @@ public static class DependencyInjection
             return;
         }
 
+        LocalEndpointGuard.EnsureAllowedProvider(ai.LocalOnly, "AI", ai.Provider, isMock: false,
+            string.IsNullOrWhiteSpace(ai.BaseUrl) ? ResolvedChatSettings.DefaultBaseUrl(ai.Provider) : ai.BaseUrl);
+
         var clientOptions = CreateOpenAiClientOptions(ai.Provider, ai.BaseUrl);
-        var isOpenAiNative = ai.Provider.Equals("OpenAI", StringComparison.OrdinalIgnoreCase)
+        var isOpenAiNative = !ai.LocalOnly
+            && ai.Provider.Equals("OpenAI", StringComparison.OrdinalIgnoreCase)
             && string.IsNullOrWhiteSpace(ai.BaseUrl);
 
         var openAiClient = new OpenAIClient(new ApiKeyCredential(ai.ApiKey), clientOptions);
@@ -393,6 +413,7 @@ public static class DependencyInjection
         var esc = ResolvedChatSettings.ResolveOcrEscalation(ai);
         if (!esc.IsMock && !string.IsNullOrWhiteSpace(esc.ApiKey))
         {
+            LocalEndpointGuard.EnsureAllowedProvider(ai.LocalOnly, "VisionOcrEscalation", esc.Provider, esc.IsMock, esc.BaseUrl);
             var escOpts = CreateOpenAiClientOptions(esc.Provider, esc.BaseUrl);
             escOpts.RetryPolicy = new System.ClientModel.Primitives.ClientRetryPolicy(0);
             var escClient = new OpenAIClient(new ApiKeyCredential(esc.ApiKey), escOpts).GetChatClient(esc.Model).AsIChatClient();
@@ -405,8 +426,11 @@ public static class DependencyInjection
             sp.GetRequiredService<Microsoft.AspNetCore.Http.IHttpContextAccessor>(),
             sp.GetRequiredService<TimeProvider>()));
         services.AddSingleton<IAudioSpeechSynthesizer>(sp => new OpenAiAudioSynthesizer(
-            isOpenAiNative ? openAiClient : null,
-            sp.GetService<Microsoft.Extensions.Logging.ILogger<OpenAiAudioSynthesizer>>()));
+            _ => ValueTask.FromResult(isOpenAiNative ? openAiClient : null),
+            sp.GetService<Microsoft.Extensions.Logging.ILogger<OpenAiAudioSynthesizer>>(),
+            sp.GetRequiredService<IServiceScopeFactory>(),
+            sp.GetRequiredService<Microsoft.AspNetCore.Http.IHttpContextAccessor>(),
+            sp.GetRequiredService<TimeProvider>()));
     }
 
     private sealed class StaticOcrEscalationResolver(IChatClient client, string provider, string model) : IOcrEscalationResolver
@@ -421,9 +445,9 @@ public static class DependencyInjection
         }
     }
 
-    private static void RegisterEmbeddingGenerator(IServiceCollection services, ResolvedEmbeddingSettings emb)
+    private static void RegisterEmbeddingGenerator(IServiceCollection services, ResolvedEmbeddingSettings emb, bool contextualPrefix = false, bool localOnly = false)
     {
-        var signature = $"{emb.Provider}:{emb.Model}:{emb.Dimensions}";
+        var signature = EmbeddingSignatureFormatter.Format(emb.Provider, emb.Model, emb.Dimensions, contextualPrefix);
         if (emb.IsMock)
         {
             services.AddKeyedSingleton<IEmbeddingGenerator<string, Embedding<float>>>("uncached-embedding",
@@ -436,6 +460,8 @@ public static class DependencyInjection
             RegisterStaticEmbeddingTargetResolver(services, emb, signature);
             return;
         }
+
+        LocalEndpointGuard.EnsureAllowedProvider(localOnly, "Embedding", emb.Provider, emb.IsMock, emb.BaseUrl);
 
         if (string.IsNullOrWhiteSpace(emb.ApiKey))
         {
@@ -519,7 +545,8 @@ public static class DependencyInjection
         public async ValueTask<PinnedEmbeddingTarget> PinAsync(CancellationToken ct = default)
         {
             var resolved = await router.ResolveEmbeddingSettingsAsync(ct);
-            var signature = $"{resolved.Provider}:{resolved.Model}:{resolved.Dimensions}";
+            var signature = EmbeddingSignatureFormatter.Format(
+                resolved.Provider, resolved.Model, resolved.Dimensions, embeddingOptions.Value.ContextualPrefix);
             var policy = BuildEmbeddingPolicy(embeddingOptions.Value, resolved, signature);
             var pinnedRaw = router.GetEmbeddingGenerator(resolved);
             var tracked = new UsageTrackingEmbeddingGenerator(pinnedRaw, scopeFactory, httpContextAccessor, clock);
@@ -549,6 +576,25 @@ public static class DependencyInjection
                 sp.GetRequiredService<TimeProvider>(),
                 sp.GetService<Microsoft.Extensions.Logging.ILogger<CachingEmbeddingGenerator>>(),
                 ct => resolveTarget(sp, ct)));
+    }
+
+    private static string ApplySafePoolDefaults(string connectionString)
+    {
+        var builder = new NpgsqlConnectionStringBuilder(connectionString);
+        var keys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var part in connectionString.Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+        {
+            var eq = part.IndexOf('=');
+            if (eq > 0) keys.Add(part[..eq].Trim());
+        }
+
+        if (builder.Pooling && !keys.Contains("Maximum Pool Size") && !keys.Contains("MaxPoolSize"))
+            builder.MaxPoolSize = 25;
+        if (!keys.Contains("Timeout"))
+            builder.Timeout = 15;
+        if (!keys.Contains("Command Timeout") && !keys.Contains("CommandTimeout"))
+            builder.CommandTimeout = 30;
+        return builder.ConnectionString;
     }
 
     private static OpenAIClientOptions CreateOpenAiClientOptions(string provider, string? baseUrl)

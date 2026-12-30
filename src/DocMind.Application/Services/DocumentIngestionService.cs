@@ -10,6 +10,8 @@ using Microsoft.Extensions.Logging;
 
 namespace DocMind.Application.Services;
 
+public sealed record UploadSizeBudget(long MaxBytes);
+
 public sealed partial class DocumentIngestionService(
     IEnumerable<IDocumentParser> parsers,
     ITextChunker chunker,
@@ -31,7 +33,9 @@ public sealed partial class DocumentIngestionService(
     IPdfStageStore? stageStore = null,
     ILogger<DocumentIngestionService>? logger = null,
     IOcrPageDiagnosticsStore? diagnosticsStore = null,
-    IEmbeddingTargetResolver? embeddingTargetResolver = null)
+    IEmbeddingTargetResolver? embeddingTargetResolver = null,
+    IDocumentTreeStore? treeStore = null,
+    UploadSizeBudget? uploadSizeBudget = null)
 {
     public async Task<IngestionOutcome> IngestAsync(
         Stream content,
@@ -370,10 +374,9 @@ public sealed partial class DocumentIngestionService(
         if (stageContext is not null)
             await stageContext.ReportAsync(stage3FinalProgress, ct);
 
-        var embeddings = drafts.Count > 0
-            ? await EmbeddingBatchExecutor.GenerateInBatchesAsync(activeEmbeddingGenerator, embedInputs, activeEmbeddingPolicy, ct)
-            : [];
-        var cachedEmbedCount = 0;
+        var (embeddings, cachedEmbedCount) = drafts.Count > 0
+            ? await EmbeddingBatchExecutor.GenerateInBatchesWithStatsAsync(activeEmbeddingGenerator, embedInputs, activeEmbeddingPolicy, ct)
+            : ([], 0);
         doc.EmbeddingSignature = !string.IsNullOrWhiteSpace(pinnedEmbedding?.Signature)
             ? pinnedEmbedding.Signature
             : activeEmbeddingPolicy?.ModelSignature;
@@ -537,16 +540,21 @@ public sealed partial class DocumentIngestionService(
             : null;
         var activeGenerator = pinned?.Generator ?? embeddingGenerator;
         var activePolicy = pinned?.Policy ?? embeddingPolicy;
+        var activeSig = !string.IsNullOrWhiteSpace(pinned?.Signature) ? pinned.Signature : activePolicy?.ModelSignature;
 
-        var input = normalized;
-        if (activePolicy?.ContextualPrefix == true)
+        var context = await store.GetEmbeddingContextAsync(chunkId, ct);
+        if (context is null) return null;
+        if (!string.IsNullOrWhiteSpace(context.DocumentEmbeddingSignature)
+            && !string.IsNullOrWhiteSpace(activeSig)
+            && !string.Equals(context.DocumentEmbeddingSignature, activeSig, StringComparison.Ordinal))
         {
-            var context = await store.GetEmbeddingContextAsync(chunkId, ct);
-            if (context is null) return null;
-            input = context.Prefix(normalized);
+            throw new InvalidOperationException(
+                $"Cannot reindex a single chunk because the document uses embedding signature '{context.DocumentEmbeddingSignature}' while active embedding is '{activeSig}'. Re-embed the full document first.");
         }
+
+        var input = activePolicy?.ContextualPrefix == true ? context.Prefix(normalized) : normalized;
         var embedding = await EmbeddingBatchExecutor.GenerateSingleAsync(activeGenerator, input, activePolicy, ct);
-        var tokenEstimate = Math.Max(1, (int)Math.Ceiling(normalized.Length / 4.0));
+        var tokenEstimate = EmbeddingBatchExecutor.EstimateTokens(normalized);
         return await store.UpdateChunkAsync(chunkId, normalized, embedding, tokenEstimate, !markReviewed, ct);
     }
 
@@ -611,9 +619,26 @@ public sealed partial class DocumentIngestionService(
             : null;
         var activeGenerator = pinned?.Generator ?? embeddingGenerator;
         var activePolicy = pinned?.Policy ?? embeddingPolicy;
+        var activeSig = !string.IsNullOrWhiteSpace(pinned?.Signature) ? pinned.Signature : activePolicy?.ModelSignature;
+        if (!string.IsNullOrWhiteSpace(doc.EmbeddingSignature)
+            && !string.IsNullOrWhiteSpace(activeSig)
+            && !string.Equals(doc.EmbeddingSignature, activeSig, StringComparison.Ordinal))
+        {
+            throw new InvalidOperationException(
+                $"Cannot re-OCR a single page because '{doc.FileName}' uses embedding signature '{doc.EmbeddingSignature}' while active embedding is '{activeSig}'. Re-embed the full document first.");
+        }
+
+        DocumentSourceMeta? rootMeta = null;
+        if (treeStore is not null)
+        {
+            var treeSnapshot = await treeStore.GetTreeAsync(documentId, ct);
+            var rootNode = treeSnapshot?.Nodes.FirstOrDefault(n => n.NodeType == DocumentNodeType.Document);
+            rootMeta = DocumentSourceMeta.Deserialize(rootNode?.SourceMetaJson);
+        }
+
         var embeddings = await EmbeddingBatchExecutor.GenerateInBatchesAsync(
             activeGenerator,
-            drafts.Select(d => EmbeddingText(doc.FileName, d, policyOverride: activePolicy)).ToArray(),
+            drafts.Select(d => EmbeddingText(doc.FileName, d, rootMeta, activePolicy)).ToArray(),
             activePolicy,
             ct);
 

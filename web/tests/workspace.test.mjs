@@ -949,3 +949,82 @@ test("SourceViewerPanel previews image uploads inline and ChatWorkspacePanel col
   assert.match(viewerSource, /mode === "image"/);
   assert.doesNotMatch(panelSource, /<details\s+open\b[^>]*>[\s\S]*?Rewritten Query/);
 });
+
+test("validateUploadFiles enforces 13 shared extensions, non-zero size, and max byte cap", async () => {
+  const { ACCEPTED_UPLOAD_EXTENSIONS, validateUploadFiles } = await import("../components/workspace/notebookUpload.ts");
+  assert.equal(ACCEPTED_UPLOAD_EXTENSIONS.length, 13);
+  assert.ok(ACCEPTED_UPLOAD_EXTENSIONS.includes(".doc"));
+  assert.ok(ACCEPTED_UPLOAD_EXTENSIONS.includes(".xml"));
+
+  const okFile = new File(["hello"], "spec.xml", { type: "application/xml" });
+  const emptyFile = new File([], "empty.pdf", { type: "application/pdf" });
+  const badExt = new File(["binary"], "malware.exe", { type: "application/octet-stream" });
+  const tooBig = new File(["x".repeat(2048)], "huge.txt", { type: "text/plain" });
+
+  const res = validateUploadFiles([okFile, emptyFile, badExt, tooBig], 1024);
+  assert.deepEqual(res.valid.map((f) => f.name), ["spec.xml"]);
+  assert.equal(res.rejected.length, 3);
+  assert.match(res.rejected[0].reason, /empty/i);
+  assert.match(res.rejected[1].reason, /unsupported/i);
+  assert.match(res.rejected[2].reason, /limit/i);
+});
+
+test("markdownParser parses headings, tables, code blocks, lists, citations, and strips XSS/images safely", async () => {
+  const { parseInlineTokens, parseMarkdownBlocks } = await import("../components/workspace/markdownParser.ts");
+
+  const md = [
+    "## Summary",
+    "",
+    "| Item | Price |",
+    "| --- | --- |",
+    "| Pipe | 100 [1] |",
+    "",
+    "```sql",
+    "SELECT * FROM quotes;",
+    "```",
+    "",
+    "- First point **bold**",
+    "- [Click](javascript:alert(1)) and ![tracker](https://evil.test/p.png)",
+  ].join("\n");
+
+  const blocks = parseMarkdownBlocks(md);
+  assert.equal(blocks[0].type, "heading");
+  assert.equal(blocks[1].type, "table");
+  assert.deepEqual(blocks[1].headers, ["Item", "Price"]);
+  assert.deepEqual(blocks[1].rows, [["Pipe", "100 [1]"]]);
+  assert.equal(blocks[2].type, "code");
+  assert.equal(blocks[3].type, "ul");
+
+  const unsafeTokens = parseInlineTokens("[Click](javascript:alert(1)) ![track](https://evil.test/p.png) <script>alert(1)</script> [2]");
+  assert.equal(unsafeTokens.some((t) => t.type === "link"), false);
+  assert.equal(unsafeTokens.some((t) => t.type === "citation" && t.index === 2), true);
+  assert.equal(unsafeTokens.some((t) => t.type === "text" && t.text.includes("[Image: track]")), true);
+});
+
+test("Wave 5 UI guardrails: IME composition, visibility polling, Cross-Encoder + Feedback Triage, and confirmReindex", async () => {
+  const { readFileSync } = await import("node:fs");
+  const chatPanel = readFileSync(new URL("../components/workspace/ChatWorkspacePanel.tsx", import.meta.url), "utf8");
+  const useWs = readFileSync(new URL("../components/workspace/useWorkspace.ts", import.meta.url), "utf8");
+  const nbPanel = readFileSync(new URL("../components/manage/NotebooksPanel.tsx", import.meta.url), "utf8");
+  const evalPanel = readFileSync(new URL("../components/manage/EvalPanel.tsx", import.meta.url), "utf8");
+  const routingSec = readFileSync(new URL("../components/manage/settings/AiRoutingSection.tsx", import.meta.url), "utf8");
+  const nextCfg = readFileSync(new URL("../next.config.ts", import.meta.url), "utf8");
+  const invitePage = readFileSync(new URL("../app/invite/page.tsx", import.meta.url), "utf8");
+
+  assert.match(chatPanel, /isComposing/);
+  assert.match(chatPanel, /CitedMarkdown/);
+  assert.match(chatPanel, /ttftMs/);
+  assert.match(useWs, /document\.hidden/);
+  assert.match(useWs, /catch \(error\)/);
+  assert.match(nbPanel, /document\.hidden/);
+  assert.doesNotMatch(evalPanel, /LlmReranker/);
+  assert.match(evalPanel, /Cross-Encoder/);
+  assert.match(evalPanel, /FullPipeline/);
+  assert.match(evalPanel, /\/api\/eval\/run\/stream/);
+  assert.match(evalPanel, /\/api\/chat\/feedback/);
+  assert.match(evalPanel, /\/api\/eval\/feedback\/run/);
+  assert.match(routingSec, /confirmReindex/);
+  assert.match(routingSec, /Re-embed Pending/);
+  assert.match(nextCfg, /X-Frame-Options/);
+  assert.doesNotMatch(invitePage, /Single-use credential/);
+});

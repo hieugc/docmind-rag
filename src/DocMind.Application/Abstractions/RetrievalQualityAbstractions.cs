@@ -22,7 +22,8 @@ public sealed record GroundingEvaluation(
     int ClaimCount = 0,
     int CitationCount = 0,
     double? CitationRecall = null,
-    int OutOfRangeCitationsCount = 0);
+    int OutOfRangeCitationsCount = 0,
+    double? AnswerRelevancy = null);
 
 public interface IGroundingJudge
 {
@@ -37,4 +38,8 @@ public interface IGroundingJudge
             scores,
             scores is null ? GroundingStatuses.Unavailable : GroundingStatuses.Scored);
     }
+
+    Task<double?> JudgeAnswerRelevancyAsync(
+        string query, string answer, bool expectRefusal = false, CancellationToken ct = default)
+        => Task.FromResult<double?>(null);
 }

@@ -36,10 +36,13 @@ internal sealed class UsageTrackingChatClient(
     {
         long inputTokens = 0;
         long outputTokens = 0;
+        var emittedAnyDelta = false;
         try
         {
             await foreach (var update in base.GetStreamingResponseAsync(messages, options, cancellationToken))
             {
+                if (!string.IsNullOrEmpty(update.Text))
+                    emittedAnyDelta = true;
                 foreach (var usage in update.Contents.OfType<UsageContent>())
                 {
                     if (usage.Details.InputTokenCount is long i && i > 0) inputTokens = Math.Max(inputTokens, i);
@@ -50,10 +53,14 @@ internal sealed class UsageTrackingChatClient(
         }
         finally
         {
-            using var flushTimeout = new CancellationTokenSource(TimeSpan.FromSeconds(2));
-            await UsageTelemetryRecorder.RecordAsync(
-                scopes, httpContextAccessor, clock, AiUsageCategory.Chat,
-                inputTokens, outputTokens, flushTimeout.Token);
+            // Do not count 0-token failed or immediately aborted streams as completed chat calls.
+            if (emittedAnyDelta || inputTokens > 0 || outputTokens > 0)
+            {
+                using var flushTimeout = new CancellationTokenSource(TimeSpan.FromSeconds(2));
+                await UsageTelemetryRecorder.RecordAsync(
+                    scopes, httpContextAccessor, clock, AiUsageCategory.Chat,
+                    inputTokens, outputTokens, flushTimeout.Token);
+            }
         }
     }
 }

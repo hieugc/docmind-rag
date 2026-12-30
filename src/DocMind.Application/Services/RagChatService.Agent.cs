@@ -6,6 +6,30 @@ namespace DocMind.Application.Services;
 
 public sealed partial class RagChatService
 {
+    internal sealed record FullPipelineEvalOutcome(
+        IReadOnlyList<RetrievalResult> Hits,
+        RetrievalMetrics Metrics,
+        string Tier,
+        StructuredTableAnswer? Exact,
+        string? TableCalculation,
+        IReadOnlyList<string> Missing);
+
+    internal async Task<FullPipelineEvalOutcome> EvaluateFullPipelineAsync(
+        string query, RetrievalScope scope, int topK, CancellationToken ct)
+    {
+        var (fullBudget, _) = ragPolicy is null
+            ? (0, (int?)null)
+            : await ragPolicy.ResolveRuntimeBudgetAsync(ct);
+        var collected = await CollectAsync(query, scope, topK, fullBudget, ct);
+        var tier = collected.Exact is not null
+            ? "ExactTable"
+            : collected.Metrics.FullContextUsed
+                ? "FullContext"
+                : "AgentRetrieval";
+        return new FullPipelineEvalOutcome(
+            collected.Hits, collected.Metrics, tier, collected.Exact, collected.TableCalculation, collected.Missing);
+    }
+
     private sealed record Collected(IReadOnlyList<RetrievalResult> Hits, RetrievalMetrics Metrics,
         StructuredTableAnswer? Exact, IReadOnlyList<string> Missing, string? TableCalculation);
 
@@ -14,7 +38,7 @@ public sealed partial class RagChatService
         using var activity = DocMindTelemetry.ActivitySource.StartActivity("retrieval.agent");
         var watch = Stopwatch.StartNew();
         var catalog = store as IAgentDocumentStore;
-        var plannerEnabled = QuoteCurrencyConversion.ParseInstruction(query) is null && agentPlanner is not null && await agentPlanner.IsEnabledAsync(ct);
+        var plannerEnabled = agentPlanner is not null && await agentPlanner.IsEnabledAsync(ct);
         var planned = !plannerEnabled ? new AgentPlan([])
             : await agentPlanner!.PlanAsync(query, catalog is null ? [] : await catalog.PlannerSourcesAsync(scope, ct), ct);
         var plan = planned.Steps;
@@ -270,7 +294,14 @@ public sealed partial class RagChatService
     private static IReadOnlyList<RetrievalResult> FuseMultiBranchHits(
         IReadOnlyList<IReadOnlyList<RetrievalResult>> branches, int topK)
     {
-        var fused = branches.SelectMany(b => b.Select((hit, i) => (hit, score: 1d / (61 + i))))
+        // Order each branch with direct retrieval hits ahead of passive tree-expanded neighbors so
+        // earlier-page neighbor chunks never steal RRF rank or branch-reservation slots from an actual hit.
+        var orderedBranches = branches.Select(b => b
+            .OrderByDescending(h => h.VectorRanked || h.LexicalRanked || h.RrfScore > 0 || h.RerankScore.HasValue)
+            .ThenByDescending(h => h.RerankScore ?? h.RrfScore)
+            .ToArray()).ToArray();
+
+        var fused = orderedBranches.SelectMany(b => b.Select((hit, i) => (hit, score: 1d / (61 + i))))
             .GroupBy(t => t.hit.ChunkId).Select(g => g.First().hit with
             {
                 RrfScore = g.Sum(x => x.score),
@@ -284,11 +315,11 @@ public sealed partial class RagChatService
         var byChunk = fused.ToDictionary(h => h.ChunkId);
 
         // Reserve at least 1-2 top hits per sub-query branch so one multi-chunk SKU cannot crowd out another SKU.
-        var targetCount = Math.Max(topK, Math.Min(branches.Count * 2, 15));
+        var targetCount = Math.Max(topK, Math.Min(orderedBranches.Length * 2, 15));
         var selected = new List<RetrievalResult>(targetCount);
         var seen = new HashSet<Guid>();
-        var reservedPerBranch = branches.Count <= 3 ? 2 : 1;
-        foreach (var branch in branches)
+        var reservedPerBranch = orderedBranches.Length <= 3 ? 2 : 1;
+        foreach (var branch in orderedBranches)
         {
             var added = 0;
             foreach (var hit in branch)

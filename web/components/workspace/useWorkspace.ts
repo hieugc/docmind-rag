@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { apiJson, apiRequest, checkEngineReadiness, dismissWorkspaceDocument, failureFrom, formatCitation, jsonBody, messagesAfterChatError } from "./api";
 import { readChatStream, type ChatEvent } from "./chatStream";
+import { validateUploadFiles } from "./notebookUpload";
 import type { ChatSession, Citation, EngineStatus, Message, Notebook, Quota, SourceDocument, SourceScope, WorkspaceFailure } from "./types";
 import { useGlobalUploadQueue } from "./useGlobalUploadQueue";
 import { globalUploadStore } from "./uploadQueueStore";
@@ -53,8 +54,8 @@ export function useWorkspace() {
 
   useEffect(() => {
     if (!hasRunningJobs || !notebookId) return;
-    const timer = window.setInterval(() => {
-      if (notebookRef.current !== notebookId) return;
+    const pollNow = () => {
+      if (notebookRef.current !== notebookId || (typeof document !== "undefined" && document.hidden)) return;
       void apiJson<SourceDocument[]>(`/api/documents?notebookId=${notebookId}`, {
         signal: scopeRequests.current?.signal,
       }).then((documents) => {
@@ -64,8 +65,14 @@ export function useWorkspace() {
           void refreshQuota();
         }
       }).catch(() => {});
-    }, 3000);
-    return () => window.clearInterval(timer);
+    };
+    const timer = window.setInterval(pollNow, 3000);
+    const onVisibility = () => { if (!document.hidden) pollNow(); };
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", onVisibility);
+    };
   }, [hasRunningJobs, notebookId, refreshQuota]);
 
   const selectNotebook = useCallback(async (id: string) => {
@@ -184,8 +191,17 @@ export function useWorkspace() {
 
   async function upload(files: File[]) {
     if (!notebookId || !files.length) return;
-    setFailure(undefined);
-    await enqueueUpload(files, notebookId, activeNotebookTitle);
+    const { valid, rejected } = validateUploadFiles(files, quota?.maxFileSizeBytes);
+    if (rejected.length > 0) {
+      setFailure({
+        message: rejected.map((r) => `${r.fileName}: ${r.reason}`).join(" "),
+      });
+    } else {
+      setFailure(undefined);
+    }
+    if (valid.length > 0) {
+      await enqueueUpload(valid, notebookId, activeNotebookTitle);
+    }
   }
 
   async function seedDemo() {
@@ -233,9 +249,11 @@ export function useWorkspace() {
       if (event.sessionId) setSessionId(event.sessionId);
       if (event.type === "error") throw new Error(event.error ?? "The response was interrupted.");
       if (event.type === "token" && event.delta) receivedToken = true;
-      if (event.type === "done" && event.messageId) {
+      if (event.type === "done" && (event.messageId || event.metrics)) {
         const persistedId = event.messageId;
-        setMessages((current) => current.map((m) => m.id === assistantId ? { ...m, id: persistedId } : m));
+        setMessages((current) => current.map((m) => m.id === assistantId
+          ? { ...m, id: persistedId ?? m.id, metrics: event.metrics ?? m.metrics }
+          : m));
       }
       if (event.type === "token" || event.type === "citations") {
         setMessages((current) => current.map((message) => message.id !== assistantId ? message
@@ -271,13 +289,17 @@ export function useWorkspace() {
   }
 
   async function voteFeedback(messageId: string, vote: "up" | "down") {
-    const updated = await apiJson<{ id: string }>(
-      `/api/chat/messages/${messageId}/feedback`,
-      jsonBody({ vote }, "PUT"),
-    );
-    setMessages((current) => current.map((m) => m.id === messageId
-      ? { ...m, feedback: { id: updated.id, vote, comment: m.feedback?.comment ?? null } }
-      : m));
+    try {
+      const updated = await apiJson<{ id: string }>(
+        `/api/chat/messages/${messageId}/feedback`,
+        jsonBody({ vote }, "PUT"),
+      );
+      setMessages((current) => current.map((m) => m.id === messageId
+        ? { ...m, feedback: { id: updated.id, vote, comment: m.feedback?.comment ?? null } }
+        : m));
+    } catch (error) {
+      report(error);
+    }
   }
 
   async function noteFromAnswer(content: string, citations: Citation[] = []) {

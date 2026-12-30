@@ -67,6 +67,7 @@ public sealed class HttpTenantContext(
 public static class AuthItemKeys
 {
     public const string Claims = "DocMind.AuthClaims";
+    public const string AuthSource = "DocMind.AuthSource";
     public const string CookieName = "docmind_token";
 }
 
@@ -75,4 +76,5 @@ public sealed record AuthClaimPayload(
     Guid TenantId,
     string Role,
     string Label,
-    DateTimeOffset ExpiresAtUtc);
+    DateTimeOffset ExpiresAtUtc,
+    DateTimeOffset? IssuedAtUtc = null);

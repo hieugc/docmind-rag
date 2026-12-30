@@ -99,6 +99,8 @@ export interface RetrievalMetrics {
   filteredByCutoffCount?: number;
   cachedInputTokens?: number | null;
   truncatedSources?: TruncatedSourceNotice[] | null;
+  ttftMs?: number | null;
+  generationMs?: number | null;
 }
 
 export interface TruncatedSourceNotice {

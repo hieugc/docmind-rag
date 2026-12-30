@@ -12,21 +12,84 @@ internal sealed class ExpiredAccountCleanupWorker(
     IServiceScopeFactory scopes,
     IOptions<AuthOptions> authOptions,
     ILogger<ExpiredAccountCleanupWorker> logger,
-    TimeProvider? timeProvider = null) : BackgroundService
+    TimeProvider? timeProvider = null,
+    IOptions<EmbeddingOptions>? embeddingOptions = null,
+    IOptions<IngestionOptions>? ingestionOptions = null) : BackgroundService
 {
+    private const int CachePruneBatchSize = 1000;
+    private const int MaxCachePruneBatchesPerTick = 20;
     private readonly TimeProvider _time = timeProvider ?? TimeProvider.System;
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
-        if (!authOptions.Value.Mode.Equals("Enforced", StringComparison.OrdinalIgnoreCase)) return;
         var intervalMinutes = Math.Clamp(authOptions.Value.ExpiredAccountCleanupIntervalMinutes, 1, 24 * 60);
-        await RunPurgePassAsync(stoppingToken);
+        await RunMaintenancePassAsync(stoppingToken);
 
         using var timer = new PeriodicTimer(TimeSpan.FromMinutes(intervalMinutes));
         while (await timer.WaitForNextTickAsync(stoppingToken))
         {
-            await RunPurgePassAsync(stoppingToken);
+            await RunMaintenancePassAsync(stoppingToken);
         }
+    }
+
+    internal async Task RunMaintenancePassAsync(CancellationToken ct)
+    {
+        if (authOptions.Value.Mode.Equals("Enforced", StringComparison.OrdinalIgnoreCase))
+            await RunPurgePassAsync(ct);
+
+        await RunCacheCleanupPassAsync(ct);
+    }
+
+    internal async Task<(int EmbeddingPruned, int OcrPruned)> RunCacheCleanupPassAsync(CancellationToken ct)
+    {
+        var embTtlDays = Math.Clamp(embeddingOptions?.Value.CacheTtlDays ?? 30, 1, 365);
+        var ocrTtlDays = Math.Clamp(ingestionOptions?.Value.OcrCacheTtlDays ?? 30, 1, 365);
+        var now = _time.GetUtcNow();
+        var embCutoff = now - TimeSpan.FromDays(embTtlDays);
+        var ocrCutoff = now - TimeSpan.FromDays(ocrTtlDays);
+
+        var embTotal = 0;
+        var ocrTotal = 0;
+        try
+        {
+            using var scope = scopes.CreateScope();
+            var embCache = scope.ServiceProvider.GetService<IEmbeddingCacheStore>();
+            if (embCache is not null)
+            {
+                for (var batch = 0; batch < MaxCachePruneBatchesPerTick; batch++)
+                {
+                    ct.ThrowIfCancellationRequested();
+                    var deleted = await embCache.PruneExpiredBatchAsync(embCutoff, CachePruneBatchSize, ct);
+                    embTotal += deleted;
+                    if (deleted < CachePruneBatchSize) break;
+                }
+            }
+
+            var ocrCache = scope.ServiceProvider.GetService<IOcrCacheStore>();
+            if (ocrCache is not null)
+            {
+                for (var batch = 0; batch < MaxCachePruneBatchesPerTick; batch++)
+                {
+                    ct.ThrowIfCancellationRequested();
+                    var deleted = await ocrCache.PruneExpiredBatchAsync(ocrCutoff, CachePruneBatchSize, ct);
+                    ocrTotal += deleted;
+                    if (deleted < CachePruneBatchSize) break;
+                }
+            }
+
+            if (embTotal > 0 || ocrTotal > 0)
+            {
+                logger.LogInformation(
+                    "Pruned expired cache rows: {EmbeddingPruned} embedding_cache_entries, {OcrPruned} ocr_cache_entries.",
+                    embTotal, ocrTotal);
+            }
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested)
+        {
+            logger.LogWarning(ex, "Unable to prune expired cache entries.");
+        }
+
+        return (embTotal, ocrTotal);
     }
 
     internal async Task<int> RunPurgePassAsync(CancellationToken ct)

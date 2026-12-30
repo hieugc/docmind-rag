@@ -146,14 +146,14 @@ public sealed class DocumentTreeSummaryService(
     internal static bool IsDeferredSummaryNode(DocumentNode node)
         => node.NodeType != DocumentNodeType.Document && IsSummaryNode(node);
 
-    private static string BuildSummaryEmbeddingText(string summary, string? category, string[]? tags)
+    public static string BuildSummaryEmbeddingText(string summary, string? category, IReadOnlyList<string>? tags)
     {
-        if (string.IsNullOrWhiteSpace(category) && tags is not { Length: > 0 })
+        if (string.IsNullOrWhiteSpace(category) && tags is not { Count: > 0 })
             return summary;
         var header = string.Join(" | ", new[]
         {
             string.IsNullOrWhiteSpace(category) ? null : category,
-            tags is { Length: > 0 } ? string.Join(", ", tags) : null
+            tags is { Count: > 0 } ? string.Join(", ", tags) : null
         }.Where(part => part is not null));
         return DocumentTreeBuilder.Truncate($"{header}: {summary}", MaxOutputChars);
     }

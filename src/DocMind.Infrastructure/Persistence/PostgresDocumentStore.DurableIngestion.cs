@@ -97,7 +97,7 @@ public sealed partial class PostgresDocumentStore : IDurableIngestionStore
 
     public async Task<IngestionLease?> ClaimAsync(TimeSpan duration, Guid? jobId = null, CancellationToken ct = default)
     {
-        const int maxAttempts = 5;
+        var maxAttempts = Math.Clamp(ingestionOptions?.Value.MaxJobAttempts ?? 5, 1, 50);
         await db.Database.ExecuteSqlInterpolatedAsync($"""
             WITH dead AS (
                 UPDATE ingestion_jobs

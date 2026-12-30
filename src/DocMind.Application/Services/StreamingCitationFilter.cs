@@ -9,13 +9,13 @@ namespace DocMind.Application.Services;
 /// </summary>
 public sealed class StreamingCitationFilter(int maxCitationIndex)
 {
-    private const int MaxDigits = 6;
+    private const int MaxBracketLength = 64;
 
-    private enum BufferState { Normal, CollectingDigits, AfterClosingBracket }
+    private enum BufferState { Normal, CollectingCitation, AfterClosingBracket }
 
     private BufferState _state = BufferState.Normal;
-    private readonly StringBuilder _buffer = new(10);
-    private int _digitCount;
+    private readonly StringBuilder _buffer = new(16);
+    private bool _hasDigit;
     private bool _inFencedCode;
     private bool _inInlineCode;
     private int _backtickRun;
@@ -39,17 +39,16 @@ public sealed class StreamingCitationFilter(int maxCitationIndex)
         FlushBacktickRun(output);
         if (_state == BufferState.AfterClosingBracket)
         {
-            if (IsInRangeCitation())
-                EmitString(output, _buffer.ToString());
+            EmitFilteredCitation(output);
             _buffer.Clear();
-            _digitCount = 0;
+            _hasDigit = false;
             _state = BufferState.Normal;
         }
-        else if (_state == BufferState.CollectingDigits)
+        else if (_state == BufferState.CollectingCitation)
         {
             EmitString(output, _buffer.ToString());
             _buffer.Clear();
-            _digitCount = 0;
+            _hasDigit = false;
             _state = BufferState.Normal;
         }
         return output.ToString();
@@ -57,15 +56,15 @@ public sealed class StreamingCitationFilter(int maxCitationIndex)
 
     private void ProcessChar(char ch, StringBuilder output)
     {
-        if (_state == BufferState.CollectingDigits)
+        if (_state == BufferState.CollectingCitation)
         {
-            if (ch is >= '0' and <= '9' && _digitCount < MaxDigits)
+            if ((ch is >= '0' and <= '9' or ',' or ' ') && _buffer.Length < MaxBracketLength)
             {
                 _buffer.Append(ch);
-                _digitCount++;
+                if (ch is >= '0' and <= '9') _hasDigit = true;
                 return;
             }
-            if (ch == ']' && _digitCount >= 1)
+            if (ch == ']' && _hasDigit)
             {
                 _buffer.Append(']');
                 _state = BufferState.AfterClosingBracket;
@@ -74,7 +73,7 @@ public sealed class StreamingCitationFilter(int maxCitationIndex)
 
             EmitString(output, _buffer.ToString());
             _buffer.Clear();
-            _digitCount = 0;
+            _hasDigit = false;
             _state = BufferState.Normal;
             // Fall through to process current char normally.
         }
@@ -84,16 +83,15 @@ public sealed class StreamingCitationFilter(int maxCitationIndex)
             {
                 EmitString(output, _buffer.ToString());
                 _buffer.Clear();
-                _digitCount = 0;
+                _hasDigit = false;
                 _state = BufferState.Normal;
                 EmitChar(output, '(');
                 return;
             }
 
-            if (IsInRangeCitation())
-                EmitString(output, _buffer.ToString());
+            EmitFilteredCitation(output);
             _buffer.Clear();
-            _digitCount = 0;
+            _hasDigit = false;
             _state = BufferState.Normal;
             // Fall through to process current char normally.
         }
@@ -110,8 +108,8 @@ public sealed class StreamingCitationFilter(int maxCitationIndex)
             && !char.IsLetterOrDigit(_lastEmittedChar) && _lastEmittedChar != '_')
         {
             _buffer.Append('[');
-            _digitCount = 0;
-            _state = BufferState.CollectingDigits;
+            _hasDigit = false;
+            _state = BufferState.CollectingCitation;
             return;
         }
 
@@ -137,12 +135,47 @@ public sealed class StreamingCitationFilter(int maxCitationIndex)
         _backtickRun = 0;
     }
 
-    private bool IsInRangeCitation()
+    private void EmitFilteredCitation(StringBuilder output)
     {
-        if (_buffer.Length < 3 || _buffer[0] != '[' || _buffer[^1] != ']') return true;
-        var span = _buffer.ToString(1, _buffer.Length - 2);
-        return int.TryParse(span, NumberStyles.None, CultureInfo.InvariantCulture, out var value)
-            && value >= 1 && value <= maxCitationIndex;
+        if (_buffer.Length < 3 || _buffer[0] != '[' || _buffer[^1] != ']')
+        {
+            EmitString(output, _buffer.ToString());
+            return;
+        }
+
+        var raw = _buffer.ToString();
+        var inner = raw[1..^1];
+        if (!inner.Contains(','))
+        {
+            if (int.TryParse(inner, NumberStyles.None, CultureInfo.InvariantCulture, out var single))
+            {
+                if (single >= 1 && single <= maxCitationIndex)
+                    EmitString(output, raw);
+            }
+            else
+            {
+                EmitString(output, raw);
+            }
+            return;
+        }
+
+        var parts = inner.Split(',');
+        var valid = new List<string>(parts.Length);
+        foreach (var part in parts)
+        {
+            var trimmed = part.Trim();
+            if (!int.TryParse(trimmed, NumberStyles.None, CultureInfo.InvariantCulture, out var value))
+            {
+                // Not a pure numeric citation list (e.g. prose inside brackets) — emit unchanged.
+                EmitString(output, raw);
+                return;
+            }
+            if (value >= 1 && value <= maxCitationIndex)
+                valid.Add(trimmed);
+        }
+
+        if (valid.Count > 0)
+            EmitString(output, $"[{string.Join(", ", valid)}]");
     }
 
     private void EmitChar(StringBuilder output, char ch)

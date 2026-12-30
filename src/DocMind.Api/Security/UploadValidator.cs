@@ -47,12 +47,18 @@ public static class UploadValidator
             : (false, $"File content does not match expected '{ext}' signature.");
     }
 
+    private const int MaxXmlPrologChars = 4096;
+
     private static async Task<bool> HasXmlSignatureAsync(Stream stream, CancellationToken ct)
     {
         using var reader = new StreamReader(stream, detectEncodingFromByteOrderMarks: true, leaveOpen: true);
         var characters = new char[256];
-        while (await reader.ReadAsync(characters, ct) is var count && count > 0)
+        var scanned = 0;
+        while (scanned < MaxXmlPrologChars
+            && await reader.ReadAsync(characters.AsMemory(0, Math.Min(characters.Length, MaxXmlPrologChars - scanned)), ct) is var count
+            && count > 0)
         {
+            scanned += count;
             for (var i = 0; i < count; i++)
             {
                 if (characters[i] is not (' ' or '\r' or '\n' or '\t'))

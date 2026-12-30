@@ -126,6 +126,8 @@ namespace DocMind.Infrastructure.Persistence.Migrations
 
                     b.HasKey("Id");
 
+                    b.HasIndex("LastAccessedAtUtc");
+
                     b.HasIndex("TenantId", "LastAccessedAtUtc");
 
                     b.HasIndex("TenantId", "TextHash", "Provider", "Model", "Dimensions")
@@ -573,6 +575,8 @@ namespace DocMind.Infrastructure.Persistence.Migrations
 
                     b.HasKey("Id");
 
+                    b.HasIndex("CreatedAtUtc");
+
                     b.HasIndex("TenantId", "ImageHash", "Provider", "Model")
                         .IsUnique();
 
@@ -648,6 +652,9 @@ namespace DocMind.Infrastructure.Persistence.Migrations
                     b.Property<Guid>("TenantId")
                         .HasColumnType("uuid");
 
+                    b.Property<DateTimeOffset?>("TokensNotBeforeUtc")
+                        .HasColumnType("timestamp with time zone");
+
                     b.Property<int>("TotalOcrPagesUsed")
                         .HasColumnType("integer");
 
@@ -681,9 +688,14 @@ namespace DocMind.Infrastructure.Persistence.Migrations
                     b.Property<Guid>("NodeId")
                         .HasColumnType("uuid");
 
+                    b.Property<Guid>("TenantId")
+                        .HasColumnType("uuid");
+
                     b.HasKey("SheetId", "RowNumber");
 
                     b.HasIndex("NodeId");
+
+                    b.HasIndex("TenantId", "SheetId");
 
                     b.ToTable("spreadsheet_rows", (string)null);
                 });
@@ -809,6 +821,9 @@ namespace DocMind.Infrastructure.Persistence.Migrations
                     b.Property<string>("ActiveEmbeddingSignature")
                         .HasMaxLength(192)
                         .HasColumnType("character varying(192)");
+
+                    b.Property<DateTimeOffset?>("AdminTokensNotBeforeUtc")
+                        .HasColumnType("timestamp with time zone");
 
                     b.Property<int?>("ChatContextWindowTokens")
                         .HasColumnType("integer");
@@ -937,6 +952,12 @@ namespace DocMind.Infrastructure.Persistence.Migrations
                     b.Property<Guid>("TenantId")
                         .HasColumnType("uuid");
 
+                    b.Property<int>("TtsCalls")
+                        .HasColumnType("integer");
+
+                    b.Property<long>("TtsCharacters")
+                        .HasColumnType("bigint");
+
                     b.HasKey("ScopeId", "UtcDay");
 
                     b.HasIndex("AccountId", "UtcDay");
@@ -985,6 +1006,9 @@ namespace DocMind.Infrastructure.Persistence.Migrations
                     b.Property<string>("SourceMetaJson")
                         .HasColumnType("jsonb");
 
+                    b.Property<Guid>("TenantId")
+                        .HasColumnType("uuid");
+
                     b.Property<int>("TokenEstimate")
                         .HasColumnType("integer");
 
@@ -995,6 +1019,8 @@ namespace DocMind.Infrastructure.Persistence.Migrations
                     b.HasIndex("DocumentId", "ChunkIndex");
 
                     b.HasIndex("DocumentId", "NodeId");
+
+                    b.HasIndex("TenantId", "DocumentId");
 
                     b.ToTable("document_chunks", (string)null);
                 });
@@ -1095,7 +1121,8 @@ namespace DocMind.Infrastructure.Persistence.Migrations
                 {
                     b.HasOne("DocMind.Domain.Entities.SpreadsheetSheet", null)
                         .WithMany("Rows")
-                        .HasForeignKey("SheetId")
+                        .HasForeignKey("TenantId", "SheetId")
+                        .HasPrincipalKey("TenantId", "Id")
                         .OnDelete(DeleteBehavior.Cascade)
                         .IsRequired();
                 });
@@ -1112,17 +1139,18 @@ namespace DocMind.Infrastructure.Persistence.Migrations
 
             modelBuilder.Entity("DocMind.Infrastructure.Persistence.DocumentChunkEntity", b =>
                 {
-                    b.HasOne("DocMind.Domain.Entities.KnowledgeDocument", "Document")
-                        .WithMany()
-                        .HasForeignKey("DocumentId")
-                        .OnDelete(DeleteBehavior.Cascade)
-                        .IsRequired();
-
                     b.HasOne("DocMind.Infrastructure.Persistence.DocumentNodeEntity", "Node")
                         .WithMany()
                         .HasForeignKey("DocumentId", "NodeId")
                         .HasPrincipalKey("DocumentId", "Id")
                         .OnDelete(DeleteBehavior.NoAction);
+
+                    b.HasOne("DocMind.Domain.Entities.KnowledgeDocument", "Document")
+                        .WithMany()
+                        .HasForeignKey("TenantId", "DocumentId")
+                        .HasPrincipalKey("TenantId", "Id")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired();
 
                     b.Navigation("Document");
 

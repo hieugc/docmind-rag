@@ -19,13 +19,20 @@ public sealed class AiProviderCatalog(
         var chat = chatOptions.Value;
         var emb = embeddingOptions.Value;
         var providers = providersOptions.Value;
+        var localOnly = ai.LocalOnly;
         var ollamaBaseUrl = ResolveOllamaBaseUrl(ai, chat, emb, providers);
-        var (ollamaReachable, ollamaChatModels, ollamaEmbModels) = await ProbeOllamaCatalogAsync(ollamaBaseUrl, ct);
+        var ollamaAllowed = !localOnly || LocalEndpointGuard.IsAllowedLocalUri(ollamaBaseUrl);
+        var (ollamaReachable, ollamaChatModels, ollamaEmbModels) = ollamaAllowed
+            ? await ProbeOllamaCatalogAsync(ollamaBaseUrl, ct)
+            : (false, Array.Empty<string>(), Array.Empty<string>());
 
-        var openAiKeyConfigured = HasChatKey("OpenAI", ai, chat, providers);
-        var openAiEmbConfigured = openAiKeyConfigured || HasEmbeddingKey("OpenAI", emb, providers);
-        var geminiKeyConfigured = HasChatKey("Gemini", ai, chat, providers);
-        var geminiEmbConfigured = geminiKeyConfigured || HasEmbeddingKey("Gemini", emb, providers);
+        var openAiAllowed = !localOnly || LocalEndpointGuard.IsAllowedLocalUri(providers.OpenAI.BaseUrl ?? (ai.Provider.Equals("OpenAI", StringComparison.OrdinalIgnoreCase) ? ai.BaseUrl : null));
+        var geminiAllowed = !localOnly || LocalEndpointGuard.IsAllowedLocalUri(providers.Gemini.BaseUrl ?? (ai.Provider.Equals("Gemini", StringComparison.OrdinalIgnoreCase) ? ai.BaseUrl : null));
+
+        var openAiKeyConfigured = openAiAllowed && HasChatKey("OpenAI", ai, chat, providers);
+        var openAiEmbConfigured = openAiAllowed && (openAiKeyConfigured || HasEmbeddingKey("OpenAI", emb, providers));
+        var geminiKeyConfigured = geminiAllowed && HasChatKey("Gemini", ai, chat, providers);
+        var geminiEmbConfigured = geminiAllowed && (geminiKeyConfigured || HasEmbeddingKey("Gemini", emb, providers));
 
         var openAiChatPresets = MergeModels(providers.OpenAI.PresetModels, "gpt-6-luna", "gpt-4o-mini", "gpt-4.1-mini");
         var openAiEmbPresets = MergeModels(providers.OpenAI.EmbeddingModels, EmbeddingOptions.CheapestOpenAiModel, "text-embedding-3-large");
@@ -34,10 +41,10 @@ public sealed class AiProviderCatalog(
 
         var list = new List<ProviderCapabilityStatus>
         {
-            new("Ollama", Configured: true, Reachable: ollamaReachable, BaseUrlHint: ollamaBaseUrl,
+            new("Ollama", Configured: ollamaAllowed, Reachable: ollamaReachable, BaseUrlHint: ollamaBaseUrl,
                 Models: ollamaChatModels.Count > 0 ? ollamaChatModels : MergeModels(providers.Ollama.PresetModels, "docmind-benchmark-vision:latest", "qwen2.5-coder:7b", "qwen2.5:1.5b"),
                 EmbeddingModels: ollamaEmbModels.Count > 0 ? ollamaEmbModels : MergeModels(providers.Ollama.EmbeddingModels, "qwen3-embedding:4b"),
-                EmbeddingConfigured: true),
+                EmbeddingConfigured: ollamaAllowed),
             new("Gemini", Configured: geminiKeyConfigured, Reachable: geminiKeyConfigured, BaseUrlHint: "generativelanguage.googleapis.com",
                 Models: geminiChatPresets, EmbeddingModels: geminiEmbPresets, EmbeddingConfigured: geminiEmbConfigured),
             new("OpenAI", Configured: openAiKeyConfigured, Reachable: openAiKeyConfigured, BaseUrlHint: "api.openai.com",

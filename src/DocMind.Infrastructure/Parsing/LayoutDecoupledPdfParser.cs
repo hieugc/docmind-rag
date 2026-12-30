@@ -68,7 +68,17 @@ public sealed partial class LayoutDecoupledPdfParser(ILayoutDetector detector, I
         {
             var source = Path.Combine(work.FullName, "input.pdf");
             await using (var output = File.Create(source)) await content.CopyToAsync(output, ct);
-            using var pdf = PdfDocument.Open(source);
+            PdfDocument pdf;
+            try
+            {
+                pdf = PdfDocument.Open(source);
+            }
+            catch (UglyToad.PdfPig.Exceptions.PdfDocumentEncryptedException ex)
+            {
+                throw new InvalidDataException(
+                    "This PDF is password-protected. Remove the password and upload again.", ex);
+            }
+            using var ownedPdf = pdf;
             var originalTotalPages = pdf.NumberOfPages;
             var maxPagesAllowed = policy.MaxOcrPagesPerFile;
             if (maxPagesAllowed <= 0)

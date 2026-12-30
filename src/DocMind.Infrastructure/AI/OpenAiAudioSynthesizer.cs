@@ -1,6 +1,8 @@
 using System.ClientModel;
 using DocMind.Application.Abstractions;
 using DocMind.Domain.Models;
+using Microsoft.AspNetCore.Http;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using OpenAI;
 using OpenAI.Audio;
@@ -9,7 +11,10 @@ namespace DocMind.Infrastructure.AI;
 
 public sealed class OpenAiAudioSynthesizer(
     Func<CancellationToken, ValueTask<OpenAIClient?>> resolveClient,
-    ILogger<OpenAiAudioSynthesizer>? logger = null) : IAudioSpeechSynthesizer
+    ILogger<OpenAiAudioSynthesizer>? logger = null,
+    IServiceScopeFactory? scopes = null,
+    IHttpContextAccessor? httpContextAccessor = null,
+    TimeProvider? clock = null) : IAudioSpeechSynthesizer
 {
     public OpenAiAudioSynthesizer()
         : this((OpenAIClient?)null, null)
@@ -41,6 +46,7 @@ public sealed class OpenAiAudioSynthesizer(
         {
             var audioClient = client.GetAudioClient("tts-1");
             var clips = new List<byte[]>(script.Count);
+            long totalCharacters = 0;
 
             foreach (var turn in script)
             {
@@ -54,7 +60,15 @@ public sealed class OpenAiAudioSynthesizer(
                     new SpeechGenerationOptions { ResponseFormat = GeneratedSpeechFormat.Mp3 },
                     ct);
 
+                totalCharacters += turn.Text.Length;
                 clips.Add(audioData.ToArray());
+            }
+
+            if (scopes is not null && httpContextAccessor is not null)
+            {
+                await UsageTelemetryRecorder.RecordAsync(
+                    scopes, httpContextAccessor, clock ?? TimeProvider.System,
+                    AiUsageCategory.Tts, totalCharacters, 0, ct);
             }
 
             return new AudioSynthesisOutcome(clips);

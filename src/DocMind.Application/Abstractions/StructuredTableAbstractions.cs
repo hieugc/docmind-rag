@@ -52,7 +52,9 @@ public sealed record TableQueryPlan(
     string Column,
     string? Sheet = null,
     string? GroupBy = null,
-    IReadOnlyList<TableFilterPlan>? Filters = null);
+    IReadOnlyList<TableFilterPlan>? Filters = null,
+    string? TargetCurrency = null,
+    string? AsOfDate = null);
 
 public interface ITableQueryTranslator
 {

@@ -70,6 +70,21 @@ public sealed partial class StructuredTableQueryService(
             if (translator is null) return null;
             var plan = await translator.TranslateAsync(query, sheets, ct);
             if (plan is null) return null;
+            if (targetCurrency is null && !string.IsNullOrWhiteSpace(plan.TargetCurrency))
+            {
+                var normalizedCurrency = QuoteCurrencyConversion.NormalizeCurrency(plan.TargetCurrency);
+                if (normalizedCurrency is not null)
+                {
+                    DateOnly? parsedDate = null;
+                    if (!string.IsNullOrWhiteSpace(plan.AsOfDate))
+                    {
+                        if (!DateOnly.TryParseExact(plan.AsOfDate.Trim(), "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.None, out var d))
+                            return Unavailable("invalid_fx_date: use YYYY-MM-DD.");
+                        parsedDate = d;
+                    }
+                    targetCurrency = new QuoteCurrencyConversion.Instruction(query, normalizedCurrency, parsedDate, null);
+                }
+            }
             var targets = SelectSheets(sheets, plan.Sheet);
             var matchedTargets = new List<TableSheetEvidence>();
             TableRequest? validated = null;

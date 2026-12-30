@@ -68,7 +68,9 @@ public sealed class TableQueryTranslator(
 
         try
         {
-            var systemPrompt = (await prompts.GetAsync("table.plan", deadline.Token)).Body;
+            var basePrompt = (await prompts.GetAsync("table.plan", deadline.Token)).Body;
+            var systemPrompt = basePrompt +
+                " Optionally include targetCurrency (3-letter ISO code like VND, USD, EUR) and asOfDate (YYYY-MM-DD) when the user requests currency conversion.";
             var response = await chat.GetResponseAsync(
                 [
                     new ChatMessage(ChatRole.System, systemPrompt),
@@ -76,7 +78,7 @@ public sealed class TableQueryTranslator(
                 ],
                 new ChatOptions
                 {
-                    MaxOutputTokens = 300,
+                    MaxOutputTokens = 350,
                     ResponseFormat = ChatResponseFormat.Json
                 },
                 deadline.Token);
@@ -97,7 +99,9 @@ public sealed class TableQueryTranslator(
                 parsed.Column,
                 parsed.Sheet,
                 parsed.GroupBy,
-                parsed.Filters);
+                parsed.Filters,
+                string.IsNullOrWhiteSpace(parsed.TargetCurrency) ? null : parsed.TargetCurrency.Trim(),
+                string.IsNullOrWhiteSpace(parsed.AsOfDate) ? null : parsed.AsOfDate.Trim());
         }
         catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested)
         {
@@ -113,5 +117,7 @@ public sealed class TableQueryTranslator(
         string? Column,
         string? Sheet,
         string? GroupBy,
-        IReadOnlyList<TableFilterPlan>? Filters);
+        IReadOnlyList<TableFilterPlan>? Filters,
+        string? TargetCurrency = null,
+        string? AsOfDate = null);
 }

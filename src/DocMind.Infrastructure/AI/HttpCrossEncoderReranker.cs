@@ -9,8 +9,11 @@ using DocMind.Domain.Models;
 namespace DocMind.Infrastructure.AI;
 
 public sealed partial class HttpCrossEncoderReranker(IHttpClientFactory clients, Uri endpoint, string api,
-    string? model, string? key, int timeoutMs, double? minScore = null) : IReranker
+    string? model, string? key, int timeoutMs, double? minScore = null, int maxConcurrency = 4) : IReranker
 {
+    // Process-wide bulkhead matching TEI --max-batch-requests (default 4) across all concurrent users/eval/overview.
+    private readonly SemaphoreSlim _bulkhead = new(Math.Clamp(maxConcurrency, 1, 64), Math.Clamp(maxConcurrency, 1, 64));
+
     public bool IsEnabled => true;
 
     public async Task<RerankOutcome> RerankAsync(string query, IReadOnlyList<RetrievalResult> candidates,
@@ -36,7 +39,8 @@ public sealed partial class HttpCrossEncoderReranker(IHttpClientFactory clients,
             };
             if (!string.IsNullOrWhiteSpace(key))
                 request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", key);
-            using var response = await client.SendAsync(request, deadline.Token);
+            await _bulkhead.WaitAsync(deadline.Token);
+            using var response = await SendUnderBulkheadAsync(client, request, deadline.Token);
             response.EnsureSuccessStatusCode();
             using var json = JsonDocument.Parse(await response.Content.ReadAsByteArrayAsync(deadline.Token));
             var rows = tei ? json.RootElement : json.RootElement.GetProperty("results");
@@ -76,6 +80,19 @@ public sealed partial class HttpCrossEncoderReranker(IHttpClientFactory clients,
             ct.ThrowIfCancellationRequested();
             activity?.SetTag("rerank.fallback", ex.GetType().Name);
             return new(candidates.Take(count).ToArray(), clock.ElapsedMilliseconds, false, true);
+        }
+    }
+
+    private async Task<HttpResponseMessage> SendUnderBulkheadAsync(
+        HttpClient client, HttpRequestMessage request, CancellationToken ct)
+    {
+        try
+        {
+            return await client.SendAsync(request, ct);
+        }
+        finally
+        {
+            _bulkhead.Release();
         }
     }
 

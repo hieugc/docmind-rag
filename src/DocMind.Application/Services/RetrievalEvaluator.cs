@@ -5,6 +5,16 @@ using Microsoft.Extensions.AI;
 
 namespace DocMind.Application.Services;
 
+public sealed record EvalCaseProgress(int Completed, int Total, EvalCaseResult Case);
+
+public sealed class EvalExecutionGate : IDisposable
+{
+    private readonly SemaphoreSlim _gate = new(1, 1);
+    public bool TryEnter() => _gate.Wait(0);
+    public void Release() => _gate.Release();
+    public void Dispose() => _gate.Dispose();
+}
+
 public sealed class RetrievalEvaluator(
     IEmbeddingGenerator<string, Embedding<float>> embeddingGenerator,
     IDocumentStore store,
@@ -21,7 +31,8 @@ public sealed class RetrievalEvaluator(
         int topK = 5,
         CancellationToken ct = default,
         EvaluationPipeline pipeline = EvaluationPipeline.Default,
-        Guid? notebookId = null)
+        Guid? notebookId = null,
+        Func<EvalCaseProgress, CancellationToken, ValueTask>? onProgress = null)
     {
         var cases = new List<EvalCaseResult>(queries.Count);
         var candidatePool = reranker.IsEnabled ? Math.Max(topK * 4, 20) : topK;
@@ -37,7 +48,26 @@ public sealed class RetrievalEvaluator(
             bool abstainedCase = false;
             double? topRerankScore = null;
             int filteredByCutoffCount = 0;
-            if (rag is not null)
+            string? tier = null;
+            string? precomputedAnswer = null;
+            string? tableCalculation = null;
+
+            if (rag is not null && pipeline == EvaluationPipeline.FullPipeline)
+            {
+                var full = await rag.EvaluateFullPipelineAsync(item.Query, scope, topK, ct);
+                evidence = full.Hits;
+                hits = full.Hits;
+                retrievalMs = full.Metrics.RetrievalMs;
+                rerankedCase = full.Metrics.Reranked;
+                fallbackCase = full.Metrics.RerankFallback;
+                abstainedCase = full.Metrics.Abstained;
+                topRerankScore = full.Metrics.TopRerankScore;
+                filteredByCutoffCount = full.Metrics.FilteredByCutoffCount;
+                tier = full.Tier;
+                precomputedAnswer = full.Exact?.Text;
+                tableCalculation = full.TableCalculation;
+            }
+            else if (rag is not null)
             {
                 var retrieved = await rag.RetrieveAsync(item.Query, scope, topK, ct, pipeline);
                 evidence = retrieved.Hits;
@@ -71,9 +101,27 @@ public sealed class RetrievalEvaluator(
             var rr = hitAtK ? 1.0 / rank : 0.0;
 
             GroundingEvaluation? evaluation = null;
+            double? answerRelevancy = null;
+            string? evaluatedAnswer = precomputedAnswer;
             if (abstainedCase)
             {
                 evaluation = new GroundingEvaluation(null, GroundingStatuses.Refusal);
+                evaluatedAnswer = "I could not find relevant information with sufficient confidence in the selected sources.";
+            }
+            else if (precomputedAnswer is not null)
+            {
+                if (groundingJudge is not null)
+                {
+                    try
+                    {
+                        evaluation = await groundingJudge.JudgeDetailedAsync(item.Query, precomputedAnswer, evidence, ct);
+                    }
+                    catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested)
+                    {
+                        Activity.Current?.AddEvent(new("evaluation.grounding.unavailable"));
+                        evaluation = new GroundingEvaluation(null, GroundingStatuses.Unavailable);
+                    }
+                }
             }
             else if (chat is not null && groundingJudge is not null)
             {
@@ -89,7 +137,8 @@ public sealed class RetrievalEvaluator(
                     {
                         try
                         {
-                            var response = await chat.GetResponseAsync(RagChatService.BuildMessages(prompt.Body, item.Query, [], evidence),
+                            var response = await chat.GetResponseAsync(
+                                RagChatService.BuildMessages(prompt.Body, item.Query, [], evidence, tableCalculation: tableCalculation),
                                 chatOptions, answerDeadline.Token);
                             rawAnswer = response.Text ?? "";
                             break;
@@ -114,6 +163,7 @@ public sealed class RetrievalEvaluator(
 
                 if (rawAnswer is not null)
                 {
+                    evaluatedAnswer = rawAnswer;
                     try
                     {
                         evaluation = await groundingJudge.JudgeDetailedAsync(item.Query, rawAnswer, evidence, ct);
@@ -126,8 +176,20 @@ public sealed class RetrievalEvaluator(
                 }
             }
 
+            if (groundingJudge is not null && evaluatedAnswer is not null)
+            {
+                try
+                {
+                    answerRelevancy = await groundingJudge.JudgeAnswerRelevancyAsync(item.Query, evaluatedAnswer, item.ExpectRefusal, ct);
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested)
+                {
+                    answerRelevancy = null;
+                }
+            }
+
             var scores = evaluation?.Scores;
-            cases.Add(new EvalCaseResult(
+            var caseResult = new EvalCaseResult(
                 Query: item.Query,
                 ExpectedSourceFile: item.ExpectedSourceFile,
                 HitAtK: hitAtK,
@@ -145,11 +207,20 @@ public sealed class RetrievalEvaluator(
                 OutOfRangeCitationsCount: evaluation?.OutOfRangeCitationsCount,
                 TopRerankScore: topRerankScore,
                 Abstained: abstainedCase,
-                FilteredByCutoffCount: filteredByCutoffCount > 0 ? filteredByCutoffCount : null));
+                FilteredByCutoffCount: filteredByCutoffCount > 0 ? filteredByCutoffCount : null,
+                Tier: tier,
+                AnswerRelevancy: answerRelevancy);
+            cases.Add(caseResult);
+            if (onProgress is not null)
+                await onProgress(new EvalCaseProgress(cases.Count, queries.Count, caseResult), ct);
         }
 
         var recall = cases.Count == 0 ? 0 : cases.Count(c => c.HitAtK) / (double)cases.Count;
-        var mrr = cases.Count == 0 ? 0 : cases.Average(c => c.ReciprocalRank);
+        var rankedForMrr = pipeline == EvaluationPipeline.FullPipeline
+            ? cases.Where(c => !string.Equals(c.Tier, "FullContext", StringComparison.Ordinal)).ToList()
+            : cases;
+        var mrrSource = rankedForMrr.Count > 0 ? rankedForMrr : cases;
+        var mrr = mrrSource.Count == 0 ? 0 : mrrSource.Average(c => c.ReciprocalRank);
         var avgMs = cases.Count == 0 ? 0 : cases.Average(c => c.RetrievalMs);
         var judgedCases = cases.Count(c => c.FaithfulnessScore.HasValue && c.CitationAccuracy.HasValue);
         var judgeCoverage = cases.Count == 0 ? 0.0 : Math.Round(judgedCases / (double)cases.Count, 4);
@@ -168,7 +239,8 @@ public sealed class RetrievalEvaluator(
             RerankFallbackCases: cases.Count(c => c.RerankFallback),
             JudgedCases: judgedCases,
             JudgeCoverage: judgeCoverage,
-            CitationRecall: cases.Average(c => c.CitationRecall));
+            CitationRecall: cases.Average(c => c.CitationRecall),
+            AnswerRelevancy: cases.Average(c => c.AnswerRelevancy));
     }
 
     private static int FindFirstMatchingRank(

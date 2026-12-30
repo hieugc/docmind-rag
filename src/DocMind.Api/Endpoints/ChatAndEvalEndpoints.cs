@@ -27,6 +27,22 @@ public static class ChatAndEvalEndpoints
             || query.Contains("<|system|>", StringComparison.OrdinalIgnoreCase);
     }
 
+    private static bool UnsafeHistory(IReadOnlyList<ChatTurn>? history)
+    {
+        if (history is null || history.Count == 0) return false;
+        if (history.Count > 20) return true;
+        var totalChars = 0;
+        foreach (var turn in history)
+        {
+            if (turn is null || string.IsNullOrWhiteSpace(turn.Content)) continue;
+            if (turn.Content.Length > 4000) return true;
+            totalChars += turn.Content.Length;
+            if (totalChars > 24_000) return true;
+            if (UnsafeQuery(turn.Content, 4000)) return true;
+        }
+        return false;
+    }
+
     public static void MapChatAndEvalEndpoints(this IEndpointRouteBuilder app)
     {
         app.MapPost("/api/chat/stream", async (
@@ -38,7 +54,8 @@ public static class ChatAndEvalEndpoints
             HttpResponse response,
             CancellationToken ct) =>
         {
-            if (UnsafeQuery(request.Query, options.Value.MaxQueryChars))
+            if (UnsafeQuery(request.Query, options.Value.MaxQueryChars)
+                || (request.SessionId is null && UnsafeHistory(request.History)))
             {
                 response.StatusCode = StatusCodes.Status400BadRequest;
                 await response.WriteAsJsonAsync(new { error = "Invalid query.", code = "invalid_query" }, ct);
@@ -198,19 +215,154 @@ public static class ChatAndEvalEndpoints
         app.MapFeedbackEndpoints();
         app.MapPost("/api/eval/run", (
             RetrievalEvaluator evaluator, IDocumentStore store, IReranker reranker,
-            IQuotaService quotaService, AiModelRouter router, IReadOnlyList<EvalQuery>? queries,
+            IQuotaService quotaService, AiModelRouter router, EvalExecutionGate evalGate,
+            IReadOnlyList<EvalQuery>? queries,
             CancellationToken ct, EvaluationPipeline pipeline = EvaluationPipeline.Default,
             Guid? notebookId = null, int topK = 5, bool persist = true) =>
-            RunEvaluationAsync(evaluator, store, reranker, quotaService, router, queries, ct,
+            RunEvaluationAsync(evaluator, store, reranker, quotaService, router, evalGate, queries, ct,
                 pipeline, notebookId, topK, persist))
             .RequireRateLimiting("rag-api");
+
+        app.MapPost("/api/eval/run/stream", async (
+            RetrievalEvaluator evaluator, IDocumentStore store, IReranker reranker,
+            IQuotaService quotaService, AiModelRouter router, EvalExecutionGate evalGate,
+            IReadOnlyList<EvalQuery>? queries, HttpResponse response,
+            CancellationToken ct, EvaluationPipeline pipeline = EvaluationPipeline.Default,
+            Guid? notebookId = null, int topK = 5, bool persist = true) =>
+        {
+            var validationError = await ValidateEvalRequestAsync(store, reranker, quotaService, queries, pipeline, notebookId, topK, ct);
+            if (validationError is not null)
+            {
+                await validationError.ExecuteAsync(response.HttpContext);
+                return;
+            }
+
+            if (!evalGate.TryEnter())
+            {
+                response.StatusCode = StatusCodes.Status409Conflict;
+                await response.WriteAsJsonAsync(new
+                {
+                    error = "An evaluation run is already in progress. Wait for it to finish before starting another.",
+                    code = "eval_in_progress"
+                }, ct);
+                return;
+            }
+
+            try
+            {
+                response.Headers.ContentType = "text/event-stream";
+                response.Headers.CacheControl = "no-cache";
+                response.Headers.Connection = "keep-alive";
+
+                var jsonOpts = new JsonSerializerOptions(JsonSerializerDefaults.Web);
+                using var writeLock = new SemaphoreSlim(1, 1);
+
+                async Task WriteSseAsync(string payload, CancellationToken writeCt)
+                {
+                    await writeLock.WaitAsync(writeCt);
+                    try
+                    {
+                        await response.WriteAsync(payload, writeCt);
+                        await response.Body.FlushAsync(writeCt);
+                    }
+                    finally
+                    {
+                        writeLock.Release();
+                    }
+                }
+
+                using var keepaliveCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                var keepaliveTask = Task.Run(async () =>
+                {
+                    using var timer = new PeriodicTimer(TimeSpan.FromSeconds(15));
+                    try
+                    {
+                        while (await timer.WaitForNextTickAsync(keepaliveCts.Token))
+                        {
+                            await WriteSseAsync(": keepalive\n\n", keepaliveCts.Token);
+                        }
+                    }
+                    catch (OperationCanceledException) { }
+                }, CancellationToken.None);
+
+                try
+                {
+                    var evalSet = ResolveEvalQueries(queries);
+                    var report = await evaluator.EvaluateAsync(
+                        evalSet, topK, ct, pipeline, notebookId,
+                        onProgress: async (progress, progressCt) =>
+                        {
+                            var line = JsonSerializer.Serialize(new
+                            {
+                                type = "progress",
+                                completed = progress.Completed,
+                                total = progress.Total,
+                                @case = progress.Case
+                            }, jsonOpts);
+                            await WriteSseAsync($"data: {line}\n\n", progressCt);
+                        });
+
+                    report = await EnrichAndPersistReportAsync(report, store, reranker, router, pipeline, persist, feedbackIds: null, ct);
+                    var doneLine = JsonSerializer.Serialize(new { type = "done", report }, jsonOpts);
+                    await WriteSseAsync($"data: {doneLine}\n\n", ct);
+                }
+                catch (Exception ex) when (!ct.IsCancellationRequested)
+                {
+                    response.HttpContext.RequestServices.GetRequiredService<ILoggerFactory>()
+                        .CreateLogger("DocMind.Api.EvalStream")
+                        .LogWarning(ex, "Eval stream failed ({FailureType})", ex.GetType().Name);
+                    var errLine = JsonSerializer.Serialize(new { type = "error", error = "Evaluation failed. Please retry." }, jsonOpts);
+                    await WriteSseAsync($"data: {errLine}\n\n", ct);
+                }
+                finally
+                {
+                    await keepaliveCts.CancelAsync();
+                    try { await keepaliveTask; } catch { }
+                }
+            }
+            finally
+            {
+                evalGate.Release();
+            }
+        }).RequireRateLimiting("rag-api");
     }
 
     internal static async Task<IResult> RunEvaluationAsync(
         RetrievalEvaluator evaluator, IDocumentStore store, IReranker reranker,
-        IQuotaService quotaService, AiModelRouter router, IReadOnlyList<EvalQuery>? queries,
+        IQuotaService quotaService, AiModelRouter router, EvalExecutionGate evalGate,
+        IReadOnlyList<EvalQuery>? queries,
         CancellationToken ct, EvaluationPipeline pipeline, Guid? notebookId, int topK,
         bool persist, Guid[]? feedbackIds = null)
+    {
+        var validationError = await ValidateEvalRequestAsync(store, reranker, quotaService, queries, pipeline, notebookId, topK, ct);
+        if (validationError is not null) return validationError;
+
+        if (!evalGate.TryEnter())
+        {
+            return Results.Conflict(new
+            {
+                error = "An evaluation run is already in progress. Wait for it to finish before starting another.",
+                code = "eval_in_progress"
+            });
+        }
+
+        try
+        {
+            var evalSet = ResolveEvalQueries(queries);
+            var report = await evaluator.EvaluateAsync(evalSet, topK, ct, pipeline, notebookId);
+            report = await EnrichAndPersistReportAsync(report, store, reranker, router, pipeline, persist, feedbackIds, ct);
+            return Results.Ok(report);
+        }
+        finally
+        {
+            evalGate.Release();
+        }
+    }
+
+    private static async Task<IResult?> ValidateEvalRequestAsync(
+        IDocumentStore store, IReranker reranker, IQuotaService quotaService,
+        IReadOnlyList<EvalQuery>? queries, EvaluationPipeline pipeline, Guid? notebookId, int topK,
+        CancellationToken ct)
     {
         var check = await quotaService.TryConsumeRequestAsync(ct);
         if (!check.Allowed) return EndpointHelpers.MapQuotaFailure(check);
@@ -225,7 +377,11 @@ public static class ChatAndEvalEndpoints
         if (pipeline == EvaluationPipeline.TreeRerank && !reranker.IsEnabled)
             return Results.Conflict(new { error = "TreeRerank requires an enabled live reranker." });
 
-        var evalSet = queries is { Count: > 0 }
+        return null;
+    }
+
+    private static IReadOnlyList<EvalQuery> ResolveEvalQueries(IReadOnlyList<EvalQuery>? queries)
+        => queries is { Count: > 0 }
             ? queries
             : [
                 new EvalQuery("What is the remote work and core collaboration hours policy?", "engineering-handbook.md", ["10:00", "15:00"]),
@@ -233,7 +389,10 @@ public static class ChatAndEvalEndpoints
                 new EvalQuery("What database and vector index does DocMind use?", "engineering-handbook.md", ["pgvector", "HNSW"])
             ];
 
-        var report = await evaluator.EvaluateAsync(evalSet, topK, ct, pipeline, notebookId);
+    private static async Task<EvalReport> EnrichAndPersistReportAsync(
+        EvalReport report, IDocumentStore store, IReranker reranker, AiModelRouter router,
+        EvaluationPipeline pipeline, bool persist, Guid[]? feedbackIds, CancellationToken ct)
+    {
         var resolvedChat = await router.ResolveRoleSettingsAsync(AiRoutingRole.Chat, ct);
         var resolvedEmb = await router.ResolveEmbeddingSettingsAsync(ct);
         var provider = resolvedChat.IsMock ? "Mock" : resolvedChat.Provider;
@@ -259,7 +418,7 @@ public static class ChatAndEvalEndpoints
             {
                 Id = runId,
                 Provider = provider,
-                RerankEnabled = reranker.IsEnabled && pipeline is EvaluationPipeline.Default or EvaluationPipeline.TreeRerank,
+                RerankEnabled = reranker.IsEnabled && pipeline is EvaluationPipeline.Default or EvaluationPipeline.TreeRerank or EvaluationPipeline.FullPipeline,
                 TopK = report.TopK,
                 RecallAtK = report.RecallAtK,
                 MeanReciprocalRank = report.MeanReciprocalRank,
@@ -270,6 +429,6 @@ public static class ChatAndEvalEndpoints
             }, ct);
         }
 
-        return Results.Ok(report);
+        return report;
     }
 }

@@ -3,6 +3,7 @@
 #   docker compose -f docker-compose.yml -f docker-compose.prod.yml --profile full --profile tunnel up -d --build
 # Required runtime secrets before starting Production:
 #   DOCMIND_SIGNING_KEY, DOCMIND_ADMIN_API_KEY, DOCMIND_DB_PASSWORD,
+#   DOCMIND_EDGE_SHARED_SECRET (>= 32 UTF-8 bytes, synced with Cloudflare Worker EDGE_SHARED_SECRET),
 #   DOCMIND_PUBLIC_API_URL, DOCMIND_PUBLIC_WEB_URL, CLOUDFLARE_TUNNEL_TOKEN.
 services:
   db:

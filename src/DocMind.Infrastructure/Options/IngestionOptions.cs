@@ -44,6 +44,7 @@ public sealed class IngestionOptions
     public double ScanCoverageThreshold { get; set; } = 0.85;
     public int MinCleanNativeCharsPerPage { get; set; } = 40;
     public double MaxNativeTextNoiseRatio { get; set; } = 0.18;
+    public int OcrCacheTtlDays { get; set; } = 30;
 
     internal int OcrParallelism => Math.Clamp(MaxOcrParallelism, 1, 4);
 }

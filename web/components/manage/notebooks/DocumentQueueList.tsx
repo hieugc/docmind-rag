@@ -3,6 +3,7 @@
 import type { RefObject } from "react";
 import Link from "next/link";
 import { FileText, Loader2, RotateCcw, ScanSearch, Trash2, Upload, X } from "lucide-react";
+import { ACCEPTED_UPLOAD_ACCEPT } from "../../workspace/notebookUpload";
 import type { UploadQueueItem } from "../../workspace/types";
 import { formatUploadQueueHeader } from "../../workspace/uploadQueue";
 import { PipelineStagePills } from "../PipelineStagePills";
@@ -57,7 +58,7 @@ export function DocumentQueueList({
             ref={fileInputRef}
             type="file"
             multiple
-            accept=".pdf,.docx,.xlsx,.csv,.md,.markdown,.txt,.png,.jpg,.jpeg,.webp"
+            accept={ACCEPTED_UPLOAD_ACCEPT}
             className="hidden"
             onChange={(e) => {
               const selected = Array.from(e.target.files ?? []);

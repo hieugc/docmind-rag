@@ -15,4 +15,6 @@ public sealed class RagOptions
     public bool EnableQueryRewrite { get; set; } = true;
     public int EvaluationAnswerTimeoutMs { get; set; } = 60000;
     public int GroundingJudgeTimeoutMs { get; set; } = 45000;
+    public int CloudFirstTokenTimeoutSec { get; set; } = 45;
+    public int LocalFirstTokenTimeoutSec { get; set; } = 120;
 }

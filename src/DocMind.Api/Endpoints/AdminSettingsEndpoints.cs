@@ -44,11 +44,78 @@ public static class AdminSettingsEndpoints
             }
         });
 
-        app.MapPost("/api/admin/settings/reset", async (ISystemSettingsProvider provider, CancellationToken ct) =>
+        app.MapPost("/api/admin/settings/reset", async (
+            HttpRequest request,
+            ISystemSettingsProvider provider,
+            CancellationToken ct) =>
         {
-            var snapshot = await provider.ResetToDefaultsAsync(ct);
-            return Results.Ok(snapshot);
+            var confirmReindex = string.Equals(request.Query["confirmReindex"], "true", StringComparison.OrdinalIgnoreCase);
+            if (!confirmReindex && request.ContentLength is > 0)
+            {
+                try
+                {
+                    using var body = await JsonDocument.ParseAsync(request.Body, cancellationToken: ct);
+                    if (body.RootElement.ValueKind == JsonValueKind.Object
+                        && body.RootElement.TryGetProperty("confirmReindex", out var flag)
+                        && flag.ValueKind == JsonValueKind.True)
+                    {
+                        confirmReindex = true;
+                    }
+                }
+                catch (JsonException)
+                {
+                    return Results.BadRequest(new { error = "Invalid JSON payload." });
+                }
+            }
+
+            try
+            {
+                var snapshot = await provider.ResetToDefaultsAsync(confirmReindex, ct);
+                return Results.Ok(snapshot);
+            }
+            catch (InvalidOperationException ex)
+            {
+                return Results.BadRequest(new { error = ex.Message });
+            }
         });
+
+        app.MapPost("/api/admin/settings/reindex-pending", async (
+            HttpRequest request,
+            IReembedService reembedService,
+            CancellationToken ct) =>
+        {
+            var maxDocuments = 10;
+            if (int.TryParse(request.Query["maxDocuments"], out var queryLimit))
+                maxDocuments = Math.Clamp(queryLimit, 1, 50);
+            else if (request.ContentLength is > 0)
+            {
+                try
+                {
+                    using var body = await JsonDocument.ParseAsync(request.Body, cancellationToken: ct);
+                    if (body.RootElement.ValueKind == JsonValueKind.Object
+                        && TryGetPropertyIgnoreCase(body.RootElement, "maxDocuments", out var prop)
+                        && prop.ValueKind == JsonValueKind.Number
+                        && prop.TryGetInt32(out var bodyLimit))
+                    {
+                        maxDocuments = Math.Clamp(bodyLimit, 1, 50);
+                    }
+                }
+                catch (JsonException)
+                {
+                    return Results.BadRequest(new { error = "Invalid JSON payload." });
+                }
+            }
+
+            try
+            {
+                var result = await reembedService.ReembedPendingAsync(maxDocuments, ct);
+                return Results.Ok(result);
+            }
+            catch (InvalidOperationException ex)
+            {
+                return Results.BadRequest(new { error = ex.Message });
+            }
+        }).RequireRateLimiting("rag-api");
 
         app.MapPost("/api/admin/settings/test-ai", async (
             IServiceProvider sp,

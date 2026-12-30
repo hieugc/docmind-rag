@@ -10,7 +10,9 @@ namespace DocMind.Infrastructure.Persistence;
 public sealed partial class PostgresDocumentStore(
     DocMindDbContext db,
     ITenantContext tenantContext,
-    ISystemSettingsProvider? settingsProvider = null) : IDocumentStore, IOcrCacheStore, IEmbeddingCacheStore, IPageChunkStore, IOcrUsageStore, IAccountUsageStore, IAccountLifecycleStore, IDocumentTreeStore, IStructuredTableStore, IAdminOcrInspectorStore
+    ISystemSettingsProvider? settingsProvider = null,
+    Microsoft.Extensions.Options.IOptions<DocMind.Infrastructure.Options.IngestionOptions>? ingestionOptions = null,
+    StudioAudioCache? audioCache = null) : IDocumentStore, IOcrCacheStore, IEmbeddingCacheStore, IPageChunkStore, IOcrUsageStore, IAccountUsageStore, IAccountLifecycleStore, IDocumentTreeStore, IStructuredTableStore, IAdminOcrInspectorStore
 {
     private const int MaxListResults = 500;
 
@@ -202,6 +204,14 @@ public sealed partial class PostgresDocumentStore(
         }
 
         db.Nodes.AddRange(document.Nodes.Select(DocumentNodeEntity.FromDomain));
+        foreach (var sheet in document.Sheets)
+        {
+            foreach (var row in sheet.Rows)
+            {
+                if (row.TenantId == Guid.Empty)
+                    row.TenantId = document.TenantId;
+            }
+        }
         db.Sheets.AddRange(document.Sheets);
 
         foreach (var chunk in document.Chunks)
@@ -209,6 +219,7 @@ public sealed partial class PostgresDocumentStore(
             db.Chunks.Add(new DocumentChunkEntity
             {
                 Id = chunk.Id,
+                TenantId = document.TenantId,
                 DocumentId = document.Id,
                 ChunkIndex = chunk.ChunkIndex,
                 NodeId = chunk.NodeId,
@@ -373,6 +384,7 @@ public sealed partial class PostgresDocumentStore(
             .Select(c => new
             {
                 c.Document!.FileName,
+                c.Document!.EmbeddingSignature,
                 c.PageNumber,
                 c.SectionTitle,
                 RootMetaJson = db.Nodes
@@ -383,7 +395,7 @@ public sealed partial class PostgresDocumentStore(
             .FirstOrDefaultAsync(ct);
         if (row is null) return null;
         var rootMeta = DocumentSourceMeta.Deserialize(row.RootMetaJson);
-        return new EmbeddingContext(row.FileName, row.PageNumber, row.SectionTitle, rootMeta?.Category, rootMeta?.Tags);
+        return new EmbeddingContext(row.FileName, row.PageNumber, row.SectionTitle, rootMeta?.Category, rootMeta?.Tags, row.EmbeddingSignature);
     }
 
     public async Task<DocumentChunk?> UpdateChunkAsync(
@@ -394,17 +406,37 @@ public sealed partial class PostgresDocumentStore(
         bool needsReview,
         CancellationToken ct = default)
     {
+        await using var tx = await db.Database.BeginTransactionAsync(ct);
         var entity = await db.Chunks
             .Include(c => c.Document)
             .FirstOrDefaultAsync(c => c.Document != null && c.Document.DeletedFromWorkspaceAtUtc == null && c.Id == chunkId, ct);
         if (entity is null) return null;
 
+        var doc = entity.Document!;
+        // Serialize chunk edits and OCR structured table re-syncs per document.
+        await db.Database.ExecuteSqlInterpolatedAsync(
+            $"""SELECT 1 FROM documents WHERE "Id" = {doc.Id} AND "TenantId" = {doc.TenantId} FOR UPDATE""", ct);
+
+        var prevHadSheet = DocumentSourceMeta.Deserialize(entity.SourceMetaJson)?.Sheet is not null;
         entity.Content = content;
         entity.Embedding = new Vector(embedding);
         entity.TokenEstimate = tokenEstimate;
         entity.NeedsReview = needsReview;
-        await InvalidateSummariesAsync(entity.Document!, [entity.NodeId], ct);
+        await InvalidateSummariesAsync(doc, [entity.NodeId], ct);
+
+        if (!SpreadsheetProfiles.IsSpreadsheet(doc.FileName)
+            && (prevHadSheet || LooksLikeTableContent(content)
+                || await db.Sheets.AnyAsync(s => s.DocumentId == doc.Id, ct)))
+        {
+            var allChunks = await db.Chunks
+                .Where(c => c.DocumentId == doc.Id)
+                .OrderBy(c => c.ChunkIndex)
+                .ToListAsync(ct);
+            await ResyncOcrSheetsForDocumentAsync(doc, allChunks, ct);
+        }
+
         await db.SaveChangesAsync(ct);
+        await tx.CommitAsync(ct);
 
         return new DocumentChunk
         {
@@ -430,7 +462,11 @@ public sealed partial class PostgresDocumentStore(
         CancellationToken ct = default,
         IReadOnlyList<DocumentNode>? proposedNodes = null)
     {
-        var doc = await db.Documents.FirstOrDefaultAsync(d => d.Id == documentId, ct);
+        await using var tx = await db.Database.BeginTransactionAsync(ct);
+        await db.Database.ExecuteSqlInterpolatedAsync(
+            $"""SELECT 1 FROM documents WHERE "Id" = {documentId} AND "TenantId" = {tenantContext.TenantId} FOR UPDATE""", ct);
+        var doc = await db.Documents.FirstOrDefaultAsync(
+            d => d.Id == documentId && d.DeletedFromWorkspaceAtUtc == null, ct);
         if (doc is null) return null;
 
         var existingNodes = await db.Nodes.AsNoTracking().Where(node => node.DocumentId == documentId).ToListAsync(ct);
@@ -459,6 +495,7 @@ public sealed partial class PostgresDocumentStore(
         var newEntities = newPageChunks.Select(c => new DocumentChunkEntity
         {
             Id = c.Id,
+            TenantId = doc.TenantId,
             DocumentId = documentId,
             ChunkIndex = c.ChunkIndex,
             NodeId = c.NodeId is Guid id && existingIds.Contains(id) ? id : null,
@@ -486,7 +523,14 @@ public sealed partial class PostgresDocumentStore(
         if (existingIds.Count > 0 && proposedNodes is not null)
             changedNodes.AddRange(proposedNodes.Select(node => node.ParentId));
         await InvalidateSummariesAsync(doc, changedNodes, ct);
+        if (!SpreadsheetProfiles.IsSpreadsheet(doc.FileName)
+            && (remaining.Any(c => LooksLikeTableContent(c.Content))
+                || await db.Sheets.AnyAsync(s => s.DocumentId == doc.Id, ct)))
+        {
+            await ResyncOcrSheetsForDocumentAsync(doc, remaining, ct);
+        }
         await db.SaveChangesAsync(ct);
+        await tx.CommitAsync(ct);
 
         return newEntities.Select(e => new DocumentChunk
         {
@@ -523,6 +567,92 @@ public sealed partial class PostgresDocumentStore(
                 "Confidence" = EXCLUDED."Confidence",
                 "Warning" = EXCLUDED."Warning"
             """, ct);
+    }
+
+    async Task<int> IOcrCacheStore.PruneExpiredBatchAsync(DateTimeOffset expiredBeforeUtc, int batchSize, CancellationToken ct)
+    {
+        var limit = Math.Clamp(batchSize, 1, 5000);
+        return await db.Database.ExecuteSqlInterpolatedAsync($"""
+            DELETE FROM ocr_cache_entries
+            WHERE "Id" IN (
+                SELECT "Id" FROM ocr_cache_entries
+                WHERE "CreatedAtUtc" < {expiredBeforeUtc}
+                ORDER BY "CreatedAtUtc"
+                LIMIT {limit}
+            )
+            """, ct);
+    }
+
+    private static bool LooksLikeTableContent(string content)
+        => content.Contains("<table", StringComparison.OrdinalIgnoreCase)
+            || content.Contains("|---", StringComparison.Ordinal)
+            || content.Contains("| ---", StringComparison.Ordinal);
+
+    private async Task ResyncOcrSheetsForDocumentAsync(
+        KnowledgeDocument doc,
+        IReadOnlyList<DocumentChunkEntity> orderedChunks,
+        CancellationToken ct)
+    {
+        var segments = new List<ParsedSegment>(orderedChunks.Count);
+        foreach (var chunk in orderedChunks)
+        {
+            var meta = DocumentSourceMeta.Deserialize(chunk.SourceMetaJson);
+            var cleanMeta = meta is null ? null : meta with { Sheet = null, RowStart = null, RowEnd = null };
+            segments.Add(new ParsedSegment(
+                chunk.Content,
+                chunk.PageNumber,
+                chunk.SectionTitle,
+                chunk.IsOcr,
+                chunk.OcrConfidence,
+                chunk.NeedsReview,
+                cleanMeta));
+        }
+
+        var extracted = OcrTableSheetExtractor.ExtractAndBind(segments);
+        var evidenceChunks = new List<DocumentChunk>(orderedChunks.Count);
+        for (var i = 0; i < orderedChunks.Count; i++)
+        {
+            var entity = orderedChunks[i];
+            var updatedMeta = extracted.Segments[i].SourceMeta;
+            entity.SourceMetaJson = updatedMeta is null ? null : DocumentSourceMeta.Serialize(updatedMeta);
+            evidenceChunks.Add(new DocumentChunk
+            {
+                Id = entity.Id,
+                DocumentId = entity.DocumentId,
+                ChunkIndex = entity.ChunkIndex,
+                NodeId = entity.NodeId,
+                Content = entity.Content,
+                SectionTitle = entity.SectionTitle,
+                PageNumber = entity.PageNumber,
+                SourceMetaJson = entity.SourceMetaJson,
+                TokenEstimate = entity.TokenEstimate,
+                IsOcr = entity.IsOcr,
+                OcrConfidence = entity.OcrConfidence,
+                NeedsReview = entity.NeedsReview
+            });
+        }
+
+        await db.Sheets.Where(s => s.DocumentId == doc.Id).ExecuteDeleteAsync(ct);
+        if (extracted.Sheets.Count == 0)
+            return;
+
+        // Only build structured sheets for chunks bound to tree nodes; gracefully skip if a chunk has no node.
+        var usableChunks = evidenceChunks.Where(c => c.NodeId.HasValue).ToArray();
+        if (usableChunks.Length == 0) return;
+        try
+        {
+            var rebuiltSheets = SpreadsheetProfiles.Create(doc, extracted.Sheets, usableChunks);
+            foreach (var sheet in rebuiltSheets)
+            {
+                foreach (var row in sheet.Rows)
+                    row.TenantId = doc.TenantId;
+            }
+            db.Sheets.AddRange(rebuiltSheets);
+        }
+        catch (InvalidDataException)
+        {
+            // Table structure no longer aligns with chunk ranges; stale sheets were already dropped above.
+        }
     }
 
     public async Task SaveJobAsync(IngestionJob job, CancellationToken ct = default)

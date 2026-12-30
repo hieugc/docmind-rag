@@ -7,11 +7,19 @@ using Microsoft.Extensions.Options;
 
 namespace DocMind.Infrastructure.Storage;
 
-public sealed class S3ObjectStorage(IAmazonS3 client, IOptions<ObjectStorageOptions> options) : IObjectStorage, IObjectStorageReadiness
+public sealed class S3ObjectStorage : IObjectStorage, IObjectStorageReadiness
 {
     private const string ShaMetadata = "x-amz-meta-docmind-sha256";
-    private readonly string _bucket = options.Value.Bucket ??
-        throw new InvalidOperationException("Storage:Bucket is required for the S3 provider.");
+    private readonly IAmazonS3 client;
+    private readonly string _bucket;
+
+    public S3ObjectStorage(IAmazonS3 client, IOptions<ObjectStorageOptions> options, IOptions<AiOptions>? aiOptions = null)
+    {
+        this.client = client;
+        _bucket = options.Value.Bucket ??
+            throw new InvalidOperationException("Storage:Bucket is required for the S3 provider.");
+        LocalEndpointGuard.EnsureAllowedEndpoint(aiOptions?.Value.LocalOnly == true, "Storage (S3)", options.Value.ServiceUrl);
+    }
 
     public async Task CheckReadinessAsync(CancellationToken ct = default)
     {

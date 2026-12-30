@@ -28,5 +28,6 @@ public sealed class ProvisionedAccount
     public DateTimeOffset QuotaResetAtUtc { get; set; } = new DateTimeOffset(DateTime.UtcNow.Date.AddDays(1), TimeSpan.Zero);
     public DateTimeOffset ExpiresAtUtc { get; set; } = DateTimeOffset.UtcNow.AddHours(72);
     public bool IsRevoked { get; set; }
+    public DateTimeOffset? TokensNotBeforeUtc { get; set; }
     public DateTimeOffset CreatedAtUtc { get; init; } = DateTimeOffset.UtcNow;
 }

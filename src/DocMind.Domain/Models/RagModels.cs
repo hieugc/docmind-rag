@@ -75,7 +75,9 @@ public sealed record RetrievalMetrics(
     double? TopRerankScore = null,
     int FilteredByCutoffCount = 0,
     long? CachedInputTokens = null,
-    IReadOnlyList<TruncatedSourceNotice>? TruncatedSources = null);
+    IReadOnlyList<TruncatedSourceNotice>? TruncatedSources = null,
+    long? TtftMs = null,
+    long? GenerationMs = null);
 
 public sealed record ChatStreamEvent(
     string Type,
@@ -139,14 +141,16 @@ public sealed record PasswordLoginRequest(string Email, string Password);
 public sealed record EvalQuery(
     string Query,
     string ExpectedSourceFile,
-    IReadOnlyList<string> ExpectedKeywords);
+    IReadOnlyList<string> ExpectedKeywords,
+    bool ExpectRefusal = false);
 
 public enum EvaluationPipeline
 {
     Default,
     VectorOnly,
     HybridRrf,
-    TreeRerank
+    TreeRerank,
+    FullPipeline
 }
 
 public static class GroundingStatuses
@@ -179,7 +183,9 @@ public sealed record EvalCaseResult(
     double? TopRerankScore = null,
     bool Abstained = false,
     int? FilteredByCutoffCount = null,
-    Guid? FeedbackId = null);
+    Guid? FeedbackId = null,
+    string? Tier = null,
+    double? AnswerRelevancy = null);
 
 public sealed record EvalReport(
     int TotalQueries,
@@ -199,4 +205,5 @@ public sealed record EvalReport(
     Guid? RunId = null,
     int? JudgedCases = null,
     double? JudgeCoverage = null,
-    double? CitationRecall = null);
+    double? CitationRecall = null,
+    double? AnswerRelevancy = null);

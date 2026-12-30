@@ -41,6 +41,8 @@ public static class AuthAndAdminEndpoints
                 publicDemoReady = environment.IsProduction()
                     && auth.Value.Mode.Equals("Enforced", StringComparison.OrdinalIgnoreCase)
                     && api.Value.TrustCloudflareHeaders
+                    && !string.IsNullOrWhiteSpace(api.Value.EdgeSharedSecret)
+                    && Encoding.UTF8.GetByteCount(api.Value.EdgeSharedSecret) >= 32
                     && api.Value.MaxUploadBytes is > 0 and <= 50L * 1024 * 1024,
                 rerankEnabled = reranker.IsEnabled
             });
@@ -77,7 +79,9 @@ public static class AuthAndAdminEndpoints
                 await store.MarkInviteRedeemedAsync(account.Id, DateTimeOffset.UtcNow, ct);
             }
 
-            var claims = new AuthClaimPayload(account.Id, account.TenantId, account.Role.ToString(), account.Label, account.ExpiresAtUtc);
+            var claims = new AuthClaimPayload(
+                account.Id, account.TenantId, account.Role.ToString(), account.Label, account.ExpiresAtUtc,
+                ComputeIssuedAtUtc(account.TokensNotBeforeUtc));
             var jwt = tokenSvc.CreateSignedToken(claims);
 
             httpContext.Response.Cookies.Append(AuthItemKeys.CookieName, jwt, BuildSessionCookieOptions(httpContext, env, account.ExpiresAtUtc));
@@ -114,7 +118,9 @@ public static class AuthAndAdminEndpoints
             if (account.ExpiresAtUtc <= DateTimeOffset.UtcNow)
                 return Results.Json(new { error = "Account has expired.", code = "account_expired" }, statusCode: 401);
 
-            var claims = new AuthClaimPayload(account.Id, account.TenantId, account.Role.ToString(), account.Label, account.ExpiresAtUtc);
+            var claims = new AuthClaimPayload(
+                account.Id, account.TenantId, account.Role.ToString(), account.Label, account.ExpiresAtUtc,
+                ComputeIssuedAtUtc(account.TokensNotBeforeUtc));
             var jwt = tokenSvc.CreateSignedToken(claims);
 
             httpContext.Response.Cookies.Append(AuthItemKeys.CookieName, jwt, BuildSessionCookieOptions(httpContext, env, account.ExpiresAtUtc));
@@ -130,12 +136,14 @@ public static class AuthAndAdminEndpoints
             });
         }).RequireRateLimiting("auth-redeem");
 
-        app.MapPost("/api/auth/admin/login", (
+        app.MapPost("/api/auth/admin/login", async (
             AdminLoginRequest req,
             IOptions<AuthOptions> auth,
+            ISystemSettingsProvider settingsProvider,
             AuthTokenService tokenSvc,
             HttpContext httpContext,
-            IWebHostEnvironment env) =>
+            IWebHostEnvironment env,
+            CancellationToken ct) =>
         {
             if (string.IsNullOrWhiteSpace(req.AdminKey) || string.IsNullOrWhiteSpace(auth.Value.AdminApiKey))
                 return Results.Json(new { error = "Admin key is required.", code = "invalid_credentials" }, statusCode: 401);
@@ -146,7 +154,10 @@ public static class AuthAndAdminEndpoints
                 return Results.Json(new { error = "Invalid admin key.", code = "invalid_credentials" }, statusCode: 401);
 
             var expiresAt = DateTimeOffset.UtcNow.AddHours(24);
-            var claims = new AuthClaimPayload(null, auth.Value.DemoTenantId, nameof(AccountRole.Admin), "Admin Workspace", expiresAt);
+            var adminNotBefore = await settingsProvider.GetAdminTokensNotBeforeUtcAsync(ct);
+            var claims = new AuthClaimPayload(
+                null, auth.Value.DemoTenantId, nameof(AccountRole.Admin), "Admin Workspace", expiresAt,
+                ComputeIssuedAtUtc(adminNotBefore));
             var jwt = tokenSvc.CreateSignedToken(claims);
 
             httpContext.Response.Cookies.Append(AuthItemKeys.CookieName, jwt, BuildSessionCookieOptions(httpContext, env, expiresAt));
@@ -160,9 +171,32 @@ public static class AuthAndAdminEndpoints
             });
         }).RequireRateLimiting("auth-redeem");
 
-        app.MapPost("/api/auth/logout", (HttpResponse response) =>
+        app.MapPost("/api/auth/logout", async (
+            HttpContext httpContext,
+            IWebHostEnvironment env,
+            IDocumentStore store,
+            ISystemSettingsProvider settingsProvider,
+            CancellationToken ct) =>
         {
-            response.Cookies.Delete(AuthItemKeys.CookieName);
+            httpContext.Response.Cookies.Delete(
+                AuthItemKeys.CookieName,
+                BuildSessionCookieOptions(httpContext, env, DateTimeOffset.UnixEpoch));
+
+            if (httpContext.Items.TryGetValue(AuthItemKeys.AuthSource, out var src)
+                && string.Equals(src as string, "SignedToken", StringComparison.Ordinal)
+                && httpContext.Items.TryGetValue(AuthItemKeys.Claims, out var rawClaims)
+                && rawClaims is AuthClaimPayload claims)
+            {
+                if (claims.AccountId is { } accountId)
+                {
+                    await store.RevokeAccountTokensAsync(accountId, DateTimeOffset.UtcNow, ct);
+                }
+                else
+                {
+                    await settingsProvider.RevokeAdminTokensAsync(ct);
+                }
+            }
+
             return Results.NoContent();
         });
 
@@ -223,7 +257,11 @@ public static class AuthAndAdminEndpoints
                             totalChatCalls = 0,
                             totalChatInputTokens = 0L,
                             totalChatOutputTokens = 0L,
-                            totalEmbeddingTokens = 0L
+                            totalEmbeddingTokens = 0L,
+                            ttsCallsToday = 0,
+                            ttsCharactersToday = 0L,
+                            totalTtsCalls = 0,
+                            totalTtsCharacters = 0L
                         }
                         : new
                         {
@@ -242,7 +280,11 @@ public static class AuthAndAdminEndpoints
                             totalChatCalls = u.TotalChatCalls,
                             totalChatInputTokens = u.TotalChatInputTokens,
                             totalChatOutputTokens = u.TotalChatOutputTokens,
-                            totalEmbeddingTokens = u.TotalEmbeddingTokens
+                            totalEmbeddingTokens = u.TotalEmbeddingTokens,
+                            ttsCallsToday = u.TtsCallsToday,
+                            ttsCharactersToday = u.TtsCharactersToday,
+                            totalTtsCalls = u.TotalTtsCalls,
+                            totalTtsCharacters = u.TotalTtsCharacters
                         }
                 };
             }));
@@ -449,6 +491,12 @@ public static class AuthAndAdminEndpoints
                 return Results.Conflict(new { error = ex.Message, code = "cannot_purge_protected_account" });
             }
         });
+    }
+
+    private static DateTimeOffset ComputeIssuedAtUtc(DateTimeOffset? existingNotBeforeUtc)
+    {
+        var now = DateTimeOffset.UtcNow;
+        return existingNotBeforeUtc is { } nbf && nbf >= now ? nbf.AddMilliseconds(1) : now;
     }
 
     private static CookieOptions BuildSessionCookieOptions(HttpContext httpContext, IWebHostEnvironment env, DateTimeOffset expiresAt)

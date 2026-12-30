@@ -20,4 +20,13 @@ public static class DocumentObjectKeys
         => Diagnostics(tenantId, documentId) + FormattableString.Invariant($"page-{page}/");
     public static string PdfStages(Guid tenantId, string contentHash)
         => $"tenants/{tenantId:N}/pdf-stages/{contentHash}/";
+
+    public static string NotebookAudioPrefix(Guid tenantId, Guid notebookId)
+        => $"tenants/{tenantId:N}/notebooks/{notebookId:N}/audio/";
+
+    public static string NotebookAudio(Guid tenantId, Guid notebookId, Guid audioId)
+        => NotebookAudioPrefix(tenantId, notebookId) + $"{audioId:N}.mp3";
+
+    public static string LegacyAudio(Guid tenantId, Guid audioId)
+        => $"tenants/{tenantId:N}/audio/{audioId:N}.mp3";
 }

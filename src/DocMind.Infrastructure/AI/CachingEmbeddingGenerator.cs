@@ -21,6 +21,27 @@ public sealed class CachingEmbeddingGenerator(
     : DelegatingEmbeddingGenerator<string, Embedding<float>>(inner)
 {
     public const string BypassPropertyKey = "docmind_bypass_cache";
+    public const string CacheHitsPropertyKey = "docmind_cache_hits";
+
+    private async Task<GeneratedEmbeddings<Embedding<float>>> InvokeWithRetryAsync(
+        IReadOnlyList<string> inputs,
+        EmbeddingGenerationOptions? options,
+        CancellationToken cancellationToken)
+    {
+        for (var attempt = 1; ; attempt++)
+        {
+            try
+            {
+                return await base.GenerateAsync(inputs, options, cancellationToken);
+            }
+            catch (Exception ex) when (!cancellationToken.IsCancellationRequested
+                && attempt < 3
+                && RetryPolicy.IsRateLimitedOrOverloaded(ex))
+            {
+                await RetryPolicy.DelayRateLimitAsync(ex, attempt, clock, cancellationToken);
+            }
+        }
+    }
 
     public override async Task<GeneratedEmbeddings<Embedding<float>>> GenerateAsync(
         IEnumerable<string> values,
@@ -32,12 +53,12 @@ public sealed class CachingEmbeddingGenerator(
             return new GeneratedEmbeddings<Embedding<float>>();
 
         if (options?.AdditionalProperties?.ContainsKey(BypassPropertyKey) == true || !embeddingOptions.Value.CacheEnabled)
-            return await base.GenerateAsync(inputs, options, cancellationToken);
+            return await InvokeWithRetryAsync(inputs, options, cancellationToken);
 
         var target = await resolveTarget(cancellationToken);
         var tenantId = OcrIngestionScope.CurrentTenantId ?? tenantContext.TenantId;
         if (target.IsMock || tenantId == Guid.Empty)
-            return await base.GenerateAsync(inputs, options, cancellationToken);
+            return await InvokeWithRetryAsync(inputs, options, cancellationToken);
 
         var ttlDays = Math.Clamp(embeddingOptions.Value.CacheTtlDays, 1, 3650);
         var now = clock.GetUtcNow();
@@ -63,7 +84,7 @@ public sealed class CachingEmbeddingGenerator(
         catch (Exception ex) when (ex is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
         {
             logger?.LogWarning(ex, "Embedding cache lookup failed ({FailureType}); continuing with upstream call.", ex.GetType().Name);
-            return await base.GenerateAsync(inputs, options, cancellationToken);
+            return await InvokeWithRetryAsync(inputs, options, cancellationToken);
         }
 
         var missTexts = new List<string>();
@@ -82,21 +103,7 @@ public sealed class CachingEmbeddingGenerator(
         UsageDetails? upstreamUsage = null;
         if (missTexts.Count > 0)
         {
-            GeneratedEmbeddings<Embedding<float>> upstream;
-            for (var attempt = 1; ; attempt++)
-            {
-                try
-                {
-                    upstream = await base.GenerateAsync(missTexts, options, cancellationToken);
-                    break;
-                }
-                catch (Exception ex) when (!cancellationToken.IsCancellationRequested
-                    && attempt < 3
-                    && RetryPolicy.IsRateLimitedOrOverloaded(ex))
-                {
-                    await RetryPolicy.DelayRateLimitAsync(ex, attempt, clock, cancellationToken);
-                }
-            }
+            var upstream = await InvokeWithRetryAsync(missTexts, options, cancellationToken);
             if (upstream.Count != missTexts.Count)
                 throw new InvalidDataException($"Embedding generator returned {upstream.Count} vectors for {missTexts.Count} inputs.");
 
@@ -125,7 +132,6 @@ public sealed class CachingEmbeddingGenerator(
             try
             {
                 await cacheStore.SetManyAsync(tenantId, toPersist, cancellationToken);
-                await cacheStore.PruneExpiredAsync(tenantId, cutoff, cancellationToken);
             }
             catch (Exception ex) when (ex is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
             {
@@ -134,11 +140,21 @@ public sealed class CachingEmbeddingGenerator(
         }
 
         var result = new GeneratedEmbeddings<Embedding<float>>();
+        var cacheHits = 0;
         foreach (var hash in hashes)
         {
-            var vec = cached.TryGetValue(hash, out var hit) ? hit : generatedByHash[hash];
-            result.Add(new Embedding<float>(vec));
+            if (cached.TryGetValue(hash, out var hit))
+            {
+                cacheHits++;
+                result.Add(new Embedding<float>(hit));
+            }
+            else
+            {
+                result.Add(new Embedding<float>(generatedByHash[hash]));
+            }
         }
+        result.AdditionalProperties ??= new AdditionalPropertiesDictionary();
+        result.AdditionalProperties[CacheHitsPropertyKey] = cacheHits;
 
         if (upstreamUsage is not null)
             result.Usage = upstreamUsage;

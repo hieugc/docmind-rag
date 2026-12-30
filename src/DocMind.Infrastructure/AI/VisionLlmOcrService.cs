@@ -440,9 +440,14 @@ public sealed class VisionLlmOcrService(
                     return (null, false);
 
                 var messages = BuildMessages(item.Policy.Template.Body, [item.Image]);
+                var isTableRegion = string.Equals(item.Image.SourceMeta?.RegionType, "table", StringComparison.OrdinalIgnoreCase);
+                var effectiveTimeoutSec = isTableRegion && visionTimeoutSec >= 15
+                    ? Math.Clamp(Math.Max(visionTimeoutSec, 90), 1, 300)
+                    : Math.Clamp(visionTimeoutSec, 1, 300);
+                var callOptions = isTableRegion ? new ChatOptions { MaxOutputTokens = 8192 } : null;
                 using var callTimeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
-                callTimeout.CancelAfter(TimeSpan.FromSeconds(Math.Clamp(visionTimeoutSec, 1, 300)));
-                var response = await client.GetResponseAsync(messages, cancellationToken: callTimeout.Token);
+                callTimeout.CancelAfter(TimeSpan.FromSeconds(effectiveTimeoutSec));
+                var response = await client.GetResponseAsync(messages, callOptions, cancellationToken: callTimeout.Token);
                 ct.ThrowIfCancellationRequested();
                 if (accountUsageStore is not null)
                 {

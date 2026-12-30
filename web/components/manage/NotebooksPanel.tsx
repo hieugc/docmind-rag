@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { ShieldAlert } from "lucide-react";
 import { apiJson, apiRequest, checkEngineReadiness, jsonBody, reprocessDocument } from "../workspace/api";
+import { validateUploadFiles } from "../workspace/notebookUpload";
 import type { EngineStatus, IngestionStageName } from "../workspace/types";
 import { useGlobalUploadQueue } from "../workspace/useGlobalUploadQueue";
 import { ConfirmDialog } from "../ui/ConfirmDialog";
@@ -237,9 +238,16 @@ export function NotebooksPanel({ initialNotebookId, onNotebookChange }: Notebook
 
   const handleUpload = async (files: File[]) => {
     if (!activeNotebookId || !files.length) return;
-    setError(null);
     setStatusMsg(null);
-    await enqueueManageUpload(files, activeNotebookId, activeNotebookTitle);
+    const { valid, rejected } = validateUploadFiles(files);
+    if (rejected.length > 0) {
+      setError(rejected.map((r) => `${r.fileName}: ${r.reason}`).join(" "));
+    } else {
+      setError(null);
+    }
+    if (valid.length > 0) {
+      await enqueueManageUpload(valid, activeNotebookId, activeNotebookTitle);
+    }
   };
 
   const handleToggleDoc = async (doc: ManageDocItem) => {
@@ -328,8 +336,8 @@ export function NotebooksPanel({ initialNotebookId, onNotebookChange }: Notebook
   useEffect(() => {
     if (!hasRunningJobs || !activeNotebookId) return;
     const pollController = new AbortController();
-    const timer = window.setInterval(() => {
-      if (notebookIdRef.current !== activeNotebookId) return;
+    const pollNow = () => {
+      if (notebookIdRef.current !== activeNotebookId || (typeof document !== "undefined" && document.hidden)) return;
       void apiJson<ManageDocItem[]>(`/api/documents?notebookId=${activeNotebookId}`, { signal: pollController.signal })
         .then((list) => {
           if (!pollController.signal.aborted && notebookIdRef.current === activeNotebookId) {
@@ -337,10 +345,14 @@ export function NotebooksPanel({ initialNotebookId, onNotebookChange }: Notebook
           }
         })
         .catch(() => {});
-    }, 3000);
+    };
+    const timer = window.setInterval(pollNow, 3000);
+    const onVisibility = () => { if (!document.hidden) pollNow(); };
+    document.addEventListener("visibilitychange", onVisibility);
     return () => {
       pollController.abort();
       window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", onVisibility);
     };
   }, [hasRunningJobs, activeNotebookId]);
 

@@ -13,13 +13,30 @@ namespace DocMind.Infrastructure.Persistence;
 
 public sealed partial class PostgresDocumentStore
 {
-    private Task<string?> GetActiveEmbeddingSignatureAsync(CancellationToken ct)
-        => db.SystemSettings.AsNoTracking()
+    private async Task<string?> GetActiveEmbeddingSignatureAsync(CancellationToken ct)
+    {
+        if (settingsProvider is not null)
+            return await settingsProvider.GetPersistedActiveEmbeddingSignatureAsync(ct);
+        return await db.SystemSettings.AsNoTracking()
             .Where(s => s.Id == SystemSettings.SingletonId)
             .Select(s => s.ActiveEmbeddingSignature)
             .FirstOrDefaultAsync(ct);
+    }
 
     private static readonly ConcurrentDictionary<string, bool> IterativeScanSupportByConnection = new(StringComparer.Ordinal);
+    private static readonly ConcurrentDictionary<string, bool> TrgmSupportByConnection = new(StringComparer.Ordinal);
+
+    private async Task<bool> SupportsPgTrgmAsync(CancellationToken ct)
+    {
+        var key = db.Database.GetConnectionString() ?? string.Empty;
+        if (TrgmSupportByConnection.TryGetValue(key, out var cached))
+            return cached;
+        var supported = await db.Database
+            .SqlQueryRaw<bool>("SELECT EXISTS (SELECT 1 FROM pg_extension WHERE extname = 'pg_trgm') AS \"Value\"")
+            .SingleAsync(ct);
+        TrgmSupportByConnection.TryAdd(key, supported);
+        return supported;
+    }
 
     private async Task<bool> SupportsHnswIterativeScanAsync(CancellationToken ct)
     {
@@ -223,14 +240,15 @@ public sealed partial class PostgresDocumentStore
         int candidateLimit,
         CancellationToken ct)
     {
+        var exactQuery = baseQuery;
         foreach (var term in AccentInsensitiveText.CjkTerms(query))
         {
             var literal = term.Replace("!", "!!").Replace("%", "!%").Replace("_", "!_");
             var pattern = $"%{literal}%";
-            baseQuery = baseQuery.Where(c => EF.Functions.ILike(c.Content, pattern, "!"));
+            exactQuery = exactQuery.Where(c => EF.Functions.ILike(c.Content, pattern, "!"));
         }
 
-        var hits = await baseQuery
+        var hits = await exactQuery
             .Select(c => new
             {
                 c.Id,
@@ -250,11 +268,75 @@ public sealed partial class PostgresDocumentStore
             .Take(candidateLimit)
             .ToListAsync(ct);
 
-        return hits.Select(x => new RetrievalResult(
-            x.Id, x.DocumentId, x.FileName, x.ChunkIndex, x.Content, x.SectionTitle, x.PageNumber,
-            VectorScore: 0, LexicalScore: 1.0, RrfScore: 0,
-            IsOcr: x.IsOcr, OcrConfidence: x.OcrConfidence, NeedsReview: x.NeedsReview,
-            NodeId: x.NodeId, SourceMeta: DocumentSourceMeta.Deserialize(x.SourceMetaJson)))
+        if (hits.Count > 0)
+        {
+            return hits.Select(x => new RetrievalResult(
+                x.Id, x.DocumentId, x.FileName, x.ChunkIndex, x.Content, x.SectionTitle, x.PageNumber,
+                VectorScore: 0, LexicalScore: 1.0, RrfScore: 0,
+                IsOcr: x.IsOcr, OcrConfidence: x.OcrConfidence, NeedsReview: x.NeedsReview,
+                NodeId: x.NodeId, SourceMeta: DocumentSourceMeta.Deserialize(x.SourceMetaJson),
+                LexicalRanked: true))
+                .ToList();
+        }
+
+        // Only when literal ILIKE returns zero hits on unspaced CJK queries, fall back to CJK 2-gram matching.
+        var bigrams = AccentInsensitiveText.CjkBigrams(query);
+        if (bigrams.Length == 0)
+            return [];
+
+        var param = Expression.Parameter(typeof(DocumentChunkEntity), "c");
+        var contentProp = Expression.Property(param, nameof(DocumentChunkEntity.Content));
+        var efFunctions = Expression.Constant(EF.Functions);
+        var ilikeMethod = typeof(NpgsqlDbFunctionsExtensions).GetMethod(
+            nameof(NpgsqlDbFunctionsExtensions.ILike),
+            [typeof(DbFunctions), typeof(string), typeof(string), typeof(string)])!;
+        var escape = Expression.Constant("!");
+        Expression? anyBigram = null;
+        foreach (var bg in bigrams)
+        {
+            var escaped = bg.Replace("!", "!!").Replace("%", "!%").Replace("_", "!_");
+            var call = Expression.Call(null, ilikeMethod, efFunctions, contentProp, Expression.Constant($"%{escaped}%"), escape);
+            anyBigram = anyBigram is null ? call : Expression.OrElse(anyBigram, call);
+        }
+        var predicate = Expression.Lambda<Func<DocumentChunkEntity, bool>>(anyBigram!, param);
+
+        var candidates = await baseQuery
+            .Where(predicate)
+            .Select(c => new
+            {
+                c.Id,
+                c.DocumentId,
+                FileName = c.Document!.FileName,
+                c.ChunkIndex,
+                c.Content,
+                c.SectionTitle,
+                c.PageNumber,
+                c.IsOcr,
+                c.OcrConfidence,
+                c.NeedsReview,
+                c.NodeId,
+                c.SourceMetaJson
+            })
+            .Take(Math.Min(candidateLimit * 3, 60))
+            .ToListAsync(ct);
+
+        return candidates
+            .Select(x =>
+            {
+                var matched = bigrams.Count(bg => x.Content.Contains(bg, StringComparison.Ordinal));
+                var ratio = matched / (double)bigrams.Length;
+                return new { Row = x, Score = Math.Round(ratio * 0.65, 4) };
+            })
+            .Where(x => x.Score > 0)
+            .OrderByDescending(x => x.Score).ThenBy(x => x.Row.Id)
+            .Take(candidateLimit)
+            .Select(x => new RetrievalResult(
+                x.Row.Id, x.Row.DocumentId, x.Row.FileName, x.Row.ChunkIndex, x.Row.Content,
+                x.Row.SectionTitle, x.Row.PageNumber,
+                VectorScore: 0, LexicalScore: x.Score, RrfScore: 0,
+                IsOcr: x.Row.IsOcr, OcrConfidence: x.Row.OcrConfidence, NeedsReview: x.Row.NeedsReview,
+                NodeId: x.Row.NodeId, SourceMeta: DocumentSourceMeta.Deserialize(x.Row.SourceMetaJson),
+                LexicalRanked: true))
             .ToList();
     }
 
@@ -362,9 +444,7 @@ public sealed partial class PostgresDocumentStore
         int candidateLimit,
         CancellationToken ct)
     {
-        var hasPgTrgm = await db.Database
-            .SqlQueryRaw<bool>("SELECT EXISTS (SELECT 1 FROM pg_extension WHERE extname = 'pg_trgm') AS \"Value\"")
-            .SingleAsync(ct);
+        var hasPgTrgm = await SupportsPgTrgmAsync(ct);
 
         if (hasPgTrgm)
         {

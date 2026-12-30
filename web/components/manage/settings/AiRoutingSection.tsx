@@ -1,6 +1,6 @@
 "use client";
 
-import { Cpu, Database, MessageSquareCode, ScanEye } from "lucide-react";
+import { Cpu, Database, MessageSquareCode, RefreshCw, ScanEye } from "lucide-react";
 import type { ProviderCapabilityStatus, SystemSettingsSnapshot } from "../ocr-inspector/types";
 import {
   computeEffectiveFullCtxPreview,
@@ -13,6 +13,10 @@ interface AiRoutingSectionProps {
   routing: RoutingDrafts;
   clearedRouting: ReadonlySet<RoutingOverrideKey>;
   providersList: ProviderCapabilityStatus[];
+  confirmReindex: boolean;
+  reindexing: boolean;
+  onConfirmReindexChange: (checked: boolean) => void;
+  onReindexPending: () => void;
   onProviderChange: (role: "ocr" | "chat" | "embedding", nextProvider: string) => void;
   onFieldChange: (key: RoutingOverrideKey, value: string) => void;
   onClearRole: (keys: RoutingOverrideKey[]) => void;
@@ -62,12 +66,23 @@ export function AiRoutingSection({
   routing,
   clearedRouting,
   providersList,
+  confirmReindex,
+  reindexing,
+  onConfirmReindexChange,
+  onReindexPending,
   onProviderChange,
   onFieldChange,
   onClearRole,
 }: AiRoutingSectionProps) {
   const isRoleOverridden = (keys: RoutingOverrideKey[]) =>
     keys.some((k) => !clearedRouting.has(k) && snapshot.overrides[k] !== null && snapshot.overrides[k] !== undefined);
+
+  const embeddingModified =
+    routing.embeddingProvider !== snapshot.settings.embeddingProvider
+    || routing.embeddingModel !== snapshot.settings.embeddingModel
+    || clearedRouting.has("embeddingProvider")
+    || clearedRouting.has("embeddingModel");
+  const pendingCount = snapshot.pendingReindexCount ?? 0;
 
   const ocrCap = findCapability(providersList, routing.ocrProvider);
   const chatCap = findCapability(providersList, routing.chatProvider);
@@ -307,6 +322,40 @@ export function AiRoutingSection({
             <span className="font-mono text-[11px] text-ws-muted">
               pgvector vector({snapshot.baseline.embeddingDimensions}) · .env: {snapshot.defaults.embeddingProvider} · {snapshot.defaults.embeddingModel}
             </span>
+            {snapshot.activeEmbeddingSignature && (
+              <span className="break-all font-mono text-[11px] text-ws-muted">
+                Active space: <strong className="text-foreground">{snapshot.activeEmbeddingSignature}</strong>
+              </span>
+            )}
+            {embeddingModified && (
+              <label className="mt-1 flex items-start gap-2 rounded-md border border-amber-500/40 bg-amber-500/10 px-2.5 py-2 text-[11px] text-tone-amber">
+                <input
+                  type="checkbox"
+                  checked={confirmReindex}
+                  onChange={(e) => onConfirmReindexChange(e.target.checked)}
+                  className="mt-0.5 size-3.5 shrink-0 accent-indigo-500"
+                />
+                <span>
+                  Confirm vector-space switch (<code className="font-mono">confirmReindex</code>) — existing documents will be marked pending until re-embedded.
+                </span>
+              </label>
+            )}
+            {pendingCount > 0 && (
+              <div className="mt-1 flex flex-wrap items-center justify-between gap-2 rounded-md border border-amber-500/40 bg-amber-500/10 px-2.5 py-2 text-[11px] text-tone-amber">
+                <span className="tabular-nums">
+                  {pendingCount} indexed {pendingCount === 1 ? "document uses" : "documents use"} another embedding space.
+                </span>
+                <button
+                  type="button"
+                  disabled={reindexing}
+                  onClick={onReindexPending}
+                  className="dm-button dm-primary py-1 text-[11px]"
+                >
+                  <RefreshCw className={`size-3 ${reindexing ? "animate-spin" : ""}`} />
+                  {reindexing ? "Re-embedding…" : "Re-embed Pending"}
+                </button>
+              </div>
+            )}
           </div>
         </article>
       </div>

@@ -169,6 +169,8 @@ public interface IDocumentStore
     Task<ProvisionedAccount?> GetAccountByEmailAsync(string normalizedEmail, CancellationToken ct = default);
     Task<IReadOnlyList<ProvisionedAccount>> ListAccountsAsync(CancellationToken ct = default);
     Task<QuotaCheckResult> TryConsumeAccountRequestAsync(Guid accountId, CancellationToken ct = default);
+    Task<DateTimeOffset?> RevokeAccountTokensAsync(Guid accountId, DateTimeOffset notBeforeUtc, CancellationToken ct = default)
+        => Task.FromResult<DateTimeOffset?>(notBeforeUtc);
 
     Task<IReadOnlyList<StudioArtifact>> ListArtifactsAsync(Guid notebookId, CancellationToken ct = default);
     Task SaveArtifactAsync(StudioArtifact artifact, CancellationToken ct = default);

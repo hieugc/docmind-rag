@@ -66,6 +66,7 @@ public sealed class AiModelRouter(
     {
         var resolved = await ResolveRoleSettingsAsync(role, ct);
         if (resolved.IsMock) return _mockChat;
+        LocalEndpointGuard.EnsureAllowedProvider(aiOptions.Value.LocalOnly, role.ToString(), resolved.Provider, resolved.IsMock, resolved.BaseUrl);
 
         var sdkClient = GetOrCreateSdkClient(resolved.Provider, resolved.BaseUrl, resolved.ApiKey!, boundedNoSdkRetry);
         var cacheKey = $"{role}:{boundedNoSdkRetry}:{resolved.Provider}:{resolved.BaseUrl}:{resolved.Model}:{HashKey(resolved.ApiKey!)}";
@@ -81,6 +82,7 @@ public sealed class AiModelRouter(
     {
         if (resolved.IsMock)
             return _mockEmbeddings.GetOrAdd(resolved.Dimensions, dims => new MockEmbeddingGenerator(dims));
+        LocalEndpointGuard.EnsureAllowedProvider(aiOptions.Value.LocalOnly, "Embedding", resolved.Provider, resolved.IsMock, resolved.BaseUrl);
 
         if (string.IsNullOrWhiteSpace(resolved.ApiKey))
         {
@@ -103,6 +105,8 @@ public sealed class AiModelRouter(
 
     public async ValueTask<OpenAIClient?> GetAudioOpenAiClientAsync(CancellationToken ct = default)
     {
+        if (aiOptions.Value.LocalOnly)
+            return null;
         var eff = await settingsProvider.GetCurrentAsync(ct);
         var resolved = ResolvedChatSettings.ResolveChat(
             aiOptions.Value, chatOptions.Value, providersOptions.Value, eff.ChatProvider, eff.ChatModel);

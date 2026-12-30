@@ -3,6 +3,7 @@
 import { useRef, useState } from "react";
 import { ChevronDown, ChevronRight, FileText, Loader2, Plus, Trash2, Upload, X } from "lucide-react";
 import { apiJson } from "./api";
+import { ACCEPTED_UPLOAD_ACCEPT } from "./notebookUpload";
 import type { PdfStageSummary, SourceDocument, SourceScope, SourceTree, TreeNode, UploadQueueItem } from "./types";
 import { formatUploadQueueHeader } from "./uploadQueue";
 
@@ -166,7 +167,7 @@ export function TreeSourcesPanel({ documents, choices, onChoice, onUpload, onSee
         </button>
       </header>
       <input ref={fileInput} type="file" multiple aria-label="Upload sources"
-        accept=".pdf,.doc,.docx,.xlsx,.csv,.xml,.md,.markdown,.txt,.png,.jpg,.jpeg,.webp" className="sr-only"
+        accept={ACCEPTED_UPLOAD_ACCEPT} className="sr-only"
         onChange={(event) => {
           onUpload(Array.from(event.currentTarget.files ?? []));
           event.currentTarget.value = "";

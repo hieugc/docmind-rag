@@ -115,7 +115,7 @@ export default function RecruiterInvitePage() {
                 />
               </div>
               <span className="text-[11px] text-ws-muted">
-                Single-use credential provisioned by your DocMind administrator.
+                Time-limited invite credential provisioned by your DocMind administrator.
               </span>
             </label>
 

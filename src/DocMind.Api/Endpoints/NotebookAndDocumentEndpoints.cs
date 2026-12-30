@@ -40,17 +40,23 @@ public static class NotebookAndDocumentEndpoints
 
         app.MapDelete("/api/notebooks/{id:guid}", async (Guid id, IDocumentStore store,
             IDurableIngestionStore durableStore, IOcrPageStorage pageStorage, IPdfStageStore stageStore,
+            IObjectStorage objectStorage, StudioAudioCache audioCache,
             ITenantContext tenantContext, bool preserveLogs = false, CancellationToken ct = default) =>
         {
             if (preserveLogs || !tenantContext.IsAdmin)
             {
                 var dismissed = await store.DismissNotebookFromWorkspaceAsync(id, ct);
+                if (dismissed)
+                    audioCache.EvictNotebook(tenantContext.TenantId, id);
                 return dismissed ? Results.NoContent() : Results.NotFound();
             }
 
             var docs = await store.ListAsync(id, ct);
             var deleted = await store.DeleteNotebookAsync(id, ct);
             if (!deleted) return Results.NotFound();
+
+            audioCache.EvictNotebook(tenantContext.TenantId, id);
+            await objectStorage.DeletePrefixAsync(DocumentObjectKeys.NotebookAudioPrefix(tenantContext.TenantId, id), ct);
 
             foreach (var doc in docs)
                 await pageStorage.DeleteDocumentPagesAsync(doc.Id, ct);
@@ -167,6 +173,10 @@ public static class NotebookAndDocumentEndpoints
             catch (DocumentVersionConflictException ex)
             {
                 return Results.Conflict(new { error = ex.Message, code = "version_conflict" });
+            }
+            catch (InvalidDataException ex)
+            {
+                return Results.BadRequest(new { error = ex.Message, code = "invalid_upload_data" });
             }
 
             var d = outcome.Document;

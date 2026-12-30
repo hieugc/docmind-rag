@@ -62,6 +62,7 @@ internal sealed class DocumentTreeSummaryWorker(
 
     private async Task<bool> RefreshAsync(PendingDocumentTree item, CancellationToken ct)
     {
+        using var _ = OcrIngestionScope.Begin(item.TenantId, accountId: null);
         using var scope = scopes.CreateScope();
         var services = scope.ServiceProvider;
         services.GetRequiredService<MutableTenantContext>().Set(item.TenantId, null, "System", true);

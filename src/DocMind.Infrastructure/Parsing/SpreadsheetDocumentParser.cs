@@ -62,9 +62,9 @@ public sealed class SpreadsheetDocumentParser(IOptions<IngestionOptions>? option
         var sheets = workbookPart?.Workbook?.Sheets;
         if (workbookPart is null || sheets is null) return [];
 
+        var styleFonts = BuildWorkbookStyleFonts(workbookPart);
         var sharedStrings = workbookPart.SharedStringTablePart?.SharedStringTable?
             .Elements<SharedStringItem>()
-            .Select(s => s.InnerText)
             .ToArray() ?? [];
 
         var parsedSheets = new List<ParsedSheet>();
@@ -96,7 +96,7 @@ public sealed class SpreadsheetDocumentParser(IOptions<IngestionOptions>? option
                     if (colIdx < rowValues.Count || colIdx >= 16_384)
                         throw new InvalidDataException("The worksheet has invalid source column indices.");
                     while (rowValues.Count < colIdx) rowValues.Add(string.Empty);
-                    rowValues.Add(ReadCellText(cell, sharedStrings));
+                    rowValues.Add(ReadCellText(cell, sharedStrings, styleFonts));
                 }
 
                 if (rowValues.Any(v => !string.IsNullOrWhiteSpace(v)))
@@ -170,19 +170,73 @@ public sealed class SpreadsheetDocumentParser(IOptions<IngestionOptions>? option
         return result;
     }
 
-    private static string ReadCellText(Cell cell, string[] sharedStrings)
+    private static LegacyVietnameseFont[] BuildWorkbookStyleFonts(WorkbookPart workbookPart)
     {
-        var value = cell.CellValue?.InnerText ?? cell.InlineString?.InnerText ?? string.Empty;
+        var stylesheet = workbookPart.WorkbookStylesPart?.Stylesheet;
+        if (stylesheet is null) return [];
+
+        var fontNames = stylesheet.Fonts?.Elements<Font>()
+            .Select(f => f.FontName?.Val?.Value)
+            .ToArray() ?? [];
+        var cellFormats = stylesheet.CellFormats?.Elements<CellFormat>().ToArray() ?? [];
+        var result = new LegacyVietnameseFont[cellFormats.Length];
+        for (var i = 0; i < cellFormats.Length; i++)
+        {
+            var fontId = cellFormats[i].FontId?.Value;
+            if (fontId.HasValue && fontId.Value < (uint)fontNames.Length)
+                result[i] = LegacyVietnameseEncoding.DetectFont(fontNames[(int)fontId.Value]);
+        }
+        return result;
+    }
+
+    private static string ReadCellText(Cell cell, SharedStringItem[] sharedStrings, LegacyVietnameseFont[] styleFonts)
+    {
+        var cellFont = cell.StyleIndex is { Value: var styleIdx } && styleIdx < (uint)styleFonts.Length
+            ? styleFonts[(int)styleIdx]
+            : LegacyVietnameseFont.None;
+
+        var value = cell.CellValue?.InnerText ?? string.Empty;
         if (cell.DataType?.Value == CellValues.Boolean)
             return value switch { "1" => "true", "0" => "false", _ => string.Empty };
         if (cell.DataType?.Value == CellValues.SharedString &&
             int.TryParse(value, out var idx) &&
             idx >= 0 && idx < sharedStrings.Length)
         {
-            return sharedStrings[idx];
+            var item = sharedStrings[idx];
+            var runs = item.Elements<Run>().ToList();
+            if (runs.Count > 0)
+            {
+                var sb = new StringBuilder();
+                foreach (var run in runs)
+                {
+                    var runFontName = run.RunProperties?.Elements<RunFont>().FirstOrDefault()?.Val?.Value;
+                    var effectiveFont = !string.IsNullOrWhiteSpace(runFontName)
+                        ? LegacyVietnameseEncoding.DetectFont(runFontName)
+                        : cellFont;
+                    var runText = run.Text?.Text ?? string.Empty;
+                    sb.Append(effectiveFont == LegacyVietnameseFont.None
+                        ? runText
+                        : LegacyVietnameseEncoding.ConvertToUnicode(runText, effectiveFont));
+                }
+                return sb.ToString();
+            }
+            var plain = item.InnerText;
+            return cellFont == LegacyVietnameseFont.None
+                ? plain
+                : LegacyVietnameseEncoding.ConvertToUnicode(plain, cellFont);
         }
 
-        return value;
+        if (cell.InlineString is not null)
+        {
+            var inline = cell.InlineString.InnerText;
+            return cellFont == LegacyVietnameseFont.None
+                ? inline
+                : LegacyVietnameseEncoding.ConvertToUnicode(inline, cellFont);
+        }
+
+        return cellFont == LegacyVietnameseFont.None || cell.DataType?.Value != CellValues.String
+            ? value
+            : LegacyVietnameseEncoding.ConvertToUnicode(value, cellFont);
     }
 
     private static int GetColumnIndex(string? cellReference)
@@ -245,7 +299,11 @@ public sealed class SpreadsheetDocumentParser(IOptions<IngestionOptions>? option
             rowNumber++;
             fields.Add(field.ToString());
             if (fields.Any(value => !string.IsNullOrWhiteSpace(value)))
+            {
+                if (rows.Count >= MaxSpreadsheetRows)
+                    throw new InvalidDataException($"Spreadsheet exceeds the supported limit of {MaxSpreadsheetRows} rows.");
                 rows.Add(new ParsedTableRow(rowNumber, fields.ToArray()));
+            }
             field.Clear();
             fields.Clear();
         }

@@ -113,18 +113,22 @@ public sealed partial class PostgresDocumentStore
         var chatOut = category == AiUsageCategory.Chat ? outTok : 0L;
         var embCalls = category == AiUsageCategory.Embedding ? 1 : 0;
         var embTok = category == AiUsageCategory.Embedding ? inTok : 0L;
+        var ttsCalls = category == AiUsageCategory.Tts ? 1 : 0;
+        var ttsChars = category == AiUsageCategory.Tts ? inTok : 0L;
 
         await db.Database.ExecuteSqlInterpolatedAsync($"""
             INSERT INTO account_daily_usage (
                 "ScopeId", "AccountId", "TenantId", "UtcDay",
                 "OcrPagesReserved", "OcrApiCalls", "OcrInputTokens", "OcrOutputTokens",
                 "ChatCalls", "ChatInputTokens", "ChatOutputTokens",
-                "EmbeddingCalls", "EmbeddingTokens")
+                "EmbeddingCalls", "EmbeddingTokens",
+                "TtsCalls", "TtsCharacters")
             VALUES (
                 {scopeId}, {accountId}, {tenantId}, {utcDay},
                 0, {ocrCalls}, {ocrIn}, {ocrOut},
                 {chatCalls}, {chatIn}, {chatOut},
-                {embCalls}, {embTok})
+                {embCalls}, {embTok},
+                {ttsCalls}, {ttsChars})
             ON CONFLICT ("ScopeId", "UtcDay") DO UPDATE
                 SET "OcrApiCalls" = account_daily_usage."OcrApiCalls" + {ocrCalls},
                     "OcrInputTokens" = account_daily_usage."OcrInputTokens" + {ocrIn},
@@ -133,7 +137,9 @@ public sealed partial class PostgresDocumentStore
                     "ChatInputTokens" = account_daily_usage."ChatInputTokens" + {chatIn},
                     "ChatOutputTokens" = account_daily_usage."ChatOutputTokens" + {chatOut},
                     "EmbeddingCalls" = account_daily_usage."EmbeddingCalls" + {embCalls},
-                    "EmbeddingTokens" = account_daily_usage."EmbeddingTokens" + {embTok}
+                    "EmbeddingTokens" = account_daily_usage."EmbeddingTokens" + {embTok},
+                    "TtsCalls" = account_daily_usage."TtsCalls" + {ttsCalls},
+                    "TtsCharacters" = account_daily_usage."TtsCharacters" + {ttsChars}
             """, ct);
     }
 
@@ -162,7 +168,11 @@ public sealed partial class PostgresDocumentStore
                 TotalChatCalls = g.Sum(x => x.ChatCalls),
                 TotalChatInputTokens = g.Sum(x => x.ChatInputTokens),
                 TotalChatOutputTokens = g.Sum(x => x.ChatOutputTokens),
-                TotalEmbeddingTokens = g.Sum(x => x.EmbeddingTokens)
+                TotalEmbeddingTokens = g.Sum(x => x.EmbeddingTokens),
+                TtsCallsToday = g.Where(x => x.UtcDay == utcDay).Sum(x => x.TtsCalls),
+                TtsCharactersToday = g.Where(x => x.UtcDay == utcDay).Sum(x => x.TtsCharacters),
+                TotalTtsCalls = g.Sum(x => x.TtsCalls),
+                TotalTtsCharacters = g.Sum(x => x.TtsCharacters)
             })
             .ToListAsync(ct);
 
@@ -184,7 +194,11 @@ public sealed partial class PostgresDocumentStore
                 r.TotalChatCalls,
                 r.TotalChatInputTokens,
                 r.TotalChatOutputTokens,
-                r.TotalEmbeddingTokens));
+                r.TotalEmbeddingTokens,
+                r.TtsCallsToday,
+                r.TtsCharactersToday,
+                r.TotalTtsCalls,
+                r.TotalTtsCharacters));
     }
 
     public async Task SaveAccountAsync(ProvisionedAccount account, CancellationToken ct = default)
@@ -263,6 +277,14 @@ public sealed partial class PostgresDocumentStore
 
     public async Task<IReadOnlyList<ProvisionedAccount>> ListAccountsAsync(CancellationToken ct = default)
         => await db.ProvisionedAccounts.AsNoTracking().OrderByDescending(a => a.CreatedAtUtc).Take(MaxListResults).ToListAsync(ct);
+
+    public async Task<DateTimeOffset?> RevokeAccountTokensAsync(Guid accountId, DateTimeOffset notBeforeUtc, CancellationToken ct = default)
+    {
+        var updated = await db.ProvisionedAccounts
+            .Where(a => a.Id == accountId)
+            .ExecuteUpdateAsync(s => s.SetProperty(a => a.TokensNotBeforeUtc, notBeforeUtc), ct);
+        return updated > 0 ? notBeforeUtc : null;
+    }
 
     public async Task<QuotaCheckResult> TryConsumeAccountRequestAsync(Guid accountId, CancellationToken ct = default)
     {
@@ -372,7 +394,7 @@ public sealed partial class PostgresDocumentStore
         // Delete child/FK-constrained rows in deterministic bottom-up order while keeping
         // the ProvisionedAccount row and numeric daily usage counters for Admin spend tracking.
         await db.Chunks.IgnoreQueryFilters()
-            .Where(c => c.Document != null && c.Document.TenantId == tenantId)
+            .Where(c => c.TenantId == tenantId)
             .ExecuteDeleteAsync(ct);
 
         await db.Nodes.IgnoreQueryFilters()
@@ -383,7 +405,7 @@ public sealed partial class PostgresDocumentStore
             .ExecuteDeleteAsync(ct);
 
         await db.SheetRows.IgnoreQueryFilters()
-            .Where(r => db.Sheets.IgnoreQueryFilters().Any(sh => sh.Id == r.SheetId && sh.TenantId == tenantId))
+            .Where(r => r.TenantId == tenantId)
             .ExecuteDeleteAsync(ct);
         await db.Sheets.IgnoreQueryFilters()
             .Where(sh => sh.TenantId == tenantId)
@@ -417,6 +439,7 @@ public sealed partial class PostgresDocumentStore
         }
 
         await tx.CommitAsync(ct);
+        audioCache?.EvictTenant(tenantId);
 
         return new AccountDataPurgeResult(
             account.Id,

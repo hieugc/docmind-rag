@@ -84,6 +84,36 @@ public sealed partial class RagChatService(
         }
         var session = existing ?? await CreateSessionAsync(request, ct);
 
+        if (IsStandaloneGreeting(request.Query))
+        {
+            var greetingMetrics = new RetrievalMetrics(0, 0, 0, providerName);
+            yield return new ChatStreamEvent("citations", Citations: [], Metrics: greetingMetrics, SessionId: session?.Id);
+            var greetingReply = BuildStandaloneGreetingReply(request.Query);
+            yield return new ChatStreamEvent("token", Delta: greetingReply, SessionId: session?.Id);
+            Guid? greetingMsgId = null;
+            if (session is not null)
+            {
+                var qId = Guid.NewGuid();
+                await store.SaveChatMessageAsync(new StoredChatMessage
+                {
+                    Id = qId, TenantId = tenantContext.TenantId, SessionId = session.Id,
+                    Role = "user", Content = request.Query, TokenEstimate = EstimateTokens(request.Query)
+                }, ct);
+                greetingMsgId = Guid.NewGuid();
+                await store.SaveChatMessageAsync(new StoredChatMessage
+                {
+                    Id = greetingMsgId.Value, InReplyToId = qId, TenantId = tenantContext.TenantId, SessionId = session.Id,
+                    Role = "assistant", Content = greetingReply,
+                    CitationsJson = "[]", MetricsJson = JsonSerializer.Serialize(greetingMetrics, JsonOpts),
+                    TokenEstimate = EstimateTokens(greetingReply)
+                }, ct);
+                session.UpdatedAtUtc = DateTimeOffset.UtcNow;
+                await store.SaveChatSessionAsync(session, ct);
+            }
+            yield return new ChatStreamEvent("done", Metrics: greetingMetrics, SessionId: session?.Id, MessageId: greetingMsgId);
+            yield break;
+        }
+
         IReadOnlyList<ChatTurn> history = request.History ?? [];
         if (existing is not null || (history.Count == 0 && session is not null))
         {
@@ -96,10 +126,10 @@ public sealed partial class RagChatService(
             : await ragPolicy.ResolveRuntimeBudgetAsync(ct);
 
         var explicitFx = QuoteCurrencyConversion.ParseInstruction(request.Query) is not null;
-        var effectiveQuery = !explicitFx && queryRewriter is not null && history.Count > 0 && ragPolicy?.EnableQueryRewrite != false
+        var effectiveQuery = queryRewriter is not null && history.Count > 0 && ragPolicy?.EnableQueryRewrite != false
             ? await queryRewriter.RewriteAsync(request.Query, history, ct)
             : request.Query;
-        if (!explicitFx && QuoteCurrencyConversion.ParseInstruction(effectiveQuery) is not null)
+        if (explicitFx && QuoteCurrencyConversion.ParseInstruction(effectiveQuery) is null)
             effectiveQuery = request.Query;
 
         var result = await CollectAsync(effectiveQuery, scope, Math.Clamp(request.TopK, 1, 15),
@@ -148,7 +178,10 @@ public sealed partial class RagChatService(
                 tableCalculation);
             var chatOpts = chatMaxOutputTokens is > 0 ? new ChatOptions { MaxOutputTokens = chatMaxOutputTokens } : null;
             var citationFilter = new StreamingCitationFilter(citations.Count);
-            await using var streamState = await OpenStreamWithRateLimitRetryAsync(messages, chatOpts, ct);
+            var firstTokenTimeoutSec = ResolveFirstTokenTimeoutSec(providerName);
+            var genSw = Stopwatch.StartNew();
+            long? ttftMs = null;
+            await using var streamState = await OpenStreamWithRateLimitRetryAsync(messages, chatOpts, firstTokenTimeoutSec, ct);
             if (streamState.HasFirst)
             {
                 var hasNext = true;
@@ -168,6 +201,12 @@ public sealed partial class RagChatService(
                         var safeDelta = citationFilter.Process(update.Text);
                         if (safeDelta.Length > 0)
                         {
+                            if (!ttftMs.HasValue)
+                            {
+                                ttftMs = genSw.ElapsedMilliseconds;
+                                DocMindTelemetry.FirstTokenDurationMs.Record(ttftMs.Value);
+                                rootActivity?.SetTag("docmind.chat.ttft_ms", ttftMs.Value);
+                            }
                             answerBuilder.Append(safeDelta);
                             yield return new ChatStreamEvent("token", Delta: safeDelta, SessionId: session?.Id);
                         }
@@ -178,11 +217,25 @@ public sealed partial class RagChatService(
             var tailDelta = citationFilter.Flush();
             if (tailDelta.Length > 0)
             {
+                if (!ttftMs.HasValue)
+                {
+                    ttftMs = genSw.ElapsedMilliseconds;
+                    DocMindTelemetry.FirstTokenDurationMs.Record(ttftMs.Value);
+                    rootActivity?.SetTag("docmind.chat.ttft_ms", ttftMs.Value);
+                }
                 answerBuilder.Append(tailDelta);
                 yield return new ChatStreamEvent("token", Delta: tailDelta, SessionId: session?.Id);
             }
-            if (cachedInputTokens.HasValue)
-                metrics = metrics with { CachedInputTokens = cachedInputTokens };
+            genSw.Stop();
+            var generationMs = genSw.ElapsedMilliseconds;
+            DocMindTelemetry.GenerationDurationMs.Record(generationMs);
+            rootActivity?.SetTag("docmind.chat.generation_ms", generationMs);
+            metrics = metrics with
+            {
+                CachedInputTokens = cachedInputTokens ?? metrics.CachedInputTokens,
+                TtftMs = ttftMs,
+                GenerationMs = generationMs
+            };
         }
 
         Guid? messageId = null;
@@ -219,7 +272,7 @@ public sealed partial class RagChatService(
             await store.SaveChatSessionAsync(session, ct);
         }
 
-        yield return new ChatStreamEvent("done", SessionId: session?.Id, MessageId: messageId);
+        yield return new ChatStreamEvent("done", Metrics: metrics, SessionId: session?.Id, MessageId: messageId);
     }
 
     internal async Task<(IReadOnlyList<RetrievalResult> Hits, RetrievalMetrics Metrics, IReadOnlyList<RetrievalResult> Ranked)>
@@ -425,39 +478,67 @@ public sealed partial class RagChatService(
             : $"{baseMsg}\n\nDemo limit note: some sources were only indexed up to page limits ({summary}), so later pages were omitted.";
     }
 
+    private int ResolveFirstTokenTimeoutSec(string providerName)
+    {
+        var isLocal = providerName.Equals("Ollama", StringComparison.OrdinalIgnoreCase);
+        var configured = isLocal
+            ? ragPolicy?.LocalFirstTokenTimeoutSec ?? 120
+            : ragPolicy?.CloudFirstTokenTimeoutSec ?? 45;
+        return Math.Clamp(configured, 5, 600);
+    }
+
     private sealed class PendingStreamState(
         IAsyncEnumerator<ChatResponseUpdate> enumerator,
+        CancellationTokenSource linkedTimeoutCts,
         bool hasFirst) : IAsyncDisposable
     {
         public IAsyncEnumerator<ChatResponseUpdate> Enumerator => enumerator;
         public bool HasFirst => hasFirst;
-        public ValueTask DisposeAsync() => enumerator.DisposeAsync();
+
+        public async ValueTask DisposeAsync()
+        {
+            await enumerator.DisposeAsync();
+            linkedTimeoutCts.Dispose();
+        }
     }
 
     private async Task<PendingStreamState> OpenStreamWithRateLimitRetryAsync(
         IReadOnlyList<ChatMessage> messages,
         ChatOptions? chatOpts,
+        int firstTokenTimeoutSec,
         CancellationToken ct)
     {
         for (var attempt = 1; ; attempt++)
         {
-            var enumerator = chatClient.GetStreamingResponseAsync(messages, chatOpts, cancellationToken: ct)
-                .GetAsyncEnumerator(ct);
+            var firstTokenCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            firstTokenCts.CancelAfter(TimeSpan.FromSeconds(firstTokenTimeoutSec));
+            var enumerator = chatClient.GetStreamingResponseAsync(messages, chatOpts, cancellationToken: firstTokenCts.Token)
+                .GetAsyncEnumerator(firstTokenCts.Token);
             try
             {
                 var hasFirst = await enumerator.MoveNextAsync();
-                return new PendingStreamState(enumerator, hasFirst);
+                // Disarm the first-token timeout once the stream produces its first event so long answers are never cut short.
+                firstTokenCts.CancelAfter(Timeout.InfiniteTimeSpan);
+                return new PendingStreamState(enumerator, firstTokenCts, hasFirst);
+            }
+            catch (OperationCanceledException) when (!ct.IsCancellationRequested && firstTokenCts.IsCancellationRequested)
+            {
+                await enumerator.DisposeAsync();
+                firstTokenCts.Dispose();
+                throw new TimeoutException($"AI provider timed out waiting for the first response token after {firstTokenTimeoutSec}s.");
             }
             catch (Exception ex) when (!ct.IsCancellationRequested
                 && attempt < MaxStreamStartRateLimitAttempts
                 && RetryPolicy.IsRateLimitedOrOverloaded(ex))
             {
                 await enumerator.DisposeAsync();
+                firstTokenCts.Dispose();
                 await RetryPolicy.DelayRateLimitAsync(ex, attempt, timeProvider, ct);
             }
             catch
             {
                 await enumerator.DisposeAsync();
+                firstTokenCts.Dispose();
                 throw;
             }
         }
@@ -507,6 +588,43 @@ public sealed partial class RagChatService(
         }
         kept.Sort((a, b) => a.Index.CompareTo(b.Index));
         return kept;
+    }
+
+    private static readonly HashSet<string> StandaloneGreetings = new(StringComparer.Ordinal)
+    {
+        "hi", "hello", "hey", "yo", "good morning", "good afternoon", "good evening",
+        "thanks", "thank you", "ty", "ok", "okay",
+        "xin chao", "chao", "chao ban", "chao ad", "chao tro ly", "alo",
+        "cam on", "cam on ban", "cam on nhieu", "oke"
+    };
+
+    internal static bool IsStandaloneGreeting(string? query)
+    {
+        if (string.IsNullOrWhiteSpace(query) || query.Length > 32 || query.Contains('?'))
+            return false;
+        if (query.Any(char.IsDigit))
+            return false;
+        var folded = string.Join(' ', AccentInsensitiveText.Terms(query));
+        return folded.Length > 0 && StandaloneGreetings.Contains(folded);
+    }
+
+    private static string BuildStandaloneGreetingReply(string query)
+    {
+        var folded = string.Join(' ', AccentInsensitiveText.Terms(query));
+        var isVi = query.Any(ch => ch is >= '\u00C0' and <= '\u1EF9')
+            || folded.StartsWith("chao", StringComparison.Ordinal)
+            || folded.StartsWith("xin chao", StringComparison.Ordinal)
+            || folded.StartsWith("cam on", StringComparison.Ordinal)
+            || folded is "alo" or "oke";
+        if (folded.Contains("thank", StringComparison.Ordinal) || folded.Contains("cam on", StringComparison.Ordinal))
+        {
+            return isVi
+                ? "Không có chi! Bạn cứ đặt câu hỏi tiếp về các tài liệu đang chọn bất cứ lúc nào."
+                : "You're welcome! Ask me anything about your selected documents whenever you're ready.";
+        }
+        return isVi
+            ? "Chào bạn! Tôi là trợ lý DocMind. Hãy đặt câu hỏi về các tài liệu trong notebook (tóm tắt, tra cứu mã sản phẩm, so sánh bảng giá hoặc điều khoản), tôi sẽ trả lời kèm trích dẫn nguồn."
+            : "Hello! I'm your DocMind assistant. Ask a question about the selected documents in your notebook—such as summaries, SKU lookups, table totals, or contract terms—and I'll answer with source citations.";
     }
 
     private static bool IsFxInputError(string text)

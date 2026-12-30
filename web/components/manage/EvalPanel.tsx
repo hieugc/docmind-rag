@@ -1,8 +1,8 @@
 "use client";
 
 import { useEffect, useState } from "react";
-import { Activity, ChevronDown, Play } from "lucide-react";
-import { apiJson, failureFrom, jsonBody } from "@/components/workspace/api";
+import { Activity, ChevronDown, MessageSquareWarning, Play, ThumbsDown, ThumbsUp } from "lucide-react";
+import { apiJson, apiRequest, failureFrom, jsonBody } from "@/components/workspace/api";
 import { summarizeEvalCoverage, type EvalReportData } from "./evalSummary";
 
 interface EvalRun {
@@ -19,10 +19,22 @@ interface EvalRun {
   createdAtUtc: string;
 }
 
+interface FeedbackSampleItem {
+  id: string;
+  messageId: string;
+  sessionId: string;
+  notebookId: string;
+  vote: string;
+  comment?: string | null;
+  updatedAtUtc: string;
+  query?: string | null;
+}
+
 const PIPELINES = [
   { id: "VectorOnly", label: "Vector-Only", detail: "Cosine similarity over chunk embeddings." },
   { id: "HybridRrf", label: "Hybrid RRF", detail: "Vector and accent-insensitive full-text retrieval." },
-  { id: "TreeRerank", label: "Tree + Hybrid RRF + LlmReranker", detail: "Tree summaries, scoped evidence and LLM relevance ranking." },
+  { id: "TreeRerank", label: "Tree + Hybrid RRF + Cross-Encoder", detail: "Tree summaries, scoped evidence and Cross-Encoder relevance ranking." },
+  { id: "FullPipeline", label: "Full Pipeline (Agent + Table)", detail: "End-to-end Full Context, Structured Tables, and Agent Retrieval." },
 ] as const;
 
 const percent = (value?: number | null) => value == null ? "—" : `${(value * 100).toFixed(1)}%`;
@@ -49,8 +61,14 @@ export function EvalPanel() {
   const [runs, setRuns] = useState<EvalRun[]>([]);
   const [expanded, setExpanded] = useState<string>();
   const [running, setRunning] = useState(false);
+  const [progressLabel, setProgressLabel] = useState<string | null>(null);
   const [pipeline, setPipeline] = useState("Default");
   const [error, setError] = useState<string>();
+  const [feedbackFilter, setFeedbackFilter] = useState<"down" | "all">("down");
+  const [feedbackItems, setFeedbackItems] = useState<FeedbackSampleItem[]>([]);
+  const [selectedFeedback, setSelectedFeedback] = useState<Record<string, { expectedSourceFile: string; keywords: string }>>({});
+  const [runningReviewed, setRunningReviewed] = useState(false);
+
   useEffect(() => {
     const request = new AbortController();
     void apiJson<EvalRun[]>("/api/eval/runs", { signal: request.signal }).then((data) => {
@@ -60,11 +78,51 @@ export function EvalPanel() {
     return () => request.abort();
   }, []);
 
+  useEffect(() => {
+    const request = new AbortController();
+    const qs = feedbackFilter === "down" ? "?vote=down&limit=25" : "?limit=25";
+    void apiJson<FeedbackSampleItem[]>(`/api/chat/feedback${qs}`, { signal: request.signal })
+      .then((items) => {
+        if (!request.signal.aborted) setFeedbackItems(items);
+      })
+      .catch(() => {
+        // Non-blocking: feedback list may be empty or unavailable on older backends.
+      });
+    return () => request.abort();
+  }, [feedbackFilter]);
+
   async function evaluate() {
     setRunning(true);
+    setProgressLabel("Starting…");
     setError(undefined);
     try {
-      await apiJson(`/api/eval/run?pipeline=${pipeline}`, jsonBody(null));
+      const response = await apiRequest(`/api/eval/run/stream?pipeline=${encodeURIComponent(pipeline)}`, jsonBody(null));
+      const reader = response.body?.pipeThrough(new TextDecoderStream()).getReader();
+      if (reader) {
+        let buffer = "";
+        try {
+          for (;;) {
+            const next = await reader.read();
+            if (next.done) break;
+            buffer += next.value.replace(/\r\n/g, "\n");
+            const frames = buffer.split("\n\n");
+            buffer = frames.pop() ?? "";
+            for (const frame of frames) {
+              const data = frame.split("\n").filter((line) => line.startsWith("data:")).map((line) => line.slice(5).trimStart()).join("\n");
+              if (!data) continue;
+              const event = JSON.parse(data) as { type: string; completed?: number; total?: number; error?: string };
+              if (event.type === "progress" && event.completed != null && event.total != null) {
+                setProgressLabel(`Evaluating ${event.completed}/${event.total}…`);
+              } else if (event.type === "error") {
+                throw new Error(event.error ?? "Evaluation failed.");
+              }
+            }
+          }
+        } finally {
+          await reader.cancel().catch(() => {});
+          reader.releaseLock();
+        }
+      }
       const data = await apiJson<EvalRun[]>("/api/eval/runs");
       setRuns(data);
       setExpanded(data[0]?.id);
@@ -72,6 +130,44 @@ export function EvalPanel() {
       setError(failureFrom(failure).message);
     } finally {
       setRunning(false);
+      setProgressLabel(null);
+    }
+  }
+
+  function toggleFeedbackSelection(item: FeedbackSampleItem) {
+    setSelectedFeedback((prev) => {
+      if (prev[item.id]) {
+        const next = { ...prev };
+        delete next[item.id];
+        return next;
+      }
+      return { ...prev, [item.id]: { expectedSourceFile: "", keywords: "" } };
+    });
+  }
+
+  async function runReviewedEval() {
+    const entries = Object.entries(selectedFeedback).filter(([, cfg]) => cfg.expectedSourceFile.trim().length > 0);
+    if (entries.length === 0) {
+      setError("Select at least one feedback item and specify its expected source filename.");
+      return;
+    }
+    setRunningReviewed(true);
+    setError(undefined);
+    try {
+      const payload = entries.map(([feedbackId, cfg]) => ({
+        feedbackId,
+        expectedSourceFile: cfg.expectedSourceFile.trim(),
+        expectedKeywords: cfg.keywords.split(",").map((k) => k.trim()).filter(Boolean),
+      }));
+      await apiJson(`/api/eval/feedback/run?pipeline=${encodeURIComponent(pipeline)}`, jsonBody(payload));
+      const data = await apiJson<EvalRun[]>("/api/eval/runs");
+      setRuns(data);
+      setExpanded(data[0]?.id);
+      setSelectedFeedback({});
+    } catch (failure) {
+      setError(failureFrom(failure).message);
+    } finally {
+      setRunningReviewed(false);
     }
   }
 
@@ -82,6 +178,7 @@ export function EvalPanel() {
   const providers = latest ? comparableProviders(runs, latest) : [];
   const active = latest?.report?.rerankedCases;
   const fallback = latest?.report?.rerankFallbackCases;
+  const selectedIds = Object.keys(selectedFeedback);
   const cards: { label: string; value: string; scored?: number; detail?: string; warn?: boolean }[] = [
     { label: `Recall@${latest?.topK ?? 5}`, value: percent(latest?.recallAtK) },
     { label: "MRR", value: fixed(latest?.meanReciprocalRank) },
@@ -98,6 +195,11 @@ export function EvalPanel() {
       scored: coverage.judgedCases,
       detail: coverage.citationRecall != null ? `Citation recall ${percent(coverage.citationRecall)}` : undefined,
     },
+    {
+      label: "Answer Relevancy",
+      value: percent(latest?.report?.answerRelevancy),
+      detail: latest?.report?.pipeline ? `Pipeline: ${latest.report.pipeline}` : undefined,
+    },
     { label: "Avg Retrieval Latency", value: latency(latest?.avgRetrievalMs) },
     { label: "Reranker Active / Fallback", value: total && active != null && fallback != null ? `${percent(active / total)} / ${percent(fallback / total)}` : "—" },
   ];
@@ -109,18 +211,18 @@ export function EvalPanel() {
           {latest ? `${latest.provider} · ${total} cases` : "Evaluation"}
         </span>
         <div className="flex flex-wrap gap-2">
-          <select className="ws-field max-w-48 py-1.5 text-xs" aria-label="Evaluation pipeline" value={pipeline}
+          <select className="ws-field max-w-56 py-1.5 text-xs" aria-label="Evaluation pipeline" value={pipeline}
             onChange={(event) => setPipeline(event.target.value)}>
             <option value="Default">Default pipeline</option>
             {PIPELINES.map((item) => <option value={item.id} key={item.id}>{item.label}</option>)}
           </select>
-          <button type="button" className="ws-button ws-primary" disabled={running} onClick={() => void evaluate()}>
-            <Play size={13} /> {running ? "Running Evaluation…" : "Run Evaluation"}
+          <button type="button" className="ws-button ws-primary" disabled={running || runningReviewed} onClick={() => void evaluate()}>
+            <Play size={13} /> {running ? (progressLabel ?? "Running Evaluation…") : "Run Evaluation"}
           </button>
         </div>
       </div>
       {error && <p className="rounded-lg border border-rose-500/50 bg-rose-500/10 p-3 text-xs text-tone-rose" role="alert">{error}</p>}
-      <section aria-label="Latest evaluation metrics" className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+      <section aria-label="Latest evaluation metrics" className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
         {cards.map((metric) => (
           <article className="ws-card p-4" key={metric.label}>
             <p className="text-xs text-ws-muted">{metric.label}</p>
@@ -137,10 +239,10 @@ export function EvalPanel() {
 
       <section className="ws-card p-4">
         <h2 className="text-base font-semibold">Retrieval &amp; Reranking Pipeline Comparison</h2>
-        <div className="mt-3 grid gap-3 lg:grid-cols-3">
+        <div className="mt-3 grid gap-3 lg:grid-cols-4">
           {PIPELINES.map((item) => {
             const matched = benchmark ? runs.find((run) => run.report?.pipeline === item.id && corpus(run) === corpus(benchmark)) : undefined;
-            return <article key={item.id} className={`min-w-0 rounded-xl border bg-ws-rail p-3 ${item.id === "TreeRerank" ? "border-indigo-500/70" : "border-ws-line"}`}>
+            return <article key={item.id} className={`min-w-0 rounded-xl border bg-ws-rail p-3 ${item.id === "TreeRerank" || item.id === "FullPipeline" ? "border-indigo-500/70" : "border-ws-line"}`}>
               <h3 className="text-sm font-medium">{item.label}</h3>
               <p className="mt-1 text-xs leading-relaxed text-ws-muted">{item.detail}</p>
               {matched ? <>
@@ -150,13 +252,98 @@ export function EvalPanel() {
                     [`Recall@${matched.topK}`, percent(matched.recallAtK)],
                     ["MRR", fixed(matched.meanReciprocalRank)],
                     ["Faithfulness", percent(matched.faithfulnessScore)],
-                    ["Avg Latency", latency(matched.avgRetrievalMs)],
+                    ["Relevancy", percent(matched.report?.answerRelevancy)],
                   ].map(([name, value]) => <div key={name}><dt className="text-ws-muted">{name}</dt><dd className="mt-0.5 font-mono">{value}</dd></div>)}
                 </dl>
               </> : <p className="mt-3 text-xs text-ws-muted">No comparable run yet.</p>}
             </article>;
           })}
         </div>
+      </section>
+
+      <section aria-label="Feedback triage and reviewed evaluation" className="ws-card p-4">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <MessageSquareWarning size={15} className="text-tone-indigo" />
+            <h2 className="text-base font-semibold">Feedback Triage &amp; Reviewed Eval</h2>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <select
+              aria-label="Filter feedback votes"
+              value={feedbackFilter}
+              onChange={(e) => setFeedbackFilter(e.target.value as "down" | "all")}
+              className="ws-field py-1 text-xs"
+            >
+              <option value="down">Downvoted only</option>
+              <option value="all">All feedback</option>
+            </select>
+            <button
+              type="button"
+              disabled={runningReviewed || running || selectedIds.length === 0}
+              onClick={() => void runReviewedEval()}
+              className="ws-button ws-primary"
+            >
+              <Play size={13} /> {runningReviewed ? "Running Reviewed Eval…" : `Run Reviewed Eval (${selectedIds.length})`}
+            </button>
+          </div>
+        </div>
+        {feedbackItems.length === 0 ? (
+          <p className="mt-3 text-xs text-ws-muted">No user feedback samples yet. Upvote or downvote chat answers to build regression eval cases.</p>
+        ) : (
+          <div className="mt-3 space-y-2">
+            {feedbackItems.map((item) => {
+              const checked = Boolean(selectedFeedback[item.id]);
+              const cfg = selectedFeedback[item.id];
+              return (
+                <div key={item.id} className="rounded-lg border border-ws-line bg-ws-rail p-3 text-xs">
+                  <div className="flex items-start gap-2">
+                    <input
+                      type="checkbox"
+                      aria-label={`Select feedback ${item.query ?? item.id}`}
+                      checked={checked}
+                      disabled={!item.query}
+                      onChange={() => toggleFeedbackSelection(item)}
+                      className="mt-0.5 size-3.5 shrink-0 accent-indigo-500"
+                    />
+                    <div className="min-w-0 flex-1">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className={`inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-medium ${item.vote === "down" ? "bg-rose-500/15 text-tone-rose" : "bg-emerald-500/15 text-tone-emerald"}`}>
+                          {item.vote === "down" ? <ThumbsDown size={11} /> : <ThumbsUp size={11} />} {item.vote}
+                        </span>
+                        <span className="break-words font-medium text-foreground">{item.query ?? "(Unlinked message)"}</span>
+                      </div>
+                      {item.comment && <p className="mt-1 break-words text-ws-muted">Comment: {item.comment}</p>}
+                      {checked && cfg && (
+                        <div className="mt-2 grid gap-2 sm:grid-cols-2">
+                          <input
+                            type="text"
+                            placeholder="Expected source filename (e.g. policy.pdf)"
+                            value={cfg.expectedSourceFile}
+                            onChange={(e) => setSelectedFeedback((prev) => ({
+                              ...prev,
+                              [item.id]: { ...prev[item.id], expectedSourceFile: e.target.value },
+                            }))}
+                            className="ws-field py-1 text-xs"
+                          />
+                          <input
+                            type="text"
+                            placeholder="Expected keywords (comma-separated, optional)"
+                            value={cfg.keywords}
+                            onChange={(e) => setSelectedFeedback((prev) => ({
+                              ...prev,
+                              [item.id]: { ...prev[item.id], keywords: e.target.value },
+                            }))}
+                            className="ws-field py-1 text-xs"
+                          />
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )}
       </section>
 
       {providers.length > 1 && <section className="ws-card p-4">
@@ -189,13 +376,18 @@ export function EvalPanel() {
               <span className="font-mono tabular-nums">Recall {percent(run.recallAtK)} · MRR {fixed(run.meanReciprocalRank)} · {latency(run.avgRetrievalMs)}</span>
             </button>
             {expanded === run.id && <div className="grid gap-2 px-3 py-3 md:grid-cols-2">
-              <p className="col-span-full text-xs text-ws-muted">Case-Level Breakdown · Faithfulness {percent(run.faithfulnessScore)} · Citation Accuracy {percent(run.citationAccuracy)}</p>
+              <p className="col-span-full text-xs text-ws-muted">
+                Case-Level Breakdown · Faithfulness {percent(run.faithfulnessScore)} · Citation Accuracy {percent(run.citationAccuracy)}
+                {run.report?.answerRelevancy != null ? ` · Relevancy ${percent(run.report.answerRelevancy)}` : ""}
+              </p>
               {run.report?.cases.map((item, index) => (
                 <div key={index} className="rounded-lg border border-ws-line p-3 text-xs">
                   <p className="break-words font-medium">{item.query}</p>
                   <div className="mt-2 flex flex-wrap gap-x-3 gap-y-1 text-ws-muted tabular-nums">
                     <span className={item.hitAtK ? "text-tone-emerald" : "text-tone-rose"}>{item.hitAtK ? "Hit" : "Miss"}</span>
+                    {item.tier && <span className="rounded border border-ws-line px-1 font-mono text-[10px]">{item.tier}</span>}
                     <span>Faithfulness {percent(item.faithfulnessScore)}</span><span>Citation {percent(item.citationAccuracy)}</span>
+                    {item.answerRelevancy != null && <span>Relevancy {percent(item.answerRelevancy)}</span>}
                     {item.citationRecall != null && <span>Recall {percent(item.citationRecall)}</span>}
                     {item.groundingStatus && <span className="font-mono">{item.groundingStatus}</span>}
                     {item.topRerankScore != null && <span className="font-mono">TopScore {fixed(item.topRerankScore)}</span>}

@@ -39,6 +39,7 @@ internal static class FeedbackEndpoints
     private static async Task<IResult> RunReviewedAsync(
         ReviewedCase[] cases, IChatFeedbackStore feedback, RetrievalEvaluator evaluator,
         IDocumentStore store, IReranker reranker, IQuotaService quotaService, AiModelRouter router,
+        EvalExecutionGate evalGate,
         CancellationToken ct, EvaluationPipeline pipeline = EvaluationPipeline.Default, int topK = 5)
     {
         if (cases.Length is 0 or > 25 || cases.Any(c => c is null))
@@ -64,6 +65,6 @@ internal static class FeedbackEndpoints
         var queries = normalized.Select(c => new EvalQuery(samples[c.FeedbackId].Query!,
             c.ExpectedSourceFile!, c.ExpectedKeywords ?? [])).ToArray();
         return await ChatAndEvalEndpoints.RunEvaluationAsync(evaluator, store, reranker, quotaService, router,
-            queries, ct, pipeline, book, topK, persist: true, feedbackIds: ids);
+            evalGate, queries, ct, pipeline, book, topK, persist: true, feedbackIds: ids);
     }
 }

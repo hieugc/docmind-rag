@@ -14,6 +14,7 @@ import type {
   OcrPageDiagnostics,
   OverlayBox,
   PipelineStageCard,
+  ReembedBatchResult,
   SystemSettingsOverrides,
   SystemSettingsSnapshot,
 } from "./types";
@@ -147,8 +148,21 @@ export async function updateAdminSettings(
   return res.json();
 }
 
-export async function resetAdminSettings(): Promise<SystemSettingsSnapshot> {
-  const res = await adminRequest("/api/admin/settings/reset", { method: "POST" });
+export async function resetAdminSettings(confirmReindex = false): Promise<SystemSettingsSnapshot> {
+  const res = await adminRequest("/api/admin/settings/reset", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ confirmReindex }),
+  });
+  return res.json();
+}
+
+export async function reindexPendingDocuments(maxDocuments = 10): Promise<ReembedBatchResult> {
+  const res = await adminRequest("/api/admin/settings/reindex-pending", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ maxDocuments }),
+  });
   return res.json();
 }
 
