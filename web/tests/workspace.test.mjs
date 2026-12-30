@@ -1028,3 +1028,66 @@ test("Wave 5 UI guardrails: IME composition, visibility polling, Cross-Encoder +
   assert.match(nextCfg, /X-Frame-Options/);
   assert.doesNotMatch(invitePage, /Single-use credential/);
 });
+
+test("L4 logoutSession uses keepalive and useGuardedSignOut surfaces logout failure instead of swallowing", async () => {
+  const { readFileSync } = await import("node:fs");
+  const { logoutSession } = await import("../lib/authClient.ts");
+  const guardedHook = readFileSync(new URL("../components/auth/useGuardedSignOut.ts", import.meta.url), "utf8");
+
+  const calls = [];
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async (url, init) => {
+    calls.push({ url: String(url), init });
+    return new Response(null, { status: 204 });
+  };
+  try {
+    await logoutSession();
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+
+  assert.equal(calls.length, 1);
+  assert.match(calls[0].url, /\/api\/auth\/logout$/);
+  assert.equal(calls[0].init?.method, "POST");
+  assert.equal(calls[0].init?.keepalive, true);
+  assert.doesNotMatch(guardedHook, /logoutSession\(\)\.catch\(\(\)\s*=>\s*\{\}\)/);
+});
+
+test("Batch 3 UX fixes: Markdown hr/br/ol merge & start, Stop/Send keys, Admin redirect, and collapsed uncited fallback", async () => {
+  const { readFileSync } = await import("node:fs");
+  const { parseInlineTokens, parseMarkdownBlocks } = await import("../components/workspace/markdownParser.ts");
+
+  const md = [
+    "| Function | Details |",
+    "| --- | --- |",
+    "| GOVERN | - Policy<br>- Audit<br/>- Review |",
+    "",
+    "---",
+    "",
+    "1. First item",
+    "",
+    "2. Second item",
+    "",
+    "3. Third item",
+    "",
+    "5. Continuing from five",
+  ].join("\n");
+
+  const blocks = parseMarkdownBlocks(md);
+  assert.equal(blocks[0].type, "table");
+  assert.equal(blocks[1].type, "hr");
+  assert.equal(blocks[2].type, "ol");
+  assert.equal(blocks[2].start, 1);
+  assert.deepEqual(blocks[2].items, ["First item", "Second item", "Third item", "Continuing from five"]);
+
+  const cellTokens = parseInlineTokens("- Policy<br>- Audit<br/>- Review");
+  assert.equal(cellTokens.filter((t) => t.type === "br").length, 2);
+  assert.equal(cellTokens.some((t) => t.type === "text" && t.text.includes("<br")), false);
+
+  const chatPanel = readFileSync(new URL("../components/workspace/ChatWorkspacePanel.tsx", import.meta.url), "utf8");
+  const loginPage = readFileSync(new URL("../app/login/page.tsx", import.meta.url), "utf8");
+  assert.match(chatPanel, /key="chat-stop-btn"/);
+  assert.match(chatPanel, /key="chat-send-btn"/);
+  assert.match(chatPanel, /Show retrieved sources/);
+  assert.match(loginPage, /window\.location\.assign\(sanitizeNextPath\(nextPath, "\/manage"\)\)/);
+});

@@ -77,7 +77,9 @@ public sealed record RetrievalMetrics(
     long? CachedInputTokens = null,
     IReadOnlyList<TruncatedSourceNotice>? TruncatedSources = null,
     long? TtftMs = null,
-    long? GenerationMs = null);
+    long? GenerationMs = null,
+    bool TableCalculationUsed = false,
+    string? ContextStrategy = null);
 
 public sealed record ChatStreamEvent(
     string Type,

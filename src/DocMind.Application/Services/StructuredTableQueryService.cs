@@ -64,12 +64,27 @@ public sealed partial class StructuredTableQueryService(
                 return await ExecuteAsync(request, candidates, targetCurrency, ct);
             }
 
-            if (TryMatchNaturalLanguage(query, sheets, out var matched, out var natural))
+            // Skip regex natural-language matching when the query asks for currency conversion that
+            // QuoteCurrencyConversion could not parse; otherwise it would return an unconverted total before table.plan runs.
+            var hasFxCue = targetCurrency is null && HasCurrencyConversionCue(query);
+            if (!hasFxCue && TryMatchNaturalLanguage(query, sheets, out var matched, out var natural))
                 return await ExecuteAsync(natural, matched, targetCurrency, ct);
 
             if (translator is null) return null;
-            var plan = await translator.TranslateAsync(query, sheets, ct);
-            if (plan is null) return null;
+            var translated = await translator.TranslateDetailedAsync(query, sheets, ct);
+            if (translated.Status == TableTranslationStatus.NotTableQuery)
+                return null;
+            if (translated.Status == TableTranslationStatus.TimedOut)
+            {
+                return AnalyticalIntent().IsMatch(query) || RowFilterIntent().IsMatch(query) || hasFxCue
+                    ? Unavailable("Exact table calculation could not complete in time. Please specify the exact sheet or column name.")
+                    : null;
+            }
+            if (translated.Status == TableTranslationStatus.Failed || translated.Plan is null)
+            {
+                return Unavailable("Exact table calculation could not identify the requested column or operation. Please specify the exact sheet or column name.");
+            }
+            var plan = translated.Plan;
             if (targetCurrency is null && !string.IsNullOrWhiteSpace(plan.TargetCurrency))
             {
                 var normalizedCurrency = QuoteCurrencyConversion.NormalizeCurrency(plan.TargetCurrency);
@@ -92,13 +107,22 @@ public sealed partial class StructuredTableQueryService(
             {
                 if (!TryBuildFromPlan(plan, target, out var request))
                 {
-                    if (!string.IsNullOrWhiteSpace(plan.Sheet)) return null;
+                    // Preserve strict explicit-sheet rejection for standard queries, while allowing
+                    // FX quote queries targeting a multi-sheet workbook to skip non-price sibling sheets.
+                    if (targetCurrency is null && !string.IsNullOrWhiteSpace(plan.Sheet))
+                        return null;
                     continue;
                 }
                 matchedTargets.Add(target);
                 validated ??= request;
             }
-            return validated is null ? null : await ExecuteAsync(validated, matchedTargets, targetCurrency, ct);
+            if (validated is null)
+            {
+                return targetCurrency is not null
+                    ? Unavailable($"No compatible quote price column '{plan.Column}' found for currency conversion.")
+                    : null;
+            }
+            return await ExecuteAsync(validated, matchedTargets, targetCurrency, ct);
         }
         catch (InvalidDataException ex)
         {
@@ -116,6 +140,21 @@ public sealed partial class StructuredTableQueryService(
         => ParenthesizedAggregate().IsMatch(query)
             || RowFilterIntent().IsMatch(query)
             || GroupByIntent().IsMatch(query);
+
+    internal static bool HasCurrencyConversionCue(string query)
+    {
+        if (string.IsNullOrWhiteSpace(query)) return false;
+        var norm = string.Join(' ', AccentInsensitiveText.Terms(query));
+        if (norm.Length == 0) return false;
+        return norm.Contains("quy doi", StringComparison.Ordinal)
+            || norm.Contains("doi sang", StringComparison.Ordinal)
+            || norm.Contains("ty gia", StringComparison.Ordinal)
+            || norm.Contains("tien viet", StringComparison.Ordinal)
+            || norm.Contains("viet nam dong", StringComparison.Ordinal)
+            || norm.Contains("exchange rate", StringComparison.Ordinal)
+            || norm.Contains("convert", StringComparison.Ordinal)
+            || norm.Contains("chuyen sang", StringComparison.Ordinal);
+    }
 
     private static IReadOnlyList<TableSheetEvidence> SelectSheets(IReadOnlyList<TableSheetEvidence> sheets, string? name)
         => string.IsNullOrWhiteSpace(name) ? sheets : sheets.Where(sheet =>
@@ -174,7 +213,7 @@ public sealed partial class StructuredTableQueryService(
             lines.Add(sheets.Count == 1 ? $"Sheet: {first.Profile.Name}" : $"{first.FileName} · {string.Join(", ", file.Select(s => s.Profile.Name))}");
             foreach (var (key, value) in groups)
             {
-                displayed.Add(FormatAggregate(key, value, request, request.GroupBy is not null));
+                displayed.Add(FormatAggregate(key, value, request, request.GroupBy is not null, includeCellCount: true));
                 if (sheets.Count == 1) continue;
                 if (!totals.TryGetValue(key, out var total)) totals[key] = total = new Aggregate();
                 if (totals.Count > MaxResultRows) return Unavailable("More than 100 groups match. Narrow the selection.");
@@ -193,7 +232,7 @@ public sealed partial class StructuredTableQueryService(
         if (totals.Count > 0)
         {
             lines.Add("Combined:");
-            lines.AddRange(totals.Select(g => FormatAggregate(g.Key, g.Value, request, request.GroupBy is not null)));
+            lines.AddRange(totals.Select(g => FormatAggregate(g.Key, g.Value, request, request.GroupBy is not null, includeCellCount: true)));
         }
         return new StructuredTableAnswer(string.Join("\n", lines), evidence);
     }
@@ -292,7 +331,8 @@ public sealed partial class StructuredTableQueryService(
         return evidence;
     }
 
-    private static string FormatAggregate(string group, Aggregate value, TableRequest request, bool grouped, int? digits = null)
+    private static string FormatAggregate(string group, Aggregate value, TableRequest request, bool grouped,
+        int? digits = null, bool includeCellCount = false)
     {
         var number = request.Operation switch
         {
@@ -311,7 +351,10 @@ public sealed partial class StructuredTableQueryService(
             Operation.Maximum => "MAX",
             _ => request.Operation.ToString().ToUpperInvariant()
         };
-        return $"{(grouped ? group + ": " : "")}{label}({request.Column}) = {number}";
+        var primary = $"{(grouped ? group + ": " : "")}{label}({request.Column}) = {number}";
+        return includeCellCount && request.Operation is Operation.Sum or Operation.Average && value.Count > 0
+            ? $"{primary}\n  (non-empty numeric cells: {value.Count})"
+            : primary;
 
         string Display(decimal amount) => Format(digits is int precision
             ? decimal.Round(amount, precision, MidpointRounding.AwayFromZero) : amount);

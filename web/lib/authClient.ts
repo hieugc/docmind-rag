@@ -131,5 +131,5 @@ export async function logoutSession(): Promise<void> {
   if (typeof window !== "undefined") {
     window.sessionStorage.removeItem("docmind.adminKey");
   }
-  await apiRequest("/api/auth/logout", { method: "POST" });
+  await apiRequest("/api/auth/logout", { method: "POST", keepalive: true });
 }

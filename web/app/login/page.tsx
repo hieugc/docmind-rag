@@ -127,7 +127,7 @@ function UnifiedLoginContent() {
     setError(null);
     try {
       await loginWithAdminKey(adminKey.trim());
-      router.push(sanitizeNextPath(nextPath, "/manage"));
+      window.location.assign(sanitizeNextPath(nextPath, "/manage"));
     } catch (err) {
       showLoginError(err, "Invalid admin key.");
     } finally {

@@ -20,6 +20,9 @@ function InlineContent({
   return (
     <>
       {tokens.map((token, idx) => {
+        if (token.type === "br") {
+          return <br key={idx} />;
+        }
         if (token.type === "citation") {
           const matched = all.find((item) => item.index === token.index);
           if (matched && onCitation) {
@@ -104,6 +107,8 @@ export function CitedMarkdown({
               </p>
             );
           }
+          case "hr":
+            return <hr key={index} className="my-3 border-ws-line" />;
           case "code":
             return (
               <pre
@@ -165,7 +170,7 @@ export function CitedMarkdown({
             );
           case "ol":
             return (
-              <ol key={index} className="list-decimal space-y-1 pl-5">
+              <ol key={index} start={block.start} className="list-decimal space-y-1 pl-5">
                 {block.items.map((item, iIdx) => (
                   <li key={iIdx}>
                     <InlineContent text={item} citations={citations} onCitation={onCitation} />

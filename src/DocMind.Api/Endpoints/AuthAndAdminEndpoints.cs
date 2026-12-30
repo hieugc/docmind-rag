@@ -187,13 +187,18 @@ public static class AuthAndAdminEndpoints
                 && httpContext.Items.TryGetValue(AuthItemKeys.Claims, out var rawClaims)
                 && rawClaims is AuthClaimPayload claims)
             {
+                // Persist server-side token revocation with CancellationToken.None so browser
+                // navigation aborting the HTTP connection cannot cancel the DB timestamp bump.
+                var revokeAt = DateTimeOffset.UtcNow;
+                if (claims.IssuedAtUtc is { } iat && iat >= revokeAt)
+                    revokeAt = iat.AddMilliseconds(1);
                 if (claims.AccountId is { } accountId)
                 {
-                    await store.RevokeAccountTokensAsync(accountId, DateTimeOffset.UtcNow, ct);
+                    await store.RevokeAccountTokensAsync(accountId, revokeAt, CancellationToken.None);
                 }
                 else
                 {
-                    await settingsProvider.RevokeAdminTokensAsync(ct);
+                    await settingsProvider.RevokeAdminTokensAsync(CancellationToken.None);
                 }
             }
 

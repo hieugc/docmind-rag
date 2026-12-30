@@ -244,7 +244,7 @@ app.Use(async (context, next) =>
     {
         if (context.Request.Headers.ContainsKey("X-Admin-Key"))
         {
-            using var adminLease = await preAuthAdminKeyLimiter.AcquireAsync(context, 1, context.RequestAborted);
+            using var adminLease = preAuthAdminKeyLimiter.AttemptAcquire(context, 1);
             if (!adminLease.IsAcquired)
             {
                 context.Response.StatusCode = StatusCodes.Status429TooManyRequests;
@@ -253,7 +253,7 @@ app.Use(async (context, next) =>
             }
         }
 
-        using var ipLease = await preAuthIpLimiter.AcquireAsync(context, 1, context.RequestAborted);
+        using var ipLease = preAuthIpLimiter.AttemptAcquire(context, 1);
         if (!ipLease.IsAcquired)
         {
             context.Response.StatusCode = StatusCodes.Status429TooManyRequests;

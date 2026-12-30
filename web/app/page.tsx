@@ -42,7 +42,7 @@ export default function Home() {
 
 function AuthorizedWorkspace() {
   const workspace = useWorkspace();
-  const signOut = useGuardedSignOut("/login?next=/");
+  const signOut = useGuardedSignOut("/login?next=/", workspace.report);
   const [adding, setAdding] = useState(false);
   const [title, setTitle] = useState("");
   const { notebookId, quota, failure, engineStatus } = workspace;
@@ -100,8 +100,8 @@ function AuthorizedWorkspace() {
             </>
           )}
           {quota && !quota.isBypass ? (
-            <button type="button" onClick={signOut.requestSignOut} className="ws-button">
-              <LogOut size={13} /> Sign Out
+            <button type="button" onClick={signOut.requestSignOut} disabled={signOut.signingOut} className="ws-button">
+              <LogOut size={13} /> {signOut.signingOut ? "Signing out…" : "Sign Out"}
             </button>
           ) : (
             <Link className="ws-button" href="/login?next=/"><LogIn size={13} /> Sign In</Link>

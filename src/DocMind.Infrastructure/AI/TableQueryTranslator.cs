@@ -23,22 +23,28 @@ public sealed class TableQueryTranslator(
         string query,
         IReadOnlyList<TableSheetEvidence> sheets,
         CancellationToken ct = default)
+        => (await TranslateDetailedAsync(query, sheets, ct)).Plan;
+
+    public async Task<TableTranslationOutcome> TranslateDetailedAsync(
+        string query,
+        IReadOnlyList<TableSheetEvidence> sheets,
+        CancellationToken ct = default)
     {
         ct.ThrowIfCancellationRequested();
         if (string.IsNullOrWhiteSpace(query) || query.Length > MaxQueryChars || sheets.Count == 0)
-            return null;
+            return new(TableTranslationStatus.NotTableQuery);
         if (prompts is null)
         {
             logger.LogWarning(new EventId(42702, "TableTranslateFallback"),
                 "Table translation skipped because no prompt session is available for table.plan");
-            return null;
+            return new(TableTranslationStatus.NotTableQuery);
         }
 
         var effectiveMock = isMockResolver is not null ? await isMockResolver(ct) : useMock;
         if (effectiveMock)
-            return null;
+            return new(TableTranslationStatus.NotTableQuery);
 
-        if (sheets.Count > 64) return null;
+        if (sheets.Count > 64) return new(TableTranslationStatus.NotTableQuery);
         var schemaPayload = sheets.Select(s => new
         {
             sheet = s.Profile.Name,
@@ -52,7 +58,7 @@ public sealed class TableQueryTranslator(
         }).ToArray();
 
         var schema = JsonSerializer.Serialize(schemaPayload, JsonOptions);
-        if (schema.Length > MaxSchemaChars) return null;
+        if (schema.Length > MaxSchemaChars) return new(TableTranslationStatus.NotTableQuery);
         var prompt = $"""
             <schema>
             {schema}
@@ -70,7 +76,8 @@ public sealed class TableQueryTranslator(
         {
             var basePrompt = (await prompts.GetAsync("table.plan", deadline.Token)).Body;
             var systemPrompt = basePrompt +
-                " Optionally include targetCurrency (3-letter ISO code like VND, USD, EUR) and asOfDate (YYYY-MM-DD) when the user requests currency conversion.";
+                " Currency conversion is executed externally by the system using database exchange rates—do NOT set isTableQuery to false merely because exchange rates are absent from <schema>." +
+                " Whenever the user asks to aggregate or sum prices/amounts converted into a target currency (e.g. 'tiền Việt'/'VNĐ' -> 'VND', USD, EUR), set isTableQuery to true, operation to the requested aggregate (e.g. 'sum'), sheet to the exact sheet name (not filename; prefer sheets with a Currency column when multiple price sheets exist), column to the price column name, and include targetCurrency (3-letter ISO code) and asOfDate (YYYY-MM-DD if stated, else null).";
             var response = await chat.GetResponseAsync(
                 [
                     new ChatMessage(ChatRole.System, systemPrompt),
@@ -84,17 +91,16 @@ public sealed class TableQueryTranslator(
                 deadline.Token);
 
             var rawJson = LlmJsonExtractor.TryExtractObject(response.Text);
-            if (rawJson is null) return null;
+            if (rawJson is null)
+                return new(TableTranslationStatus.NotTableQuery);
 
             var parsed = JsonSerializer.Deserialize<TranslatedPlan>(rawJson, JsonOptions);
-            if (parsed is not { IsTableQuery: true }
-                || string.IsNullOrWhiteSpace(parsed.Operation)
-                || string.IsNullOrWhiteSpace(parsed.Column))
-            {
-                return null;
-            }
+            if (parsed is not { IsTableQuery: true })
+                return new(TableTranslationStatus.NotTableQuery);
+            if (string.IsNullOrWhiteSpace(parsed.Operation) || string.IsNullOrWhiteSpace(parsed.Column))
+                return new(TableTranslationStatus.Failed, Reason: "Missing operation or target column.");
 
-            return new TableQueryPlan(
+            var plan = new TableQueryPlan(
                 parsed.Operation,
                 parsed.Column,
                 parsed.Sheet,
@@ -102,12 +108,19 @@ public sealed class TableQueryTranslator(
                 parsed.Filters,
                 string.IsNullOrWhiteSpace(parsed.TargetCurrency) ? null : parsed.TargetCurrency.Trim(),
                 string.IsNullOrWhiteSpace(parsed.AsOfDate) ? null : parsed.AsOfDate.Trim());
+            return new(TableTranslationStatus.Planned, plan);
+        }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+        {
+            logger.LogWarning(new EventId(42702, "TableTranslateFallback"),
+                "Natural language table translation timed out after {TimeoutMs} ms", timeoutMs);
+            return new(TableTranslationStatus.TimedOut, Reason: "Table translation timed out.");
         }
         catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested)
         {
             logger.LogWarning(new EventId(42702, "TableTranslateFallback"),
                 "Natural language table translation fell back to RAG ({FailureType})", ex.GetType().Name);
-            return null;
+            return new(TableTranslationStatus.NotTableQuery);
         }
     }
 

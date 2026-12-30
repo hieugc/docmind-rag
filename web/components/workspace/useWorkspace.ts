@@ -222,6 +222,8 @@ export function useWorkspace() {
   }
 
   const stop = useCallback(() => {
+    const active = Boolean(stream.current);
+    console.debug("[DocMind] onStop", { active });
     stream.current?.abort();
     stream.current = null;
     setBusy(null);

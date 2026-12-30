@@ -104,10 +104,11 @@ function ManageConsoleContent() {
               <button
                 type="button"
                 onClick={signOut.requestSignOut}
+                disabled={signOut.signingOut}
                 className="dm-button"
               >
                 <LogOut className="h-3.5 w-3.5" />
-                Sign Out
+                {signOut.signingOut ? "Signing out…" : "Sign Out"}
               </button>
             ) : authMode === "Enforced" ? (
               <Link href="/login?tab=admin&next=/manage" className="dm-button dm-primary">
@@ -119,6 +120,12 @@ function ManageConsoleContent() {
           </div>
         </div>
 
+        {signOut.error && (
+          <div role="alert" className="flex items-center justify-between gap-2 border-b border-rose-500/40 bg-rose-500/10 px-4 py-2 text-xs text-tone-rose sm:px-6">
+            <span>{signOut.error}</span>
+            <button type="button" onClick={signOut.clearError} className="underline">Dismiss</button>
+          </div>
+        )}
         <nav data-tour="manage-tabs" aria-label="Management sections" className="flex flex-wrap items-center gap-x-3 gap-y-0.5 border-b border-ws-line px-4 sm:gap-x-6 sm:px-6">
           {TABS.map((tab) => {
             const Icon = tab.icon;

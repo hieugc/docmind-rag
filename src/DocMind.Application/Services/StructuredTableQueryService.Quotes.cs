@@ -115,9 +115,11 @@ public sealed partial class StructuredTableQueryService
                     var normalizedCurrency = QuoteCurrencyConversion.NormalizeCurrency(currency);
                     var unit = Key(Cell(unitIndex)) switch
                     {
-                        "ea" or "each" or "piece" or "item" or "cai" => "item",
-                        "box" or "hop" => "box",
-                        "m" or "meter" or "metre" => "m",
+                        "ea" or "each" or "piece" or "pcs" or "pc" or "item" or "unit" or "cai" or "chiec" => "item",
+                        "set" or "bo" => "set",
+                        "box" or "hop" or "carton" or "thung" => "box",
+                        "roll" or "cuon" => "roll",
+                        "m" or "meter" or "metre" or "met" => "m",
                         "kg" => "kg",
                         _ => null
                     };

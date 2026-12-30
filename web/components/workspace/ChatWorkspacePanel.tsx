@@ -210,7 +210,12 @@ export function ChatWorkspacePanel({ notebookId, messages, scope, busy, failure,
                     {!!message.citations?.length && (() => {
                       const isExpanded = expandedCitations.has(message.id);
                       const { visible, uncitedCount, citedIndices, hasExplicitCitations } = partitionReferencedCitations(message.content, message.citations);
-                      const shown = isExpanded ? message.citations : visible;
+                      const shown = isExpanded
+                        ? message.citations
+                        : hasExplicitCitations
+                          ? visible
+                          : [];
+                      const hiddenCount = hasExplicitCitations ? uncitedCount : message.citations.length;
                       return (
                         <div className="mt-3 flex flex-wrap items-center gap-1.5 border-t border-ws-line pt-2">
                           {shown.map((citation) => {
@@ -231,7 +236,7 @@ export function ChatWorkspacePanel({ notebookId, messages, scope, busy, failure,
                               </button>
                             );
                           })}
-                          {uncitedCount > 0 && (
+                          {hiddenCount > 0 && (
                             <button
                               type="button"
                               aria-expanded={isExpanded}
@@ -245,7 +250,7 @@ export function ChatWorkspacePanel({ notebookId, messages, scope, busy, failure,
                             >
                               {hasExplicitCitations
                                 ? (isExpanded ? "Show cited only" : `All retrieved (${message.citations.length})`)
-                                : (isExpanded ? "Collapse sources" : `Show all ${message.citations.length} sources (+${uncitedCount})`)}
+                                : (isExpanded ? "Hide retrieved sources" : `Show retrieved sources (${message.citations.length})`)}
                             </button>
                           )}
                         </div>
@@ -277,11 +282,11 @@ export function ChatWorkspacePanel({ notebookId, messages, scope, busy, failure,
               disabled={locked || !scope.documentIds.length} placeholder={scope.documentIds.length ? `Ask across ${scope.selectedNodeIds?.length ?? scope.documentIds.length} selected sources…` : "Choose sources to start a chat"}
               className="min-w-0 flex-1 bg-transparent px-1.5 text-sm placeholder:text-ws-muted" />
             {busy && onStop ? (
-              <button type="button" onClick={onStop} className="ws-button border-rose-500/50 text-tone-rose">
+              <button key="chat-stop-btn" type="button" onClick={onStop} className="ws-button border-rose-500/50 text-tone-rose">
                 <Square size={12} /> Stop
               </button>
             ) : (
-              <button type="submit" className="ws-button ws-primary" disabled={busy || locked || !query.trim() || !scope.documentIds.length}>
+              <button key="chat-send-btn" type="submit" className="ws-button ws-primary" disabled={busy || locked || !query.trim() || !scope.documentIds.length}>
                 <Send size={14} /> Send
               </button>
             )}

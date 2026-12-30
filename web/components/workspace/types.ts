@@ -101,6 +101,8 @@ export interface RetrievalMetrics {
   truncatedSources?: TruncatedSourceNotice[] | null;
   ttftMs?: number | null;
   generationMs?: number | null;
+  tableCalculationUsed?: boolean;
+  contextStrategy?: string | null;
 }
 
 export interface TruncatedSourceNotice {

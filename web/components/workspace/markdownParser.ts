@@ -1,14 +1,16 @@
 export type MarkdownBlock =
   | { type: "heading"; level: number; text: string }
+  | { type: "hr" }
   | { type: "code"; lang: string; code: string }
   | { type: "table"; headers: string[]; rows: string[][] }
   | { type: "blockquote"; lines: string[] }
   | { type: "ul"; items: string[] }
-  | { type: "ol"; items: string[] }
+  | { type: "ol"; start: number; items: string[] }
   | { type: "paragraph"; text: string };
 
 export type InlineToken =
   | { type: "text"; text: string }
+  | { type: "br" }
   | { type: "citation"; index: number; raw: string }
   | { type: "code"; text: string }
   | { type: "strong"; text: string }
@@ -16,11 +18,13 @@ export type InlineToken =
   | { type: "link"; label: string; href: string };
 
 const TABLE_SEP_RE = /^\s*\|?\s*:?-{2,}:?\s*(?:\|\s*:?-{2,}:?\s*)+\|?\s*$/;
+const HR_RE = /^\s*(?:---+|\*\*\*+|___+)\s*$/;
 const HEADING_RE = /^(#{1,6})\s+(.+)$/;
 const UL_RE = /^\s*[-*•]\s+(.+)$/;
-const OL_RE = /^\s*\d{1,3}[.)]\s+(.+)$/;
+const OL_RE = /^\s*(\d{1,3})[.)]\s+(.+)$/;
 const BLOCKQUOTE_RE = /^\s*>\s?(.*)$/;
 const SAFE_HTTP_RE = /^https?:\/\/[^\s<>]+$/i;
+const BR_RE = /^<br\s*\/?>$/i;
 
 function splitTableRow(line: string): string[] {
   let trimmed = line.trim();
@@ -58,6 +62,13 @@ export function parseMarkdownBlocks(content: string): MarkdownBlock[] {
       continue;
     }
 
+    // Horizontal rule
+    if (HR_RE.test(trimmed)) {
+      blocks.push({ type: "hr" });
+      i++;
+      continue;
+    }
+
     // Heading
     const headingMatch = HEADING_RE.exec(trimmed);
     if (headingMatch) {
@@ -92,29 +103,53 @@ export function parseMarkdownBlocks(content: string): MarkdownBlock[] {
       continue;
     }
 
-    // Unordered list
+    // Unordered list (coalesce items separated by blank lines into one list)
     if (UL_RE.test(line)) {
       const items: string[] = [];
       while (i < lines.length) {
         const m = UL_RE.exec(lines[i]);
-        if (!m) break;
-        items.push(m[1].trim());
-        i++;
+        if (m) {
+          items.push(m[1].trim());
+          i++;
+          continue;
+        }
+        if (!lines[i].trim()) {
+          let lookahead = i + 1;
+          while (lookahead < lines.length && !lines[lookahead].trim()) lookahead++;
+          if (lookahead < lines.length && UL_RE.test(lines[lookahead])) {
+            i = lookahead;
+            continue;
+          }
+        }
+        break;
       }
       blocks.push({ type: "ul", items });
       continue;
     }
 
-    // Ordered list
-    if (OL_RE.test(line)) {
+    // Ordered list (preserve start number and coalesce items separated by blank lines)
+    const firstOl = OL_RE.exec(line);
+    if (firstOl) {
+      const start = Math.max(1, Number(firstOl[1]) || 1);
       const items: string[] = [];
       while (i < lines.length) {
         const m = OL_RE.exec(lines[i]);
-        if (!m) break;
-        items.push(m[1].trim());
-        i++;
+        if (m) {
+          items.push(m[2].trim());
+          i++;
+          continue;
+        }
+        if (!lines[i].trim()) {
+          let lookahead = i + 1;
+          while (lookahead < lines.length && !lines[lookahead].trim()) lookahead++;
+          if (lookahead < lines.length && OL_RE.test(lines[lookahead])) {
+            i = lookahead;
+            continue;
+          }
+        }
+        break;
       }
-      blocks.push({ type: "ol", items });
+      blocks.push({ type: "ol", start, items });
       continue;
     }
 
@@ -126,6 +161,7 @@ export function parseMarkdownBlocks(content: string): MarkdownBlock[] {
       if (
         !curTrim
         || curTrim.startsWith("```")
+        || HR_RE.test(curTrim)
         || HEADING_RE.test(curTrim)
         || BLOCKQUOTE_RE.test(cur)
         || UL_RE.test(cur)
@@ -145,12 +181,16 @@ export function parseMarkdownBlocks(content: string): MarkdownBlock[] {
   return blocks;
 }
 
-const INLINE_RE = /(!\[[^\]]*\]\([^)]*\)|\[[^\]\n]+\]\([^)\n]+\)|\[\d+\]|`[^`\n]+`|\*\*[^*\n]+\*\*|\*[^*\n]+\*)/g;
+const INLINE_RE = /(<br\s*\/?>|!\[[^\]]*\]\([^)]*\)|\[[^\]\n]+\]\([^)\n]+\)|\[\d+\]|`[^`\n]+`|\*\*[^*\n]+\*\*|\*[^*\n]+\*)/gi;
 
 export function parseInlineTokens(text: string): InlineToken[] {
   const tokens: InlineToken[] = [];
   for (const part of text.split(INLINE_RE)) {
     if (!part) continue;
+    if (BR_RE.test(part)) {
+      tokens.push({ type: "br" });
+      continue;
+    }
     // Never render external <img> elements (prevents tracking pixels & untrusted image fetches); emit alt text only.
     if (part.startsWith("![")) {
       const closeAlt = part.indexOf("]");

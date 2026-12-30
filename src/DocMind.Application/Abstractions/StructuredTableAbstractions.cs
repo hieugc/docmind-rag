@@ -56,12 +56,36 @@ public sealed record TableQueryPlan(
     string? TargetCurrency = null,
     string? AsOfDate = null);
 
+public enum TableTranslationStatus
+{
+    NotTableQuery = 0,
+    Planned = 1,
+    Failed = 2,
+    TimedOut = 3
+}
+
+public sealed record TableTranslationOutcome(
+    TableTranslationStatus Status,
+    TableQueryPlan? Plan = null,
+    string? Reason = null);
+
 public interface ITableQueryTranslator
 {
     Task<TableQueryPlan?> TranslateAsync(
         string query,
         IReadOnlyList<TableSheetEvidence> sheets,
         CancellationToken ct = default);
+
+    async Task<TableTranslationOutcome> TranslateDetailedAsync(
+        string query,
+        IReadOnlyList<TableSheetEvidence> sheets,
+        CancellationToken ct = default)
+    {
+        var plan = await TranslateAsync(query, sheets, ct);
+        return plan is null
+            ? new TableTranslationOutcome(TableTranslationStatus.NotTableQuery)
+            : new TableTranslationOutcome(TableTranslationStatus.Planned, plan);
+    }
 }
 
 public sealed record StructuredTableAnswer(string Text, IReadOnlyList<RetrievalResult> Evidence);

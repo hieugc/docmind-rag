@@ -58,9 +58,12 @@ public static class TenantAuthMiddlewareExtensions
                     var parsed = tokenSvc.ValidateToken(rawToken);
                     if (parsed is not null)
                     {
+                        var lookupCt = path.Equals("/api/auth/logout", StringComparison.OrdinalIgnoreCase)
+                            ? CancellationToken.None
+                            : context.RequestAborted;
                         if (parsed.AccountId is { } acctId)
                         {
-                            var acct = await store.GetAccountByIdAsync(acctId, context.RequestAborted);
+                            var acct = await store.GetAccountByIdAsync(acctId, lookupCt);
                             var notRevokedByTime = acct?.TokensNotBeforeUtc is not { } nbf
                                 || (parsed.IssuedAtUtc is { } iat && iat >= nbf);
                             if (acct is not null && !acct.IsRevoked && acct.ExpiresAtUtc > DateTimeOffset.UtcNow && notRevokedByTime)
@@ -72,7 +75,7 @@ public static class TenantAuthMiddlewareExtensions
                         else
                         {
                             var adminNotBefore = settingsProvider is not null
-                                ? await settingsProvider.GetAdminTokensNotBeforeUtcAsync(context.RequestAborted)
+                                ? await settingsProvider.GetAdminTokensNotBeforeUtcAsync(lookupCt)
                                 : null;
                             if (adminNotBefore is null || (parsed.IssuedAtUtc is { } iat && iat >= adminNotBefore.Value))
                             {
