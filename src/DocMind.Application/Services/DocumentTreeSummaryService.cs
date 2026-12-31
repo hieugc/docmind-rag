@@ -66,77 +66,97 @@ public sealed class DocumentTreeSummaryService(
         foreach (var node in nodes.OrderByDescending(node => node.Depth).ThenBy(node => node.OrderIndex))
         {
             ct.ThrowIfCancellationRequested();
-            var evidence = new StringBuilder();
-            foreach (var chunk in directEvidence[node.Id].OrderBy(chunk => chunk.ChunkIndex))
-                AppendBounded(evidence, chunk.Content);
-            foreach (var child in children[node.Id].OrderBy(child => child.OrderIndex))
-                AppendBounded(evidence, evidenceByNode[child.Id]);
-
+            var evidence = CollectEvidence(directEvidence[node.Id], children[node.Id], evidenceByNode);
             var preparedNode = node;
             var isRoot = node.NodeType == DocumentNodeType.Document;
-            if ((!rootOnly || isRoot) && IsSummaryNode(node) && evidence.Length > 0 && (node.SummaryText is null || node.SummaryEmbedding is null))
+            if ((!rootOnly || isRoot) && IsSummaryNode(node) && evidence.Length > 0
+                && (node.SummaryText is null || node.SummaryEmbedding is null))
             {
-                var effectiveMock = isMockResolver is not null ? await isMockResolver(ct) : useMock;
-                string summary;
-                string? category = null;
-                string[]? tags = null;
-                if (effectiveMock)
-                {
-                    summary = DocumentTreeBuilder.Truncate(TextNormalizer.Normalize(evidence.ToString()), MaxOutputChars);
-                }
-                else
-                {
-                    var raw = await GenerateSummaryAsync(node.Title, evidence.ToString(), isRoot, ct);
-                    if (TryExtractRootMetadata(raw, out var parsedSummary, out var parsedCategory, out var parsedTags))
-                    {
-                        summary = parsedSummary;
-                        if (isRoot)
-                        {
-                            category = parsedCategory;
-                            tags = parsedTags;
-                        }
-                    }
-                    else
-                    {
-                        summary = DocumentTreeBuilder.Truncate(raw, MaxOutputChars);
-                    }
-                }
-
-                var updatedSourceMetaJson = node.SourceMetaJson;
-                if (isRoot && (category is not null || tags is { Length: > 0 }))
-                {
-                    var existingMeta = DocumentSourceMeta.Deserialize(node.SourceMetaJson) ?? new DocumentSourceMeta();
-                    updatedSourceMetaJson = DocumentSourceMeta.Serialize(existingMeta with
-                    {
-                        Category = category ?? existingMeta.Category,
-                        Tags = tags is { Length: > 0 } ? tags : existingMeta.Tags
-                    });
-                }
-
-                preparedNode = node with { SummaryText = summary, SourceMetaJson = updatedSourceMetaJson };
-                var embedText = isRoot ? BuildSummaryEmbeddingText(summary, category, tags) : summary;
-                pendingEmbeddings.Add((preparedNode, embedText));
+                var summary = await PrepareSummaryAsync(node, evidence, isRoot, ct);
+                preparedNode = summary.Node;
+                pendingEmbeddings.Add(summary);
             }
 
             prepared[node.Id] = preparedNode;
-            evidenceByNode[node.Id] = preparedNode.SummaryText ?? evidence.ToString();
+            evidenceByNode[node.Id] = preparedNode.SummaryText ?? evidence;
         }
 
-        // Batch node summary embeddings after bottom-up text generation because parent summaries depend only on child text.
+        // Parent summaries depend on child text only, so all vectors can be generated after the traversal.
         if (pendingEmbeddings.Count > 0)
+            await AttachEmbeddingsAsync(pendingEmbeddings, prepared, embeddingOverride ?? embeddings,
+                policyOverride ?? embeddingPolicy, ct);
+        return nodes.Select(node => prepared[node.Id]).ToArray();
+    }
+
+    private static string CollectEvidence(
+        IEnumerable<DocumentChunk> directEvidence, IEnumerable<DocumentNode> children,
+        IReadOnlyDictionary<Guid, string> evidenceByNode)
+    {
+        var evidence = new StringBuilder();
+        foreach (var chunk in directEvidence.OrderBy(chunk => chunk.ChunkIndex))
+            AppendBounded(evidence, chunk.Content);
+        foreach (var child in children.OrderBy(child => child.OrderIndex))
+            AppendBounded(evidence, evidenceByNode[child.Id]);
+        return evidence.ToString();
+    }
+
+    private async Task<(DocumentNode Node, string EmbedText)> PrepareSummaryAsync(
+        DocumentNode node, string evidence, bool isRoot, CancellationToken ct)
+    {
+        var effectiveMock = isMockResolver is not null ? await isMockResolver(ct) : useMock;
+        string summary;
+        string? category = null;
+        string[]? tags = null;
+        if (effectiveMock)
         {
-            var vectors = await EmbeddingBatchExecutor.GenerateInBatchesAsync(
-                embeddingOverride ?? embeddings,
-                pendingEmbeddings.Select(item => item.EmbedText).ToArray(),
-                policyOverride ?? embeddingPolicy,
-                ct);
-            for (var i = 0; i < pendingEmbeddings.Count; i++)
+            summary = DocumentTreeBuilder.Truncate(TextNormalizer.Normalize(evidence), MaxOutputChars);
+        }
+        else
+        {
+            var raw = await GenerateSummaryAsync(node.Title, evidence, isRoot, ct);
+            if (TryExtractRootMetadata(raw, out var parsedSummary, out var parsedCategory, out var parsedTags))
             {
-                var item = pendingEmbeddings[i];
-                prepared[item.Node.Id] = item.Node with { SummaryEmbedding = vectors[i] };
+                summary = parsedSummary;
+                if (isRoot)
+                {
+                    category = parsedCategory;
+                    tags = parsedTags;
+                }
+            }
+            else
+            {
+                summary = DocumentTreeBuilder.Truncate(raw, MaxOutputChars);
             }
         }
-        return nodes.Select(node => prepared[node.Id]).ToArray();
+
+        var updatedSourceMetaJson = node.SourceMetaJson;
+        if (isRoot && (category is not null || tags is { Length: > 0 }))
+        {
+            var existingMeta = DocumentSourceMeta.Deserialize(node.SourceMetaJson) ?? new DocumentSourceMeta();
+            updatedSourceMetaJson = DocumentSourceMeta.Serialize(existingMeta with
+            {
+                Category = category ?? existingMeta.Category,
+                Tags = tags is { Length: > 0 } ? tags : existingMeta.Tags
+            });
+        }
+
+        var preparedNode = node with { SummaryText = summary, SourceMetaJson = updatedSourceMetaJson };
+        var embedText = isRoot ? BuildSummaryEmbeddingText(summary, category, tags) : summary;
+        return (preparedNode, embedText);
+    }
+
+    private static async Task AttachEmbeddingsAsync(
+        IReadOnlyList<(DocumentNode Node, string EmbedText)> pending,
+        IDictionary<Guid, DocumentNode> prepared,
+        IEmbeddingGenerator<string, Embedding<float>> generator, EmbeddingPolicy? policy, CancellationToken ct)
+    {
+        var vectors = await EmbeddingBatchExecutor.GenerateInBatchesAsync(
+            generator, pending.Select(item => item.EmbedText).ToArray(), policy, ct);
+        for (var i = 0; i < pending.Count; i++)
+        {
+            var node = pending[i].Node;
+            prepared[node.Id] = node with { SummaryEmbedding = vectors[i] };
+        }
     }
 
     internal static bool IsSummaryNode(DocumentNode node)

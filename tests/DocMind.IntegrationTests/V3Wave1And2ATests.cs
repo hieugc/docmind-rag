@@ -49,6 +49,7 @@ public sealed class V3Wave1And2ATests
     private sealed class ScriptedChat(string response) : DelegatingChatClient(new MockChatClient())
     {
         public int Calls { get; private set; }
+        public List<string> Requests { get; } = [];
         public int Streams { get; private set; }
         public string References { get; private set; } = "";
 
@@ -56,6 +57,7 @@ public sealed class V3Wave1And2ATests
             ChatOptions? options = null, CancellationToken cancellationToken = default)
         {
             Calls++;
+            Requests.Add(messages.Last().Text);
             return Task.FromResult(new ChatResponse(new ChatMessage(ChatRole.Assistant, response)));
         }
 
@@ -212,10 +214,12 @@ public sealed class V3Wave1And2ATests
     private sealed class PositionEmbeddings : IEmbeddingGenerator<string, Embedding<float>>
     {
         public List<string> Inputs { get; } = [];
+        public int Batches { get; private set; }
 
         public Task<GeneratedEmbeddings<Embedding<float>>> GenerateAsync(
             IEnumerable<string> values, EmbeddingGenerationOptions? options = null, CancellationToken cancellationToken = default)
         {
+            Batches++;
             var result = new GeneratedEmbeddings<Embedding<float>>();
             foreach (var value in values)
             {
@@ -313,6 +317,78 @@ public sealed class V3Wave1And2ATests
         Assert.Equal(original[0].Id, current[0].Id);
         Assert.Equal(refreshed.UpdatedChunks.Select(c => c.Id), current.Skip(1).Select(c => c.Id));
         Assert.Equal(current[0].NodeId, (await f.Db.Set<SpreadsheetRow>().AsNoTracking().SingleAsync()).NodeId);
+    }
+
+    [Fact]
+    public async Task TreeSummariesUseOrderedEvidenceAndAttachBatchedVectorsToTheOriginalNodes()
+    {
+        var doc = Document(new Notebook { Title = "Test" }, "guide.md");
+        var tree = new DocumentTreeBuilder(doc);
+        var chapter = new DocumentBranch("chapter", DocumentNodeType.Chapter, "Chapter");
+        var chapterId = tree.Add(new("intro", null, "Chapter", TreePath: [chapter]), 0);
+        var a = tree.Add(new("A", null, "First", TreePath: [chapter, new("a", DocumentNodeType.Section, "First")]), 1);
+        var b = tree.Add(new("B", null, "Second", TreePath: [chapter, new("b", DocumentNodeType.Section, "Second")]), 2);
+        var nodes = tree.Build().Reverse().Select(n => n.Id == b
+            ? n with { SummaryText = "saved", SummaryEmbedding = [42f] }
+            : n.Id == a ? n with { SummaryText = "missing vector" } : n).ToArray();
+        DocumentChunk Chunk(Guid node, int index, string text)
+            => new() { DocumentId = doc.Id, NodeId = node, ChunkIndex = index, Content = text };
+        DocumentChunk[] chunks = [Chunk(b, 3, "B"), Chunk(a, 2, "A2"), Chunk(a, 1, "A1"), Chunk(chapterId, 0, "intro")];
+        using var chat = new ScriptedChat("unexpected");
+        using var embeddings = new PositionEmbeddings();
+        using var pinned = new PositionEmbeddings();
+        var prompts = new PromptSession(FixedPromptSource.FromSeed(), NullLogger<PromptSession>.Instance, "Mock", "Mock");
+        var service = new DocumentTreeSummaryService(chat, embeddings, false, prompts,
+            isMockResolver: _ => ValueTask.FromResult(true));
+
+        var rootOnly = await service.SummarizeRootOnlyAsync(nodes, chunks);
+        Assert.Equal("intro\nmissing vector\nsaved", rootOnly.Single(n => n.Id == doc.Id).SummaryText);
+        Assert.Equal(nodes.Take(3), rootOnly.Take(3));
+        Assert.Single(embeddings.Inputs);
+        var result = await service.SummarizeAsync(nodes, chunks, embeddingOverride: pinned,
+            policyOverride: new EmbeddingPolicy(false, MaxBatchInputs: 2));
+        Assert.Equal(nodes.Select(n => n.Id), result.Select(n => n.Id));
+        Assert.Equal(["A1\nA2", "intro\nA1\nA2\nsaved", "intro\nA1\nA2\nsaved"], pinned.Inputs);
+        Assert.Equal(2, pinned.Batches);
+        Assert.Equal([42f, 1f, 2f, 3f], result.Select(n => n.SummaryEmbedding![0]));
+        Assert.Equal(result, await service.SummarizeAsync(result, chunks));
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            service.SummarizeAsync(nodes, chunks, new CancellationToken(canceled: true)));
+        Assert.Single(embeddings.Inputs);
+        Assert.Equal(0, chat.Calls);
+    }
+
+    [Fact]
+    public async Task JsonTreeSummariesBoundInputAndOutputAndEnrichOnlyTheRoot()
+    {
+        var doc = Document(new Notebook { Title = "Test" }, "guide.md");
+        var tree = new DocumentTreeBuilder(doc);
+        var child = tree.Add(new("text", null, "Child"), 0);
+        var chunk = new DocumentChunk { DocumentId = doc.Id, NodeId = child, Content = new string('X', 6100) };
+        var response = System.Text.Json.JsonSerializer.Serialize(new
+        {
+            summary = new string('Y', 1020), category = "finance", tags = new[] { "tax", "TAX", "vat" }
+        });
+        using var chat = new ScriptedChat(response);
+        using var embeddings = new PositionEmbeddings();
+        var prompts = new PromptSession(FixedPromptSource.FromSeed(), NullLogger<PromptSession>.Instance, "Mock", "Mock");
+        var service = new DocumentTreeSummaryService(chat, embeddings, false, prompts);
+
+        var result = await service.SummarizeAsync(tree.Build(), [chunk]);
+
+        Assert.Equal(2, chat.Calls);
+        Assert.Contains(new string('X', 6000), chat.Requests[0]);
+        Assert.DoesNotContain(new string('X', 6001), chat.Requests[0]);
+        Assert.Contains(new string('Y', 1000), chat.Requests[1]);
+        Assert.All(result, node => Assert.Equal(new string('Y', 1000), node.SummaryText));
+        var meta = DocumentSourceMeta.Deserialize(result[0].SourceMetaJson);
+        Assert.Equal("Finance/Accounting", meta?.Category);
+        Assert.Equal(["tax", "vat"], meta!.Tags);
+        Assert.Null(DocumentSourceMeta.Deserialize(result[1].SourceMetaJson)?.Category);
+        Assert.Null(DocumentSourceMeta.Deserialize(result[1].SourceMetaJson)?.Tags);
+        Assert.Equal(1, embeddings.Batches);
+        Assert.Equal(new string('Y', 1000), embeddings.Inputs[0]);
+        Assert.Equal(("Finance/Accounting | tax, vat: " + new string('Y', 1000))[..1000], embeddings.Inputs[1]);
     }
 
     private sealed class CountingReranker : IReranker

@@ -175,4 +175,42 @@ public sealed class V3Wave1And2AUnitTests
         Assert.Equal(Enumerable.Range(1, 128),
             RagChatService.SelectPersistedCitations(allCited, citations).Select(c => c.Index));
     }
+
+    [Theory]
+    [InlineData("VND", true)]
+    [InlineData("JPY", true)]
+    [InlineData("KRW", false)] // The current FX currency list excludes KRW.
+    public void SheetCurrencyDisambiguatesGroupedDotsButKeepsUsDecimalsAndCellTypes(string currency, bool grouped)
+    {
+        var doc = Document("prices.xlsx");
+        var node = Guid.NewGuid();
+        doc.Chunks.Add(new DocumentChunk
+        {
+            DocumentId = doc.Id, NodeId = node, Content = "data",
+            SourceMetaJson = DocumentSourceMeta.Serialize(new(Sheet: "Prices", RowStart: 2, RowEnd: 3))
+        });
+        var sheet = Assert.Single(SpreadsheetProfiles.Create(doc, [new("Prices", [
+            new(1, ["CCY", "Amount", "Rate", "Available", "Note", "Empty"]),
+            new(2, [currency, "1.2\u000050", "1.250", " True ", "12", " "]),
+            new(3, [currency, "(2.500)", "-1,234.56", "false", "pending"])])]));
+
+        Assert.Equal(1.250m, SpreadsheetProfiles.ParseCell("1.2\u000050").Number);
+        Assert.Equal(1250m, SpreadsheetProfiles.ParseCell("1.250 VND").Number);
+        Assert.Equal(1250000m, SpreadsheetProfiles.ParseCell("1.250.000").Number);
+        Assert.Equal([SpreadsheetValueType.Text, SpreadsheetValueType.Number, SpreadsheetValueType.Number,
+            SpreadsheetValueType.Boolean, SpreadsheetValueType.Mixed, SpreadsheetValueType.Empty],
+            SpreadsheetProfiles.ReadColumns(sheet).Select(column => column.Type));
+        Assert.Equal([2, 3], sheet.Rows.Select(row => row.RowNumber));
+        Assert.All(sheet.Rows, row => Assert.Equal(node, row.NodeId));
+        var first = SpreadsheetProfiles.ReadCells(sheet.Rows.First());
+        var last = SpreadsheetProfiles.ReadCells(sheet.Rows.Last());
+        Assert.Equal(new SpreadsheetCell("1.250", grouped ? 1250m : 1.250m, null), first[1]);
+        Assert.Equal(1.250m, first[2].Number);
+        Assert.True(first[3].Boolean);
+        Assert.Equal(grouped ? -2500m : -2.500m, last[1].Number);
+        Assert.Equal(-1234.56m, last[2].Number);
+        Assert.False(last[3].Boolean);
+        Assert.Equal(new SpreadsheetCell(null, null, null), first[5]);
+        Assert.Equal(first[5], last[5]);
+    }
 }

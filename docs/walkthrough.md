@@ -1566,6 +1566,7 @@ Sau khi sửa TTL, chạy `bash scripts/verify.sh backend` riêng trên mã tíc
 | 3 | `1e42d62` | Ánh xạ chunk với vector, node, vùng trang và hàng bảng khi nhập và OCR lại, từ chối sai chữ ký | 82 / 162 | 82 / 162 | 238 / 376 |
 | 4 | `9d7d684` | Lưu lượt chat trước `done`, liên kết tin nhắn, chỉ số trích dẫn, điểm và giới hạn 24/128 nguồn | 83 / 163 | 83 / 163 | 239 / 377 |
 | 5 | `fdc6f2e` | TTFT, xả bộ lọc, token cache, tối đa 4 lần mở stream, hết thời gian, lỗi và hủy giữa luồng | 83 / 165 | 83 / 165 | 239 / 379 |
+| 6 | `e9d9c65` | Suy luận theo cột, thứ tự bằng chứng, giới hạn 6.000/1.000 ký tự, metadata gốc và vector theo lô | 86 / 167 | 86 / 167 | 242 / 381 |
 
 Tên bảy ca tùy chọn bị bỏ qua khớp với mốc gốc trong mọi lần chạy toàn backend. MinIO thiếu cấu hình kiểm thử (1), `ConverterFact` cần tệp DOC và công cụ chuyển đổi (1 nhập liệu, 2 PDF thích ứng, 2 vùng PDF), TimeClocks cần PDF mẫu cục bộ (1). Không bỏ qua ca PostgreSQL.
 
