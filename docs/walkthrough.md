@@ -1626,3 +1626,70 @@ git diff --check
 git diff --cached --stat
 git diff --cached --check
 ```
+
+<a name="wave-2b-live"></a>
+
+### 31/12/2026 — V3 Wave 2B · Chú thích ở lề, giá đã hủy và cache OCR
+
+[Phạm vi Wave 2B](plans/v4-retrieval-upgrade/implementation_plan.md#wave-2b) dùng mốc `acdfe468f5e89c3227da1b88e2ec7dcf05e671d0` sau bản sửa TTL và bảy đợt refactor. Báo cáo Live V3 cũ tại `33ff9ca` là dữ liệu lịch sử. Chỉ ba PDF được duyệt được gửi tới OpenAI trong lần này. Mỗi PDF có notebook và phiên hỏi đáp riêng. Dùng các database PostgreSQL, thư mục đối tượng và API loopback riêng. Không sửa dữ liệu của người dùng, hai đặc tả, schema EF, khóa vùng, UI hoặc hợp đồng POST SSE.
+
+#### Đối chiếu với model thật
+
+| Ca | Trước sửa tại `acdfe46` | Xử lý lại bản cũ bằng Auto và kiểm tra trích dẫn | Nhập mới với cache trống |
+| --- | --- | --- | --- |
+| Q4.1 · Solar | 3 vùng, thiếu chú thích VAT. Trả đúng số gốc nhưng không xác định được thuế. | 4 vùng. SOL-INV-110 có giá 68.500.000 VND chưa gồm VAT 8%, sau thuế 73.980.000 VND. Trích dẫn trang 1 đúng chú thích. | Cùng số tiền, thuế suất và trang. |
+| Q3.2 · IRS SS-4 | 28 vùng trên 2 trang, thiếu mã OMB. | 30 vùng. Giữ ô `OMB No. 1545-0003` ở trang 1. Trích dẫn nằm bên phải, bbox khoảng `[438.60,709.17,558.41,758.33]` tính theo điểm PDF. Hai vùng nhiễu trên trang 2 vẫn bị loại. | Trả đúng mã OMB và trích dẫn đúng ô ở trang 1. |
+| Q4.3 · Giá gói thầu | Lần này đọc đúng 1,85 tỷ VND nhưng chưa đối chiếu. Lần lịch sử đọc 1,95 tỷ với độ tin cậy 0,95. | Hai lần đọc khớp. Giá hiệu lực **1.620.000.000 VND**, giá bị gạch **1.850.000.000 VND** có dấu `SUPERSEDED`. Hai trích dẫn trỏ hai vùng riêng trên trang 1. | Lần đầu đọc sai thành 1,95 tỷ. Lần đối chiếu không khớp. Inspector giữ bản gốc và `AmountVerificationConflict`. Đoạn đã lập chỉ mục và câu trả lời yêu cầu kiểm tra chữ số cũ, vẫn trả đúng 1,62 tỷ. |
+
+**Giới hạn nghiệm thu.** Giá cũ chưa được nhận dạng ổn định. Lần nhập mới cho kết quả an toàn khi thiếu căn cứ. Hai lượt đọc dùng cùng model và không đảm bảo phát hiện sai số nếu cả hai cùng đọc sai. Các phép thử về quota, hủy lệnh, đổi model xác minh, từ chối và dữ liệu hỏng dùng dịch vụ giả lập. Kết quả Live không bao gồm 20 tệp khác, kiểm tra giao diện hoặc đo Recall@K.
+
+- Lần thử trung gian giữ nguyên ảnh rộng của tiêu đề SS-4 nhưng Vision vẫn bỏ ô mã ở mép phải. [Phân tích dòng và vạch ngăn](../src/DocMind.Infrastructure/Parsing/LayoutDecoupledPdfParser.MarginText.cs) tách ô có chữ khi còn ngân sách. Hai ảnh cắt trỏ cùng vùng gốc. [Ghép văn bản](../src/DocMind.Application/Services/DocumentIngestionService.cs#L863) giữ riêng các ô kề nhau và tiêu đề bắt đầu đoạn mới. Đối chiếu `chunkId`, số trang và bbox từ SSE với ảnh cắt từng vùng. Không dùng lớp chữ ẩn làm đầu vào.
+- [Kiểm tra giá](../src/DocMind.Application/Services/OcrAmountReview.cs) và [Vision](../src/DocMind.Infrastructure/AI/VisionLlmOcrService.cs#L301) yêu cầu đối chiếu riêng con số đã hủy. Loại nó khỏi cột số phục vụ tính toán. Lưu lý do và cờ kiểm tra xuyên suốt vùng, segment, chunk, Inspector và OCR lại. Cache cũ không có dấu xác minh phù hợp phải đọc lại. Giữ `ImageHash`, dùng phiên bản `s2|v5` và validator `v3`. Stage 3 và checkpoint tính cả model OCR hiệu lực.
+- Khi Auto lần đầu sau nâng cấp, 4/4 ảnh Stage 1 được dùng lại. Layout chạy lại cả 4 trang. OCR tái dùng 3/4 vùng VAT, 5/6 vùng giá, 28/30 vùng SS-4. Trong database tách biệt, số lệnh Vision tăng từ 15 lên 19. Hai lượt Auto cùng cấu hình sau đó dùng lại 4/4 trang ở cả ba stage và bộ đếm giữ mức 19. Lượt nhập mới độc lập trên bản cuối dùng 14 lệnh Vision cho 4 trang. Đã dừng API thử nghiệm và dọn ba database tạm sau khi so khớp từng ID tài liệu, notebook và tên tệp. Tóm tắt, embedding và chat có chi phí riêng. Muốn lấy lại vùng từng bị loại phải chạy Auto hoặc Layout, riêng Embed hoặc OCR lại trang chỉ dùng dữ liệu đã lưu.
+- Cấu hình dùng Poppler 2.000 px, vùng chi tiết 2.400 px, lề 10 px, ngưỡng nhận dạng 0,25 và ngưỡng duyệt 0,75. Tối đa 6 vùng/lô, 20 trang/tệp, 150 trang và 300 cuộc gọi OCR/ngày, 3 lần xác minh/trang và 15 lần/tài liệu. SHA-256 của DocLayout YOLO là `fece9af02f618b603ff7921ccec6861d13e7e1f9830e091dfb7e8ad9311e5b21`. OpenAI `gpt-4.1-mini` và `text-embedding-3-small` 1.536 chiều, TEI `csylabs/bge-reranker-v2-m3-int8-onnx` được cấu hình. Các prompt OCR văn bản, bảng, hình cùng phiên bản 1 và tiền tố mã băm tương ứng `eda64ae83249`, `091119b66fd1`, `dd1f971c19a7`.
+- Chuẩn bị N1.1 bằng truy vấn chỉ đọc theo tên, SHA-256 và phiên bản active, nối bảng theo tenant. Mốc 23 tệp gốc bao gồm PDF có mật khẩu và CSV rỗng. Bản chụp 4 notebook chứa 21 tài liệu, 397 đoạn có vector, 216 nút, 16 bảng và 124 dòng. Kiểm tra lại sau thử nghiệm xác nhận mã băm không đổi. Bản cục bộ riêng ở `~/.cache/docmind/benchmarks/v3-acdfe46-a46c6193/`, ngoài Git. SHA-256 của `files.sha` là `536dd5e3c35c460ee7e2fd0bfb33d962c3e9f2231271b4cd5d035000b12d1d2f`, của `fixed.jsonl` là `a46c61939eb8158e901f60be2ca2282f1eafee90c09f09d1b1a8d812fb026da6`.
+
+#### Kiểm thử hồi quy và bàn giao
+
+- Red qua hợp đồng công khai trước sửa. Trang thường và trang xoay đều còn 1 vùng thay vì 3. Nhóm giá có 7 unit test thất bại và 4 đạt. Hai integration test không thấy lần xác minh mong đợi. Hash Stage 3 không đổi khi thay model. Lần biên dịch fixture thiếu `CancellationToken` đã sửa và chạy lại, không tính là Red. Fixture đọc cache được đặt đúng tenant trước khi kiểm tra dữ liệu cũ.
+- Các ca bổ sung tái hiện ô biểu mẫu bị gộp (2 thay vì 3), che cả giá hiệu lực trên cùng dòng (2 ca), trích dẫn sai hoành độ ô mã (20 thay vì 280) và sai hoành độ giá (280 thay vì 40), lý do hết quota chưa phân biệt với lỗi đọc. Tất cả đã qua sau sửa. Lượt tập trung có 48 unit test, 41 integration test và 13 ca tích hợp sau sửa tọa độ cuối, các nhóm có giao nhau.
+- `bash scripts/verify.sh backend` trả 0. Release có 0 lỗi và 0 cảnh báo. Unit đạt 255/255, integration đạt 393/400, thất bại 0, bỏ qua 7 ca thiếu fixture ngoài gồm 5 `ConverterFact` cần DOC cũ và soffice, 1 MinIO và 1 TimeClocks. PostgreSQL đã chạy. Không có migration hoặc thay đổi frontend. Không push.
+
+Các lệnh chính dưới đây dùng helper tạm trong thư mục riêng của đợt kiểm tra, không phải script của kho mã. Chỉ phần chạy thủ công dùng model thật.
+
+```bash
+export w=/tmp/docmind-wave2b.CygT98no
+git status --short --untracked-files=all
+git diff --stat
+git ls-files '*env.local'
+git check-ignore .env.local
+docker compose ps --services --status running
+python3 "$w/freeze.py"
+dotnet build src/DocMind.Api/DocMind.Api.csproj -c Release --no-restore --nologo -v quiet
+python3 "$w/live.py" before2b
+# Các lệnh dotnet test dùng DOCMIND_TEST_POSTGRES của Compose trên cổng 5434.
+dotnet test tests/DocMind.IntegrationTests -c Release --no-restore --filter 'FullyQualifiedName~Stage2_RecoversTextBands'
+dotnet test tests/DocMind.UnitTests -c Release --no-restore --filter 'FullyQualifiedName~SupersededAmount|FullyQualifiedName~UnrelatedNumbers'
+dotnet test tests/DocMind.IntegrationTests -c Release --no-restore --filter 'FullyQualifiedName~SupersededAmount'
+dotnet test tests/DocMind.IntegrationTests -c Release --no-restore --filter 'FullyQualifiedName~Stage3Manifest_Tracks'
+python3 "$w/live.py" after2b
+dotnet test tests/DocMind.IntegrationTests -c Release --no-restore --filter 'FullyQualifiedName~Stage2_SeparatesRuledForm'
+dotnet test tests/DocMind.UnitTests -c Release --no-restore --filter 'FullyQualifiedName~SupersededAmount_MixedLine'
+dotnet test tests/DocMind.UnitTests -c Release --no-restore --filter 'FullyQualifiedName~OcrQualityValidatorTests|FullyQualifiedName~OcrTableSheetExtractorTests'
+python3 "$w/reprocess.py" before2b before2b repaired ss4 price vat
+dotnet test tests/DocMind.IntegrationTests -c Release --no-restore --filter 'FullyQualifiedName~SplitHeading_Identifier'
+python3 "$w/reprocess.py" before2b repaired warm2b
+dotnet test tests/DocMind.IntegrationTests -c Release --no-restore --filter 'FullyQualifiedName~SupersededAmount_|FullyQualifiedName~Stage2_Recovers'
+dotnet test tests/DocMind.IntegrationTests -c Release --no-restore --filter 'FullyQualifiedName~SupersededAmount|FullyQualifiedName~Stage2_|FullyQualifiedName~Stage3Manifest_Tracks|FullyQualifiedName~AdminOcrInspectorTests|FullyQualifiedName~OcrCacheAndReOcrTests|FullyQualifiedName~PdfStagePipelineTests|FullyQualifiedName~VisionOcr_|FullyQualifiedName~VisionOcrCacheKey'
+dotnet test tests/DocMind.IntegrationTests -c Release --no-restore --filter 'FullyQualifiedName~SplitHeading_Identifier|FullyQualifiedName~SupersededAmount|FullyQualifiedName~Stage2_|FullyQualifiedName~Stage3Manifest_Tracks'
+python3 "$w/reprocess.py" before2b warm2b final2b
+bash scripts/verify.sh backend
+python3 "$w/live.py" replay2b
+python3 "$w/check_evidence.py"
+python3 "$w/cleanup.py"
+python3 "$w/check_baseline.py"
+python3 "$w/checkdocs.py"
+git diff --check
+git diff --cached --stat
+git diff --cached --check
+```

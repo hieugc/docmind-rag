@@ -86,6 +86,9 @@ public sealed class VisionLlmOcrService(
         }
         var telemetry = OcrIngestionScope.CurrentBatchTelemetry;
         var cache = services.GetRequiredService<IOcrCacheStore>();
+        var needsReviewThreshold = effective?.NeedsReviewThreshold ?? options.NeedsReviewThreshold;
+        var escalationTarget = escalationResolver is null ? null : await escalationResolver.TryResolveAsync(provider, model, ct);
+        var verifier = escalationTarget ?? (Client: chatClient, Provider: provider, Model: model);
         var results = new OcrResult[images.Count];
         var pending = new List<PendingOcrItem>();
 
@@ -100,14 +103,19 @@ public sealed class VisionLlmOcrService(
             digest.AppendData(image.Bytes);
             var hash = Convert.ToHexStringLower(digest.GetHashAndReset());
             var entry = bypassCache ? null : await cache.GetAsync(tenantId, hash, provider, model, ct);
-            if (entry is null)
+            var cached = entry is null ? null : ReadCache(entry, image.SourceMeta?.RegionType, needsReviewThreshold,
+                verifier.Provider, verifier.Model);
+            if (cached is null)
                 pending.Add(new PendingOcrItem(i, hash, image, taskName, policy));
             else
             {
-                results[i] = new OcrResult(entry.MarkdownText, entry.Confidence, entry.Warning, CacheHit: true);
+                results[i] = cached;
                 if (telemetry is not null && i < telemetry.Regions.Length)
                     telemetry.Regions[i] = new OcrRegionTelemetry(taskName, policy.Version, policy.Hash,
-                        CacheHit: true, Attempts: 0, Outcome: string.IsNullOrWhiteSpace(entry.MarkdownText) ? "Empty" : "Pass", ErrorMessage: null);
+                        CacheHit: true, Attempts: 0, Outcome: "Pass", ErrorMessage: null,
+                        Escalated: cached.AmountVerified && escalationTarget is not null,
+                        EscalationReason: cached.AmountVerified ? OcrAmountReview.Unverified : null,
+                        EscalatedModel: cached.AmountVerified ? $"{verifier.Provider}:{verifier.Model}" : null);
             }
         }
 
@@ -136,10 +144,8 @@ public sealed class VisionLlmOcrService(
             if (accountUsageStore is not null)
                 await accountUsageStore.RecordUsageAsync(tenantId, accountId, today, AiUsageCategory.Ocr, 0, 0, ct);
         }
-        var needsReviewThreshold = effective?.NeedsReviewThreshold ?? options.NeedsReviewThreshold;
         var maxEscalationsPerPage = Math.Clamp(options.MaxOcrEscalationsPerPage, 0, 20);
         var maxEscalationsPerDoc = Math.Clamp(options.MaxOcrEscalationsPerDocument, 0, 200);
-        var escalationTarget = escalationResolver is null ? null : await escalationResolver.TryResolveAsync(provider, model, ct);
 
         async Task ProcessSliceAsync(IReadOnlyList<PendingOcrItem> slice, int priorAttempts)
         {
@@ -292,11 +298,32 @@ public sealed class VisionLlmOcrService(
                 var escalated = false;
                 string? escalationReason = null;
                 string? escalatedModel = null;
-                var needsRecovery = !validation.IsValid
-                    || raw.Warning == "Unstructured Vision OCR response"
-                    || result.Confidence < needsReviewThreshold;
-
-                if (needsRecovery)
+                if (validation.FailureReason == OcrAmountReview.Unverified)
+                {
+                    escalationReason = OcrAmountReview.Unverified;
+                    if (OcrIngestionScope.TryReserveEscalation(maxEscalationsPerPage, maxEscalationsPerDoc))
+                    {
+                        // A cache hit for the same pixels is not an independent second reading.
+                        var (second, attempted) = await TryExecuteSingleRegionAsync(
+                            verifier.Client, verifier.Provider, verifier.Model, item, bypassCache: true, cache, tenantId,
+                            accountId, usageStore, accountUsageStore, today, limit, maxCallsPerDay, visionTimeoutSec, ct,
+                            verifyAmount: true);
+                        if (attempted)
+                        {
+                            itemAttempts++;
+                            escalated = escalationTarget is not null;
+                            escalatedModel = $"{verifier.Provider}:{verifier.Model}";
+                        }
+                        result = attempted
+                            ? VerifyAmount(result, second, regionType, needsReviewThreshold)
+                            : result with { ValidationWarning = "AmountVerificationQuota" };
+                    }
+                    else
+                    {
+                        result = result with { ValidationWarning = "AmountVerificationLimit" };
+                    }
+                }
+                else if (validation.ForceNeedsReview || raw.Warning == "Unstructured Vision OCR response")
                 {
                     var triggerReason = !validation.IsValid
                         ? validation.FailureReason!
@@ -321,7 +348,7 @@ public sealed class VisionLlmOcrService(
                                 escalated = true;
                                 escalationReason = triggerReason;
                                 escalatedModel = $"{esc.Provider}:{esc.Model}";
-                                if (!escRaw.CacheHit && escVal.IsValid
+                                if (!escRaw.CacheHit && escVal.IsValid && !escVal.ForceNeedsReview
                                     && !string.IsNullOrWhiteSpace(escResult.MarkdownText)
                                     && escResult.Warning != "Unstructured Vision OCR response")
                                 {
@@ -360,6 +387,7 @@ public sealed class VisionLlmOcrService(
                     }
                 }
 
+                result = OcrQualityValidator.Apply(result, validation, needsReviewThreshold);
                 results[item.Index] = result;
                 if (telemetry is not null && item.Index < telemetry.Regions.Length)
                 {
@@ -370,13 +398,13 @@ public sealed class VisionLlmOcrService(
                         item.TaskName, item.Policy.Version, item.Policy.Hash,
                         CacheHit: result.CacheHit, Attempts: itemAttempts, Outcome: outcome,
                         ErrorMessage: outcome == "Unstructured" || !validation.IsValid ? (result.Warning ?? validation.FailureReason) : null,
-                        ValidationWarning: validation.IsValid ? null : validation.FailureReason,
+                        ValidationWarning: result.ValidationWarning,
                         Escalated: escalated,
                         EscalationReason: escalationReason,
                         EscalatedModel: escalatedModel);
                 }
 
-                if (!escalated && validation.IsValid
+                if ((!escalated || escalationReason == OcrAmountReview.Unverified) && validation.IsValid
                     && !string.IsNullOrWhiteSpace(result.MarkdownText)
                     && result.Warning != "Unstructured Vision OCR response")
                 {
@@ -388,7 +416,9 @@ public sealed class VisionLlmOcrService(
                         Model = model,
                         MarkdownText = result.MarkdownText,
                         Confidence = result.Confidence,
-                        Warning = result.Warning
+                        Warning = result.AmountVerified
+                            ? VerificationStamp(verifier.Provider, verifier.Model, needsReviewThreshold, result.MarkdownText)
+                            : result.Warning
                     }, ct);
                 }
             }
@@ -420,16 +450,20 @@ public sealed class VisionLlmOcrService(
         int limit,
         int maxCallsPerDay,
         int visionTimeoutSec,
-        CancellationToken ct)
+        CancellationToken ct,
+        bool verifyAmount = false)
     {
+        ct.ThrowIfCancellationRequested();
         if (!bypassCache)
         {
             var cached = await cache.GetAsync(tenantId, item.Hash, targetProvider, targetModel, ct);
-            if (cached is not null)
-                return (new OcrResult(cached.MarkdownText, cached.Confidence, cached.Warning, CacheHit: true), false);
+            if (cached is not null && ReadCache(cached, item.Image.SourceMeta?.RegionType, 0) is { } reusable)
+                return (reusable, false);
         }
 
-        for (var attempt = 1; attempt <= 4; attempt++)
+        // The isolated price check is already the second read. On failure, flag it for review.
+        var maxAttempts = verifyAmount ? 1 : 4;
+        for (var attempt = 1; attempt <= maxAttempts; attempt++)
         {
             try
             {
@@ -440,6 +474,10 @@ public sealed class VisionLlmOcrService(
                     return (null, false);
 
                 var messages = BuildMessages(item.Policy.Template.Body, [item.Image]);
+                if (verifyAmount)
+                    messages[1].Contents.Insert(1, new TextContent(
+                        "Read each monetary amount digit by digit from the image. Mark crossed-out amounts with ~~...~~, " +
+                        "preserve cancellation stamps and separate any active amount. Never guess obscured digits."));
                 var isTableRegion = string.Equals(item.Image.SourceMeta?.RegionType, "table", StringComparison.OrdinalIgnoreCase);
                 var effectiveTimeoutSec = isTableRegion && visionTimeoutSec >= 15
                     ? Math.Clamp(Math.Max(visionTimeoutSec, 90), 1, 300)
@@ -457,7 +495,7 @@ public sealed class VisionLlmOcrService(
                 }
                 return (ParseResponse(response.Text ?? string.Empty, 1)[0], true);
             }
-            catch (Exception ex) when (!ct.IsCancellationRequested && attempt < 4 && RetryPolicy.IsRateLimitedOrOverloaded(ex))
+            catch (Exception ex) when (!ct.IsCancellationRequested && attempt < maxAttempts && RetryPolicy.IsRateLimitedOrOverloaded(ex))
             {
                 logger?.LogWarning("OCR single-region recovery retrying ({FailureType})", FormatExceptionType(ex));
                 await RetryPolicy.DelayRateLimitAsync(ex, attempt, timeProvider, ct);
@@ -470,6 +508,44 @@ public sealed class VisionLlmOcrService(
         }
 
         return (null, true);
+    }
+
+    private static OcrResult VerifyAmount(OcrResult first, OcrResult? second, string? regionType, double threshold)
+    {
+        if (second is null || first.Warning is not null || second.Warning is not null
+            || Math.Min(first.Confidence, second.Confidence) < threshold
+            || !OcrQualityValidator.Validate(second.MarkdownText, regionType, second.Confidence, threshold).IsValid)
+            return first with { ValidationWarning = "AmountVerificationUnavailable" };
+
+        if (!OcrAmountReview.Agree(first.MarkdownText, second.MarkdownText))
+            return first with { ValidationWarning = "AmountVerificationConflict" };
+
+        return first with { AmountVerified = true };
+    }
+
+    // The region key still identifies the original input. Only the cache store sees this
+    // policy stamp, which distinguishes corroborated amounts from pre-verification OCR.
+    private static string VerificationStamp(string provider, string model, double threshold, string text)
+    {
+        var payload = FormattableString.Invariant($"{OcrQualityValidator.ValidatorVersion}|{provider}|{model}|{threshold:R}|{text}");
+        return "VerifiedAmount:" + Convert.ToHexStringLower(SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(payload)));
+    }
+
+    private static OcrResult? ReadCache(OcrCacheEntry entry, string? regionType, double threshold,
+        string? verifierProvider = null, string? verifierModel = null)
+    {
+        var validation = OcrQualityValidator.Validate(entry.MarkdownText, regionType, entry.Confidence, threshold);
+        if (!validation.IsValid || entry.Warning == "Unstructured Vision OCR response") return null;
+        var sensitive = validation.FailureReason == OcrAmountReview.Unverified;
+        if (sensitive && (verifierProvider is null || verifierModel is null || entry.Confidence < threshold ||
+            entry.Warning != VerificationStamp(verifierProvider, verifierModel, threshold, entry.MarkdownText)))
+            return null;
+
+        return new OcrResult(entry.MarkdownText, validation.AdjustedConfidence, sensitive ? null : entry.Warning, CacheHit: true)
+        {
+            AmountVerified = sensitive,
+            ForceNeedsReview = validation.ForceNeedsReview && !sensitive
+        };
     }
 
     private static bool IsEscalationImprovement(

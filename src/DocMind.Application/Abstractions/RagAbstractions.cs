@@ -44,7 +44,12 @@ public interface IQuotaService
     Task<QuotaStatus?> GetCurrentQuotaAsync(CancellationToken ct = default);
 }
 
-public sealed record OcrResult(string MarkdownText, double Confidence, string? Warning = null, bool CacheHit = false);
+public sealed record OcrResult(string MarkdownText, double Confidence, string? Warning = null, bool CacheHit = false)
+{
+    public bool AmountVerified { get; init; }
+    public bool ForceNeedsReview { get; init; }
+    public string? ValidationWarning { get; init; }
+}
 
 public interface IOcrService
 {

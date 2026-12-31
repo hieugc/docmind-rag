@@ -26,6 +26,188 @@ namespace DocMind.IntegrationTests;
 public sealed class LayoutDecoupledPdfParserTests
 {
     [Fact]
+    public async Task Stage3Manifest_TracksEffectiveOcrModelAndProvider()
+    {
+        var settings = new LiveOcrSettings();
+        var parser = new LayoutDecoupledPdfParser(new StubDetector(_ => []), new RecordingBatchOcrService(),
+            new StubRenderer(0), new ReadyPdfEngine(), new NoOpOcrPageStorage(), Options.Create(new IngestionOptions()),
+            settingsProvider: settings);
+        var first = await parser.ComputeStage3ConfigHashAsync(null);
+        settings.Value = settings.Value with { OcrModel = "other" };
+        var second = await parser.ComputeStage3ConfigHashAsync(null);
+        Assert.NotEqual(first, second);
+        settings.Value = settings.Value with { OcrProvider = "another" };
+        Assert.NotEqual(second, await parser.ComputeStage3ConfigHashAsync(null));
+    }
+
+    private sealed class LiveOcrSettings : ISystemSettingsProvider
+    {
+        public EffectiveOcrSettings Value { get; set; } = new(2000, 15, 0.25, 10, 6, 500, 0.75, 45, 1, 20, 150, 20, 4194304);
+        public ValueTask<EffectiveOcrSettings> GetCurrentAsync(CancellationToken ct = default) => ValueTask.FromResult(Value);
+        public Task<SystemSettingsSnapshot> GetSnapshotAsync(CancellationToken ct = default) => throw new NotSupportedException();
+        public Task<SystemSettingsSnapshot> UpdateAsync(SystemSettingsPatch patch, CancellationToken ct = default) => throw new NotSupportedException();
+        public Task<SystemSettingsSnapshot> ResetToDefaultsAsync(CancellationToken ct = default) => throw new NotSupportedException();
+        public void Invalidate() { }
+    }
+
+    [PostgresFact]
+    public async Task SupersededAmount_UsesIsolatedReadAndReusesVerifiedCacheOnly()
+    {
+        using var db = TestPostgresDatabase.Create();
+        var primary = new SequentialJsonChatClient(
+            """{"markdown":"~~1.850.000.000 VND~~ SUPERSEDED","confidence":0.95}""",
+            """{"markdown":"~~1.850.000.000 VND~~ ĐÃ HỦY BỎ","confidence":0.86}""",
+            """{"markdown":"~~1.950.000.000 VND~~ SUPERSEDED","confidence":0.99}""",
+            """{"markdown":"~~1.850.000.000 VND~~ SUPERSEDED","confidence":0.97}""");
+        await using var provider = AmountServices(db.ConnectionString, primary);
+        var ocr = provider.GetRequiredService<VisionLlmOcrService>();
+        var tenant = Guid.NewGuid();
+        using var document = OcrIngestionScope.Begin(Guid.NewGuid(), tenant, prompts: PromptBaselineTests.Session());
+        using var page = OcrIngestionScope.BeginPage(1);
+        OcrIngestionScope.MarkLayoutPipeline();
+        var image = new OcrPageImageData([17], "image/png", new DocumentSourceMeta(Page: 1, RegionType: "figure"));
+        var first = Assert.Single(await ocr.ExtractPageAsync([image], "invoice", false));
+        Assert.Equal(2, primary.Calls);
+        Assert.False(OcrPageProcessor.ToSegment(first, image, 1)!.NeedsReview);
+        var hit = Assert.Single(await ocr.ExtractPageAsync([image], "invoice", false));
+        Assert.True(hit.CacheHit);
+        Assert.Equal(2, primary.Calls);
+        Assert.Equal(first.MarkdownText, hit.MarkdownText);
+        Assert.False(OcrPageProcessor.ToSegment(hit, image, 1)!.NeedsReview);
+
+        // A different verifier must not inherit the previous policy's approval.
+        var reread = new SequentialJsonChatClient("""{"markdown":"SUPERSEDED 1,850,000,000 VND","confidence":0.98}""");
+        var verifier = new SequentialJsonChatClient("""{"markdown":"~~1.850.000.000 VND~~ ĐÃ HỦY BỎ","confidence":0.84}""");
+        await using var changed = AmountServices(db.ConnectionString, reread, verifier);
+        var next = changed.GetRequiredService<VisionLlmOcrService>();
+        var verified = Assert.Single(await next.ExtractPageAsync([image], "invoice", false));
+        Assert.False(verified.CacheHit);
+        Assert.False(OcrPageProcessor.ToSegment(verified, image, 1)!.NeedsReview);
+        Assert.True(Assert.Single(await next.ExtractPageAsync([image], "invoice", false)).CacheHit);
+        Assert.Equal(1, reread.Calls);
+        Assert.Equal(1, verifier.Calls);
+
+        // Legacy cache entry with the same region key, before verification was introduced.
+        using var scope = provider.CreateScope();
+        scope.ServiceProvider.GetRequiredService<MutableTenantContext>().Set(tenant, null, "System", true);
+        var cache = scope.ServiceProvider.GetRequiredService<IOcrCacheStore>();
+        var prompt = await OcrIngestionScope.Prompts!.PinAsync("ocr.vision.figure", CancellationToken.None);
+        var prefix = Encoding.UTF8.GetBytes($"ocr.vision.figure:{prompt.Version}:{prompt.Hash}:image/png:figure:");
+        var hash = Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(prefix.Concat(image.Bytes).ToArray()));
+        var entry = (await cache.GetAsync(tenant, hash, "Gemini", "gemini-test"))!;
+        Assert.NotNull(entry);
+        await cache.SetAsync(new DocMind.Domain.Entities.OcrCacheEntry
+        {
+            TenantId = tenant, Provider = entry.Provider, Model = entry.Model, ImageHash = hash,
+            MarkdownText = "~~1.950.000.000 VND~~ SUPERSEDED", Confidence = 0.95
+        });
+        var legacy = Assert.Single(await ocr.ExtractPageAsync([image], "invoice", false));
+        Assert.Equal(4, primary.Calls);
+        var disputed = OcrPageProcessor.ToSegment(legacy, image, 1)!;
+        Assert.True(disputed.NeedsReview);
+        Assert.DoesNotContain("1.950", disputed.Text);
+        Assert.DoesNotContain("1.850", disputed.Text);
+    }
+
+    [PostgresFact]
+    public async Task SupersededAmount_ConflictsAndExhaustedCapsStayFlaggedInStage3AndBatches()
+    {
+        using var db = TestPostgresDatabase.Create();
+        var primary = new SequentialJsonChatClient(
+            """[{"image":1,"markdown":"~~1.950.000.000 VND~~ SUPERSEDED","confidence":0.95},{"image":2,"markdown":"ĐÃ HỦY BỎ 2.850.000.000 VND","confidence":0.96}]""",
+            """{"markdown":"SUPERSEDED 3.850.000.000 VND","confidence":0.98}""");
+        var secondary = new SequentialJsonChatClient("""{"markdown":"~~1.850.000.000 VND~~ SUPERSEDED","confidence":0.99}""");
+        await using var provider = AmountServices(db.ConnectionString, primary, secondary, cap: 1);
+        var ocr = provider.GetRequiredService<VisionLlmOcrService>();
+        using var document = OcrIngestionScope.Begin(Guid.NewGuid(), Guid.NewGuid(), prompts: PromptBaselineTests.Session());
+        var parser = new LayoutDecoupledPdfParser(
+            new StubDetector(_ => [new LayoutRegion("figure", 10, 10, 180, 70), new LayoutRegion("figure", 10, 90, 180, 155)]),
+            ocr, new StubRenderer(0), new ReadyPdfEngine(), new NoOpOcrPageStorage(), Options.Create(new IngestionOptions()));
+        var segments = await parser.ParseAsync(new MemoryStream(CreateSinglePagePdf()), "prices.pdf");
+        Assert.Equal(1, secondary.Calls);
+        Assert.Equal(2, segments.Count);
+        Assert.All(segments, s =>
+        {
+            Assert.True(s.NeedsReview);
+            Assert.Contains("cần xác minh", s.Text);
+            Assert.DoesNotContain(".000.000", s.Text);
+        });
+        var image = new OcrPageImageData([12], "image/png", new DocumentSourceMeta(Page: 2, RegionType: "figure"));
+        var tel = new OcrBatchTelemetry(1);
+        using var batch = OcrIngestionScope.BeginBatchTelemetry(tel);
+        var result = Assert.Single(await OcrPageProcessor.ExtractAsync(ocr, [image], 2, "next", CancellationToken.None));
+        Assert.True(OcrPageProcessor.ToSegment(result, image, 2)!.NeedsReview);
+        Assert.NotNull(tel.Regions[0]!.ValidationWarning);
+        Assert.Equal(1, secondary.Calls);
+    }
+
+    [PostgresFact]
+    public async Task SupersededAmount_MalformedVerificationRefusalAndQuotaCannotClearReview()
+    {
+        using var db = TestPostgresDatabase.Create();
+        var primary = new SequentialJsonChatClient("""{"markdown":"~~1.850.000.000 VND~~ SUPERSEDED","confidence":0.99}""");
+        var secondary = new SequentialJsonChatClient("not-json", """{"markdown":"Sorry, I cannot transcribe this blurry region.","confidence":0.98}""");
+        await using var provider = AmountServices(db.ConnectionString, primary, secondary);
+        var limits = provider.GetRequiredService<IOptions<IngestionOptions>>().Value;
+        limits.MaxOcrPagesPerDay = 5;
+        limits.MaxOcrCallsPerDay = 5;
+        using var document = OcrIngestionScope.Begin(Guid.NewGuid(), Guid.NewGuid(), prompts: PromptBaselineTests.Session());
+        OcrIngestionScope.MarkLayoutPipeline();
+        var ocr = provider.GetRequiredService<VisionLlmOcrService>();
+        // Two pairs of calls, then only the primary fits in the daily budget.
+        for (byte i = 1; i <= 3; i++)
+        {
+            var image = new OcrPageImageData([i], "image/png", new DocumentSourceMeta(Page: i, RegionType: "figure"));
+            var result = Assert.Single(await OcrPageProcessor.ExtractAsync(ocr, [image], i, "prices", CancellationToken.None));
+            Assert.Equal(i == 3 ? "AmountVerificationQuota" : "AmountVerificationUnavailable", result.ValidationWarning);
+            var segment = OcrPageProcessor.ToSegment(result, image, i)!;
+            Assert.True(segment.NeedsReview);
+            Assert.DoesNotContain("1.850", segment.Text);
+        }
+        Assert.Equal(3, primary.Calls);
+        Assert.Equal(2, secondary.Calls);
+    }
+
+    [PostgresFact]
+    public async Task SupersededAmount_CancellationDuringVerificationStopsPublication()
+    {
+        using var db = TestPostgresDatabase.Create();
+        using var cancel = new CancellationTokenSource();
+        const string response = """{"markdown":"~~1.850.000.000 VND~~ SUPERSEDED","confidence":0.96}""";
+        var primary = new SequentialJsonChatClient(response);
+        var secondary = new SequentialJsonChatClient(response) { OnCall = cancel.Cancel };
+        await using var provider = AmountServices(db.ConnectionString, primary, secondary);
+        using var document = OcrIngestionScope.Begin(Guid.NewGuid(), Guid.NewGuid(), prompts: PromptBaselineTests.Session());
+        var ocr = provider.GetRequiredService<VisionLlmOcrService>();
+        var image = new OcrPageImageData([44], "image/png", new DocumentSourceMeta(Page: 1, RegionType: "figure"));
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            OcrPageProcessor.ExtractAsync(ocr, [image], 1, "prices", cancel.Token));
+        Assert.Equal(1, secondary.Calls);
+        Assert.Equal(1, primary.Calls);
+    }
+
+    private static ServiceProvider AmountServices(string connectionString, IChatClient chat, IChatClient? secondary = null, int cap = 3)
+    {
+        var services = new ServiceCollection();
+        services.AddScoped<MutableTenantContext>();
+        services.AddScoped<ITenantContext>(sp => sp.GetRequiredService<MutableTenantContext>());
+        services.AddSingleton<TimeProvider>(TimeProvider.System);
+        TestPostgresDatabase.AddPostgresStores(services, connectionString);
+        services.Configure<AiOptions>(o => { o.Provider = "Gemini"; o.ChatModel = "gemini-test"; });
+        services.Configure<AuthOptions>(_ => { });
+        services.Configure<IngestionOptions>(o =>
+        {
+            o.MaxOcrEscalationsPerPage = cap;
+            o.MaxOcrEscalationsPerDocument = cap;
+        });
+        services.AddSingleton(chat);
+        if (secondary is not null)
+            services.AddSingleton<IOcrEscalationResolver>(new StubEscalationResolver(secondary, "OpenAI", "verification-test"));
+        services.AddSingleton<VisionLlmOcrService>();
+        return services.BuildServiceProvider();
+    }
+
+    [Fact]
     public async Task ParsesRegionsWithBoundedBatchesNoiseFilteringDeduplicationBboxMappingAndPageOrder()
     {
         var page1Regions = Enumerable.Range(0, 13)
@@ -685,11 +867,13 @@ public sealed class LayoutDecoupledPdfParserTests
 
     private sealed class SequentialJsonChatClient(params string[] responses) : IChatClient
     {
+        public Action? OnCall { get; init; }
         private int _index;
         public int Calls => _index;
 
         public Task<ChatResponse> GetResponseAsync(IEnumerable<ChatMessage> messages, ChatOptions? options = null, CancellationToken cancellationToken = default)
         {
+            OnCall?.Invoke();
             var i = Interlocked.Increment(ref _index) - 1;
             var text = responses[Math.Min(i, responses.Length - 1)];
             return Task.FromResult(new ChatResponse(new ChatMessage(ChatRole.Assistant, text)));
@@ -764,6 +948,126 @@ public sealed class LayoutDecoupledPdfParserTests
         public ValueTask<(IChatClient Client, string Provider, string Model)?> TryResolveAsync(
             string primaryProvider, string primaryModel, CancellationToken ct = default)
             => ValueTask.FromResult<(IChatClient, string, string)?>((client, provider, model));
+    }
+
+    [Theory]
+    [InlineData(true, 3, 3)]
+    [InlineData(false, 3, 2)]
+    [InlineData(true, 2, 2)]
+    public async Task Stage2_SeparatesRuledFormIdentifierFromHeadingOnlyWithInkAndSpareBudget(
+        bool hasIdentifier, int limit, int expected)
+    {
+        using var bitmap = new SKBitmap(600, 800);
+        using var canvas = new SKCanvas(bitmap);
+        canvas.Clear(SKColors.White);
+        using var ink = new SKPaint { Color = SKColors.Black };
+        for (var i = 0; i < 45; i++)
+        {
+            canvas.DrawRect(60 + i * 7, 25, 2, 10, ink);
+            canvas.DrawRect(60 + i * 7, 45, 3, 10, ink);
+        }
+        canvas.DrawRect(420, 20, 2, 41, ink);
+        if (hasIdentifier)
+            for (var i = 0; i < 18; i++) canvas.DrawRect(448 + i * 6, 25, 2, 8, ink);
+        using var png = bitmap.Encode(SKEncodedImageFormat.Png, 100);
+        var detector = new StubDetector(_ =>
+        [
+            new LayoutRegion("abandon", 40, 20, 560, 62),
+            new LayoutRegion("plain_text", 40, 150, 560, 540)
+        ]);
+        var parser = new LayoutDecoupledPdfParser(detector, new RecordingBatchOcrService(),
+            new FixedBytesRenderer(png.ToArray()), new ReadyPdfEngine(), new NoOpOcrPageStorage(),
+            Options.Create(new IngestionOptions { MaxRegionsPerPage = limit }));
+        var segments = await parser.ParseAsync(new MemoryStream(CreateSinglePagePdf()), "form.pdf");
+        Assert.Equal(expected, segments.Count);
+        if (expected == 3)
+        {
+            var identifier = segments[1].SourceMeta!;
+            Assert.Equal(1, identifier.Page);
+            Assert.Equal("plain_text", identifier.RegionType);
+            Assert.InRange(identifier.Bbox![0], 279d, 282d);
+            Assert.Equal(identifier.Bbox[0], segments[0].SourceMeta!.Bbox![2]);
+        }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Stage2_RecoversTextBandsInMarginsWithOriginalLabelAndPdfCoordinates(bool upsideDown)
+    {
+        using var bitmap = new SKBitmap(600, 800);
+        using var canvas = new SKCanvas(bitmap);
+        canvas.Clear(SKColors.White);
+        if (upsideDown) canvas.RotateDegrees(180, 300, 400);
+        using var ink = new SKPaint { Color = SKColors.Black };
+        void DrawLine(int y, int glyphs)
+        {
+            for (var i = 0; i < glyphs; i++)
+            {
+                var x = 50 + i * 9;
+                canvas.DrawRect(x, y, 2, 10, ink);
+                canvas.DrawRect(x, y + 4, 6, 2, ink);
+                canvas.DrawRect(x + 4, y, 2, 8, ink);
+            }
+        }
+        canvas.DrawRect(100, 250, 400, 80, ink);
+        DrawLine(20, 40);
+        DrawLine(36, 30);
+        DrawLine(70, 9);
+        DrawLine(720, 45);
+        DrawLine(738, 50);
+        DrawLine(782, 3);
+        using var png = bitmap.Encode(SKEncodedImageFormat.Png, 100);
+        var first = true;
+        var detector = new ContentOrientationStubDetector(_ =>
+        {
+            if (upsideDown && first)
+            {
+                first = false;
+                return [];
+            }
+            return [
+                new LayoutRegion("abandon", 40, 715, 560, 755), // two-line note
+                new LayoutRegion("plain_text", 40, 200, 560, 580),
+                new LayoutRegion("abandon", 40, 15, 560, 50), // form heading with identifier
+                new LayoutRegion("abandon", 40, 65, 560, 85), // short running title
+                new LayoutRegion("abandon", 40, 775, 560, 798), // page number
+                new LayoutRegion("abandon", 40, 590, 560, 615), // blank
+                new LayoutRegion("header", 40, 15, 560, 50),
+                new LayoutRegion("footer", 40, 715, 560, 755)
+            ];
+        });
+        var folder = Directory.CreateTempSubdirectory("docmind-margin-");
+        try
+        {
+            using var provider = new ServiceCollection().BuildServiceProvider();
+            var diagnostics = new ObjectOcrPageStorage(
+                new DocMind.Infrastructure.Storage.LocalFileObjectStorage(Options.Create(new ObjectStorageOptions { LocalRoot = folder.FullName })),
+                provider.GetRequiredService<IServiceScopeFactory>(), new FileSystemOcrPageStorage(Options.Create(new OcrStorageOptions())));
+            var doc = Guid.NewGuid();
+            var tenant = Guid.NewGuid();
+            using var scope = OcrIngestionScope.Begin(doc, tenant);
+            var ocr = new RecordingBatchOcrService();
+            var parser = new LayoutDecoupledPdfParser(detector, ocr, new FixedBytesRenderer(png.ToArray()),
+                new ReadyPdfEngine(), new NoOpOcrPageStorage(), Options.Create(new IngestionOptions()), diagnostics);
+            var pdf = upsideDown ? CreateSinglePagePdf() : CreateThreePagePdf();
+            var segments = await parser.ParseAsync(new MemoryStream(pdf), "notes.pdf");
+
+            Assert.Equal(upsideDown ? 3 : 9, segments.Count);
+            Assert.All(segments.GroupBy(s => s.PageNumber), group => Assert.Equal(3, group.Count()));
+            Assert.All(segments, s => Assert.Equal("plain_text", s.SourceMeta?.RegionType));
+            Assert.Equal(upsideDown ? 357.5 : 22.5, segments[2].SourceMeta!.Bbox![1], precision: 5);
+            var page = Assert.IsType<OcrPageDiagnostics>(await diagnostics.GetPageDiagnosticsAsync(tenant, doc, 1));
+            Assert.Equal(5, page.DiscardedNoiseCount);
+            Assert.Equal([2, 1, 0], page.Regions.Select(r => r.RawIndex));
+            var note = page.RawDetections[0];
+            Assert.Equal("abandon", note.RegionType);
+            Assert.False(note.IsNoise);
+            Assert.Equal(2, note.KeptOrderIndex);
+            var json = System.Text.Json.JsonSerializer.SerializeToElement(note);
+            Assert.Equal("MarginText", json.GetProperty("ReclassificationReason").GetString());
+        }
+        finally { folder.Delete(true); }
     }
 
     [Fact]

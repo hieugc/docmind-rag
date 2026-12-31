@@ -99,23 +99,12 @@ public sealed partial class LayoutDecoupledPdfParser(ILayoutDetector detector, I
             var stageStore = stageCtx?.StageStore;
             stageCtx?.Tracker.InitializeTotalPages(totalPages);
 
-            var checkpoints = stageStore is null ? OcrIngestionScope.Checkpoints : null;
-            if (checkpoints is not null)
-            {
-                var policyPrompt = OcrIngestionScope.Prompts is { } p ? await p.PinAsync("ocr.vision", ct) : null;
-                await checkpoints.StartAsync(totalPages, new
-                {
-                    Pipeline = "LayoutDecoupledVision",
-                    policy.LayoutModelPath,
-                    policy.CropPaddingPx,
-                    policy.MaxRegionsPerBatch,
-                    policyPrompt?.Version,
-                    policyPrompt?.Hash
-                }, ct);
-            }
-
             var stage2Hash = ComputeStage2ConfigHash(policy);
             var stage3Hash = await ComputeStage3HashAsync(policy, stage2Hash, OcrIngestionScope.Prompts, ct);
+            var checkpoints = stageStore is null ? OcrIngestionScope.Checkpoints : null;
+            if (checkpoints is not null)
+                await checkpoints.StartAsync(totalPages, new { Pipeline = "LayoutDecoupledVision", stage3Hash }, ct);
+
             if (stageCtx is not null)
                 stageCtx.ResolvedStage3ConfigHash = stage3Hash;
 
@@ -196,8 +185,8 @@ public sealed partial class LayoutDecoupledPdfParser(ILayoutDetector detector, I
             limits.LayoutModelPath,
             limits.MinImageDimensionPx,
             limits.MinImageBytes,
-            ai?.Provider ?? "",
-            ai?.ChatModel ?? "",
+            effective?.OcrProvider ?? ai?.Provider ?? "",
+            effective?.OcrModel ?? ai?.ChatModel ?? "",
             ai?.BaseUrl ?? "",
             ai?.OcrEscalationProvider ?? "",
             ai?.OcrEscalationModel ?? "");

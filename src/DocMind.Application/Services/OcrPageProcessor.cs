@@ -10,7 +10,8 @@ public static class OcrPageProcessor
 
     public static ParsedSegment? ToSegment(OcrResult result, OcrPageImageData image, int pageNumber, double needsReviewThreshold = 0.75)
     {
-        var text = TextNormalizer.Normalize(result.MarkdownText);
+        result = OcrQualityValidator.Assess(result, image.SourceMeta?.RegionType, needsReviewThreshold);
+        var text = TextNormalizer.Normalize(OcrQualityValidator.IndexText(result));
         if (string.IsNullOrWhiteSpace(text) || !text.Any(char.IsLetterOrDigit)) return null;
         if (image.SourceMeta?.ExtractionMethod == DocumentTextPostProcessor.LayoutOcr)
             text = DocumentTextPostProcessor.RepairProse(text);
@@ -20,7 +21,7 @@ public static class OcrPageProcessor
                 ? $"Page {pageNumber} — {image.SourceMeta.RegionType}"
                 : $"Page {pageNumber} (OCR)";
         return new ParsedSegment(text, pageNumber, title, IsOcr: true, OcrConfidence: result.Confidence,
-            NeedsReview: result.Confidence < needsReviewThreshold, SourceMeta: image.SourceMeta ?? new DocumentSourceMeta(Page: pageNumber));
+            NeedsReview: result.ForceNeedsReview, SourceMeta: image.SourceMeta ?? new DocumentSourceMeta(Page: pageNumber));
     }
 
     public static string PromptTaskFor(string? regionType) => regionType switch

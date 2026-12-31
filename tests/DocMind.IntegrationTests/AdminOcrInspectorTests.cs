@@ -398,6 +398,92 @@ public sealed class AdminOcrInspectorTests
     }
 
     [PostgresFact]
+    public async Task SplitHeading_IdentifierRetainsItsOwnBoxAfterIndexAndPageReOcr()
+    {
+        var ocr = new ConfigurableBatchOcr(i => i switch
+        {
+            0 => "Application for a registration number",
+            1 => "OMB No. 1545-0003",
+            _ => "## Tổng giá gói thầu hiệu lực: 1.620.000.000 VND"
+        }, 0.96);
+        using var root = new DocMindWebFactory();
+        using var factory = root.WithWebHostBuilder(b => b.ConfigureTestServices(services =>
+            ReplaceWithLayoutPipeline(services, _ =>
+            [
+                new LayoutRegion("plain_text", 10, 20, 140, 50),
+                new LayoutRegion("plain_text", 140, 20, 190, 50),
+                new LayoutRegion("plain_text", 20, 100, 180, 150)
+            ], ocr)));
+        using var client = factory.CreateClient();
+        using var form = CreatePdfForm("split-header.pdf", CreateSinglePagePdf());
+        using var upload = await client.PostAsync("/api/documents", form);
+        Assert.Equal(HttpStatusCode.Accepted, upload.StatusCode);
+        var doc = await upload.Content.ReadFromJsonAsync<JsonElement>();
+        var id = doc.GetProperty("id").GetGuid();
+        var job = await WaitForJobTerminalAsync(client, doc.GetProperty("jobId").GetGuid());
+        Assert.Equal("Ready", job.GetProperty("status").GetString());
+
+        async Task CheckSourceAsync()
+        {
+            var chunks = await client.GetFromJsonAsync<JsonElement[]>($"/api/documents/{id:D}/chunks");
+            var code = Assert.Single(chunks!, c => c.GetProperty("content").GetString()!.Contains("1545-0003"));
+            Assert.Equal(1, code.GetProperty("pageNumber").GetInt32());
+            var bbox = code.GetProperty("sourceMeta").GetProperty("bbox");
+            Assert.Equal(280, bbox[0].GetDouble(), precision: 5);
+            Assert.Equal(380, bbox[2].GetDouble(), precision: 5);
+            var price = Assert.Single(chunks!, c => c.GetProperty("content").GetString()!.Contains("1.620.000.000"));
+            var priceBox = price.GetProperty("sourceMeta").GetProperty("bbox");
+            Assert.Equal(40, priceBox[0].GetDouble(), precision: 5);
+            Assert.Equal(100, priceBox[1].GetDouble(), precision: 5);
+        }
+
+        await CheckSourceAsync();
+        using var reOcr = await client.PostAsync($"/api/admin/ocr-inspector/documents/{id:D}/pages/1/re-ocr", null);
+        Assert.Equal(HttpStatusCode.OK, reOcr.StatusCode);
+        await CheckSourceAsync();
+    }
+
+    [PostgresFact]
+    public async Task SupersededAmount_InspectorKeepsRawDigitsWhileIndexedChunksRequestReviewEvenAfterReOcr()
+    {
+        var text = "~~1.950.000.000 VND~~ SUPERSEDED";
+        var ocr = new ConfigurableBatchOcr(_ => text, confidence: 0.95);
+        using var root = new DocMindWebFactory();
+        using var factory = root.WithWebHostBuilder(b => b.ConfigureTestServices(services =>
+            ReplaceWithLayoutPipeline(services, _ => [new LayoutRegion("figure", 10, 20, 180, 100)], ocr)));
+        using var client = factory.CreateClient();
+        using var form = CreatePdfForm("history.pdf", CreateSinglePagePdf());
+        var upload = await client.PostAsync("/api/documents", form);
+        Assert.Equal(HttpStatusCode.Accepted, upload.StatusCode);
+        var doc = await upload.Content.ReadFromJsonAsync<JsonElement>();
+        var docId = doc.GetProperty("id").GetGuid();
+        var job = await WaitForJobTerminalAsync(client, doc.GetProperty("jobId").GetGuid());
+        Assert.Equal("Ready", job.GetProperty("status").GetString());
+        Assert.Contains(job.GetProperty("reviewPages").EnumerateArray(), p => p.GetInt32() == 1);
+        var uri = $"/api/admin/ocr-inspector/documents/{docId:D}/pages/1";
+
+        async Task CheckAsync(string uncertain)
+        {
+            var page = await client.GetFromJsonAsync<JsonElement>(uri);
+            var region = Assert.Single(page.GetProperty("pageDiagnostics").GetProperty("regions").EnumerateArray());
+            Assert.True(region.GetProperty("needsReview").GetBoolean());
+            Assert.Equal("UnverifiedSupersededAmount", region.GetProperty("validationWarning").GetString());
+            Assert.Contains(uncertain, region.GetProperty("markdownText").GetString());
+            var chunks = await client.GetFromJsonAsync<JsonElement[]>($"/api/documents/{docId:D}/chunks");
+            var chunk = Assert.Single(chunks!);
+            Assert.True(chunk.GetProperty("needsReview").GetBoolean());
+            Assert.DoesNotContain(uncertain, chunk.GetProperty("content").GetString());
+            Assert.Contains("cần xác minh", chunk.GetProperty("content").GetString());
+        }
+
+        await CheckAsync("1.950");
+        text = "ĐÃ HỦY BỎ 1.850.000.000 VND";
+        var reOcr = await client.PostAsync(uri + "/re-ocr", null);
+        Assert.Equal(HttpStatusCode.OK, reOcr.StatusCode);
+        await CheckAsync("1.850");
+    }
+
+    [PostgresFact]
     public async Task AdminReOcrPage_HandlesMoreThan16Regions_UpdatesDiagnostics_ConsolidatesShortProse_AndMapsProviderErrorsWithout500()
     {
         var rawRegions = Enumerable.Range(0, 20)
@@ -455,7 +541,7 @@ public sealed class AdminOcrInspectorTests
         Assert.Equal(HttpStatusCode.TooManyRequests, admin429.StatusCode);
     }
 
-    private sealed class ConfigurableBatchOcr(Func<int, string> initialText) : IOcrService, IPageOcrService
+    private sealed class ConfigurableBatchOcr(Func<int, string> initialText, double confidence = 0.72) : IOcrService, IPageOcrService
     {
         public enum Behavior { Initial, ReOcrPass, ThrowTimeout, ThrowRateLimit }
         public Behavior Mode { get; set; } = Behavior.Initial;
@@ -484,7 +570,7 @@ public sealed class AdminOcrInspectorTests
 
             lock (BatchSizes) BatchSizes.Add(images.Count);
             if (Mode == Behavior.Initial)
-                return Task.FromResult<IReadOnlyList<OcrResult>>(images.Select((_, i) => new OcrResult(initialText(i), 0.72)).ToArray());
+                return Task.FromResult<IReadOnlyList<OcrResult>>(images.Select((_, i) => new OcrResult(initialText(i), confidence)).ToArray());
 
             return Task.FromResult<IReadOnlyList<OcrResult>>(images.Select((_, i) => i switch
             {

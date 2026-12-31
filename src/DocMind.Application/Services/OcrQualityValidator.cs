@@ -1,4 +1,5 @@
 using System.Text.RegularExpressions;
+using DocMind.Application.Abstractions;
 
 namespace DocMind.Application.Services;
 
@@ -14,7 +15,25 @@ public sealed record OcrValidationResult(
 /// </summary>
 public static partial class OcrQualityValidator
 {
-    public const string ValidatorVersion = "v1";
+    public const string ValidatorVersion = "v3";
+
+    internal static OcrResult Assess(OcrResult result, string? regionType, double threshold)
+        => Apply(result, Validate(result.MarkdownText, regionType, result.Confidence, threshold), threshold);
+
+    internal static OcrResult Apply(OcrResult result, OcrValidationResult check, double threshold)
+    {
+        var verified = result.AmountVerified && check.FailureReason == OcrAmountReview.Unverified;
+        return result with
+        {
+            Confidence = check.AdjustedConfidence,
+            ForceNeedsReview = result.ForceNeedsReview || check.AdjustedConfidence < threshold || (check.ForceNeedsReview && !verified),
+            ValidationWarning = result.ValidationWarning ?? (verified ? null : check.FailureReason),
+            Warning = result.Warning ?? (check.IsValid ? null : check.FailureReason)
+        };
+    }
+
+    internal static string IndexText(OcrResult result) =>
+        result.ForceNeedsReview && !result.AmountVerified ? OcrAmountReview.Mask(result.MarkdownText) : result.MarkdownText;
 
     public static OcrValidationResult Validate(
         string? markdown,
@@ -42,6 +61,9 @@ public static partial class OcrQualityValidator
         if (string.Equals(regionType, "isolate_formula", StringComparison.OrdinalIgnoreCase)
             && HasUnbalancedFormula(trimmed))
             return new(false, "UnbalancedFormula", downgraded, true);
+
+        if (OcrAmountReview.Required(trimmed))
+            return new(true, OcrAmountReview.Unverified, clamped, true);
 
         return new(true, null, clamped, clamped < needsReviewThreshold);
     }

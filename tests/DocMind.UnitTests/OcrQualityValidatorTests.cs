@@ -6,6 +6,49 @@ namespace DocMind.UnitTests;
 
 public sealed class OcrQualityValidatorTests
 {
+    [Theory]
+    [InlineData("SUPERSEDED ~~1.950.000.000 VND~~ — Giá hiệu lực 1.620.000.000 VND")]
+    [InlineData("Giá mới 1.620.000.000 VND, giá đã hủy bỏ 1.950.000.000 VND")]
+    public void SupersededAmount_MixedLineOnlyMasksCancelledNumber(string text)
+    {
+        var segment = OcrPageProcessor.ToSegment(new OcrResult(text, 0.98), new OcrPageImageData([1], "image/png"), 1)!;
+        Assert.DoesNotContain("1.950", segment.Text);
+        Assert.Contains("1.620", segment.Text);
+        Assert.True(segment.NeedsReview);
+    }
+
+    [Theory]
+    [InlineData("~~1.950.000.000 VND~~")]
+    [InlineData("Tổng giá 1,950,000,000 VND\nSUPERSEDED")]
+    [InlineData("1.950.000.000 đ\nĐÃ HỦY BỎ")]
+    [InlineData("<del>1.950.000.000</del>")]
+    [InlineData("Giá cũ bị gạch bỏ 1.950.000.000 VND")]
+    public void SupersededAmount_RequiresReviewWithoutLosingActivePrice(string old)
+    {
+        var markdown = old + "\nGiá hiệu lực 1.620.000.000 VND";
+        var check = OcrQualityValidator.Validate(markdown, "figure", 0.95, 0.75);
+        Assert.True(check.IsValid);
+        Assert.True(check.ForceNeedsReview);
+        Assert.Equal(0.95, check.AdjustedConfidence);
+        var segment = OcrPageProcessor.ToSegment(new OcrResult(markdown, 0.95),
+            new OcrPageImageData([1], "image/png", new DocumentSourceMeta(Page: 1, RegionType: "figure")), 1)!;
+        Assert.True(segment.NeedsReview);
+        Assert.DoesNotContain("950", segment.Text);
+        Assert.Contains("cần xác minh", segment.Text);
+        Assert.Contains("1.620.000.000 VND", segment.Text);
+    }
+
+    [Theory]
+    [InlineData("SUPERSEDED — 02/01/2027")]
+    [InlineData("~~bản cũ~~\nGiá hiệu lực 1.620.000.000 VND")]
+    [InlineData("Đơn giá chưa bao gồm VAT 8% là 68.500.000 VND")]
+    [InlineData("OMB No. 1545-0003")]
+    public void UnrelatedNumbers_DoNotTriggerAmountVerification(string text)
+    {
+        var check = OcrQualityValidator.Validate(text, "plain_text", 0.96, 0.75);
+        Assert.False(check.ForceNeedsReview);
+    }
+
     [Fact]
     public void Validate_DetectsRepetitionLoopTableDefectsFormulaUnbalanceAndRefusals()
     {

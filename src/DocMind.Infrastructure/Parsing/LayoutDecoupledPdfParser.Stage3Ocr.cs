@@ -172,16 +172,12 @@ public sealed partial class LayoutDecoupledPdfParser
                                 else { cacheMisses++; batchMisses++; }
 
                                 var meta = batch[i].Image.SourceMeta!;
-                                var validation = OcrQualityValidator.Validate(
-                                    rawResult.MarkdownText, meta.RegionType, rawResult.Confidence, policy.NeedsReviewThreshold);
-                                var result = validation.IsValid
-                                    ? rawResult
-                                    : rawResult with { Confidence = validation.AdjustedConfidence, Warning = rawResult.Warning ?? validation.FailureReason };
-
+                                var result = OcrQualityValidator.Assess(rawResult, meta.RegionType, policy.NeedsReviewThreshold);
+                                var indexText = OcrQualityValidator.IndexText(result);
                                 var regionOutcome = regTel?.Outcome ?? (string.IsNullOrWhiteSpace(result.MarkdownText) ? "Empty" : "Pass");
                                 if (regionOutcome == "Unstructured") { batchOutcome = "Unstructured"; batchErr ??= regTel?.ErrorMessage ?? result.Warning; }
-                                var needsReview = result.Confidence < policy.NeedsReviewThreshold || !validation.IsValid;
-                                var valWarning = regTel?.ValidationWarning ?? (validation.IsValid ? null : validation.FailureReason);
+                                var needsReview = result.ForceNeedsReview;
+                                var valWarning = result.ValidationWarning ?? regTel?.ValidationWarning;
                                 inspectedRegions[orderIdx] = inspectedRegions[orderIdx] with
                                 {
                                     BatchIndex = batchIndex,
@@ -207,10 +203,10 @@ public sealed partial class LayoutDecoupledPdfParser
                                     ? $"Page {page} — Figure {meta.FigureIndex}"
                                     : $"Page {page} — {meta.RegionType}";
                                 stage3ByOrder[orderIdx] = new Stage3SegmentData(
-                                    result.MarkdownText, page, sectionTitle, true, result.Confidence, needsReview,
+                                    indexText, page, sectionTitle, true, result.Confidence, needsReview,
                                     meta with { FigureUrl = null }, null, kept.AssetName);
                                 materialByOrder[orderIdx] = new ParsedSegment(
-                                    result.MarkdownText, page, sectionTitle, true, result.Confidence, needsReview, meta);
+                                    indexText, page, sectionTitle, true, result.Confidence, needsReview, meta);
                             }
                             batchDiagnostics.Add(new OcrBatchDiagnostic(batchIndex, Math.Max(telemetry.Attempts, batchHits == batch.Count ? 0 : 1),
                                 batchOutcome, batchHits, batchMisses, orderIndices, batchErr));

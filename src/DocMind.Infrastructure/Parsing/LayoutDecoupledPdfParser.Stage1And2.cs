@@ -137,32 +137,50 @@ public sealed partial class LayoutDecoupledPdfParser
                     var onnxMs = onnxSw.ElapsedMilliseconds;
 
                     var workImage = rotatedBitmap ?? image;
-                    detected = RescueSignalAbandonRegions(detected, workImage);
+                    var original = detected;
+                    detected = RescueSignalAbandonRegions(original, workImage);
                     var xySw = Stopwatch.StartNew();
                     var discardedNoise = detected.Count(r => r.IsNoise);
-                    var nonNoise = detected.Where(r => !r.IsNoise).ToArray();
-                    var deduped = nonNoise.Distinct().ToArray();
-                    var duplicateCount = nonNoise.Length - deduped.Length;
-                    var regions = XyCutReadingOrder.Sort(deduped);
-                    var xyCutMs = xySw.ElapsedMilliseconds;
-                    if (regions.Count > policy.MaxRegionsPerPage)
+                    var firstIndex = new Dictionary<LayoutRegion, int>();
+                    for (var i = 0; i < detected.Count; i++)
+                        if (!detected[i].IsNoise) firstIndex.TryAdd(detected[i], i);
+                    var duplicateCount = detected.Count - discardedNoise - firstIndex.Count;
+                    var ordered = XyCutReadingOrder.Sort(firstIndex.Keys.ToArray());
+                    if (ordered.Count > policy.MaxRegionsPerPage)
                         throw new InvalidDataException("Layout page exceeds region budget.");
 
-                    var orderByRegion = new Dictionary<LayoutRegion, int>(regions.Count);
-                    for (var idx = 0; idx < regions.Count; idx++) orderByRegion[regions[idx]] = idx;
-                    var rawIndexByRegion = new Dictionary<LayoutRegion, int>(deduped.Length);
-                    var seenDedup = new HashSet<LayoutRegion>();
+                    var orderByRegion = new Dictionary<LayoutRegion, int>(ordered.Count);
+                    var regions = new List<(LayoutRegion Region, int RawIndex)>(ordered.Count);
+                    var spare = policy.MaxRegionsPerPage - ordered.Count;
+                    foreach (var r in ordered)
+                    {
+                        var rawIndex = firstIndex[r];
+                        orderByRegion[r] = regions.Count;
+                        // A detector box can span a whole form heading. Keep both crops tied to
+                        // its original index, with KeptOrderIndex pointing to the first crop.
+                        if (spare > 0 && original[rawIndex].RegionType == "abandon" && r.RegionType == "plain_text"
+                            && FindHeaderCellDivider(workImage, r) is int divider)
+                        {
+                            regions.Add((r with { Right = divider }, rawIndex));
+                            regions.Add((r with { Left = divider }, rawIndex));
+                            spare--;
+                        }
+                        else regions.Add((r, rawIndex));
+                    }
+                    var xyCutMs = xySw.ElapsedMilliseconds;
                     var rawDetections = new List<OcrRawDetection>(detected.Count);
                     for (var rawIdx = 0; rawIdx < detected.Count; rawIdx++)
                     {
                         var r = detected[rawIdx];
                         var isNoise = r.IsNoise;
-                        var isDuplicate = !isNoise && !seenDedup.Add(r);
-                        if (!isNoise && !isDuplicate) rawIndexByRegion[r] = rawIdx;
+                        var isDuplicate = !isNoise && firstIndex[r] != rawIdx;
                         int? keptOrder = !isNoise && !isDuplicate && orderByRegion.TryGetValue(r, out var ord) ? ord : null;
                         var mappedRaw = MapRegionFromRotation(r, appliedRotation, image.Width, image.Height);
-                        rawDetections.Add(new OcrRawDetection(rawIdx, mappedRaw.RegionType, mappedRaw.Left, mappedRaw.Top,
-                            mappedRaw.Right, mappedRaw.Bottom, mappedRaw.Confidence, isNoise, isDuplicate, keptOrder));
+                        var rawType = original[rawIdx].RegionType;
+                        var reason = rawType == r.RegionType ? null
+                            : r.RegionType == "figure" ? "StampOrBarcode" : "MarginText";
+                        rawDetections.Add(new OcrRawDetection(rawIdx, rawType, mappedRaw.Left, mappedRaw.Top,
+                            mappedRaw.Right, mappedRaw.Bottom, mappedRaw.Confidence, isNoise, isDuplicate, keptOrder, reason));
                     }
 
                     var cropSw = Stopwatch.StartNew();
@@ -173,7 +191,7 @@ public sealed partial class LayoutDecoupledPdfParser
                     var figure = 0;
                     for (var rIdx = 0; rIdx < regions.Count; rIdx++)
                     {
-                        var region = regions[rIdx];
+                        var (region, rawIdx) = regions[rIdx];
                         var left = Math.Clamp((int)Math.Floor(region.Left) - policy.CropPaddingPx, 0, workImage.Width);
                         var top = Math.Clamp((int)Math.Floor(region.Top) - policy.CropPaddingPx, 0, workImage.Height);
                         var right = Math.Clamp((int)Math.Ceiling(region.Right) + policy.CropPaddingPx, 0, workImage.Width);
@@ -196,7 +214,6 @@ public sealed partial class LayoutDecoupledPdfParser
                         var bbox = PdfBox(stage1Region, image.Width, image.Height, geom.Left, geom.Bottom, geom.Width, geom.Height, geom.Rotation);
                         var figIndex = stage1Region.RegionType is "figure" or "table" ? ++figure : (int?)null;
                         var assetName = ObjectOcrPageStorage.AssetName(page, rIdx, "image/png");
-                        var rawIdx = rawIndexByRegion.GetValueOrDefault(region, rIdx);
                         keptRegions.Add(new Stage2KeptRegion(
                             rIdx, rawIdx, stage1Region.RegionType, stage1Region.Left, stage1Region.Top, stage1Region.Right, stage1Region.Bottom,
                             bbox, stage1Region.Confidence, figIndex, assetName, string.Empty, string.Empty, cropBytes.LongLength));
@@ -248,13 +265,12 @@ public sealed partial class LayoutDecoupledPdfParser
             var r = detected[i];
             if (!string.Equals(r.RegionType, "abandon", StringComparison.Ordinal))
                 continue;
-            if (!LooksLikeStampOrBarcode(image, r))
-                continue;
+            var type = LooksLikeStampOrBarcode(image, r) ? "figure"
+                : LooksLikeMarginText(image, r) ? "plain_text" : null;
+            if (type is null) continue;
 
             rewritten ??= detected.ToArray();
-            // Promote colored stamps (e.g. RED VERIFIED/CANCELLED) and dense vertical barcodes to figure
-            // so Vision OCR transcribes them verbatim instead of discarding them as page-number noise.
-            rewritten[i] = r with { RegionType = "figure" };
+            rewritten[i] = r with { RegionType = type };
         }
         return rewritten ?? detected;
     }
@@ -376,7 +392,7 @@ public sealed partial class LayoutDecoupledPdfParser
     {
         var modelSig = GetModelSignature(detector, policy.LayoutModelPath);
         var payload = FormattableString.Invariant(
-            $"s2|v3|{modelSig}|{policy.LayoutConfidenceThreshold:R}|{policy.CropPaddingPx}|{policy.MinImageDimensionPx}|{policy.MinImageBytes}|{policy.MaxRegionsPerPage}|{policy.RenderScalePx}|{policy.HighDpiRegionScalePx}");
+            $"s2|v5|{modelSig}|{policy.LayoutConfidenceThreshold:R}|{policy.CropPaddingPx}|{policy.MinImageDimensionPx}|{policy.MinImageBytes}|{policy.MaxRegionsPerPage}|{policy.RenderScalePx}|{policy.HighDpiRegionScalePx}");
         return HashPrefix32(payload);
     }
 

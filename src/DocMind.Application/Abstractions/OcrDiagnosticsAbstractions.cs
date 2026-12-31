@@ -12,7 +12,8 @@ public sealed record OcrRawDetection(
     double Confidence,
     bool IsNoise,
     bool IsDuplicate,
-    int? KeptOrderIndex);
+    int? KeptOrderIndex,
+    string? ReclassificationReason = null);
 
 public sealed record OcrInspectedRegion(
     int OrderIndex,

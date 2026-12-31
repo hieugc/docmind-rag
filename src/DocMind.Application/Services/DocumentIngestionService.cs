@@ -779,7 +779,7 @@ public sealed partial class DocumentIngestionService(
                 continue;
             }
 
-            var res = results[idx];
+            var res = OcrQualityValidator.Assess(results[idx], region.RegionType, needsReviewThreshold);
             var tel = idx < telemetry.Count ? telemetry[idx] : null;
             var hit = tel?.CacheHit ?? res.CacheHit;
             if (hit) cacheHits++;
@@ -796,8 +796,8 @@ public sealed partial class DocumentIngestionService(
                 Outcome = tel?.Outcome ?? (string.IsNullOrWhiteSpace(res.MarkdownText) ? "Empty" : "Pass"),
                 ErrorMessage = tel?.ErrorMessage ?? res.Warning,
                 MarkdownText = res.MarkdownText,
-                NeedsReview = res.Confidence < needsReviewThreshold || tel?.ValidationWarning is not null,
-                ValidationWarning = tel?.ValidationWarning,
+                NeedsReview = res.ForceNeedsReview,
+                ValidationWarning = res.ValidationWarning ?? tel?.ValidationWarning,
                 Escalated = tel?.Escalated ?? false,
                 EscalationReason = tel?.EscalationReason,
                 EscalatedModel = tel?.EscalatedModel
@@ -867,6 +867,15 @@ public sealed partial class DocumentIngestionService(
         if (prev.Table is not null || curr.Table is not null) return false;
         if (prev.SourceMeta?.FigureIndex is not null || curr.SourceMeta?.FigureIndex is not null) return false;
         if (prev.SourceMeta?.Xpath is not null || curr.SourceMeta?.Xpath is not null) return false;
+        // A merge retains only the first bbox. A new Markdown heading starts its own
+        // chunk, and adjoining form cells must remain citable even on rotated pages.
+        if (prev.SourceMeta?.Bbox is [var x1, var y1, var x2, var y2]
+            && curr.SourceMeta?.Bbox is [var left, var bottom, var right, var top])
+        {
+            if (curr.Text.TrimStart().StartsWith('#')) return false;
+            if (y1 == bottom && y2 == top && (x2 == left || x1 == right)) return false;
+            if (x1 == left && x2 == right && (y2 == bottom || y1 == top)) return false;
+        }
         if (IsAtomicMarkup(prev.Text) || IsAtomicMarkup(curr.Text)) return false;
         if (!SameTreePath(prev.TreePath, curr.TreePath)) return false;
         if (prev.Text.Length >= 220 && curr.Text.Length >= 220) return false;

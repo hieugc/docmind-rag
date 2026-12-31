@@ -7,6 +7,18 @@ namespace DocMind.UnitTests;
 
 public sealed class OcrTableSheetExtractorTests
 {
+    [Theory]
+    [InlineData("<table><tr><th>Mục</th><th>Giá</th></tr><tr><td>Cũ</td><td><del>1.850.000.000</del></td></tr><tr><td>Mới</td><td>1.620.000.000</td></tr></table>")]
+    [InlineData("| Mục | Giá |\n| --- | --- |\n| SUPERSEDED | 1.850.000.000 |\n| Mới | 1.620.000.000 |")]
+    public void SupersededAmount_HistoryRemainsInProseButIsExcludedFromNumericCells(string table)
+    {
+        var result = OcrTableSheetExtractor.ExtractAndBind([new ParsedSegment(table, 1, "Quote", IsOcr: true)]);
+        Assert.Contains("1.850.000.000", Assert.Single(result.Segments).Text);
+        var sheet = Assert.Single(result.Sheets);
+        Assert.DoesNotContain(sheet.Rows, r => r.Cells.Any(cell => cell.Contains("1.850.000.000")));
+        Assert.Contains(sheet.Rows, r => r.Cells.Contains("1.620.000.000"));
+    }
+
     [Fact]
     public void ExtractAndBind_HtmlTableSegment_CreatesParsedSheetAndBindsSourceMeta()
     {

@@ -66,7 +66,8 @@ public static partial class OcrTableSheetExtractor
                 var candidate = segments[i];
                 if (candidate.Table is not null
                     || !string.IsNullOrWhiteSpace(candidate.SourceMeta?.Sheet)
-                    || !TryParseTable(candidate.Text, groupCount == 1, out var rows))
+                    || !TryParseTable(candidate.IsOcr ? OcrAmountReview.Mask(candidate.Text, forCalculation: true) : candidate.Text,
+                        groupCount == 1, out var rows))
                 {
                     validGroup = false;
                     break;
