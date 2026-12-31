@@ -35,7 +35,7 @@ public sealed partial class PostgresDocumentStore
         if (hits.Count == 0)
             return new Dictionary<string, float[]>();
 
-        var now = DateTimeOffset.UtcNow;
+        var now = (timeProvider ?? TimeProvider.System).GetUtcNow();
         var touchCutoff = now - TimeSpan.FromHours(24);
         var staleHashes = hits
             .Where(h => h.LastAccessedAtUtc < touchCutoff)

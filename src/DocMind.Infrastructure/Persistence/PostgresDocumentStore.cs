@@ -12,7 +12,8 @@ public sealed partial class PostgresDocumentStore(
     ITenantContext tenantContext,
     ISystemSettingsProvider? settingsProvider = null,
     Microsoft.Extensions.Options.IOptions<DocMind.Infrastructure.Options.IngestionOptions>? ingestionOptions = null,
-    StudioAudioCache? audioCache = null) : IDocumentStore, IOcrCacheStore, IEmbeddingCacheStore, IPageChunkStore, IOcrUsageStore, IAccountUsageStore, IAccountLifecycleStore, IDocumentTreeStore, IStructuredTableStore, IAdminOcrInspectorStore
+    StudioAudioCache? audioCache = null,
+    TimeProvider? timeProvider = null) : IDocumentStore, IOcrCacheStore, IEmbeddingCacheStore, IPageChunkStore, IOcrUsageStore, IAccountUsageStore, IAccountLifecycleStore, IDocumentTreeStore, IStructuredTableStore, IAdminOcrInspectorStore
 {
     private const int MaxListResults = 500;
 
