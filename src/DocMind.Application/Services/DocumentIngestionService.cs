@@ -315,11 +315,21 @@ public sealed partial class DocumentIngestionService(
             if (extractedTables.Sheets.Count > 0)
                 sheets = sheets.Count == 0 ? extractedTables.Sheets : [.. sheets, .. extractedTables.Sheets];
         }
-        var drafts = CreateChunkDrafts(segments, builder, maxChars, overlapChars);
+        var (chunkingStrategy, adaptiveSegments) = AdaptiveStructureChunker.Prepare(fileName, segments, maxChars);
+        var drafts = CreateChunkDrafts(adaptiveSegments, builder, maxChars, overlapChars);
         if (drafts.Count == 0)
             throw new InvalidOperationException($"No extractable text found in '{fileName}'.");
 
-        doc.Nodes.AddRange(builder.Build());
+        var builtNodes = builder.Build();
+        if (builtNodes.Count > 0 && builtNodes[0].NodeType == DocumentNodeType.Document)
+        {
+            doc.Nodes.Add(AdaptiveStructureChunker.StampRootNodeMeta(builtNodes[0], chunkingStrategy));
+            for (var n = 1; n < builtNodes.Count; n++) doc.Nodes.Add(builtNodes[n]);
+        }
+        else
+        {
+            doc.Nodes.AddRange(builtNodes);
+        }
         doc.ChunkCount = drafts.Count;
 
         // Lock one concrete embedding model + signature + batch policy for the entire job so
@@ -612,10 +622,11 @@ public sealed partial class DocumentIngestionService(
         if (segments.Length == 0)
             throw new InvalidOperationException($"Re-OCR produced empty text for '{doc.FileName}' page {pageNumber}.");
 
-        var minConfidence = segments.Min(segment => segment.OcrConfidence ?? 0);
-        var needsReview = segments.Any(segment => segment.NeedsReview);
+        var (_, adaptiveReOcrSegments) = AdaptiveStructureChunker.Prepare(doc.FileName, segments, maxChars);
+        var minConfidence = adaptiveReOcrSegments.Min(segment => segment.OcrConfidence ?? 0);
+        var needsReview = adaptiveReOcrSegments.Any(segment => segment.NeedsReview);
         var tree = new DocumentTreeBuilder(doc);
-        var drafts = CreateChunkDrafts(segments, tree, maxChars, overlapChars);
+        var drafts = CreateChunkDrafts(adaptiveReOcrSegments, tree, maxChars, overlapChars);
         if (drafts.Count == 0)
             throw new InvalidOperationException($"No chunks generated after Re-OCR for page {pageNumber}.");
 

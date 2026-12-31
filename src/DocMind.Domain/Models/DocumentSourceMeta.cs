@@ -15,7 +15,10 @@ public sealed record DocumentSourceMeta(
     string? ExtractionMethod = null,
     string? RegionType = null,
     string? Category = null,
-    IReadOnlyList<string>? Tags = null)
+    IReadOnlyList<string>? Tags = null,
+    string? ChunkingStrategy = null,
+    string? ChunkingStrategyVersion = null,
+    int? EndPage = null)
 {
     private static readonly JsonSerializerOptions Options = new(JsonSerializerDefaults.Web)
     {
