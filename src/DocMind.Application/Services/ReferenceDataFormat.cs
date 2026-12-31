@@ -23,13 +23,25 @@ public static partial class ReferenceDataFormat
     public static string Format(
         IReadOnlyList<RetrievalResult> hits,
         IReadOnlyList<TruncatedSourceNotice>? truncatedSources = null, IReadOnlyList<string>? missing = null,
-        string? tableCalculation = null)
+        string? tableCalculation = null,
+        EvidenceAssessment? evidence = null)
     {
         var sb = new StringBuilder();
         sb.Append(Opening);
         if (missing is { Count: > 0 })
             sb.Append("<coverage_notice>Explicitly report missing evidence for these files. Do not infer their contents: ")
                 .Append(System.Text.Json.JsonSerializer.Serialize(missing)).Append("</coverage_notice>\n");
+        if (evidence is not null && (evidence.MissingFacts.Count > 0 || evidence.HasConflicts || evidence.HasUnindexedGap
+            || evidence.Findings.Any(f => f.Status == EvidenceFactStatus.Uncertain)))
+        {
+            sb.Append("<evidence_status>");
+            var items = evidence.Findings
+                .Where(f => f.Status != EvidenceFactStatus.Verified)
+                .Select(f => $"{f.Status} [{f.FactType}] {f.Subject}: {f.Summary}");
+            sb.Append(EscapeReservedEnvelopeTags(string.Join(" | ", items)));
+            sb.Append(" — Ground conclusions only on Verified evidence; explicitly state Missing/Uncertain items; for Conflicting items cite all source locations and do not elect a winning value.");
+            sb.Append("</evidence_status>\n");
+        }
         if (!string.IsNullOrWhiteSpace(tableCalculation))
             sb.Append("<table_calculation>").Append(EscapeReservedEnvelopeTags(tableCalculation))
                 .Append("</table_calculation>\n");
@@ -96,6 +108,7 @@ public static partial class ReferenceDataFormat
             var start = inner.TrimStart();
             return start.StartsWith("<demo_limit_notice", StringComparison.Ordinal)
                 || start.StartsWith("<coverage_notice", StringComparison.Ordinal)
+                || start.StartsWith("<evidence_status", StringComparison.Ordinal)
                 || start.StartsWith("<table_calculation", StringComparison.Ordinal) ? [] : null;
         }
 
@@ -174,10 +187,10 @@ public static partial class ReferenceDataFormat
         return map;
     }
 
-    [GeneratedRegex(@"<(/?(?:reference_data|source|context_excerpt|untrusted_history|demo_limit_notice|coverage_notice|table_calculation)\b)", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    [GeneratedRegex(@"<(/?(?:reference_data|source|context_excerpt|untrusted_history|demo_limit_notice|coverage_notice|evidence_status|table_calculation)\b)", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
     private static partial Regex ReservedEnvelopeTagRegex();
 
-    [GeneratedRegex(@"&lt;(/?(?:reference_data|source|context_excerpt|untrusted_history|demo_limit_notice|coverage_notice|table_calculation)\b)", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    [GeneratedRegex(@"&lt;(/?(?:reference_data|source|context_excerpt|untrusted_history|demo_limit_notice|coverage_notice|evidence_status|table_calculation)\b)", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
     private static partial Regex EscapedReservedEnvelopeTagRegex();
 
     [GeneratedRegex(@"<source\b([^>]*)>([\s\S]*?)</source>", RegexOptions.CultureInvariant)]

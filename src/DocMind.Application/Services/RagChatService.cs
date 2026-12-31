@@ -117,9 +117,13 @@ public sealed partial class RagChatService(
         var hits = result.Hits;
         var exact = result.Exact;
         var metrics = result.Metrics with { Provider = providerName, RewrittenQuery = effectiveQuery == request.Query ? null : effectiveQuery };
-        var truncatedSources = await ResolveTruncatedSourcesAsync(scope, hits, ct);
+        var scopedDocs = await ListScopedDocumentsSafeAsync(scope, ct);
+        var truncatedSources = TruncatedSources(scopedDocs, scope, hits);
         if (truncatedSources.Count > 0)
             metrics = metrics with { TruncatedSources = truncatedSources };
+        var evidenceAssessment = EvidenceCompletenessVerifier.Assess(request.Query, hits, scopedDocs, truncatedSources);
+        if (evidenceAssessment is not null)
+            metrics = metrics with { EvidenceAssessment = evidenceAssessment };
         var citations = BuildCitations(hits);
 
         yield return new ChatStreamEvent(
@@ -155,7 +159,7 @@ public sealed partial class RagChatService(
             var prompt = await prompts.GetAsync("chat.answer", ct);
             var promptHits = PromptEvidence(hits, result.SummaryOnly);
             var messages = BuildMessages(prompt.Body, request.Query, history, promptHits, truncatedSources, result.Missing,
-                tableCalculation);
+                tableCalculation, evidenceAssessment);
             var chatOpts = chatMaxOutputTokens is > 0 ? new ChatOptions { MaxOutputTokens = chatMaxOutputTokens } : null;
             var response = new ChatResponseStream(chatClient, ragPolicy, timeProvider, rootActivity);
             await foreach (var delta in response.ReadAsync(messages, chatOpts, citations.Count, providerName, ct))
@@ -165,6 +169,9 @@ public sealed partial class RagChatService(
             }
             metrics = response.ApplyMetrics(metrics);
         }
+
+        if (citations.Count > 0 && answerBuilder.Length > 0)
+            metrics = metrics with { ClaimGrounding = EvidenceCompletenessVerifier.VerifyAnswerClaims(answerBuilder.ToString(), citations) };
 
         var messageId = await PersistChatTurnAsync(session, request.Query, answerBuilder.ToString(), citations, metrics, ct);
         yield return new ChatStreamEvent("done", Metrics: metrics, SessionId: session?.Id, MessageId: messageId);
@@ -316,7 +323,8 @@ public sealed partial class RagChatService(
         IReadOnlyList<ChatTurn> history,
         IReadOnlyList<RetrievalResult> hits,
         IReadOnlyList<TruncatedSourceNotice>? truncatedSources = null, IReadOnlyList<string>? missing = null,
-        string? tableCalculation = null)
+        string? tableCalculation = null,
+        EvidenceAssessment? evidence = null)
     {
         var selected = new List<ChatTurn>();
         var usedTokens = 0;
@@ -345,28 +353,24 @@ public sealed partial class RagChatService(
         return
         [
             new(ChatRole.System, policy),
-            new(ChatRole.User, ReferenceDataFormat.Format(hits, truncatedSources, missing, tableCalculation)),
+            new(ChatRole.User, ReferenceDataFormat.Format(hits, truncatedSources, missing, tableCalculation, evidence)),
             new(ChatRole.User, $"<untrusted_history>\n{JsonSerializer.Serialize(selected, JsonOpts)}\n</untrusted_history>"),
             new(ChatRole.User, query)
         ];
     }
 
-    private async Task<IReadOnlyList<TruncatedSourceNotice>> ResolveTruncatedSourcesAsync(
+    private async Task<IReadOnlyList<KnowledgeDocument>> ListScopedDocumentsSafeAsync(
         RetrievalScope scope,
-        IReadOnlyList<RetrievalResult> hits,
         CancellationToken ct)
     {
-        IReadOnlyList<KnowledgeDocument> docs;
         try
         {
-            docs = await store.ListAsync(scope.NotebookId, ct);
+            return await store.ListAsync(scope.NotebookId, ct);
         }
         catch (NotSupportedException)
         {
             return [];
         }
-
-        return TruncatedSources(docs, scope, hits);
     }
 
     internal static IReadOnlyList<TruncatedSourceNotice> TruncatedSources(

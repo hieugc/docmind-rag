@@ -79,7 +79,9 @@ public sealed record RetrievalMetrics(
     long? TtftMs = null,
     long? GenerationMs = null,
     bool TableCalculationUsed = false,
-    string? ContextStrategy = null);
+    string? ContextStrategy = null,
+    EvidenceAssessment? EvidenceAssessment = null,
+    ClaimGroundingSummary? ClaimGrounding = null);
 
 public sealed record ChatStreamEvent(
     string Type,
