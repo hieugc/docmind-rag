@@ -1760,3 +1760,16 @@ git diff --cached --check
 - **Scope:** Added tenant-filtered `external_sync_sources` and `external_sync_items` tables (`ExternalSyncSource`, `ExternalSyncItem` + EF Core migration `AddExternalSyncSources`), strict per-hop SSRF validator (`ExternalUrlGuard.cs` + `SafeExternalHttpFetcher.cs` with `AllowAutoRedirect = false`, DNS IP re-validation on every redirect hop blocking loopback/RFC1918/link-local/metadata/CGNAT/ULA/multicast/IPv4-mapped IPv6, 5 MB bounded read, 15s timeout), `ExternalUrlSyncService.cs` feeding normalized HTML/Markdown through durable `DocumentIngestionService.IngestAsync` with SHA-256 idempotency, sitemap checkpoint resume (never inferring deletion from partial/interrupted crawls), explicit `AccessRevoked` (`401`/`403`, immediately dismissing doc from workspace retrieval) vs `Removed` (`404`/`410`), schedule/retention contracts (`SyncIntervalMinutes`, `RetentionDays`), and `POST /api/sync/url`, `POST /api/sync/sitemap`, `GET /api/sync/sources` endpoints (`ExternalSyncEndpoints.cs`).
 - **Red -> Green:** Added `ExternalUrlSyncTests` (failed first with `404 NotFound`; after Green verified direct + redirect-hop SSRF blocking, idempotent unchanged re-sync, `403 AccessRevoked` vs `404 Removed`, and sitemap checkpoint resume without partial deletion inference) and `ExternalUrlGuardTests` (18 IP/hostname SSRF unit cases).
 - **Verification:** `dotnet build --configuration Release` (`0` warnings), `bash scripts/ef-check.sh --build` (`0` pending model changes, idempotent SQL generated), `ExternalUrlGuardTests` (`18/18` Passed), `ExternalUrlSyncTests` (`3/3` Passed).
+
+### 01/01/2027 — Full V4 Roadmap Verification Gate (N1.1–N7)
+
+- **Value Equality Fix:** Added `SequenceEqual`-based `Equals` and `GetHashCode` on `EvidenceFactFinding` and `EvidenceAssessment` (`EvidenceModels.cs`) so JSON-deserialized `RetrievalMetrics` records compare equal by value (`V3Wave1And2ATests.GreetingAndFollowUpPersistLinkedTurnsBeforeDoneAndKeepAllStreamCitations` PASS).
+- **Full Gate (`bash scripts/verify.sh` + `bash scripts/ef-check.sh` + `bash scripts/docs-check.sh`):**
+  - `.NET Release build`: `0` warnings, `0` errors.
+  - `DocMind.UnitTests`: `284/284` Passed (`0` Failed, `0` Skipped).
+  - `DocMind.IntegrationTests` (PostgreSQL `:5434`): `424/431` Passed (`0` Failed, `7` optional external-fixture skips: 5 `ConverterFact`, 1 `MinIO`, 1 `TimeClocks`).
+  - `web/`: `eslint --max-warnings 0` PASS, `tsc --noEmit` PASS, `56/56` contract tests PASS, `pnpm build` + `pnpm build:cloudflare` PASS, `modern-web-guidance legacy-scan`: `0` findings.
+  - `cloudflare/`: `31/31` Passed.
+  - `ef-check.sh`: `0` pending model changes, `2,026`-line idempotent SQL generated.
+  - `docs-check.sh`: `18` docs scanned, `0` errors.
+- **Residual / Live Acceptance Note:** All automated tests above used deterministic fakes on PostgreSQL (zero live AI API calls). Live model acceptance against the freshly generated 29-file V4 corpus (`test-corpus/notebooks-v4/`) remains ready for explicit live run.
