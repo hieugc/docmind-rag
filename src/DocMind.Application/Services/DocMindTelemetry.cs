@@ -16,6 +16,12 @@ public static class DocMindTelemetry
     public static readonly Counter<long> QuotaRejected =
         Meter.CreateCounter<long>("docmind.quota.rejected");
 
+    public static readonly Counter<long> RerankerFallback =
+        Meter.CreateCounter<long>("docmind.reranker.fallback");
+
+    public static readonly Counter<long> RetryLogDropped =
+        Meter.CreateCounter<long>("docmind.retry_log.dropped");
+
     public static readonly Histogram<double> RetrievalDurationMs =
         Meter.CreateHistogram<double>("docmind.retrieval.duration_ms", "ms");
 

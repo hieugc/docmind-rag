@@ -300,7 +300,8 @@ public static class DependencyInjection
             services.AddHttpClient("CrossEncoder").ConfigurePrimaryHttpMessageHandler(
                 () => new HttpClientHandler { AllowAutoRedirect = false });
             services.AddSingleton<IReranker>(sp => new HttpCrossEncoderReranker(
-                sp.GetRequiredService<IHttpClientFactory>(), endpoint, api, model, key, timeoutMs, minScore));
+                sp.GetRequiredService<IHttpClientFactory>(), endpoint, api, model, key, timeoutMs, minScore,
+                logger: sp.GetService<Microsoft.Extensions.Logging.ILogger<HttpCrossEncoderReranker>>()));
         }
         else if (provider == "llm" && !isMockChat)
         {

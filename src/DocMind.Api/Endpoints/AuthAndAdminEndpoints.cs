@@ -1,5 +1,6 @@
 using System.Security.Cryptography;
 using System.Text;
+using DocMind.Api.Telemetry;
 using DocMind.Application.Abstractions;
 using DocMind.Application.Services;
 using DocMind.Domain.Entities;
@@ -21,6 +22,7 @@ public static class AuthAndAdminEndpoints
             IOptions<ApiOptions> api,
             IWebHostEnvironment environment,
             IReranker reranker,
+            IConfiguration configuration,
             CancellationToken ct) =>
         {
             var resolvedOcr = await router.ResolveRoleSettingsAsync(AiRoutingRole.VisionOcr, ct);
@@ -44,7 +46,8 @@ public static class AuthAndAdminEndpoints
                     && !string.IsNullOrWhiteSpace(api.Value.EdgeSharedSecret)
                     && Encoding.UTF8.GetByteCount(api.Value.EdgeSharedSecret) >= 32
                     && api.Value.MaxUploadBytes is > 0 and <= 50L * 1024 * 1024,
-                rerankEnabled = reranker.IsEnabled
+                rerankEnabled = reranker.IsEnabled,
+                otlpEnabled = OtlpTelemetryExtensions.IsOtlpEnabled(configuration)
             });
         });
 

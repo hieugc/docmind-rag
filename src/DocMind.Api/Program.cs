@@ -5,6 +5,7 @@ using System.Threading.RateLimiting;
 using DocMind.Api.Endpoints;
 using DocMind.Api.Middleware;
 using DocMind.Api.Security;
+using DocMind.Api.Telemetry;
 using DocMind.Application.Abstractions;
 using DocMind.Infrastructure;
 using DocMind.Infrastructure.Options;
@@ -76,6 +77,7 @@ builder.Services.Configure<FormOptions>(o => o.MultipartBodyLengthLimit = maxUpl
 
 builder.Services.AddOpenApi();
 builder.Services.AddDocMindServices(builder.Configuration);
+builder.Services.AddOptionalOtlpTelemetry(builder.Configuration);
 var allowedOrigins = TenantAuthMiddlewareExtensions.ResolveAllowedOrigins(builder.Configuration, builder.Environment);
 
 builder.Services.AddCors(options =>
@@ -375,6 +377,10 @@ public partial class Program
         var sidecarUrl = configuration["Ingestion:PdfLayoutSidecarUrl"];
         if (!string.IsNullOrWhiteSpace(sidecarUrl))
             LocalEndpointGuard.EnsureAllowedEndpoint(true, "PdfLayoutSidecar", sidecarUrl);
+
+        var otlpEndpoint = OtlpTelemetryExtensions.ResolveOtlpEndpoint(configuration);
+        if (otlpEndpoint is not null)
+            LocalEndpointGuard.EnsureAllowedEndpoint(true, "Telemetry (OTLP)", otlpEndpoint.ToString());
     }
 
     public static void ValidateProductionSecurity(IConfiguration configuration, IHostEnvironment environment)

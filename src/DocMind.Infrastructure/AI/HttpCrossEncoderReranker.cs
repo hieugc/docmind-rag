@@ -5,11 +5,13 @@ using System.Text.Json;
 using System.Text.RegularExpressions;
 using DocMind.Application.Services;
 using DocMind.Domain.Models;
+using Microsoft.Extensions.Logging;
 
 namespace DocMind.Infrastructure.AI;
 
 public sealed partial class HttpCrossEncoderReranker(IHttpClientFactory clients, Uri endpoint, string api,
-    string? model, string? key, int timeoutMs, double? minScore = null, int maxConcurrency = 4) : IReranker
+    string? model, string? key, int timeoutMs, double? minScore = null, int maxConcurrency = 4,
+    ILogger<HttpCrossEncoderReranker>? logger = null) : IReranker
 {
     // Process-wide bulkhead matching TEI --max-batch-requests (default 4) across all concurrent users/eval/overview.
     private readonly SemaphoreSlim _bulkhead = new(Math.Clamp(maxConcurrency, 1, 64), Math.Clamp(maxConcurrency, 1, 64));
@@ -78,10 +80,27 @@ public sealed partial class HttpCrossEncoderReranker(IHttpClientFactory clients,
             or OperationCanceledException or KeyNotFoundException or FormatException or InvalidDataException or TimeoutException)
         {
             ct.ThrowIfCancellationRequested();
-            activity?.SetTag("rerank.fallback", ex.GetType().Name);
+            var reason = ClassifyFallbackReason(ex);
+            activity?.SetTag("rerank.fallback", reason);
+            DocMindTelemetry.RerankerFallback.Add(
+                1,
+                new KeyValuePair<string, object?>("reason", reason),
+                new KeyValuePair<string, object?>("api", api));
+            logger?.LogWarning(
+                "Cross-encoder reranker fallback triggered (reason={Reason}, api={Api}, elapsedMs={ElapsedMs}, candidates={CandidateCount})",
+                reason, api, clock.ElapsedMilliseconds, candidates.Count);
             return new(candidates.Take(count).ToArray(), clock.ElapsedMilliseconds, false, true);
         }
     }
+
+    private static string ClassifyFallbackReason(Exception ex) => ex switch
+    {
+        OperationCanceledException or TimeoutException => "timeout",
+        HttpRequestException => "http_error",
+        JsonException or InvalidDataException or FormatException or KeyNotFoundException => "invalid_response",
+        IOException => "io_error",
+        _ => "invalid_operation"
+    };
 
     private async Task<HttpResponseMessage> SendUnderBulkheadAsync(
         HttpClient client, HttpRequestMessage request, CancellationToken ct)

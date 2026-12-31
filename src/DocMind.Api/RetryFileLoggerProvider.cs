@@ -2,16 +2,18 @@ using System.Diagnostics;
 using System.Text;
 using System.Text.Json;
 using System.Threading.Channels;
+using DocMind.Application.Services;
 
 namespace DocMind.Api;
 
-// Persists only explicitly tagged, sanitized retry events; never format arbitrary log messages.
+// Persists only explicitly tagged, sanitized retry events for local diagnostics; never use as an audit log.
 public sealed class RetryFileLoggerProvider : ILoggerProvider
 {
     public const int RetryEventId = 42701;
     private const long MaxFileBytes = 10 * 1024 * 1024;
     private const int MaxLineBytes = 4096;
     private readonly string path;
+    private readonly Action<string> warningSink;
     private readonly Channel<byte[]> queue = Channel.CreateBounded<byte[]>(new BoundedChannelOptions(256)
     {
         SingleReader = true,
@@ -19,11 +21,15 @@ public sealed class RetryFileLoggerProvider : ILoggerProvider
     });
     private readonly Task writer;
     private int warned;
+    private long droppedCount;
     private int disposed;
 
-    public RetryFileLoggerProvider(string path)
+    public long DroppedCount => Volatile.Read(ref droppedCount);
+
+    public RetryFileLoggerProvider(string path, Action<string>? warningSink = null)
     {
         this.path = path;
+        this.warningSink = warningSink ?? Console.Error.WriteLine;
         writer = Task.Run(WriteLoopAsync);
     }
 
@@ -33,8 +39,8 @@ public sealed class RetryFileLoggerProvider : ILoggerProvider
     {
         if (Interlocked.Exchange(ref disposed, 1) != 0) return;
         queue.Writer.TryComplete();
-        try { if (!writer.Wait(TimeSpan.FromSeconds(2))) WarnOnce(); }
-        catch (AggregateException) { WarnOnce(); }
+        try { if (!writer.Wait(TimeSpan.FromSeconds(2))) RecordDrop("shutdown_timeout"); }
+        catch (AggregateException) { RecordDrop("shutdown_timeout"); }
     }
 
     private void Write<TState>(string category, TState state)
@@ -48,11 +54,12 @@ public sealed class RetryFileLoggerProvider : ILoggerProvider
                         fields[value.Key] = value.Value;
             var line = JsonSerializer.Serialize(new { timestampUtc = DateTimeOffset.UtcNow, category, traceId = Activity.Current?.TraceId.ToString(), fields });
             var bytes = Encoding.UTF8.GetBytes(line + Environment.NewLine);
-            if (bytes.Length > MaxLineBytes || !queue.Writer.TryWrite(bytes)) WarnOnce();
+            if (bytes.Length > MaxLineBytes) { RecordDrop("oversized"); return; }
+            if (!queue.Writer.TryWrite(bytes)) RecordDrop("queue_full");
         }
         catch (Exception ex) when (ex is JsonException or NotSupportedException or ArgumentException)
         {
-            WarnOnce();
+            RecordDrop("serialization_error");
         }
     }
 
@@ -66,20 +73,30 @@ public sealed class RetryFileLoggerProvider : ILoggerProvider
                 var directory = Path.GetDirectoryName(fullPath) ?? throw new ArgumentException("Invalid log path.");
                 Directory.CreateDirectory(directory);
                 await using var stream = new FileStream(fullPath, FileMode.Append, FileAccess.Write, FileShare.Read, 4096, useAsync: true);
-                if (stream.Length + bytes.Length > MaxFileBytes) { WarnOnce(); continue; }
+                if (stream.Length + bytes.Length > MaxFileBytes) { RecordDrop("file_limit"); continue; }
                 await stream.WriteAsync(bytes);
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
             {
-                WarnOnce();
+                RecordDrop("io_error");
             }
         }
     }
 
-    private void WarnOnce()
+    private void RecordDrop(string reason)
     {
+        var total = Interlocked.Increment(ref droppedCount);
+        DocMindTelemetry.RetryLogDropped.Add(1, new KeyValuePair<string, object?>("reason", reason));
         if (Interlocked.Exchange(ref warned, 1) != 0) return;
-        try { Console.Error.WriteLine("Retry log unavailable, full, or saturated; some events were dropped."); }
+        try
+        {
+            warningSink(JsonSerializer.Serialize(new
+            {
+                @event = "retry_log_dropped",
+                reason,
+                droppedCount = total
+            }));
+        }
         catch (Exception ex) when (ex is IOException or ObjectDisposedException) { }
     }
 
