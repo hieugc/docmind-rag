@@ -1567,8 +1567,30 @@ Sau khi sửa TTL, chạy `bash scripts/verify.sh backend` riêng trên mã tíc
 | 4 | `9d7d684` | Lưu lượt chat trước `done`, liên kết tin nhắn, chỉ số trích dẫn, điểm và giới hạn 24/128 nguồn | 83 / 163 | 83 / 163 | 239 / 377 |
 | 5 | `fdc6f2e` | TTFT, xả bộ lọc, token cache, tối đa 4 lần mở stream, hết thời gian, lỗi và hủy giữa luồng | 83 / 165 | 83 / 165 | 239 / 379 |
 | 6 | `e9d9c65` | Suy luận theo cột, thứ tự bằng chứng, giới hạn 6.000/1.000 ký tự, metadata gốc và vector theo lô | 86 / 167 | 86 / 167 | 242 / 381 |
+| 7 | `afe0a8f` | Tách test tích hợp thành [nhập liệu](../tests/DocMind.IntegrationTests/V3Wave1And2ATests.Ingestion.cs) (8), [tổng quan và chat](../tests/DocMind.IntegrationTests/V3Wave1And2ATests.Overview.cs) (12) và [hợp nhất bảng](../tests/DocMind.IntegrationTests/V3Wave1And2ATests.TableFusion.cs) (5) | 86 / 167 | 86 / 167 | 242 / 381 |
+
+- Bộ lọc riêng V3 đạt 10 đơn vị và 15 tích hợp ở mốc gốc, sau bổ sung đạt 16 và 25, không lỗi hoặc bỏ qua. Sau khi tách bộ đọc ô và trước khi tách tóm tắt, 48 ca đơn vị liên quan đều đạt.
+- Kết quả cuối đợt 6 là mốc ngay trước đợt 7. Danh sách 25 tên test tích hợp đã sắp xếp khớp trước và sau, gồm đủ 15 ca gốc. Cả hai lần chạy riêng đều đạt 25/25. Liệt kê lại test trên bản Release sau khi sửa TTL vẫn khớp 25/25 tên. Kiểm tra thêm bằng Python xác nhận giữ nguyên nội dung các hàm, thuộc tính và assertion khi chia file. Áp lại lần lượt bảy bản thay đổi trong thư mục tạm tái tạo đúng từng byte của cả 17 file mã và test.
+- Ca mới cho KRW ban đầu kỳ vọng `1250` và thất bại trên mã trước đợt 6. Cùng chuỗi `1.250` ở cột chỉ có một dấu chấm và không có bằng chứng phân nhóm khác, VND và JPY cho `1250`, KRW cho `1.25`. [Danh sách tiền tệ FX](../src/DocMind.Application/Services/QuoteCurrencyConversion.cs#L11) chưa có KRW. Ca mới ghi nhận đúng kết quả quan sát được. Giữ nguyên quy tắc nghiệp vụ và các test có sẵn.
+- Đã kiểm tra phiên mới và phiên đang dùng. [Luồng công khai](../src/DocMind.Application/Services/RagChatService.cs#L84) luôn lấy hoặc tạo phiên trước khi ghi. Nhánh phòng vệ khi phiên rỗng được giữ nguyên và chưa được gọi trực tiếp trong test. Chưa đánh giá với mô hình thật.
+
+#### Đối chiếu với mã gốc trước và sau khi sửa TTL
+
+Tạo bản sao tạm bằng `git archive 266ad54 DocMind.slnx src tests docs/benchmarks/multiformat-13-cases.json`, dùng cùng bộ test V3 cuối đợt 7 cho hai phiên bản. Chạy hai lệnh lọc `V3Wave1And2A` bên dưới với `--results-directory "$w" --logger "trx;LogFileName=parity-$v-$group.trx"` cho từng bản và dự án kiểm thử. Cả 16 ca đơn vị và 25 ca tích hợp đều trùng tên, dữ liệu Theory và kết quả đạt trong TRX. Không có ca lỗi hoặc bỏ qua.
+
+Chạy thêm 25 ca tích hợp trên mỗi bản với bộ ghi tạm trong bản sao test. Mã ứng dụng của hai bản khớp lần lượt với 237 file `src` tại `266ad54` và 242 file `src` sau đợt 7. Không đưa bộ ghi vào dự án. Đối chiếu theo từng yêu cầu, thay GUID ngẫu nhiên bằng mã theo thứ tự xuất hiện và chỉ so sự hiện diện của số đo thời gian. Giữ thứ tự sự kiện và nguồn trong mỗi lượt.
+
+- Khớp 37/37 lượt hỏi, với 37 sự kiện `citations`, 131 trích dẫn, 42 sự kiện `token` và 32 sự kiện `done`. Năm kịch bản lỗi hoặc hủy chủ ý đều dừng trước `done`.
+- Các thông điệp gửi mô hình giả, điểm nguồn, chiến lược, cờ fallback và số lần gọi khớp nhau. Ghi nhận 26 lần `chat.answer`, 18 lần gọi mô hình cho Planner, 12 lần gọi công cụ bảng, 16 lần tìm theo nhánh, 9 lần rerank và 14 lần mở stream trong các ca mô phỏng provider.
+- Lặp lại 25 ca tích hợp với bản chỉ sửa TTL tại `64d9210` và bản có cả bảy đợt. Cả hai đều đạt 25/25. Khớp 37/37 lượt hỏi với mốc gốc. SHA-256 của cả bốn bộ kết quả sau chuẩn hóa cùng bằng `f7ba42837b12d468377df2916cd4a20242654da0d34d5cbc08ced056a6d05824`.
+
+#### Đối chiếu kiểm tra toàn backend
+
+Trước khi sửa TTL, bản sau đợt 1 đạt 237 đơn vị và 372 tích hợp, bản sau đợt 7 đạt 242 đơn vị và 380 tích hợp. Cả hai lần đều có 0 cảnh báo và 0 lỗi build, 1 lỗi TTL như mốc gốc, 7 ca bỏ qua và mã thoát 1. Sau khi sửa, bản cuối chạy trong thư mục làm việc chính đạt 242 đơn vị và 381 tích hợp, 0 ca lỗi và 7 ca bỏ qua.
 
 Tên bảy ca tùy chọn bị bỏ qua khớp với mốc gốc trong mọi lần chạy toàn backend. MinIO thiếu cấu hình kiểm thử (1), `ConverterFact` cần tệp DOC và công cụ chuyển đổi (1 nhập liệu, 2 PDF thích ứng, 2 vùng PDF), TimeClocks cần PDF mẫu cục bộ (1). Không bỏ qua ca PostgreSQL.
+
+Đối chiếu Git với mốc đầu phiên xác nhận 17 file mã và test thuộc bảy đợt, hai file của bản sửa TTL và bản ghi trong `docs/walkthrough.md`. Giữ riêng các thay đổi có sẵn. `git diff --check` và `git diff --cached --check` đạt. `bash scripts/docs-check.sh` quét 18 tài liệu, có 0 lỗi và 3 cảnh báo cũ về các endpoint chưa có trong Feature Map của `AGENTS.md`.
 
 #### Lệnh kiểm tra V3
 
@@ -1595,6 +1617,7 @@ dotnet test tests/DocMind.IntegrationTests --configuration Release --filter "$in
 
 dotnet test tests/DocMind.UnitTests --configuration Release --filter 'FullyQualifiedName~V3Wave1And2A|FullyQualifiedName~OcrTableSheetExtractorTests|FullyQualifiedName~DocumentTreeTests'
 dotnet test tests/DocMind.IntegrationTests --configuration Release --list-tests --filter 'FullyQualifiedName~V3Wave1And2A'
+dotnet test tests/DocMind.IntegrationTests --configuration Release --no-build --list-tests --filter 'FullyQualifiedName~V3Wave1And2A'
 dotnet test tests/DocMind.IntegrationTests --configuration Release --no-build --filter 'FullyQualifiedName~EmbeddingCacheTests'
 bash scripts/verify.sh backend
 git status --short --untracked-files=all
