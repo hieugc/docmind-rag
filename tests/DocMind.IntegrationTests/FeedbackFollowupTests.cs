@@ -156,12 +156,12 @@ public sealed class FeedbackFollowupTests
     private sealed class ParallelStub : IParallelRetrieval
     {
         private readonly RetrievalResult seed = new(Guid.NewGuid(), Guid.NewGuid(), "a.md", 0, "delivery terms", null, null, 0, 0, 0);
-        public Task<(IReadOnlyList<RetrievalResult> Hits, RetrievalMetrics Metrics)> SearchAsync(
+        public Task<RetrievalBranch> SearchAsync(
             string query, RetrievalScope scope, int topK, CancellationToken ct)
         {
             var hit = query == "alpha" ? seed with { VectorRanked = true, VectorScore = 0.2 }
                 : seed with { LexicalRanked = true, LexicalScore = 0.5, VectorRanked = true, VectorScore = 0.7, RerankScore = 0.8 };
-            return Task.FromResult<(IReadOnlyList<RetrievalResult>, RetrievalMetrics)>(([hit], new(0, 0, 1, "")));
+            return Task.FromResult(new RetrievalBranch([hit], new(0, 0, 1, ""), [hit]));
         }
     }
 

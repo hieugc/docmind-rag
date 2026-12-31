@@ -42,3 +42,4 @@ logs/
 
 # Local Archify receipts and browser inspection caches
 .archify/
+**/.ua/

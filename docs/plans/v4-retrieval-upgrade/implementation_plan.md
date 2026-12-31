@@ -81,6 +81,12 @@ UserFacing: true
 4. Ca có xếp hạng và đáp án nhưng tìm trượt được 0. Ca chỉ tính bảng, lấy toàn văn, tổng quan thuần hoặc từ chối không qua xếp hạng có chỉ số thứ hạng `null`. Ca không có nguồn bắt buộc được chấm riêng về từ chối. Báo mẫu số của từng chỉ số và trả `null` khi không có ca áp dụng.
 5. [Các trường cũ](../../../src/DocMind.Domain/Models/RagModels.cs#L169) có kiểu bắt buộc. Dùng trường tùy chọn mới kèm phiên bản cách tính hoặc DTO có phiên bản, giữ hợp đồng cũ. Kiểm tra [REST, SSE và tải lại báo cáo](../../../src/DocMind.Api/Endpoints/ChatAndEvalEndpoints.cs#L210) trên cả dữ liệu cũ và mới. Giao diện phải phân biệt chưa áp dụng với 0. Đối chiếu chênh lệch về `SummaryOnly` ở mục 5 của [kế hoạch refactor](../v3-backend-refactor/implementation_plan.md), thông báo nguồn thiếu và giới hạn trang giữa evaluator và chat.
 
+**Phạm vi N1.1 đã duyệt.** Dùng báo cáo JSON phiên bản 2 trong cột hiện có, không migration. Đầu vào thêm `requiredSources` với ID, phiên bản và các dữ kiện kèm vị trí. Đầu ra thêm `retrieval` ở từng ca và toàn báo cáo. Giữ các trường bắt buộc cũ, POST, SSE và chính sách quota. Khi quay lui, bản cũ có thể bỏ qua trường bổ sung. Không so các báo cáo khác phiên bản phép đo.
+
+- `Domain/Models` gồm `RagModels.cs` và `EvalRetrievalModels.cs`. Trong Application, đổi `DocumentTreeAbstractions.cs`, `RagChatService.cs`, `RagChatService.Agent.cs`, `RetrievalEvaluator.cs` và thêm `RetrievalEvaluation.cs`. Dùng riêng dữ liệu xếp hạng để chấm, giữ nguyên danh sách nguồn chat. Đối chiếu prompt của hai đường gọi.
+- Infrastructure chuyển kết quả nhánh trong `ParallelRetrieval.cs`. API kiểm tra dữ liệu trong `ChatAndEvalEndpoints.cs`. Phía web dùng các ô sẵn có trong `EvalPanel.tsx` và `evalSummary.ts` để phân biệt giá trị không áp dụng với số 0.
+- Kiểm tra qua `RetrievalEvaluationTests.cs` ở unit và integration, cập nhật kiểu trả về của fake trong `V3Wave1And2ATests.TableFusion.cs` và `FeedbackFollowupTests.cs`. Bổ sung contract web trong `web/tests/evalSummary.test.mjs`. Ghi kết quả và bộ ca đối chứng trong tài liệu V4, roadmap và walkthrough. Giữ dữ liệu gốc ngoài Git.
+
 **Ba ca nghiệm thu với K = 3.** Dùng ba báo giá giả lập A, B, C cùng SKU và đơn vị. [Ba mẫu OCR hiện có](../ocr-and-format-test-plan.md) dành cho kiểm thử trích xuất vì chúng là ba mặt hàng khác nhau.
 
 | Ca | Dữ liệu kiểm thử | Kết quả |

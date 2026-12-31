@@ -11,13 +11,13 @@ public sealed partial class V3Wave1And2ATests
     {
         public int Calls { get; private set; }
 
-        public Task<(IReadOnlyList<RetrievalResult> Hits, RetrievalMetrics Metrics)> SearchAsync(
+        public Task<RetrievalBranch> SearchAsync(
             string query, RetrievalScope scope, int topK, CancellationToken ct)
         {
             Calls++;
             Assert.Equal(5, topK);
             IReadOnlyList<RetrievalResult> hits = [query == "second" ? sixth : seventh];
-            return Task.FromResult((hits, new RetrievalMetrics(1, 0, 1, "Mock")));
+            return Task.FromResult(new RetrievalBranch(hits, new(1, 0, 1, "Mock"), hits));
         }
     }
 
@@ -131,11 +131,11 @@ public sealed partial class V3Wave1And2ATests
 
     private sealed class MixedBranches(RetrievalResult[] first, RetrievalResult[] second) : IParallelRetrieval
     {
-        public Task<(IReadOnlyList<RetrievalResult> Hits, RetrievalMetrics Metrics)> SearchAsync(
+        public Task<RetrievalBranch> SearchAsync(
             string query, RetrievalScope scope, int topK, CancellationToken ct)
         {
             var hits = query == "left" ? first : second;
-            return Task.FromResult<(IReadOnlyList<RetrievalResult>, RetrievalMetrics)>((hits, new(1, 0, hits.Length, "Mock")));
+            return Task.FromResult(new RetrievalBranch(hits, new(1, 0, hits.Length, "Mock"), hits));
         }
     }
 

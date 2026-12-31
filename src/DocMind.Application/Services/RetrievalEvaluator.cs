@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using DocMind.Application.Abstractions;
+using DocMind.Domain.Entities;
 using DocMind.Domain.Models;
 using Microsoft.Extensions.AI;
 
@@ -37,11 +38,18 @@ public sealed class RetrievalEvaluator(
         var cases = new List<EvalCaseResult>(queries.Count);
         var candidatePool = reranker.IsEnabled ? Math.Max(topK * 4, 20) : topK;
 
+        var scope = new RetrievalScope(notebookId, null, null, null);
+        var needsMetadata = pipeline == EvaluationPipeline.FullPipeline && rag is not null
+            || queries.Any(q => q.RequiredSources is { Count: > 0 });
+        IReadOnlyList<KnowledgeDocument> documents = needsMetadata ? await store.ListAsync(notebookId, ct) : [];
+        var versions = RetrievalEvaluation.Versions(documents);
+
         foreach (var item in queries)
         {
-            var scope = new RetrievalScope(notebookId, null, null, null);
+            var trace = new RetrievalTrace();
+            IReadOnlyList<TruncatedSourceNotice> truncated = [];
+            IReadOnlyList<string> missing = [];
             IReadOnlyList<RetrievalResult> evidence;
-            IReadOnlyList<RetrievalResult> hits;
             long retrievalMs;
             bool rerankedCase;
             bool fallbackCase;
@@ -54,9 +62,10 @@ public sealed class RetrievalEvaluator(
 
             if (rag is not null && pipeline == EvaluationPipeline.FullPipeline)
             {
-                var full = await rag.EvaluateFullPipelineAsync(item.Query, scope, topK, ct);
-                evidence = full.Hits;
-                hits = full.Hits;
+                var full = await rag.EvaluateFullPipelineAsync(item.Query, scope, topK, trace, ct);
+                evidence = RagChatService.PromptEvidence(full.Hits, full.SummaryOnly);
+                truncated = RagChatService.TruncatedSources(documents, scope, evidence);
+                missing = full.Missing;
                 retrievalMs = full.Metrics.RetrievalMs;
                 rerankedCase = full.Metrics.Reranked;
                 fallbackCase = full.Metrics.RerankFallback;
@@ -71,7 +80,7 @@ public sealed class RetrievalEvaluator(
             {
                 var retrieved = await rag.RetrieveAsync(item.Query, scope, topK, ct, pipeline);
                 evidence = retrieved.Hits;
-                hits = retrieved.Ranked;
+                trace.Record("search_documents", evidence, retrieved.Ranked);
                 retrievalMs = retrieved.Metrics.RetrievalMs;
                 rerankedCase = retrieved.Metrics.Reranked;
                 fallbackCase = retrieved.Metrics.RerankFallback;
@@ -88,17 +97,15 @@ public sealed class RetrievalEvaluator(
                 var reranked = pipeline is EvaluationPipeline.Default or EvaluationPipeline.TreeRerank
                     ? await reranker.RerankAsync(item.Query, rawHits, topK, ct)
                     : new RerankOutcome(rawHits.Take(topK).ToArray(), 0, false, false);
-                hits = evidence = reranked.Results;
+                evidence = reranked.Results;
+                trace.Record("search_documents", evidence, reranked.Results);
                 retrievalMs = sw.ElapsedMilliseconds;
                 rerankedCase = reranked.Reranked;
                 fallbackCase = reranked.FallbackUsed;
-                abstainedCase = reranked.CutoffApplied && hits.Count == 0;
+                abstainedCase = reranked.CutoffApplied && evidence.Count == 0;
                 topRerankScore = reranked.TopScore;
                 filteredByCutoffCount = reranked.FilteredCount;
             }
-            var rank = FindFirstMatchingRank(hits, item.ExpectedSourceFile, item.ExpectedKeywords);
-            var hitAtK = rank > 0;
-            var rr = hitAtK ? 1.0 / rank : 0.0;
 
             GroundingEvaluation? evaluation = null;
             double? answerRelevancy = null;
@@ -106,7 +113,7 @@ public sealed class RetrievalEvaluator(
             if (abstainedCase)
             {
                 evaluation = new GroundingEvaluation(null, GroundingStatuses.Refusal);
-                evaluatedAnswer = "I could not find relevant information with sufficient confidence in the selected sources.";
+                evaluatedAnswer = RagChatService.BuildDeterministicAbstentionMessage(item.Query, truncated);
             }
             else if (precomputedAnswer is not null)
             {
@@ -138,7 +145,7 @@ public sealed class RetrievalEvaluator(
                         try
                         {
                             var response = await chat.GetResponseAsync(
-                                RagChatService.BuildMessages(prompt.Body, item.Query, [], evidence, tableCalculation: tableCalculation),
+                                RagChatService.BuildMessages(prompt.Body, item.Query, [], evidence, truncated, missing, tableCalculation),
                                 chatOptions, answerDeadline.Token);
                             rawAnswer = response.Text ?? "";
                             break;
@@ -188,14 +195,21 @@ public sealed class RetrievalEvaluator(
                 }
             }
 
+            bool? refused = evaluation?.Status switch
+            {
+                GroundingStatuses.Refusal when evaluatedAnswer is { Length: > 0 and <= 12000 } => true,
+                GroundingStatuses.Scored or GroundingStatuses.NoClaims => false,
+                _ => null
+            };
+            var measured = new RetrievalEvaluation(item, topK, versions).Score(trace, evidence, refused);
             var scores = evaluation?.Scores;
             var caseResult = new EvalCaseResult(
                 Query: item.Query,
                 ExpectedSourceFile: item.ExpectedSourceFile,
-                HitAtK: hitAtK,
-                ReciprocalRank: Math.Round(rr, 4),
+                HitAtK: measured.Ranking?.HitAtK ?? false,
+                ReciprocalRank: Math.Round(measured.Ranking?.RrAtK ?? 0, 4),
                 RetrievalMs: retrievalMs,
-                TopSources: hits.Select(h => h.FileName).Distinct().ToList(),
+                TopSources: trace.Direct(topK)?.Select(h => h.FileName).Distinct().ToList() ?? [],
                 FaithfulnessScore: scores?.FaithfulnessScore,
                 CitationAccuracy: scores?.CitationAccuracy,
                 Reranked: rerankedCase,
@@ -209,18 +223,14 @@ public sealed class RetrievalEvaluator(
                 Abstained: abstainedCase,
                 FilteredByCutoffCount: filteredByCutoffCount > 0 ? filteredByCutoffCount : null,
                 Tier: tier,
-                AnswerRelevancy: answerRelevancy);
+                AnswerRelevancy: answerRelevancy,
+                Retrieval: measured);
             cases.Add(caseResult);
             if (onProgress is not null)
                 await onProgress(new EvalCaseProgress(cases.Count, queries.Count, caseResult), ct);
         }
 
-        var recall = cases.Count == 0 ? 0 : cases.Count(c => c.HitAtK) / (double)cases.Count;
-        var rankedForMrr = pipeline == EvaluationPipeline.FullPipeline
-            ? cases.Where(c => !string.Equals(c.Tier, "FullContext", StringComparison.Ordinal)).ToList()
-            : cases;
-        var mrrSource = rankedForMrr.Count > 0 ? rankedForMrr : cases;
-        var mrr = mrrSource.Count == 0 ? 0 : mrrSource.Average(c => c.ReciprocalRank);
+        var summary = RetrievalEvaluation.Summarize(cases);
         var avgMs = cases.Count == 0 ? 0 : cases.Average(c => c.RetrievalMs);
         var judgedCases = cases.Count(c => c.FaithfulnessScore.HasValue && c.CitationAccuracy.HasValue);
         var judgeCoverage = cases.Count == 0 ? 0.0 : Math.Round(judgedCases / (double)cases.Count, 4);
@@ -228,8 +238,8 @@ public sealed class RetrievalEvaluator(
         return new EvalReport(
             TotalQueries: cases.Count,
             TopK: topK,
-            RecallAtK: Math.Round(recall, 4),
-            MeanReciprocalRank: Math.Round(mrr, 4),
+            RecallAtK: summary.RecallAtK.Value ?? 0,
+            MeanReciprocalRank: summary.MrrAtK.Value ?? 0,
             AvgRetrievalMs: Math.Round(avgMs, 2),
             Cases: cases,
             FaithfulnessScore: cases.Average(c => c.FaithfulnessScore),
@@ -240,27 +250,7 @@ public sealed class RetrievalEvaluator(
             JudgedCases: judgedCases,
             JudgeCoverage: judgeCoverage,
             CitationRecall: cases.Average(c => c.CitationRecall),
-            AnswerRelevancy: cases.Average(c => c.AnswerRelevancy));
-    }
-
-    private static int FindFirstMatchingRank(
-        IReadOnlyList<RetrievalResult> hits,
-        string expectedSourceFile,
-        IReadOnlyList<string> expectedKeywords)
-    {
-        for (var i = 0; i < hits.Count; i++)
-        {
-            var hit = hits[i];
-            var fileMatches = hit.FileName.Contains(expectedSourceFile, StringComparison.OrdinalIgnoreCase);
-            var keywordMatches = expectedKeywords.Count == 0 ||
-                expectedKeywords.Any(k => hit.Content.Contains(k, StringComparison.OrdinalIgnoreCase));
-
-            if (fileMatches && keywordMatches)
-            {
-                return i + 1;
-            }
-        }
-
-        return 0;
+            AnswerRelevancy: cases.Average(c => c.AnswerRelevancy),
+            Retrieval: summary);
     }
 }

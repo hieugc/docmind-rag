@@ -12,28 +12,30 @@ public sealed partial class RagChatService
         string Tier,
         StructuredTableAnswer? Exact,
         string? TableCalculation,
-        IReadOnlyList<string> Missing);
+        IReadOnlyList<string> Missing,
+        bool SummaryOnly);
 
     internal async Task<FullPipelineEvalOutcome> EvaluateFullPipelineAsync(
-        string query, RetrievalScope scope, int topK, CancellationToken ct)
+        string query, RetrievalScope scope, int topK, RetrievalTrace trace, CancellationToken ct)
     {
         var (fullBudget, _) = ragPolicy is null
             ? (0, (int?)null)
             : await ragPolicy.ResolveRuntimeBudgetAsync(ct);
-        var collected = await CollectAsync(query, scope, topK, fullBudget, ct);
+        var collected = await CollectAsync(query, scope, topK, fullBudget, ct, trace);
         var tier = collected.Exact is not null
             ? "ExactTable"
             : collected.Metrics.FullContextUsed
                 ? "FullContext"
                 : "AgentRetrieval";
         return new FullPipelineEvalOutcome(
-            collected.Hits, collected.Metrics, tier, collected.Exact, collected.TableCalculation, collected.Missing);
+            collected.Hits, collected.Metrics, tier, collected.Exact, collected.TableCalculation, collected.Missing, collected.SummaryOnly);
     }
 
     private sealed record Collected(IReadOnlyList<RetrievalResult> Hits, RetrievalMetrics Metrics,
         StructuredTableAnswer? Exact, IReadOnlyList<string> Missing, string? TableCalculation, bool SummaryOnly = false);
 
-    private async Task<Collected> CollectAsync(string query, RetrievalScope scope, int topK, int fullBudget, CancellationToken ct)
+    private async Task<Collected> CollectAsync(string query, RetrievalScope scope, int topK, int fullBudget, CancellationToken ct,
+        RetrievalTrace? trace = null)
     {
         using var activity = DocMindTelemetry.ActivitySource.StartActivity("retrieval.agent");
         var watch = Stopwatch.StartNew();
@@ -48,6 +50,7 @@ public sealed partial class RagChatService
                 var overview = await ReadOverviewAsync(query, scope, catalog, OverviewMode.Inventory, ct);
                 var inventory = overview.Metrics with { RetrievalMs = watch.ElapsedMilliseconds, ContextStrategy = "Overview" };
                 RecordCoverage(activity, inventory, overview.Hits.Count, 0);
+                trace?.Record("get_document_overview", PromptEvidence(overview.Hits, true));
                 return new(overview.Hits, inventory, null, [], null, SummaryOnly: true);
             }
         }
@@ -79,6 +82,7 @@ public sealed partial class RagChatService
             {
                 exact = autoExact;
                 hits.AddRange(autoExact.Evidence);
+                trace?.Record("query_tables", autoExact.Evidence);
             }
         }
 
@@ -100,6 +104,7 @@ public sealed partial class RagChatService
                 exact = await tableQuery.TryAnswerAsync(tableInput, target, ct);
                 if (exact is null) continue;
                 hits.AddRange(exact.Evidence);
+                trace?.Record(step.Tool, exact.Evidence);
                 if (automatic && intent == NotebookIntent.Ordinary) break;
             }
             else if (step.Tool == "get_document_overview" && catalog is not null)
@@ -109,6 +114,7 @@ public sealed partial class RagChatService
                 searched = true;
                 usedOverview = true;
                 hits = MergeSummaries(hits, overview.Hits).ToList();
+                trace?.Record(step.Tool, overview.Hits);
             }
             else
             {
@@ -119,8 +125,10 @@ public sealed partial class RagChatService
                 {
                     var summaries = await catalog.OverviewAsync(target, ct);
                     var matched = hits.Select(h => h.DocumentId).ToHashSet();
-                    hits = MergeSummaries(hits, summaries.Where(h => h.ContextExcerpt is not null
-                        && (matched.Count == 0 || matched.Contains(h.DocumentId))).ToArray()).ToList();
+                    var selected = summaries.Where(h => h.ContextExcerpt is not null
+                        && (matched.Count == 0 || matched.Contains(h.DocumentId))).ToArray();
+                    hits = MergeSummaries(hits, selected).ToList();
+                    if (selected.Length > 0) trace?.Record("get_document_overview", selected);
                 }
             }
         }
@@ -149,7 +157,9 @@ public sealed partial class RagChatService
                 // Rebuild from the caller's scope, never the last planner step's filter.
                 var narrowed = repairCoverage ? scope with { DocumentIds = missing, DocumentId = null } : scope;
                 var recovered = await RetrieveAsync(retry, narrowed, repairCoverage ? Math.Min(missing.Length, 15) : topK, ct);
-                AddUnique(repairCoverage ? recovered.Hits.Where(h => missing.Contains(h.DocumentId)).ToArray() : recovered.Hits);
+                var accepted = repairCoverage ? recovered.Hits.Where(h => missing.Contains(h.DocumentId)).ToArray() : recovered.Hits;
+                trace?.Recover(hits, accepted);
+                AddUnique(accepted);
                 metrics = MergeMetrics(metrics, recovered.Metrics);
                 missing = missing.Except(hits.Select(h => h.DocumentId)).ToArray();
             }
@@ -164,6 +174,7 @@ public sealed partial class RagChatService
             searched = true;
             if (fullBudget > 0 && await store.TryGetScopedFullContextAsync(target, fullBudget, ct) is { } full)
             {
+                trace?.Record("full_context", full);
                 AddUnique(full);
                 metrics = metrics with { FullContextUsed = true };
                 return;
@@ -178,32 +189,26 @@ public sealed partial class RagChatService
             if (queries.Length == 1)
             {
                 var found = await RetrieveAsync(queries[0], target, topK, ct);
+                trace?.Record(step.Tool, found.Hits, found.Ranked);
                 AddUnique(found.Hits);
                 metrics = MergeMetrics(metrics, found.Metrics);
                 return;
             }
 
-            var branchHits = new List<IReadOnlyList<RetrievalResult>>(queries.Length);
+            var branches = new List<RetrievalBranch>(queries.Length);
             if (parallel is not null)
-            {
-                var branches = await Task.WhenAll(queries.Select(q => parallel.SearchAsync(q, target, topK, ct)));
-                foreach (var branch in branches)
-                {
-                    branchHits.Add(branch.Hits);
-                    metrics = MergeMetrics(metrics, branch.Metrics);
-                }
-            }
+                branches.AddRange(await Task.WhenAll(queries.Select(q => parallel.SearchAsync(q, target, topK, ct))));
             else
-            {
                 foreach (var q in queries)
-                {
-                    var found = await RetrieveAsync(q, target, topK, ct);
-                    branchHits.Add(found.Hits);
-                    metrics = MergeMetrics(metrics, found.Metrics);
-                }
-            }
-            var fused = MultiBranchFusion.Fuse(branchHits, topK);
-            AddUnique(await ExpandFusedTablesAsync(fused, hits, target, topK, fullBudget, ct));
+                    branches.Add(await RetrieveAsync(q, target, topK, ct));
+
+            foreach (var branch in branches)
+                metrics = MergeMetrics(metrics, branch.Metrics);
+            var fused = MultiBranchFusion.Fuse(branches.Select(b => b.Hits).ToArray(), topK);
+            var expanded = await ExpandFusedTablesAsync(fused, hits, target, topK, fullBudget, ct);
+            // Fuse direct ranks separately. The evidence list can contain reordered table rows and summaries.
+            trace?.Record(step.Tool, expanded, MultiBranchFusion.Fuse(branches.Select(b => b.Ranked).ToArray(), topK));
+            AddUnique(expanded);
         }
 
         void AddUnique(IReadOnlyList<RetrievalResult> results)

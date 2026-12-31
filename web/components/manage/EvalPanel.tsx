@@ -3,7 +3,7 @@
 import { useEffect, useState } from "react";
 import { Activity, ChevronDown, MessageSquareWarning, Play, ThumbsDown, ThumbsUp } from "lucide-react";
 import { apiJson, apiRequest, failureFrom, jsonBody } from "@/components/workspace/api";
-import { summarizeEvalCoverage, type EvalReportData } from "./evalSummary";
+import { evalCorpusKey, evidenceLabel, outcomeLabel, retrievalScores, summarizeEvalCoverage, type EvalReportData } from "./evalSummary";
 
 interface EvalRun {
   id: string;
@@ -47,12 +47,8 @@ function runLabel(run: EvalRun) {
   return run.rerankEnabled ? "Default · reranker enabled" : "Default";
 }
 
-function corpus(run: EvalRun) {
-  return JSON.stringify([run.topK, run.report?.cases.map((item) => [item.query, item.expectedSourceFile])]);
-}
-
 function comparableProviders(runs: EvalRun[], reference: EvalRun) {
-  const matched = runs.filter((run) => run.report?.pipeline === reference.report?.pipeline && corpus(run) === corpus(reference));
+  const matched = runs.filter((run) => run.report?.pipeline === reference.report?.pipeline && evalCorpusKey(run) === evalCorpusKey(reference));
   return matched.filter((run, index) => matched.findIndex((other) => other.provider === run.provider
     && other.report?.chatModel === run.report?.chatModel && other.report?.embeddingModel === run.report?.embeddingModel) === index);
 }
@@ -179,9 +175,21 @@ export function EvalPanel() {
   const active = latest?.report?.rerankedCases;
   const fallback = latest?.report?.rerankFallbackCases;
   const selectedIds = Object.keys(selectedFeedback);
+  const scores = retrievalScores(latest);
+  const metrics = latest?.report?.retrieval;
   const cards: { label: string; value: string; scored?: number; detail?: string; warn?: boolean }[] = [
-    { label: `Recall@${latest?.topK ?? 5}`, value: percent(latest?.recallAtK) },
-    { label: "MRR", value: fixed(latest?.meanReciprocalRank) },
+    {
+      label: `Recall@${latest?.topK ?? 5}`,
+      value: percent(scores.recall),
+      scored: metrics?.recallAtK.count,
+      detail: metrics ? `Final sources ${percent(metrics.sourceCoverage.value)} · Facts ${percent(metrics.factCoverage.value)}` : undefined,
+    },
+    {
+      label: metrics ? `MRR@${latest.topK}` : "MRR",
+      value: fixed(scores.mrr),
+      scored: metrics?.mrrAtK.count,
+      detail: metrics ? `Recovery ${percent(metrics.recoveryCoverage.value)} · Refusals ${percent(metrics.refusalAccuracy.value)}` : undefined,
+    },
     {
       label: "Faithfulness (LLM-as-Judge)",
       value: percent(latest?.faithfulnessScore),
@@ -241,7 +249,7 @@ export function EvalPanel() {
         <h2 className="text-base font-semibold">Retrieval &amp; Reranking Pipeline Comparison</h2>
         <div className="mt-3 grid gap-3 lg:grid-cols-4">
           {PIPELINES.map((item) => {
-            const matched = benchmark ? runs.find((run) => run.report?.pipeline === item.id && corpus(run) === corpus(benchmark)) : undefined;
+            const matched = benchmark ? runs.find((run) => run.report?.pipeline === item.id && evalCorpusKey(run) === evalCorpusKey(benchmark)) : undefined;
             return <article key={item.id} className={`min-w-0 rounded-xl border bg-ws-rail p-3 ${item.id === "TreeRerank" || item.id === "FullPipeline" ? "border-indigo-500/70" : "border-ws-line"}`}>
               <h3 className="text-sm font-medium">{item.label}</h3>
               <p className="mt-1 text-xs leading-relaxed text-ws-muted">{item.detail}</p>
@@ -249,8 +257,8 @@ export function EvalPanel() {
                 <p className="mt-2 break-words font-mono text-[11px] text-tone-indigo">{matched.provider}{matched.report?.chatModel ? ` · ${matched.report.chatModel}` : ""}</p>
                 <dl className="mt-3 grid grid-cols-2 gap-2 border-t border-ws-line pt-2 text-xs tabular-nums">
                   {[
-                    [`Recall@${matched.topK}`, percent(matched.recallAtK)],
-                    ["MRR", fixed(matched.meanReciprocalRank)],
+                    [`Recall@${matched.topK}`, percent(retrievalScores(matched).recall)],
+                    ["MRR", fixed(retrievalScores(matched).mrr)],
                     ["Faithfulness", percent(matched.faithfulnessScore)],
                     ["Relevancy", percent(matched.report?.answerRelevancy)],
                   ].map(([name, value]) => <div key={name}><dt className="text-ws-muted">{name}</dt><dd className="mt-0.5 font-mono">{value}</dd></div>)}
@@ -352,7 +360,7 @@ export function EvalPanel() {
           {providers.map((run) => <article key={run.id} className="min-w-0 rounded-xl border border-ws-line bg-ws-rail p-3 text-xs">
             <h3 className="break-words font-medium">{run.provider}{run.report?.chatModel ? ` · ${run.report.chatModel}` : ""}</h3>
             {run.report?.embeddingModel && <p className="mt-1 break-words font-mono text-ws-muted">{run.report.embeddingModel}</p>}
-            <p className="mt-2 tabular-nums">Recall {percent(run.recallAtK)} · MRR {fixed(run.meanReciprocalRank)} · {latency(run.avgRetrievalMs)}</p>
+            <p className="mt-2 tabular-nums">Recall {percent(retrievalScores(run).recall)} · MRR {fixed(retrievalScores(run).mrr)} · {latency(run.avgRetrievalMs)}</p>
           </article>)}
         </div>
       </section>}
@@ -373,7 +381,7 @@ export function EvalPanel() {
               </span>
               <span className="min-w-0 break-words font-mono">{run.provider}{run.report?.chatModel ? ` · ${run.report.chatModel}` : ""}</span>
               <span>{runLabel(run)}</span>
-              <span className="font-mono tabular-nums">Recall {percent(run.recallAtK)} · MRR {fixed(run.meanReciprocalRank)} · {latency(run.avgRetrievalMs)}</span>
+              <span className="font-mono tabular-nums">Recall {percent(retrievalScores(run).recall)} · MRR {fixed(retrievalScores(run).mrr)} · {latency(run.avgRetrievalMs)}</span>
             </button>
             {expanded === run.id && <div className="grid gap-2 px-3 py-3 md:grid-cols-2">
               <p className="col-span-full text-xs text-ws-muted">
@@ -384,7 +392,7 @@ export function EvalPanel() {
                 <div key={index} className="rounded-lg border border-ws-line p-3 text-xs">
                   <p className="break-words font-medium">{item.query}</p>
                   <div className="mt-2 flex flex-wrap gap-x-3 gap-y-1 text-ws-muted tabular-nums">
-                    <span className={item.hitAtK ? "text-tone-emerald" : "text-tone-rose"}>{item.hitAtK ? "Hit" : "Miss"}</span>
+                    <span className={item.retrieval && !item.retrieval.ranking ? "text-ws-muted" : item.hitAtK ? "text-tone-emerald" : "text-tone-rose"}>{outcomeLabel(item)}</span>
                     {item.tier && <span className="rounded border border-ws-line px-1 font-mono text-[10px]">{item.tier}</span>}
                     <span>Faithfulness {percent(item.faithfulnessScore)}</span><span>Citation {percent(item.citationAccuracy)}</span>
                     {item.answerRelevancy != null && <span>Relevancy {percent(item.answerRelevancy)}</span>}
@@ -395,7 +403,7 @@ export function EvalPanel() {
                     <span>{latency(item.retrievalMs)}</span>
                     {(item.reranked || item.rerankFallback) && <span>{item.rerankFallback ? "Reranker fallback" : "Reranked"}</span>}
                   </div>
-                  <p className="mt-1 break-words text-[11px] text-ws-muted">Expected {item.expectedSourceFile} · Retrieved {item.topSources.join(", ") || "—"}</p>
+                  <p className="mt-1 break-words text-[11px] text-ws-muted">{evidenceLabel(item)}</p>
                 </div>
               ))}
             </div>}

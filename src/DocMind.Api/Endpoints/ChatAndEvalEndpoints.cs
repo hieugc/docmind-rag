@@ -367,9 +367,11 @@ public static class ChatAndEvalEndpoints
         var check = await quotaService.TryConsumeRequestAsync(ct);
         if (!check.Allowed) return EndpointHelpers.MapQuotaFailure(check);
 
-        if (queries is { Count: > 25 } || queries?.Any(query => query.Query.Length > 2000) == true)
+        if (queries is { Count: > 25 } || queries?.Any(q => q is null || string.IsNullOrWhiteSpace(q.Query) || q.Query.Length > 2000) == true)
             return Results.BadRequest(new { error = "Evaluation supports up to 25 cases of at most 2000 characters." });
 
+        if (queries?.Any(InvalidExpectations) == true)
+            return Results.BadRequest(new { error = "Provide distinct document IDs, positive versions and valid fact locations." });
         if (!Enum.IsDefined(pipeline) || topK is < 1 or > 10)
             return Results.BadRequest(new { error = "Choose a supported pipeline and topK between 1 and 10." });
         if (notebookId is Guid requestedNotebook && await store.GetNotebookAsync(requestedNotebook, ct) is null)
@@ -378,6 +380,20 @@ public static class ChatAndEvalEndpoints
             return Results.Conflict(new { error = "TreeRerank requires an enabled live reranker." });
 
         return null;
+    }
+
+    private static bool InvalidExpectations(EvalQuery query)
+    {
+        if (query.ExpectedKeywords.Any(string.IsNullOrWhiteSpace)) return true;
+        if (query.RequiredSources is not { } sources) return false;
+
+        var seen = new HashSet<Guid>();
+        return sources.Count > 100 || sources.Any(source =>
+            source is null || source.DocumentId == Guid.Empty || source.Version < 1 || !seen.Add(source.DocumentId)
+            || source.Facts is { Count: > 100 }
+            || source.Facts?.Any(f => f is null || string.IsNullOrWhiteSpace(f.Text) || f.Text.Length > 2000
+                || f.Page < 1 || f.Row < 1 || f.ChunkId == Guid.Empty
+                || f.Row is not null && string.IsNullOrWhiteSpace(f.Sheet)) == true);
     }
 
     private static IReadOnlyList<EvalQuery> ResolveEvalQueries(IReadOnlyList<EvalQuery>? queries)

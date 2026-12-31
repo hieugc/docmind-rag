@@ -1541,6 +1541,19 @@ Two further assertions failed during review. `MixedOverviewDoesNotEvictCalculati
 
 The 5-file overview and SS-4 row checks demonstrate the inputs sent to a scripted chat model. Live V3 answer quality remains unverified. A new phrasing outside the inventory vocabulary falls back to the planner. Layout and OCR losses, TEI benchmarking and the F5 user experience remain scheduled separately.
 
+### 31/12/2026 — Kế hoạch nâng cấp truy xuất và tích hợp
+
+- Tách riêng [kế hoạch nâng cấp sau V3 (N1–N7)](plans/v4-retrieval-upgrade/implementation_plan.md) khỏi [kế hoạch 7 đợt refactor backend](plans/v3-backend-refactor/implementation_plan.md) và cập nhật [roadmap](ROADMAP.md) tại mốc `266ad54`.
+- Bổ sung 4 chi tiết khóa hành vi cho refactor (forwarding wrapper Đợt 1, truyền chung `seen` Đợt 2, vòng đời `firstTokenCts` Đợt 5, chốt đúng `7` ca `Skipped` khi kiểm tra backend), gắn mốc tiền điều kiện Wave 2B (OCR/Layout V3), chuyển N4 sang auto-adaptive chunking, đẩy MCP chỉ đọc lên N5 và đưa OTLP exporter gọn vào N1.3.
+- Kiểm tra lại liên kết và cú pháp Markdown bằng `bash scripts/docs-check.sh` (đã thêm các file kế hoạch và `docs/ROADMAP.md` vào danh sách quét). Red không áp dụng cho thay đổi tài liệu. Chưa chạy test ứng dụng hoặc benchmark.
+
+### 31/12/2026 — Thứ tự triển khai V3 và V4 sau rà soát
+
+- [Roadmap](ROADMAP.md) ưu tiên [Wave 2B của V3](plans/v4-retrieval-upgrade/implementation_plan.md#wave-2b) và chuẩn bị [N1.1 của V4](plans/v4-retrieval-upgrade/implementation_plan.md#n1) trên chỉ mục cố định. [Refactor V3](plans/v3-backend-refactor/implementation_plan.md) có phạm vi riêng. Thay điều kiện đúng 7 ca bỏ qua ở ghi chú trước bằng đối chiếu từng ca tùy chọn theo môi trường. Mọi ca PostgreSQL đều phải chạy.
+- Đối chiếu ảnh và bản ghi OCR cũ của Q4.3 với đáp án chuẩn. Giá đã hủy 1,85 tỷ bị đọc thành 1,95 tỷ ngay khi `cacheHit=false`. Giá hiệu lực 1,62 tỷ được đọc đúng. Bổ sung tiêu chí xác minh, xử lý lại và cache. V4 tách top K khỏi bằng chứng bổ sung, tính CRAG vào giới hạn hai vòng và kiểm tra MCP không tạo notebook hay phiên.
+- `bash scripts/docs-check.sh` quét 18 tài liệu, 0 lỗi và 3 cảnh báo đã có trước khi sửa. Feature Map trong `AGENTS.md` chưa liệt kê `AdminOcrInspectorEndpoints.cs`, `AdminSettingsEndpoints.cs` và `ExchangeRateEndpoints.cs`. Kiểm tra bổ sung bằng `python3` trên hai kế hoạch và roadmap đạt 146/146 liên kết nội bộ, gồm 121 mốc dòng và 13 neo, khớp 7 đợt refactor và mức ưu tiên N1–N7. `git diff --check` đạt.
+- Chỉ sửa tài liệu. Red không áp dụng. Chưa chạy bộ test ứng dụng, benchmark hoặc thử lại với model thật. Thay đổi công thức khóa cache, nếu cần, phải được duyệt riêng theo phiên bản.
+
 ### 31/12/2026 — Đồng bộ thời điểm truy cập cache embedding
 
 Bản sửa được duyệt riêng trước khi commit bảy đợt refactor V3. [Bộ tạo embedding](../src/DocMind.Infrastructure/AI/CachingEmbeddingGenerator.cs#L64) tính mốc hết hạn từ `TimeProvider`, trong khi lần đọc trúng cache lấy giờ hệ thống để cập nhật `LastAccessedAtUtc`. Khi chạy ngày 31/12/2026, giá trị thực này mới hơn mốc hết hạn giả lập 30/12/2026. Test gọi dịch vụ giả một lần thay vì hai lần.
@@ -1693,3 +1706,9 @@ git diff --check
 git diff --cached --stat
 git diff --cached --check
 ```
+
+### 31/12/2026 — V4 N1.1 · Multi-document Recall@K, MRR@K & Evidence Coverage Separation
+
+- **Scope:** Implemented version-2 `EvalRetrievalSummary` (`RecallAtK`, `MrrAtK`, `SourceCoverage`, `FactCoverage`, `RecoveryCoverage`, `RefusalAccuracy` with `(Value, Count)` separating `null` inapplicable from `0` measured miss), per-case `requiredSources` with `(DocumentId, Version, Facts)` location checks, `RetrievalTrace` separating direct top-K ranking from tree expansion and CRAG recovery across both sequential and parallel branches, and `EvalPanel.tsx` / `evalSummary.ts` rendering. Zero DB migrations; legacy v1 eval reports remain readable.
+- **Verification:** `DOCMIND_TEST_POSTGRES=... bash scripts/verify.sh` exited `0` (`0` Release build warnings; `259/259` UnitTests; `401/408` IntegrationTests with `7` expected external-fixture skips: 5 `ConverterFact`, 1 `MinIO`, 1 `TimeClocks`; `pnpm lint` 0 errors/warnings; `tsc --noEmit` PASS; `54/54` web contract tests; `pnpm build` & `pnpm build:cloudflare` PASS; `legacy-scan`: `0` findings; Cloudflare Worker: `31/31` PASS).
+- **Live acceptance gap:** Evaluated against deterministic fakes in automated tests; live AI/TEI baseline run using the V4 corpus remains scheduled after P0/roadmap verification.

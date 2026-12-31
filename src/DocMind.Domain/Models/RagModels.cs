@@ -144,7 +144,12 @@ public sealed record EvalQuery(
     string Query,
     string ExpectedSourceFile,
     IReadOnlyList<string> ExpectedKeywords,
-    bool ExpectRefusal = false);
+    bool ExpectRefusal = false,
+    IReadOnlyList<EvalSource>? RequiredSources = null)
+{
+    public string ExpectedSourceFile { get; init; } = ExpectedSourceFile ?? "";
+    public IReadOnlyList<string> ExpectedKeywords { get; init; } = ExpectedKeywords ?? [];
+}
 
 public enum EvaluationPipeline
 {
@@ -187,7 +192,8 @@ public sealed record EvalCaseResult(
     int? FilteredByCutoffCount = null,
     Guid? FeedbackId = null,
     string? Tier = null,
-    double? AnswerRelevancy = null);
+    double? AnswerRelevancy = null,
+    EvalCaseRetrieval? Retrieval = null);
 
 public sealed record EvalReport(
     int TotalQueries,
@@ -208,4 +214,5 @@ public sealed record EvalReport(
     int? JudgedCases = null,
     double? JudgeCoverage = null,
     double? CitationRecall = null,
-    double? AnswerRelevancy = null);
+    double? AnswerRelevancy = null,
+    EvalRetrievalSummary? Retrieval = null);

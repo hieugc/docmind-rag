@@ -61,8 +61,11 @@ public interface IAgentDocumentStore
         RetrievalScope scope, bool vectorOnly, CancellationToken ct);
 }
 
+public sealed record RetrievalBranch(IReadOnlyList<RetrievalResult> Hits, RetrievalMetrics Metrics,
+    IReadOnlyList<RetrievalResult> Ranked);
+
 public interface IParallelRetrieval
 {
-    Task<(IReadOnlyList<RetrievalResult> Hits, RetrievalMetrics Metrics)> SearchAsync(
+    Task<RetrievalBranch> SearchAsync(
         string query, RetrievalScope scope, int topK, CancellationToken ct);
 }

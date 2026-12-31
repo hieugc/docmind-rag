@@ -153,10 +153,7 @@ public sealed partial class RagChatService(
             if (exact is not null)
                 tableCalculation = exact.Text;
             var prompt = await prompts.GetAsync("chat.answer", ct);
-            // Keep the original proof chunk for citations, but send just one scoped summary per file.
-            var promptHits = result.SummaryOnly
-                ? hits.Select(h => h with { Content = h.ContextExcerpt ?? h.Content, ContextExcerpt = null }).ToArray()
-                : hits;
+            var promptHits = PromptEvidence(hits, result.SummaryOnly);
             var messages = BuildMessages(prompt.Body, request.Query, history, promptHits, truncatedSources, result.Missing,
                 tableCalculation);
             var chatOpts = chatMaxOutputTokens is > 0 ? new ChatOptions { MaxOutputTokens = chatMaxOutputTokens } : null;
@@ -209,7 +206,7 @@ public sealed partial class RagChatService(
         return messageId;
     }
 
-    internal async Task<(IReadOnlyList<RetrievalResult> Hits, RetrievalMetrics Metrics, IReadOnlyList<RetrievalResult> Ranked)>
+    internal async Task<RetrievalBranch>
         RetrieveAsync(string query, RetrievalScope scope, int topK, CancellationToken ct,
             EvaluationPipeline pipeline = EvaluationPipeline.Default)
     {
@@ -268,7 +265,7 @@ public sealed partial class RagChatService(
         retrievalSw.Stop();
         DocMindTelemetry.RetrievalDurationMs.Record(retrievalSw.ElapsedMilliseconds);
         var abstained = reranked.CutoffApplied && hits.Count == 0;
-        return (hits, new RetrievalMetrics(retrievalSw.ElapsedMilliseconds, embedSw.ElapsedMilliseconds,
+        return new RetrievalBranch(hits, new RetrievalMetrics(retrievalSw.ElapsedMilliseconds, embedSw.ElapsedMilliseconds,
             hits.Count, "", reranked.RerankMs, reranked.Reranked, reranked.FallbackUsed,
             Abstained: abstained,
             TopRerankScore: topRerankScore,
@@ -307,6 +304,12 @@ public sealed partial class RagChatService(
 
     public static IReadOnlyList<Citation> BuildCitations(IReadOnlyList<RetrievalResult> hits)
         => CitationPolicy.BuildCitations(hits);
+
+    // Keep the original proof chunk for citations, but send just one scoped summary per file.
+    internal static IReadOnlyList<RetrievalResult> PromptEvidence(IReadOnlyList<RetrievalResult> hits, bool summaryOnly)
+        => summaryOnly
+            ? hits.Select(h => h with { Content = h.ContextExcerpt ?? h.Content, ContextExcerpt = null }).ToArray()
+            : hits;
 
     internal static List<ChatMessage> BuildMessages(
         string policy, string query,
@@ -363,6 +366,12 @@ public sealed partial class RagChatService(
             return [];
         }
 
+        return TruncatedSources(docs, scope, hits);
+    }
+
+    internal static IReadOnlyList<TruncatedSourceNotice> TruncatedSources(
+        IReadOnlyList<KnowledgeDocument> docs, RetrievalScope scope, IReadOnlyList<RetrievalResult> hits)
+    {
         if (docs.Count == 0) return [];
         var scopedIds = hits.Select(h => h.DocumentId)
             .Concat(scope.DocumentIds ?? [])
@@ -376,7 +385,7 @@ public sealed partial class RagChatService(
             .ToArray();
     }
 
-    private static string BuildDeterministicAbstentionMessage(
+    internal static string BuildDeterministicAbstentionMessage(
         string query,
         IReadOnlyList<TruncatedSourceNotice>? truncatedSources = null, IReadOnlyList<string>? missing = null)
     {
