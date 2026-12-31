@@ -629,6 +629,149 @@ public sealed class V3Wave1And2ATests
         Assert.Equal(1, client.Streams);
     }
 
+    private sealed class StreamProbe(params ChatResponseUpdate[] updates) : DelegatingChatClient(new MockChatClient())
+    {
+        public int OpeningFailures { get; init; }
+        public bool FailAfterUpdates { get; init; }
+        public bool WaitForCancellation { get; init; }
+        public int Opened { get; private set; }
+        public int Disposed { get; private set; }
+        public CancellationToken ProviderToken { get; private set; }
+
+        public override async IAsyncEnumerable<ChatResponseUpdate> GetStreamingResponseAsync(
+            IEnumerable<ChatMessage> messages, ChatOptions? options = null,
+            [EnumeratorCancellation] CancellationToken cancellationToken = default)
+        {
+            Opened++;
+            ProviderToken = cancellationToken;
+            try
+            {
+                if (Opened <= OpeningFailures)
+                    throw new HttpRequestException("Overloaded", null, System.Net.HttpStatusCode.ServiceUnavailable);
+                foreach (var update in updates) yield return update;
+                if (FailAfterUpdates)
+                    throw new HttpRequestException("Rate limited", null, System.Net.HttpStatusCode.TooManyRequests);
+                if (WaitForCancellation)
+                    await Task.Delay(Timeout.InfiniteTimeSpan, cancellationToken);
+            }
+            finally { Disposed++; }
+        }
+    }
+
+    private sealed class RetryClock : TimeProvider
+    {
+        public int Delays { get; private set; }
+
+        public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period)
+        {
+            Delays++;
+            return TimeProvider.System.CreateTimer(callback, state, TimeSpan.Zero, period);
+        }
+    }
+
+    private static RagChatService StreamingChat(Fixture f, StreamProbe probe, TimeProvider? clock = null)
+        => new(f.Embeddings, probe, f.Store, new NoOpReranker(), f.Tenant, f.Prompts, f.Store,
+            ragPolicy: new(FullContextMaxTokens: 40000, CloudFirstTokenTimeoutSec: 1), timeProvider: clock);
+
+    [PostgresFact]
+    public async Task StreamRecordsFirstVisibleTextOnlyOnceIncludingFlushAndCombinesUsage()
+    {
+        using var f = new Fixture();
+        var book = await f.Store.EnsureDefaultNotebookAsync();
+        await AddFileAsync(f.Store, book, "guide.pdf", 1);
+        var request = new ChatRequest("Explain the guide", NotebookId: book.Id);
+        var measurements = new List<double>();
+        var currentTest = new AsyncLocal<bool> { Value = true };
+        using var listener = new System.Diagnostics.Metrics.MeterListener();
+        listener.InstrumentPublished = (instrument, owner) =>
+        {
+            if (instrument == DocMindTelemetry.FirstTokenDurationMs) owner.EnableMeasurementEvents(instrument);
+        };
+        listener.SetMeasurementEventCallback<double>((_, value, _, _) =>
+        {
+            if (currentTest.Value) measurements.Add(value);
+        });
+        listener.Start();
+        using var empty = new StreamProbe();
+        var noText = await AskAsync(StreamingChat(f, empty), request);
+        Assert.Empty(noText.Text);
+        Assert.Null(noText.Metrics.TtftMs);
+        Assert.NotNull(noText.Metrics.GenerationMs);
+        Assert.Empty(measurements);
+        Assert.Equal(1, empty.Disposed);
+
+        static ChatResponseUpdate Usage(long count) => new()
+        {
+            Contents = [new UsageContent(new UsageDetails { CachedInputTokenCount = count })]
+        };
+        using var tail = new StreamProbe(Usage(3), new(ChatRole.Assistant, "["),
+            new(ChatRole.Assistant, "1]"), Usage(5));
+        var flushed = await AskAsync(StreamingChat(f, tail), request);
+        Assert.Equal("[1]", flushed.Text);
+        Assert.Equal(8, flushed.Metrics.CachedInputTokens);
+        Assert.Equal(flushed.Metrics.TtftMs!.Value, Assert.Single(measurements));
+        Assert.Equal(1, tail.Disposed);
+        measurements.Clear();
+
+        var clock = new RetryClock();
+        using var retries = new StreamProbe(new(ChatRole.Assistant, "One "), new(ChatRole.Assistant, "[1"),
+            new(ChatRole.Assistant, "] two [9]")) { OpeningFailures = 3 };
+        var success = await AskAsync(StreamingChat(f, retries, clock), request);
+        Assert.Equal("One [1] two ", success.Text);
+        Assert.Equal(success.Metrics.TtftMs!.Value, Assert.Single(measurements));
+        Assert.Equal(4, retries.Opened);
+        Assert.Equal(4, retries.Disposed);
+        Assert.Equal(3, clock.Delays);
+    }
+
+    [PostgresFact]
+    public async Task StreamStopsAfterFourAttemptsOrFirstEventAndDoesNotPersistIncompleteTurns()
+    {
+        using var f = new Fixture();
+        var book = await f.Store.EnsureDefaultNotebookAsync();
+        await AddFileAsync(f.Store, book, "guide.pdf", 1);
+        var request = new ChatRequest("Explain the guide", NotebookId: book.Id);
+        foreach (var scenario in new[] { "exhausted", "metadata", "partial", "cancel", "timeout" })
+        {
+            var clock = new RetryClock();
+            using var probe = scenario switch
+            {
+                "exhausted" => new StreamProbe { OpeningFailures = 5 },
+                "metadata" => new StreamProbe(new ChatResponseUpdate()) { FailAfterUpdates = true },
+                "partial" => new StreamProbe(new ChatResponseUpdate(ChatRole.Assistant, "first")) { FailAfterUpdates = true },
+                "cancel" => new StreamProbe(new ChatResponseUpdate(ChatRole.Assistant, "first")) { WaitForCancellation = true },
+                _ => new StreamProbe { WaitForCancellation = true }
+            };
+            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(25));
+            var events = new List<ChatStreamEvent>();
+            var error = await Record.ExceptionAsync(async () =>
+            {
+                await foreach (var ev in StreamingChat(f, probe, clock).StreamAnswerAsync(request, "Mock", cts.Token))
+                {
+                    events.Add(ev);
+                    if (scenario == "cancel" && ev.Type == "token") cts.Cancel();
+                }
+            });
+            if (scenario == "cancel")
+            {
+                Assert.IsAssignableFrom<OperationCanceledException>(error);
+                Assert.True(probe.ProviderToken.IsCancellationRequested);
+            }
+            else if (scenario == "timeout")
+                Assert.Contains("5s", Assert.IsType<TimeoutException>(error).Message);
+            else
+                Assert.IsType<HttpRequestException>(error);
+
+            Assert.Equal(scenario == "exhausted" ? 4 : 1, probe.Opened);
+            Assert.Equal(probe.Opened, probe.Disposed);
+            Assert.Equal(probe.Opened - 1, clock.Delays);
+            Assert.Equal("citations", events[0].Type);
+            Assert.DoesNotContain(events, e => e.Type == "done");
+            Assert.Equal(scenario is "partial" or "cancel" ? "first" : "", string.Concat(events.Select(e => e.Delta)));
+            Assert.Empty(await f.Store.ListChatMessagesAsync(events[0].SessionId!.Value));
+        }
+    }
+
     private sealed class TableBranches(RetrievalResult sixth, RetrievalResult seventh) : IParallelRetrieval
     {
         public int Calls { get; private set; }
