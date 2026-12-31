@@ -1,5 +1,7 @@
 using System.Diagnostics;
+using System.Text.RegularExpressions;
 using DocMind.Application.Abstractions;
+using DocMind.Domain.Entities;
 using DocMind.Domain.Models;
 
 namespace DocMind.Application.Services;
@@ -35,10 +37,22 @@ public sealed partial class RagChatService
         StructuredTableAnswer? Exact, IReadOnlyList<string> Missing, string? TableCalculation, bool SummaryOnly = false);
 
     private async Task<Collected> CollectAsync(string query, RetrievalScope scope, int topK, int fullBudget, CancellationToken ct,
-        RetrievalTrace? trace = null)
+        RetrievalTrace? trace = null,
+        RetrievalMode? retrievalMode = null,
+        IReadOnlyList<KnowledgeDocument>? scopedDocs = null)
     {
         using var activity = DocMindTelemetry.ActivitySource.StartActivity("retrieval.agent");
         var watch = Stopwatch.StartNew();
+        var effectiveMode = retrievalMode ?? ragPolicy?.DefaultRetrievalMode ?? RetrievalMode.Fast;
+        var maxRounds = Math.Clamp(ragPolicy?.MaxRetrievalRounds ?? 2, 1, 2);
+        var maxToolCalls = Math.Clamp(ragPolicy?.MaxToolCallsPerRequest ?? 4, 1, 12);
+        var maxBudgetMs = Math.Clamp(ragPolicy?.MaxRetrievalBudgetMs ?? 20_000, 1000, 120_000);
+        var maxEvidenceTokens = Math.Clamp(ragPolicy?.MaxSupplementaryEvidenceTokens ?? 16_000, 1000, 100_000);
+        var roundsExecuted = 1;
+        var toolCallsExecuted = 0;
+        var round2Used = false;
+        string? supplementaryStopReason = null;
+
         var catalog = store as IAgentDocumentStore;
         var intent = NotebookIntent.Ordinary;
         if (catalog is not null && IsNotebookOverviewQuery(query))
@@ -48,7 +62,15 @@ public sealed partial class RagChatService
             if (intent == NotebookIntent.Inventory)
             {
                 var overview = await ReadOverviewAsync(query, scope, catalog, OverviewMode.Inventory, ct);
-                var inventory = overview.Metrics with { RetrievalMs = watch.ElapsedMilliseconds, ContextStrategy = "Overview" };
+                var inventory = overview.Metrics with
+                {
+                    RetrievalMs = watch.ElapsedMilliseconds,
+                    ContextStrategy = "Overview",
+                    RetrievalMode = effectiveMode.ToString(),
+                    RetrievalRounds = 1,
+                    ToolCallsExecuted = 1,
+                    SupplementaryStopReason = "sufficient"
+                };
                 RecordCoverage(activity, inventory, overview.Hits.Count, 0);
                 trace?.Record("get_document_overview", PromptEvidence(overview.Hits, true));
                 return new(overview.Hits, inventory, null, [], null, SummaryOnly: true);
@@ -77,6 +99,7 @@ public sealed partial class RagChatService
             && plannerSources.Any(s => s.HasTables))
         {
             using var autoTable = DocMindTelemetry.ActivitySource.StartActivity("retrieval.query_tables.auto");
+            toolCallsExecuted++;
             var autoExact = await tableQuery.TryAnswerAsync(query, scope, ct);
             if (autoExact is not null)
             {
@@ -90,6 +113,7 @@ public sealed partial class RagChatService
         foreach (var step in plan.OrderByDescending(s => s.Tool == "query_tables").Take(3))
         {
             ct.ThrowIfCancellationRequested();
+            if (toolCallsExecuted >= maxToolCalls) break;
             using var tool = DocMindTelemetry.ActivitySource.StartActivity("retrieval." + step.Tool);
             var target = catalog is null ? scope : await ResolveToolScopeAsync(step, scope, catalog, expected, ct);
             if (target is null) continue;
@@ -97,6 +121,7 @@ public sealed partial class RagChatService
             if (step.Tool == "query_tables")
             {
                 if (tableQuery is null || exact is not null) continue;
+                toolCallsExecuted++;
                 var tableInput = step.Query ?? query;
                 if (step.Query is not null && !string.Equals(step.Query, query, StringComparison.Ordinal)
                     && QuoteCurrencyConversion.ParseInstruction(step.Query) is not null)
@@ -109,6 +134,7 @@ public sealed partial class RagChatService
             }
             else if (step.Tool == "get_document_overview" && catalog is not null)
             {
+                toolCallsExecuted++;
                 var overview = await ReadOverviewAsync(query, target, catalog, OverviewMode.Planned, ct);
                 metrics = MergeMetrics(metrics, overview.Metrics);
                 searched = true;
@@ -118,6 +144,7 @@ public sealed partial class RagChatService
             }
             else
             {
+                toolCallsExecuted++;
                 usedSearch = true;
                 await SearchAsync(step, target);
                 if (automatic && !metrics.FullContextUsed && !metrics.Abstained && !reranker.IsEnabled &&
@@ -134,6 +161,7 @@ public sealed partial class RagChatService
         }
         if (!searched && exact is null)
         {
+            toolCallsExecuted++;
             usedSearch = true;
             await SearchAsync(new("search_documents"), scope);
         }
@@ -162,10 +190,96 @@ public sealed partial class RagChatService
                 AddUnique(accepted);
                 metrics = MergeMetrics(metrics, recovered.Metrics);
                 missing = missing.Except(hits.Select(h => h.DocumentId)).ToArray();
+                round2Used = true;
+                roundsExecuted = 2;
+                toolCallsExecuted++;
             }
         }
+
+        // V4 N3: Bounded Round-2 supplementary retrieval in Auto mode (shares Round-2 budget with CRAG; never opens Round 3).
+        if (effectiveMode == RetrievalMode.Auto && exact is null && !metrics.FullContextUsed)
+        {
+            ct.ThrowIfCancellationRequested();
+            var docsForCheck = scopedDocs ?? await ListScopedDocumentsSafeAsync(scope, ct);
+            var truncForCheck = TruncatedSources(docsForCheck, scope, hits);
+            var round1Assessment = EvidenceCompletenessVerifier.Assess(query, hits, docsForCheck, truncForCheck);
+            var unresolvedRefs = ExtractUnresolvedCrossReferences(hits);
+            var hasFactGaps = round1Assessment is { MissingFacts.Count: > 0 } || unresolvedRefs.Count > 0;
+
+            if (round2Used)
+            {
+                supplementaryStopReason = "crag_used_round2";
+            }
+            else if (maxRounds < 2)
+            {
+                supplementaryStopReason = "budget_exhausted";
+            }
+            else if (!hasFactGaps)
+            {
+                supplementaryStopReason = round1Assessment is { HasUnindexedGap: true }
+                    ? "outside_indexed_pages"
+                    : "sufficient";
+            }
+            else if (toolCallsExecuted >= maxToolCalls
+                || watch.ElapsedMilliseconds >= maxBudgetMs
+                || hits.Sum(h => EstimateTokens(h.Content)) >= maxEvidenceTokens)
+            {
+                supplementaryStopReason = "budget_exhausted";
+            }
+            else
+            {
+                using var suppActivity = DocMindTelemetry.ActivitySource.StartActivity("retrieval.supplementary");
+                var gapHints = unresolvedRefs.Concat(round1Assessment?.MissingFacts ?? []).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+                var suppQuery = plannerEnabled
+                    ? await agentPlanner!.RewriteAsync(query, gapHints, ct)
+                    : null;
+                if (string.IsNullOrWhiteSpace(suppQuery))
+                    suppQuery = BuildDeterministicSupplementaryQuery(query, gapHints);
+
+                if (!string.IsNullOrWhiteSpace(suppQuery))
+                {
+                    var beforeIds = hits.Select(h => h.ChunkId).ToHashSet();
+                    var beforeSnapshot = hits.ToArray();
+                    var recovered = await RetrieveAsync(suppQuery, scope, topK, ct);
+                    round2Used = true;
+                    roundsExecuted = 2;
+                    toolCallsExecuted++;
+                    var newHits = recovered.Hits.Where(h => !beforeIds.Contains(h.ChunkId)).ToArray();
+                    metrics = MergeMetrics(metrics, recovered.Metrics);
+                    if (newHits.Length > 0)
+                    {
+                        trace?.Recover(beforeSnapshot, newHits);
+                        AddUnique(newHits);
+                        supplementaryStopReason = "recovered";
+                    }
+                    else
+                    {
+                        supplementaryStopReason = "no_new_evidence";
+                    }
+                }
+                else
+                {
+                    supplementaryStopReason = "sufficient";
+                }
+            }
+        }
+        else if (effectiveMode == RetrievalMode.Fast)
+        {
+            supplementaryStopReason = round2Used ? "crag_used_round2" : "fast_mode";
+        }
+        else
+        {
+            supplementaryStopReason = "sufficient";
+        }
+
         metrics = CompleteMetrics(metrics, watch.ElapsedMilliseconds, hits.Count,
-            exact is not null || tableCalculation is not null, usedOverview, usedSearch);
+            exact is not null || tableCalculation is not null, usedOverview, usedSearch) with
+        {
+            RetrievalMode = effectiveMode.ToString(),
+            RetrievalRounds = roundsExecuted,
+            ToolCallsExecuted = toolCallsExecuted,
+            SupplementaryStopReason = supplementaryStopReason
+        };
         RecordCoverage(activity, metrics, hits.Select(h => h.DocumentId).Distinct().Count(), missing.Length);
         return new(hits, metrics, exact, missing.Select(id => expected[id]).ToArray(), tableCalculation);
 
@@ -344,6 +458,33 @@ public sealed partial class RagChatService
 
     internal static string[] ExtractDistinctIdentifierQueries(string query)
         => NotebookOverviewPolicy.ExtractDistinctIdentifierQueries(query);
+
+    private static IReadOnlyList<string> ExtractUnresolvedCrossReferences(IReadOnlyList<RetrievalResult> hits)
+    {
+        var retrievedFileNames = hits.Select(h => h.FileName).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var found = new List<string>();
+        foreach (var hit in hits)
+        {
+            foreach (Match m in CrossReferenceCodeRegex().Matches(hit.Content))
+            {
+                var code = m.Groups[1].Value.Trim();
+                if (code.Length < 4) continue;
+                var normalizedCode = code.Replace('-', '_');
+                var alreadyLoaded = retrievedFileNames.Any(f =>
+                    f.Contains(code, StringComparison.OrdinalIgnoreCase)
+                    || f.Contains(normalizedCode, StringComparison.OrdinalIgnoreCase));
+                if (!alreadyLoaded && !found.Contains(code, StringComparer.OrdinalIgnoreCase))
+                    found.Add(code);
+            }
+        }
+        return found;
+    }
+
+    private static string BuildDeterministicSupplementaryQuery(string originalQuery, string[] gapHints)
+        => gapHints.Length == 0 ? originalQuery : $"{string.Join(' ', gapHints.Take(4))} {originalQuery}".Trim();
+
+    [GeneratedRegex(@"(?:ph[uụ]\s*l[uụ]c|addendum|appendix|amendment|h[oợ]p\s*[dđ][oồ]ng)\s+([A-Z]{1,6}[-_]\d{2,4}(?:[-_][A-Z0-9]{1,8})?)", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex CrossReferenceCodeRegex();
 
     private static RetrievalMetrics MergeMetrics(RetrievalMetrics a, RetrievalMetrics b) => a with
     {

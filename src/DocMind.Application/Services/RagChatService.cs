@@ -83,9 +83,14 @@ public sealed partial class RagChatService(
         }
         var session = existing ?? await CreateSessionAsync(request, ct);
 
+        var effectiveMode = request.RetrievalMode ?? ragPolicy?.DefaultRetrievalMode ?? RetrievalMode.Fast;
         if (IsStandaloneGreeting(request.Query))
         {
-            var greetingMetrics = new RetrievalMetrics(0, 0, 0, providerName);
+            var greetingMetrics = new RetrievalMetrics(0, 0, 0, providerName,
+                RetrievalMode: effectiveMode.ToString(),
+                RetrievalRounds: 0,
+                ToolCallsExecuted: 0,
+                SupplementaryStopReason: "greeting_fastpath");
             yield return new ChatStreamEvent("citations", Citations: [], Metrics: greetingMetrics, SessionId: session?.Id);
             var greetingReply = BuildStandaloneGreetingReply(request.Query);
             yield return new ChatStreamEvent("token", Delta: greetingReply, SessionId: session?.Id);
@@ -112,12 +117,12 @@ public sealed partial class RagChatService(
         if (explicitFx && QuoteCurrencyConversion.ParseInstruction(effectiveQuery) is null)
             effectiveQuery = request.Query;
 
+        var scopedDocs = await ListScopedDocumentsSafeAsync(scope, ct);
         var result = await CollectAsync(effectiveQuery, scope, Math.Clamp(request.TopK, 1, 15),
-            effectiveFullContextMaxTokens, ct);
+            effectiveFullContextMaxTokens, ct, retrievalMode: effectiveMode, scopedDocs: scopedDocs);
         var hits = result.Hits;
         var exact = result.Exact;
         var metrics = result.Metrics with { Provider = providerName, RewrittenQuery = effectiveQuery == request.Query ? null : effectiveQuery };
-        var scopedDocs = await ListScopedDocumentsSafeAsync(scope, ct);
         var truncatedSources = TruncatedSources(scopedDocs, scope, hits);
         if (truncatedSources.Count > 0)
             metrics = metrics with { TruncatedSources = truncatedSources };

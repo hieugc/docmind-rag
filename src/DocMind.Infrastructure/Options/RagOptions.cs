@@ -17,4 +17,9 @@ public sealed class RagOptions
     public int GroundingJudgeTimeoutMs { get; set; } = 45000;
     public int CloudFirstTokenTimeoutSec { get; set; } = 45;
     public int LocalFirstTokenTimeoutSec { get; set; } = 120;
+    public string RetrievalMode { get; set; } = "Fast";
+    public int MaxRetrievalRounds { get; set; } = 2;
+    public int MaxToolCallsPerRequest { get; set; } = 4;
+    public int MaxRetrievalBudgetMs { get; set; } = 20_000;
+    public int MaxSupplementaryEvidenceTokens { get; set; } = 16_000;
 }

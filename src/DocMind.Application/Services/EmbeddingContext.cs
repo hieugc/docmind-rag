@@ -1,3 +1,4 @@
+using DocMind.Domain.Models;
 using Microsoft.Extensions.AI;
 
 namespace DocMind.Application.Services;
@@ -49,7 +50,12 @@ public sealed record RagContextPolicy(
     int EvaluationAnswerTimeoutMs = 60_000,
     int GroundingJudgeTimeoutMs = 45_000,
     int CloudFirstTokenTimeoutSec = 45,
-    int LocalFirstTokenTimeoutSec = 120)
+    int LocalFirstTokenTimeoutSec = 120,
+    RetrievalMode DefaultRetrievalMode = RetrievalMode.Fast,
+    int MaxRetrievalRounds = 2,
+    int MaxToolCallsPerRequest = 4,
+    int MaxRetrievalBudgetMs = 20_000,
+    int MaxSupplementaryEvidenceTokens = 16_000)
 {
     public ValueTask<(int FullContextMaxTokens, int? ChatMaxOutputTokens)> ResolveRuntimeBudgetAsync(CancellationToken ct = default)
         => RuntimeBudgetResolver is null

@@ -1,6 +1,14 @@
+using System.Text.Json.Serialization;
 using DocMind.Domain.Entities;
 
 namespace DocMind.Domain.Models;
+
+[JsonConverter(typeof(JsonStringEnumConverter))]
+public enum RetrievalMode
+{
+    Fast,
+    Auto
+}
 
 public sealed record RetrievalResult(
     Guid ChunkId,
@@ -53,7 +61,8 @@ public sealed record ChatRequest(
     Guid? NotebookId = null,
     IReadOnlyList<Guid>? DocumentIds = null,
     Guid? SessionId = null,
-    IReadOnlyList<Guid>? SelectedNodeIds = null);
+    IReadOnlyList<Guid>? SelectedNodeIds = null,
+    RetrievalMode? RetrievalMode = null);
 
 public sealed record TruncatedSourceNotice(
     Guid DocumentId,
@@ -81,7 +90,11 @@ public sealed record RetrievalMetrics(
     bool TableCalculationUsed = false,
     string? ContextStrategy = null,
     EvidenceAssessment? EvidenceAssessment = null,
-    ClaimGroundingSummary? ClaimGrounding = null);
+    ClaimGroundingSummary? ClaimGrounding = null,
+    string? RetrievalMode = null,
+    int RetrievalRounds = 1,
+    int ToolCallsExecuted = 0,
+    string? SupplementaryStopReason = null);
 
 public sealed record ChatStreamEvent(
     string Type,

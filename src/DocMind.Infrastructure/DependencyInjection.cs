@@ -274,7 +274,14 @@ public static class DependencyInjection
                 Math.Clamp(ragOptions.EvaluationAnswerTimeoutMs, 1000, 600_000),
                 Math.Clamp(ragOptions.GroundingJudgeTimeoutMs, 1000, 300_000),
                 Math.Clamp(ragOptions.CloudFirstTokenTimeoutSec, 5, 600),
-                Math.Clamp(ragOptions.LocalFirstTokenTimeoutSec, 5, 600));
+                Math.Clamp(ragOptions.LocalFirstTokenTimeoutSec, 5, 600),
+                string.Equals(ragOptions.RetrievalMode, "Auto", StringComparison.OrdinalIgnoreCase)
+                    ? DocMind.Domain.Models.RetrievalMode.Auto
+                    : DocMind.Domain.Models.RetrievalMode.Fast,
+                Math.Clamp(ragOptions.MaxRetrievalRounds, 1, 2),
+                Math.Clamp(ragOptions.MaxToolCallsPerRequest, 1, 12),
+                Math.Clamp(ragOptions.MaxRetrievalBudgetMs, 1000, 120_000),
+                Math.Clamp(ragOptions.MaxSupplementaryEvidenceTokens, 1000, 100_000));
         });
         var provider = configuration["Rerank:Provider"]?.Trim().ToLowerInvariant();
         if (string.IsNullOrEmpty(provider))

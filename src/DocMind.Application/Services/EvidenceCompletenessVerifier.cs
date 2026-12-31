@@ -349,7 +349,7 @@ public static partial class EvidenceCompletenessVerifier
     [GeneratedRegex(@"(?<![\p{L}\d])(\d{1,3}(?:[., \u00a0]\d{3})+|\d{4,16}(?:[.,]\d{1,2})?)\s*(?:VND|VNĐ|USD|EUR|CHF|AUD|CAD|JPY|GBP|đ|₫)\b|(?:USD|EUR|CHF|AUD|CAD|JPY|GBP|\$|€|£|¥)\s*(\d{1,3}(?:[., \u00a0]\d{3})*(?:[.,]\d{1,2})?|\d+(?:[.,]\d{1,2})?)", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
     private static partial Regex CurrencyAmountRegex();
 
-    [GeneratedRegex(@"\b(?:VAT|GTGT|thu[eế]\s*(?:GTGT|VAT|giá trị gia tăng)?)\b", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    [GeneratedRegex(@"(?<![A-Za-z0-9]-)\b(?:VAT|GTGT|thu[eế]\s*(?:GTGT|VAT|giá trị gia tăng)?)\b(?!-[A-Za-z0-9])", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
     private static partial Regex VatEvidenceRegex();
 
     [GeneratedRegex(@"\b(?:don vi|unit|uom|bo|cai|chiec|thung|hop|pcs|set|each|kg|m2|kw|mw)\b", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
