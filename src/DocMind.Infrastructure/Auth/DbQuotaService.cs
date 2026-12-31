@@ -48,6 +48,13 @@ public sealed class DbQuotaService(
             var acct = await store.GetAccountByIdAsync(accountId, ct);
             if (acct is null) return null;
 
+            var effectiveMaxPerFile = acct.MaxOcrPagesPerFile is int acctPerFile
+                ? Math.Min(defaultMaxPerFile, acctPerFile)
+                : defaultMaxPerFile;
+            var effectiveMaxPerDay = acct.MaxOcrPagesPerDay is int acctPerDay
+                ? Math.Min(defaultMaxPerDay, acctPerDay)
+                : defaultMaxPerDay;
+
             var accountDocsUsed = await store.CountLogicalDocumentsAsync(ct);
             return new QuotaStatus(
                 TenantId: acct.TenantId,
@@ -64,8 +71,12 @@ public sealed class DbQuotaService(
                 DocumentsUsed: accountDocsUsed,
                 TotalOcrPagesUsed: acct.TotalOcrPagesUsed,
                 MaxTotalOcrPages: acct.MaxTotalOcrPages ?? defaultMaxTotalOcr,
-                MaxOcrPagesPerFile: acct.MaxOcrPagesPerFile ?? defaultMaxPerFile,
-                MaxOcrPagesPerDay: acct.MaxOcrPagesPerDay ?? defaultMaxPerDay);
+                MaxOcrPagesPerFile: effectiveMaxPerFile,
+                MaxOcrPagesPerDay: effectiveMaxPerDay,
+                SystemMaxOcrPagesPerFile: defaultMaxPerFile,
+                AccountMaxOcrPagesPerFile: acct.MaxOcrPagesPerFile,
+                SystemMaxOcrPagesPerDay: defaultMaxPerDay,
+                AccountMaxOcrPagesPerDay: acct.MaxOcrPagesPerDay);
         }
 
         if (!isBypass && !tenantContext.IsAuthenticated)
@@ -88,6 +99,10 @@ public sealed class DbQuotaService(
             TotalOcrPagesUsed: 0,
             MaxTotalOcrPages: null,
             MaxOcrPagesPerFile: defaultMaxPerFile,
-            MaxOcrPagesPerDay: defaultMaxPerDay);
+            MaxOcrPagesPerDay: defaultMaxPerDay,
+            SystemMaxOcrPagesPerFile: defaultMaxPerFile,
+            AccountMaxOcrPagesPerFile: null,
+            SystemMaxOcrPagesPerDay: defaultMaxPerDay,
+            AccountMaxOcrPagesPerDay: null);
     }
 }

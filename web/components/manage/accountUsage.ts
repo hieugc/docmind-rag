@@ -24,11 +24,58 @@ export interface AccountUsageInput {
   expiresAtUtc: string;
   requestsUsedToday: number;
   maxRequestsPerDay: number;
-  maxOcrPagesPerFile?: number;
-  maxOcrPagesPerDay?: number;
-  maxTotalOcrPages?: number;
+  maxOcrPagesPerFile?: number | null;
+  systemMaxOcrPagesPerFile?: number | null;
+  effectiveMaxOcrPagesPerFile?: number | null;
+  maxOcrPagesPerDay?: number | null;
+  systemMaxOcrPagesPerDay?: number | null;
+  effectiveMaxOcrPagesPerDay?: number | null;
+  maxTotalOcrPages?: number | null;
   totalOcrPagesUsed?: number;
   usage?: AccountUsageTelemetry | null;
+}
+
+export interface OcrPageCapSummary {
+  systemPerFile: number | null;
+  accountPerFile: number | null;
+  effectivePerFile: number | null;
+  cappedBySystem: boolean;
+  effectiveLabel: string;
+  accountLabel: string;
+  systemLabel: string;
+}
+
+export function summarizeOcrPageLimits(input: {
+  maxOcrPagesPerFile?: number | null;
+  systemMaxOcrPagesPerFile?: number | null;
+  effectiveMaxOcrPagesPerFile?: number | null;
+}): OcrPageCapSummary {
+  const systemPerFile = input.systemMaxOcrPagesPerFile ?? null;
+  const accountPerFile = input.maxOcrPagesPerFile ?? null;
+  const computedEffective =
+    systemPerFile != null && accountPerFile != null
+      ? Math.min(systemPerFile, accountPerFile)
+      : (accountPerFile ?? systemPerFile);
+  const effectivePerFile = input.effectiveMaxOcrPagesPerFile ?? computedEffective;
+  const cappedBySystem =
+    systemPerFile != null && accountPerFile != null && accountPerFile > systemPerFile;
+
+  const effectiveLabel = effectivePerFile != null ? `effective ${effectivePerFile}p/file` : "effective —";
+  const accountLabel =
+    accountPerFile != null
+      ? `account ${accountPerFile}p`
+      : "account unset (inherits system)";
+  const systemLabel = systemPerFile != null ? `system ${systemPerFile}p` : "system default";
+
+  return {
+    systemPerFile,
+    accountPerFile,
+    effectivePerFile,
+    cappedBySystem,
+    effectiveLabel,
+    accountLabel,
+    systemLabel,
+  };
 }
 
 export function formatCompactTokens(tokens: number): string {
@@ -51,7 +98,11 @@ export function summarizeAccountTelemetry(account: AccountUsageInput, nowMs: num
 
   const u = account.usage;
   const ocrToday = u?.ocrPagesToday ?? 0;
-  const ocrDailyLimit = account.maxOcrPagesPerDay ?? 150;
+  const computedDailyLimit =
+    account.systemMaxOcrPagesPerDay != null && account.maxOcrPagesPerDay != null
+      ? Math.min(account.systemMaxOcrPagesPerDay, account.maxOcrPagesPerDay)
+      : (account.maxOcrPagesPerDay ?? account.systemMaxOcrPagesPerDay);
+  const ocrDailyLimit = account.effectiveMaxOcrPagesPerDay ?? computedDailyLimit ?? 150;
   const totalOcrUsed = account.totalOcrPagesUsed ?? 0;
   const totalOcrCap = account.maxTotalOcrPages ?? 100;
   const apiCallsToday = u
@@ -65,6 +116,7 @@ export function summarizeAccountTelemetry(account: AccountUsageInput, nowMs: num
     statusKind,
     reqPct,
     apiCallsToday,
+    ocrLimits: summarizeOcrPageLimits(account),
     ocrSummary: `OCR: ${ocrToday}/${ocrDailyLimit}p today · ${totalOcrUsed}/${totalOcrCap}p cap`,
     tokenSummary: `Tok: ${formatCompactTokens(ocrTokens)} OCR · ${formatCompactTokens(chatTokens)} Chat · ${formatCompactTokens(embTokens)} Emb`,
     highUsage: reqPct >= 80 || (totalOcrCap > 0 && totalOcrUsed >= totalOcrCap * 0.8),

@@ -209,6 +209,7 @@ public static class AuthAndAdminEndpoints
             IDocumentStore store,
             TimeProvider clock,
             IOptions<IngestionOptions> ingestionOpts,
+            ISystemSettingsProvider? settingsProvider = null,
             IAccountUsageStore? usageStore = null,
             CancellationToken ct = default) =>
         {
@@ -217,11 +218,20 @@ public static class AuthAndAdminEndpoints
             var usageByAccount = usageStore is not null
                 ? await usageStore.GetAccountSummariesAsync(today, ct)
                 : new Dictionary<Guid, AccountUsageSummary>();
+            var effectiveSettings = settingsProvider is not null ? await settingsProvider.GetCurrentAsync(ct) : null;
+            var systemMaxOcrPagesPerFile = effectiveSettings?.MaxOcrPagesPerFile ?? ingestionOpts.Value.MaxOcrPagesPerFile;
+            var systemMaxOcrPagesPerDay = effectiveSettings?.MaxOcrPagesPerDay ?? ingestionOpts.Value.MaxOcrPagesPerDay;
             var defaultMaxTotalOcr = ingestionOpts.Value.DefaultMaxTotalOcrPagesPerAccount;
 
             return Results.Ok(accounts.Select(a =>
             {
                 usageByAccount.TryGetValue(a.Id, out var u);
+                var effectiveMaxOcrPagesPerFile = a.MaxOcrPagesPerFile is int acctPerFile
+                    ? Math.Min(systemMaxOcrPagesPerFile, acctPerFile)
+                    : systemMaxOcrPagesPerFile;
+                var effectiveMaxOcrPagesPerDay = a.MaxOcrPagesPerDay is int acctPerDay
+                    ? Math.Min(systemMaxOcrPagesPerDay, acctPerDay)
+                    : systemMaxOcrPagesPerDay;
                 return new
                 {
                     a.Id,
@@ -235,7 +245,11 @@ public static class AuthAndAdminEndpoints
                     a.MaxFileSizeBytes,
                     a.MaxRequestsPerDay,
                     a.MaxOcrPagesPerFile,
+                    systemMaxOcrPagesPerFile,
+                    effectiveMaxOcrPagesPerFile,
                     a.MaxOcrPagesPerDay,
+                    systemMaxOcrPagesPerDay,
+                    effectiveMaxOcrPagesPerDay,
                     maxTotalOcrPages = a.MaxTotalOcrPages ?? defaultMaxTotalOcr,
                     a.TotalOcrPagesUsed,
                     a.RequestsUsedToday,

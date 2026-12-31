@@ -4,8 +4,9 @@ import Link from "next/link";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Ban, CheckCircle2, Clock, Copy, RotateCcw, ShieldAlert, Trash2, UserPlus } from "lucide-react";
 import { useAdminAuth } from "@/lib/useAdminAuth";
-import { summarizeAccountTelemetry, type UpdateAccountPatch } from "./accountUsage";
+import { summarizeAccountTelemetry, summarizeOcrPageLimits, type UpdateAccountPatch } from "./accountUsage";
 import {
+  fetchAdminSettings,
   listProvisionedAccounts,
   patchProvisionedAccount,
   provisionAccount,
@@ -13,16 +14,25 @@ import {
   type AdminProvisionedAccount,
 } from "./ocr-inspector/adminApi";
 
+function parseOptionalPositiveInt(raw: string): number | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  const parsed = Number(trimmed);
+  return Number.isFinite(parsed) && parsed >= 1 ? Math.floor(parsed) : null;
+}
+
 export function AccountsPanel() {
   const { isDemoBypass, isAdminSession } = useAdminAuth();
   const [accounts, setAccounts] = useState<AdminProvisionedAccount[]>([]);
+  const [systemMaxPagesPerFile, setSystemMaxPagesPerFile] = useState<number | null>(null);
+  const [systemMaxPagesPerDay, setSystemMaxPagesPerDay] = useState<number | null>(null);
   const [label, setLabel] = useState("");
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [maxNotebooks, setMaxNotebooks] = useState(3);
   const [maxDocuments, setMaxDocuments] = useState(5);
-  const [maxOcrPagesPerFile, setMaxOcrPagesPerFile] = useState(20);
-  const [maxOcrPagesPerDay, setMaxOcrPagesPerDay] = useState(150);
+  const [maxOcrPagesPerFile, setMaxOcrPagesPerFile] = useState("");
+  const [maxOcrPagesPerDay, setMaxOcrPagesPerDay] = useState("");
   const [maxTotalOcrPages, setMaxTotalOcrPages] = useState(100);
   const [maxRequestsPerDay, setMaxRequestsPerDay] = useState(50);
   const [ttlHours, setTtlHours] = useState(48);
@@ -38,9 +48,16 @@ export function AccountsPanel() {
 
   const loadAccounts = useCallback(async (signal?: AbortSignal) => {
     try {
-      const data = await listProvisionedAccounts(signal);
+      const [data, settings] = await Promise.all([
+        listProvisionedAccounts(signal),
+        fetchAdminSettings(signal).catch(() => null),
+      ]);
       if (signal?.aborted) return;
       setAccounts(data);
+      const sysPerFile = settings?.settings.maxOcrPagesPerFile ?? data[0]?.systemMaxOcrPagesPerFile ?? null;
+      const sysPerDay = settings?.settings.maxOcrPagesPerDay ?? data[0]?.systemMaxOcrPagesPerDay ?? null;
+      setSystemMaxPagesPerFile(sysPerFile);
+      setSystemMaxPagesPerDay(sysPerDay);
       setNowMs(Date.now());
       setError(null);
     } catch (e) {
@@ -52,10 +69,15 @@ export function AccountsPanel() {
 
   useEffect(() => {
     const controller = new AbortController();
-    void listProvisionedAccounts(controller.signal)
-      .then((data) => {
+    void Promise.all([
+      listProvisionedAccounts(controller.signal),
+      fetchAdminSettings(controller.signal).catch(() => null),
+    ])
+      .then(([data, settings]) => {
         if (controller.signal.aborted) return;
         setAccounts(data);
+        setSystemMaxPagesPerFile(settings?.settings.maxOcrPagesPerFile ?? data[0]?.systemMaxOcrPagesPerFile ?? null);
+        setSystemMaxPagesPerDay(settings?.settings.maxOcrPagesPerDay ?? data[0]?.systemMaxOcrPagesPerDay ?? null);
         setNowMs(Date.now());
         setError(null);
       })
@@ -85,8 +107,8 @@ export function AccountsPanel() {
         maxRequestsPerDay,
         ttlHours,
         seedSampleDocs,
-        maxOcrPagesPerFile,
-        maxOcrPagesPerDay,
+        maxOcrPagesPerFile: parseOptionalPositiveInt(maxOcrPagesPerFile),
+        maxOcrPagesPerDay: parseOptionalPositiveInt(maxOcrPagesPerDay),
         maxTotalOcrPages,
       });
       setLastToken(body.inviteToken);
@@ -260,22 +282,28 @@ export function AccountsPanel() {
             />
           </label>
           <label className="col-span-2 flex min-w-0 flex-col gap-1.5 xl:col-span-4">
-            <span className="text-xs font-medium text-foreground">Max Pages/File</span>
+            <span className="text-xs font-medium text-foreground">
+              Max Pages/File <span className="text-ws-muted">(optional override; system {systemMaxPagesPerFile ?? "default"}p)</span>
+            </span>
             <input
               type="number"
               min={1}
               value={maxOcrPagesPerFile}
-              onChange={(e) => setMaxOcrPagesPerFile(Number(e.target.value))}
+              onChange={(e) => setMaxOcrPagesPerFile(e.target.value)}
+              placeholder={systemMaxPagesPerFile != null ? `Inherit system (${systemMaxPagesPerFile}p)` : "Inherit system cap"}
               className="dm-field"
             />
           </label>
           <label className="flex min-w-0 flex-col gap-1.5 xl:col-span-4">
-            <span className="text-xs font-medium text-foreground">Daily OCR Pages</span>
+            <span className="text-xs font-medium text-foreground">
+              Daily OCR Pages <span className="text-ws-muted">(system {systemMaxPagesPerDay ?? "default"}p)</span>
+            </span>
             <input
               type="number"
               min={1}
               value={maxOcrPagesPerDay}
-              onChange={(e) => setMaxOcrPagesPerDay(Number(e.target.value))}
+              onChange={(e) => setMaxOcrPagesPerDay(e.target.value)}
+              placeholder={systemMaxPagesPerDay != null ? `Inherit system (${systemMaxPagesPerDay}p)` : "Inherit system cap"}
               className="dm-field"
             />
           </label>
@@ -386,9 +414,24 @@ export function AccountsPanel() {
                     </td>
                     <td className="px-4 py-3 text-foreground tabular-nums">
                       <div>{a.maxNotebooks} notebooks · {a.maxDocuments} docs</div>
-                      <div className="mt-0.5 font-mono text-[11px] text-ws-muted">
-                        max {a.maxOcrPagesPerFile ?? 20}p/file · {a.maxTotalOcrPages ?? 100}p total
-                      </div>
+                      {(() => {
+                        const caps = summarizeOcrPageLimits({
+                          maxOcrPagesPerFile: a.maxOcrPagesPerFile,
+                          systemMaxOcrPagesPerFile: a.systemMaxOcrPagesPerFile ?? systemMaxPagesPerFile,
+                          effectiveMaxOcrPagesPerFile: a.effectiveMaxOcrPagesPerFile,
+                        });
+                        return (
+                          <>
+                            <div className="mt-0.5 font-mono text-[11px] text-foreground">
+                              {caps.effectiveLabel} · {a.maxTotalOcrPages ?? 100}p total
+                            </div>
+                            <div className="font-mono text-[10px] text-ws-muted">
+                              {caps.accountLabel} · {caps.systemLabel}
+                              {caps.cappedBySystem ? " (capped)" : ""}
+                            </div>
+                          </>
+                        );
+                      })()}
                     </td>
                     <td className="px-4 py-3">
                       <div className="w-56 space-y-1 tabular-nums">

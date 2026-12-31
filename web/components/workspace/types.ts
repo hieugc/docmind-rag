@@ -153,6 +153,10 @@ export interface Quota {
   maxFileSizeBytes?: number;
   maxOcrPagesPerFile?: number;
   maxOcrPagesPerDay?: number;
+  systemMaxOcrPagesPerFile?: number | null;
+  accountMaxOcrPagesPerFile?: number | null;
+  systemMaxOcrPagesPerDay?: number | null;
+  accountMaxOcrPagesPerDay?: number | null;
   maxTotalOcrPages?: number;
   totalOcrPagesUsed?: number;
   expiresAtUtc: string;

@@ -36,7 +36,11 @@ public sealed record QuotaStatus(
     int TotalOcrPagesUsed = 0,
     int? MaxTotalOcrPages = null,
     int? MaxOcrPagesPerFile = null,
-    int? MaxOcrPagesPerDay = null);
+    int? MaxOcrPagesPerDay = null,
+    int? SystemMaxOcrPagesPerFile = null,
+    int? AccountMaxOcrPagesPerFile = null,
+    int? SystemMaxOcrPagesPerDay = null,
+    int? AccountMaxOcrPagesPerDay = null);
 
 public interface IQuotaService
 {

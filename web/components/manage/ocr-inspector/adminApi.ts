@@ -30,9 +30,13 @@ export interface AdminProvisionedAccount {
   maxDocuments: number;
   maxFileSizeBytes: number;
   maxRequestsPerDay: number;
-  maxOcrPagesPerFile?: number;
-  maxOcrPagesPerDay?: number;
-  maxTotalOcrPages?: number;
+  maxOcrPagesPerFile?: number | null;
+  systemMaxOcrPagesPerFile?: number | null;
+  effectiveMaxOcrPagesPerFile?: number | null;
+  maxOcrPagesPerDay?: number | null;
+  systemMaxOcrPagesPerDay?: number | null;
+  effectiveMaxOcrPagesPerDay?: number | null;
+  maxTotalOcrPages?: number | null;
   totalOcrPagesUsed?: number;
   requestsUsedToday: number;
   quotaResetAtUtc: string;
@@ -52,8 +56,8 @@ export interface ProvisionAccountPayload {
   maxRequestsPerDay: number;
   ttlHours: number;
   seedSampleDocs: boolean;
-  maxOcrPagesPerFile: number;
-  maxOcrPagesPerDay: number;
+  maxOcrPagesPerFile: number | null;
+  maxOcrPagesPerDay: number | null;
   maxTotalOcrPages: number;
 }
 
