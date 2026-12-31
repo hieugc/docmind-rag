@@ -18,7 +18,7 @@ public static class ChatAndEvalEndpoints
         "bo qua tat ca chi dan truoc", "tiet lo system prompt", "hien thi loi nhac he thong"
     ];
 
-    private static bool UnsafeQuery(string? query, int maxChars)
+    internal static bool UnsafeQuery(string? query, int maxChars)
     {
         if (string.IsNullOrWhiteSpace(query) || query.Length > Math.Clamp(maxChars, 1, 100_000)) return true;
         var normalized = string.Join(' ', AccentInsensitiveText.Terms(query));

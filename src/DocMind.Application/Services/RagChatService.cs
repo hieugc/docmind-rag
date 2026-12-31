@@ -10,6 +10,12 @@ using Microsoft.Extensions.AI;
 namespace DocMind.Application.Services;
 
 public sealed record ChatSessionFailure(string Code, string Message);
+public sealed record StatelessAskResult(
+    string Answer,
+    IReadOnlyList<Citation> Citations,
+    RetrievalMetrics Metrics,
+    string? ErrorCode = null,
+    string? ErrorMessage = null);
 
 public sealed partial class RagChatService(
     IEmbeddingGenerator<string, Embedding<float>> embeddingGenerator,
@@ -180,6 +186,87 @@ public sealed partial class RagChatService(
 
         var messageId = await PersistChatTurnAsync(session, request.Query, answerBuilder.ToString(), citations, metrics, ct);
         yield return new ChatStreamEvent("done", Metrics: metrics, SessionId: session?.Id, MessageId: messageId);
+    }
+
+    // Stateless read-only execution path (used by MCP N5.2): never creates notebooks, sessions, or messages.
+    public async Task<StatelessAskResult> AskStatelessAsync(
+        ChatRequest request,
+        string providerName,
+        CancellationToken ct = default)
+    {
+        if (string.IsNullOrWhiteSpace(request.Query))
+            return new("", [], new RetrievalMetrics(0, 0, 0, providerName), "invalid_query", "Query cannot be empty.");
+
+        using var rootActivity = DocMindTelemetry.ActivitySource.StartActivity("chat.stateless");
+        DocMindTelemetry.ChatRequests.Add(1);
+
+        var scope = new RetrievalScope(request.NotebookId, request.DocumentIdFilter, request.DocumentIds, request.SelectedNodeIds);
+        if (treeStore is not null && !await treeStore.IsValidSelectionAsync(scope, ct))
+            return new("", [], new RetrievalMetrics(0, 0, 0, providerName), "invalid_scope", "The source tree selection is unavailable.");
+
+        var effectiveMode = request.RetrievalMode ?? ragPolicy?.DefaultRetrievalMode ?? RetrievalMode.Fast;
+        if (IsStandaloneGreeting(request.Query))
+        {
+            var greetingMetrics = new RetrievalMetrics(0, 0, 0, providerName,
+                RetrievalMode: effectiveMode.ToString(),
+                RetrievalRounds: 0,
+                ToolCallsExecuted: 0,
+                SupplementaryStopReason: "greeting_fastpath");
+            return new(BuildStandaloneGreetingReply(request.Query), [], greetingMetrics);
+        }
+
+        var (effectiveFullContextMaxTokens, chatMaxOutputTokens) = ragPolicy is null
+            ? (0, (int?)null)
+            : await ragPolicy.ResolveRuntimeBudgetAsync(ct);
+
+        var scopedDocs = await ListScopedDocumentsSafeAsync(scope, ct);
+        var result = await CollectAsync(request.Query, scope, Math.Clamp(request.TopK, 1, 15),
+            effectiveFullContextMaxTokens, ct, retrievalMode: effectiveMode, scopedDocs: scopedDocs);
+        var hits = result.Hits;
+        var exact = result.Exact;
+        var metrics = result.Metrics with { Provider = providerName };
+        var truncatedSources = TruncatedSources(scopedDocs, scope, hits);
+        if (truncatedSources.Count > 0)
+            metrics = metrics with { TruncatedSources = truncatedSources };
+        var evidenceAssessment = EvidenceCompletenessVerifier.Assess(request.Query, hits, scopedDocs, truncatedSources);
+        if (evidenceAssessment is not null)
+            metrics = metrics with { EvidenceAssessment = evidenceAssessment };
+        var citations = BuildCitations(hits);
+
+        var answerBuilder = new StringBuilder();
+        var tableCalculation = result.TableCalculation;
+        var isLiveProvider = !providerName.Equals("Mock", StringComparison.OrdinalIgnoreCase);
+        if (exact is not null && IsFxInputError(exact.Text))
+        {
+            answerBuilder.Append(isLiveProvider ? FormatFriendlyFxError(request.Query, exact.Text) : exact.Text);
+        }
+        else if (exact is not null && (!isLiveProvider || exact.Evidence.Count == 0))
+        {
+            answerBuilder.Append(exact.Text);
+        }
+        else if (exact is null && metrics.Abstained)
+        {
+            answerBuilder.Append(BuildDeterministicAbstentionMessage(request.Query, truncatedSources));
+        }
+        else
+        {
+            if (exact is not null)
+                tableCalculation = exact.Text;
+            var prompt = await prompts.GetAsync("chat.answer", ct);
+            var promptHits = PromptEvidence(hits, result.SummaryOnly);
+            var messages = BuildMessages(prompt.Body, request.Query, [], promptHits, truncatedSources, result.Missing,
+                tableCalculation, evidenceAssessment);
+            var chatOpts = chatMaxOutputTokens is > 0 ? new ChatOptions { MaxOutputTokens = chatMaxOutputTokens } : null;
+            var response = new ChatResponseStream(chatClient, ragPolicy, timeProvider, rootActivity);
+            await foreach (var delta in response.ReadAsync(messages, chatOpts, citations.Count, providerName, ct))
+                answerBuilder.Append(delta);
+            metrics = response.ApplyMetrics(metrics);
+        }
+
+        if (citations.Count > 0 && answerBuilder.Length > 0)
+            metrics = metrics with { ClaimGrounding = EvidenceCompletenessVerifier.VerifyAnswerClaims(answerBuilder.ToString(), citations) };
+
+        return new(answerBuilder.ToString(), citations, metrics);
     }
 
     private async Task<Guid?> PersistChatTurnAsync(ChatSession? session, string query, string answer,

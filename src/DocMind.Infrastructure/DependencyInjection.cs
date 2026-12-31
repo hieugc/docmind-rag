@@ -167,8 +167,9 @@ public static class DependencyInjection
             sp, sp.GetRequiredKeyedService<IChatClient>("bounded-retry")));
         services.AddSingleton<EvalExecutionGate>();
         services.AddSingleton<StudioAudioCache>();
-        services.AddScoped(sp => ActivatorUtilities.CreateInstance<StudioService>(
+        services.AddScoped<StudioService>(sp => ActivatorUtilities.CreateInstance<StudioService>(
             sp, sp.GetRequiredKeyedService<IChatClient>("bounded-retry")));
+        services.AddScoped<ReadOnlyMcpService>();
 
         RegisterRoutedAiClients(services, aiOptions, chatOptions, embeddingOptions, providersOptions);
 

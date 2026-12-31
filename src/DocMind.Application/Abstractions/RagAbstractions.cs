@@ -155,6 +155,8 @@ public interface IDocumentStore
         CancellationToken ct = default,
         IReadOnlyList<Guid>? selectedNodeIds = null);
     Task<IReadOnlyList<DocumentChunk>> ListChunksByDocumentAsync(Guid documentId, CancellationToken ct = default);
+    Task<RetrievalResult?> GetScopedCitationAsync(Guid chunkId, CancellationToken ct = default)
+        => Task.FromResult<RetrievalResult?>(null);
     Task<Services.EmbeddingContext?> GetEmbeddingContextAsync(Guid chunkId, CancellationToken ct = default);
     Task<DocumentChunk?> UpdateChunkAsync(
         Guid chunkId,

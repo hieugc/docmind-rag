@@ -378,6 +378,52 @@ public sealed partial class PostgresDocumentStore(
             })
             .ToListAsync(ct);
 
+    public async Task<RetrievalResult?> GetScopedCitationAsync(Guid chunkId, CancellationToken ct = default)
+    {
+        var row = await db.Chunks
+            .AsNoTracking()
+            .Include(c => c.Document)
+            .Where(c => c.Id == chunkId
+                && c.Document != null
+                && c.Document.IsActive
+                && c.Document.Status == DocumentStatus.Indexed
+                && c.Document.DeletedFromWorkspaceAtUtc == null)
+            .Select(c => new
+            {
+                c.Id,
+                c.DocumentId,
+                FileName = c.Document!.FileName,
+                c.ChunkIndex,
+                c.Content,
+                c.SectionTitle,
+                c.PageNumber,
+                c.IsOcr,
+                c.OcrConfidence,
+                c.NeedsReview,
+                c.NodeId,
+                c.SourceMetaJson
+            })
+            .FirstOrDefaultAsync(ct);
+
+        if (row is null) return null;
+        return new RetrievalResult(
+            ChunkId: row.Id,
+            DocumentId: row.DocumentId,
+            FileName: row.FileName,
+            ChunkIndex: row.ChunkIndex,
+            Content: row.Content,
+            SectionTitle: row.SectionTitle,
+            PageNumber: row.PageNumber,
+            VectorScore: 0,
+            LexicalScore: 0,
+            RrfScore: 0,
+            IsOcr: row.IsOcr,
+            OcrConfidence: row.OcrConfidence,
+            NeedsReview: row.NeedsReview,
+            NodeId: row.NodeId,
+            SourceMeta: DocumentSourceMeta.Deserialize(row.SourceMetaJson));
+    }
+
     public async Task<EmbeddingContext?> GetEmbeddingContextAsync(Guid chunkId, CancellationToken ct = default)
     {
         var row = await db.Chunks.AsNoTracking()
