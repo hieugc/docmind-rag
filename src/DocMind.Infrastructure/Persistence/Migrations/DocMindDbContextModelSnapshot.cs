@@ -87,6 +87,68 @@ namespace DocMind.Infrastructure.Persistence.Migrations
                     b.ToTable("chat_sessions", (string)null);
                 });
 
+            modelBuilder.Entity("DocMind.Domain.Entities.DocumentEntityLink", b =>
+                {
+                    b.Property<Guid>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("uuid");
+
+                    b.Property<Guid>("ChunkId")
+                        .HasColumnType("uuid");
+
+                    b.Property<DateTimeOffset>("CreatedAtUtc")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<string>("DisplayValue")
+                        .IsRequired()
+                        .HasMaxLength(256)
+                        .HasColumnType("character varying(256)");
+
+                    b.Property<Guid>("DocumentId")
+                        .HasColumnType("uuid");
+
+                    b.Property<int>("DocumentVersion")
+                        .HasColumnType("integer");
+
+                    b.Property<int>("EntityType")
+                        .HasColumnType("integer");
+
+                    b.Property<Guid?>("NodeId")
+                        .HasColumnType("uuid");
+
+                    b.Property<string>("NormalizedKey")
+                        .IsRequired()
+                        .HasMaxLength(160)
+                        .HasColumnType("character varying(160)");
+
+                    b.Property<Guid>("NotebookId")
+                        .HasColumnType("uuid");
+
+                    b.Property<int?>("PageNumber")
+                        .HasColumnType("integer");
+
+                    b.Property<string>("SectionPath")
+                        .HasMaxLength(320)
+                        .HasColumnType("character varying(320)");
+
+                    b.Property<Guid>("TenantId")
+                        .HasColumnType("uuid");
+
+                    b.Property<string>("VendorHint")
+                        .HasMaxLength(160)
+                        .HasColumnType("character varying(160)");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("DocumentId", "ChunkId");
+
+                    b.HasIndex("TenantId", "NotebookId", "DocumentId");
+
+                    b.HasIndex("TenantId", "NotebookId", "EntityType", "NormalizedKey");
+
+                    b.ToTable("document_entity_links", (string)null);
+                });
+
             modelBuilder.Entity("DocMind.Domain.Entities.EmbeddingCacheEntry", b =>
                 {
                     b.Property<Guid>("Id")
@@ -1113,6 +1175,16 @@ namespace DocMind.Infrastructure.Persistence.Migrations
                         .WithMany()
                         .HasForeignKey("TenantId", "MessageId")
                         .HasPrincipalKey("TenantId", "Id")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired();
+                });
+
+            modelBuilder.Entity("DocMind.Domain.Entities.DocumentEntityLink", b =>
+                {
+                    b.HasOne("DocMind.Domain.Entities.KnowledgeDocument", null)
+                        .WithMany()
+                        .HasForeignKey("TenantId", "NotebookId", "DocumentId")
+                        .HasPrincipalKey("TenantId", "NotebookId", "Id")
                         .OnDelete(DeleteBehavior.Cascade)
                         .IsRequired();
                 });

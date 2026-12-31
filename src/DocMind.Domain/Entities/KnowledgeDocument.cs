@@ -33,6 +33,7 @@ public sealed class KnowledgeDocument
     public List<DocumentChunk> Chunks { get; init; } = [];
     public List<DocumentNode> Nodes { get; init; } = [];
     public List<SpreadsheetSheet> Sheets { get; init; } = [];
+    public List<DocumentEntityLink> EntityLinks { get; init; } = [];
     public long TreeRevision { get; set; }
     public bool SummaryPending { get; set; }
     public string? EmbeddingSignature { get; set; }

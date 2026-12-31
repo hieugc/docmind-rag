@@ -9,7 +9,7 @@ namespace DocMind.Application.Services;
 public sealed class DocumentTreeBuilder(KnowledgeDocument document)
 {
     private readonly Dictionary<(Guid Parent, string Key), DocumentNode> _branches = new();
-    private readonly DocumentNode _root = CreateRoot(document);
+    private DocumentNode _root = CreateRoot(document);
 
     public static DocumentNode CreateRoot(KnowledgeDocument document) => new()
     {
@@ -29,6 +29,8 @@ public sealed class DocumentTreeBuilder(KnowledgeDocument document)
     public Guid Add(ParsedSegment segment, int index)
     {
         var path = segment.TreePath ?? InferBranches(segment, index);
+        var segmentPage = segment.PageNumber ?? segment.SourceMeta?.Page;
+        _root = WithUpdatedPageRange(_root, segmentPage);
         var node = _root;
         foreach (var branch in path)
         {
@@ -53,9 +55,21 @@ public sealed class DocumentTreeBuilder(KnowledgeDocument document)
                 };
                 _branches.Add(key, child);
             }
+            child = WithUpdatedPageRange(child, segmentPage);
+            _branches[key] = child;
             node = child;
         }
         return node.Id;
+    }
+
+    private static DocumentNode WithUpdatedPageRange(DocumentNode node, int? page)
+    {
+        if (page is not int p || p <= 0) return node;
+        var meta = DocumentSourceMeta.Deserialize(node.SourceMetaJson) ?? new DocumentSourceMeta();
+        var start = meta.Page is int curStart ? Math.Min(curStart, p) : p;
+        var end = meta.EndPage is int curEnd ? Math.Max(curEnd, p) : Math.Max(start, p);
+        if (meta.Page == start && meta.EndPage == end) return node;
+        return node with { SourceMetaJson = DocumentSourceMeta.Serialize(meta with { Page = start, EndPage = end }) };
     }
 
     private static IReadOnlyList<DocumentBranch> InferBranches(ParsedSegment segment, int index)

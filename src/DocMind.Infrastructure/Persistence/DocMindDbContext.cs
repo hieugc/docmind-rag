@@ -26,6 +26,7 @@ public sealed class DocMindDbContext(
     public DbSet<EvalRun> EvalRuns => Set<EvalRun>();
     public DbSet<OcrCacheEntry> OcrCacheEntries => Set<OcrCacheEntry>();
     public DbSet<EmbeddingCacheEntry> EmbeddingCacheEntries => Set<EmbeddingCacheEntry>();
+    public DbSet<DocumentEntityLink> EntityLinks => Set<DocumentEntityLink>();
     internal DbSet<ExchangeRate> ExchangeRates => Set<ExchangeRate>();
     public DbSet<SystemSettings> SystemSettings => Set<SystemSettings>();
 
@@ -102,6 +103,7 @@ public sealed class DocMindDbContext(
             entity.Ignore(x => x.Chunks);
             entity.Ignore(x => x.Nodes);
             entity.Ignore(x => x.Sheets);
+            entity.Ignore(x => x.EntityLinks);
             entity.Property(x => x.TreeRevision).IsConcurrencyToken();
             entity.HasQueryFilter(x => x.TenantId == tenantContext.TenantId);
         });
@@ -126,6 +128,23 @@ public sealed class DocMindDbContext(
                 .HasForeignKey(x => new { x.DocumentId, x.ParentId })
                 .HasPrincipalKey(x => new { x.DocumentId, x.Id })
                 .OnDelete(DeleteBehavior.NoAction);
+            entity.HasQueryFilter(x => x.TenantId == tenantContext.TenantId);
+        });
+
+        modelBuilder.Entity<DocumentEntityLink>(entity =>
+        {
+            entity.ToTable("document_entity_links");
+            entity.HasKey(x => x.Id);
+            entity.Property(x => x.NormalizedKey).HasMaxLength(160).IsRequired();
+            entity.Property(x => x.DisplayValue).HasMaxLength(256).IsRequired();
+            entity.Property(x => x.VendorHint).HasMaxLength(160);
+            entity.Property(x => x.SectionPath).HasMaxLength(320);
+            entity.HasIndex(x => new { x.TenantId, x.NotebookId, x.EntityType, x.NormalizedKey });
+            entity.HasIndex(x => new { x.DocumentId, x.ChunkId });
+            entity.HasOne<KnowledgeDocument>().WithMany()
+                .HasForeignKey(x => new { x.TenantId, x.NotebookId, x.DocumentId })
+                .HasPrincipalKey(d => new { d.TenantId, d.NotebookId, d.Id })
+                .OnDelete(DeleteBehavior.Cascade);
             entity.HasQueryFilter(x => x.TenantId == tenantContext.TenantId);
         });
 

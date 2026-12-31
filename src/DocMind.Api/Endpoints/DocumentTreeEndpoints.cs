@@ -93,6 +93,30 @@ public static class DocumentTreeEndpoints
             EndpointHelpers.SetPrivateContentHeaders(response);
             return Results.File(image.Bytes, image.MimeType);
         });
+
+        routes.MapGet("/api/entities/lookup", async (
+            string? key,
+            string? type,
+            Guid? notebookId,
+            Guid[]? documentIds,
+            Guid[]? selectedNodeIds,
+            int? limit,
+            IEntityIndexStore entityStore,
+            CancellationToken ct) =>
+        {
+            DocumentEntityType? parsedType = null;
+            if (!string.IsNullOrWhiteSpace(type))
+            {
+                if (!Enum.TryParse<DocumentEntityType>(type, ignoreCase: true, out var t))
+                    return Results.BadRequest(new { error = "Invalid entity type. Use Sku, Vendor, or Contract." });
+                parsedType = t;
+            }
+
+            var hits = await entityStore.LookupEntitiesAsync(
+                new EntityLookupQuery(key, parsedType, notebookId, documentIds, selectedNodeIds, limit ?? 50),
+                ct);
+            return Results.Ok(hits);
+        });
     }
 
     private static object ToResponse(DocumentTreeSnapshot snapshot)

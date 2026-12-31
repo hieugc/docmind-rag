@@ -13,7 +13,7 @@ public sealed partial class PostgresDocumentStore(
     ISystemSettingsProvider? settingsProvider = null,
     Microsoft.Extensions.Options.IOptions<DocMind.Infrastructure.Options.IngestionOptions>? ingestionOptions = null,
     StudioAudioCache? audioCache = null,
-    TimeProvider? timeProvider = null) : IDocumentStore, IOcrCacheStore, IEmbeddingCacheStore, IPageChunkStore, IOcrUsageStore, IAccountUsageStore, IAccountLifecycleStore, IDocumentTreeStore, IStructuredTableStore, IAdminOcrInspectorStore
+    TimeProvider? timeProvider = null) : IDocumentStore, IOcrCacheStore, IEmbeddingCacheStore, IPageChunkStore, IOcrUsageStore, IAccountUsageStore, IAccountLifecycleStore, IDocumentTreeStore, IStructuredTableStore, IAdminOcrInspectorStore, IEntityIndexStore
 {
     private const int MaxListResults = 500;
 
@@ -202,9 +202,19 @@ public sealed partial class PostgresDocumentStore(
             await db.Chunks.Where(c => c.DocumentId == document.Id).ExecuteDeleteAsync(ct);
             await db.Nodes.Where(node => node.DocumentId == document.Id).ExecuteDeleteAsync(ct);
             await db.Sheets.Where(sheet => sheet.DocumentId == document.Id).ExecuteDeleteAsync(ct);
+            await db.EntityLinks.Where(link => link.DocumentId == document.Id).ExecuteDeleteAsync(ct);
         }
 
         db.Nodes.AddRange(document.Nodes.Select(DocumentNodeEntity.FromDomain));
+        foreach (var link in document.EntityLinks)
+        {
+            link.TenantId = document.TenantId;
+            link.NotebookId = document.NotebookId;
+            link.DocumentId = document.Id;
+            link.DocumentVersion = document.Version;
+        }
+        if (document.EntityLinks.Count > 0)
+            db.EntityLinks.AddRange(document.EntityLinks);
         foreach (var sheet in document.Sheets)
         {
             foreach (var row in sheet.Rows)

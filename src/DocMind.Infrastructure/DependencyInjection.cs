@@ -86,6 +86,7 @@ public static class DependencyInjection
         services.AddScoped<IDurableIngestionStore>(sp => (PostgresDocumentStore)sp.GetRequiredService<IDocumentStore>());
         services.AddScoped<IStructuredTableStore>(sp => (PostgresDocumentStore)sp.GetRequiredService<IDocumentStore>());
         services.AddScoped<IAdminOcrInspectorStore>(sp => (PostgresDocumentStore)sp.GetRequiredService<IDocumentStore>());
+        services.AddScoped<IEntityIndexStore>(sp => (PostgresDocumentStore)sp.GetRequiredService<IDocumentStore>());
         services.AddScoped<IReembedService, InPlaceReembedService>();
 
         var storage = configuration.GetSection(ObjectStorageOptions.SectionName).Get<ObjectStorageOptions>() ?? new();

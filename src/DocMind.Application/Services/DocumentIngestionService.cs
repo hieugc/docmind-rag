@@ -390,6 +390,7 @@ public sealed partial class DocumentIngestionService(
             doc.Chunks.Add(CreateDocumentChunk(doc.Id, draft, embeddings[i], draft.PageNumber, draft.IsOcr));
         }
 
+        doc.EntityLinks.AddRange(DocumentEntityExtractor.Extract(doc));
         doc.Sheets.AddRange(SpreadsheetProfiles.Create(doc, sheets));
 
         embedSw.Stop();
