@@ -1562,6 +1562,7 @@ Sau khi sửa TTL, chạy `bash scripts/verify.sh backend` riêng trên mã tíc
 | Đợt | Mốc ngay trước commit | Nội dung đối chiếu | Trước | Sau | Toàn backend sau sửa TTL |
 | --- | --- | --- | --- | --- | --- |
 | 1 | `64d9210` | Phân loại tổng quan, tên file ngoài 20 nguồn, kế hoạch rỗng hoặc tắt, bộ lọc và thứ tự công cụ | 81 / 159 | 81 / 159 | 237 / 373 |
+| 2 | `671adaf` | Hợp nhất nhánh, chi phí đoạn trích, hàng trùng, bảng cũ và mới, giới hạn 8/24 của PostgreSQL | 82 / 161 | 82 / 161 | 238 / 375 |
 
 Tên bảy ca tùy chọn bị bỏ qua khớp với mốc gốc trong mọi lần chạy toàn backend. MinIO thiếu cấu hình kiểm thử (1), `ConverterFact` cần tệp DOC và công cụ chuyển đổi (1 nhập liệu, 2 PDF thích ứng, 2 vùng PDF), TimeClocks cần PDF mẫu cục bộ (1). Không bỏ qua ca PostgreSQL.
 

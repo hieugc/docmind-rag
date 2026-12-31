@@ -146,17 +146,16 @@ public sealed partial class PostgresDocumentStore
         var ancestors = await nodes.Where(n => nodes.Any(hit => hitIds.Contains(hit.Id) && hit.Path.IsDescendantOf(n.Path)))
             .ToListAsync(ct);
         var nodesById = ancestors.ToDictionary(node => node.Id, node => node.ToDomain());
+        var tableIds = nodesById.Values.Where(DocumentTreeContext.IsTableNode).Select(n => n.Id).ToHashSet();
         var windowParameter = Expression.Parameter(typeof(DocumentChunkEntity), "chunk");
         Expression? eligible = null;
         var maxNeighbors = 0;
         foreach (var hit in hits)
         {
-            if (hit.NodeId is not Guid id || !nodesById.TryGetValue(id, out var node)) continue;
-            var branch = DocumentTreeContext.IsTableNode(node) ? node
-                : nodesById.GetValueOrDefault(node.ParentId ?? id);
+            var branch = DocumentTreeContext.ResolveExpansionBranch(hit.NodeId, nodesById, tableIds);
             if (branch is null) continue;
 
-            var radius = Math.Min(evidenceLimit, DocumentTreeContext.IsTableNode(branch) ? 24 : 8);
+            var radius = Math.Min(evidenceLimit, tableIds.Contains(branch.Id) ? 24 : 8);
             if (radius <= 0) break;
             var first = Math.Max(0, hit.ChunkIndex - radius);
             var last = hit.ChunkIndex + radius;

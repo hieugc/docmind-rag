@@ -34,6 +34,13 @@ public static class DocumentTreeContext
         return affected;
     }
 
+    internal static DocumentNode? ResolveExpansionBranch(Guid? nodeId,
+        IReadOnlyDictionary<Guid, DocumentNode> nodes, IReadOnlySet<Guid> tableIds)
+    {
+        if (nodeId is not Guid id || !nodes.TryGetValue(id, out var node)) return null;
+        return tableIds.Contains(id) || node.ParentId is null ? node : nodes.GetValueOrDefault(node.ParentId.Value);
+    }
+
     public static IReadOnlyList<RetrievalResult> Expand(
         IReadOnlyList<RetrievalResult> hits, IReadOnlyList<DocumentNode> nodes,
         IReadOnlyList<RetrievalResult> eligibleNeighbors, int limit, int tokenBudget = DefaultTokenBudget)
@@ -47,8 +54,7 @@ public static class DocumentTreeContext
         foreach (var hit in hits.OrderByDescending(h => IsTable(h)))
         {
             if (limit <= 0 || remaining <= 0) break;
-            if (hit.NodeId is not Guid id || !lookup.TryGetValue(id, out var node)) continue;
-            var branch = tableIds.Contains(id) ? node : lookup.GetValueOrDefault(node.ParentId ?? id);
+            var branch = ResolveExpansionBranch(hit.NodeId, lookup, tableIds);
             if (branch is null) continue;
             var segment = new List<RetrievalResult>();
             segments[hit.ChunkId] = segment;

@@ -110,4 +110,29 @@ public sealed class V3Wave1And2AUnitTests
         Assert.Equal(["SKU-001", "SKU-002", "SKU-003", "SKU-004", "SKU-005"],
             RagChatService.ExtractDistinctIdentifierQueries("SKU-001 sku-001 SKU-002 SKU-003 SKU-004 SKU-005 SKU-006"));
     }
+
+    [Fact]
+    public void ExpansionRequiresAResolvedBranchAndNeverCrossesDocuments()
+    {
+        var doc = Document();
+        var tree = new DocumentTreeBuilder(doc);
+        var table = new DocumentBranch("prices", DocumentNodeType.Table, "Prices");
+        var row = tree.Add(new("row", null, null, TreePath: [table, new("r", DocumentNodeType.Paragraph, "Row")]), 0);
+        var sibling = tree.Add(new("details", null, null, TreePath: [table, new("s", DocumentNodeType.Paragraph, "Details")]), 1);
+        var figure = tree.Add(new("chart", null, null, TreePath: [new("f", DocumentNodeType.Figure, "Chart")]), 2);
+        var nodes = tree.Build();
+        RetrievalResult Hit(Guid node, int index)
+            => new(Guid.NewGuid(), doc.Id, doc.FileName, index, "abc", null, 1, 0, 0, 0, NodeId: node);
+        var anchor = Hit(row, 0);
+        var next = Hit(sibling, 1);
+        var other = Hit(figure, 2);
+        var wrongDoc = next with { DocumentId = Guid.NewGuid(), ChunkId = Guid.NewGuid() };
+        var hits = DocumentTreeContext.Expand([anchor], nodes, [wrongDoc, next, other], 4);
+        Assert.Equal([anchor.ChunkId, next.ChunkId], hits.Select(x => x.ChunkId));
+        var orphan = nodes.Where(n => n.NodeType != DocumentNodeType.Table).ToArray();
+        Assert.Single(DocumentTreeContext.Expand([anchor], orphan, [next], 4));
+        Assert.Equal(2, DocumentTreeContext.Expand([Hit(doc.Id, 1)], nodes, [other], 1).Count);
+        Assert.Equal(2, DocumentTreeContext.Expand([other], nodes, [next], 1).Count);
+        Assert.Single(DocumentTreeContext.Expand([anchor], nodes, [next], 1, tokenBudget: 1));
+    }
 }
