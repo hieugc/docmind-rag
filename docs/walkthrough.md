@@ -1564,6 +1564,7 @@ Sau khi sửa TTL, chạy `bash scripts/verify.sh backend` riêng trên mã tíc
 | 1 | `64d9210` | Phân loại tổng quan, tên file ngoài 20 nguồn, kế hoạch rỗng hoặc tắt, bộ lọc và thứ tự công cụ | 81 / 159 | 81 / 159 | 237 / 373 |
 | 2 | `671adaf` | Hợp nhất nhánh, chi phí đoạn trích, hàng trùng, bảng cũ và mới, giới hạn 8/24 của PostgreSQL | 82 / 161 | 82 / 161 | 238 / 375 |
 | 3 | `1e42d62` | Ánh xạ chunk với vector, node, vùng trang và hàng bảng khi nhập và OCR lại, từ chối sai chữ ký | 82 / 162 | 82 / 162 | 238 / 376 |
+| 4 | `9d7d684` | Lưu lượt chat trước `done`, liên kết tin nhắn, chỉ số trích dẫn, điểm và giới hạn 24/128 nguồn | 83 / 163 | 83 / 163 | 239 / 377 |
 
 Tên bảy ca tùy chọn bị bỏ qua khớp với mốc gốc trong mọi lần chạy toàn backend. MinIO thiếu cấu hình kiểm thử (1), `ConverterFact` cần tệp DOC và công cụ chuyển đổi (1 nhập liệu, 2 PDF thích ứng, 2 vùng PDF), TimeClocks cần PDF mẫu cục bộ (1). Không bỏ qua ca PostgreSQL.
 

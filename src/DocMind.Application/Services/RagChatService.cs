@@ -90,26 +90,7 @@ public sealed partial class RagChatService(
             yield return new ChatStreamEvent("citations", Citations: [], Metrics: greetingMetrics, SessionId: session?.Id);
             var greetingReply = BuildStandaloneGreetingReply(request.Query);
             yield return new ChatStreamEvent("token", Delta: greetingReply, SessionId: session?.Id);
-            Guid? greetingMsgId = null;
-            if (session is not null)
-            {
-                var qId = Guid.NewGuid();
-                await store.SaveChatMessageAsync(new StoredChatMessage
-                {
-                    Id = qId, TenantId = tenantContext.TenantId, SessionId = session.Id,
-                    Role = "user", Content = request.Query, TokenEstimate = EstimateTokens(request.Query)
-                }, ct);
-                greetingMsgId = Guid.NewGuid();
-                await store.SaveChatMessageAsync(new StoredChatMessage
-                {
-                    Id = greetingMsgId.Value, InReplyToId = qId, TenantId = tenantContext.TenantId, SessionId = session.Id,
-                    Role = "assistant", Content = greetingReply,
-                    CitationsJson = "[]", MetricsJson = JsonSerializer.Serialize(greetingMetrics, JsonOpts),
-                    TokenEstimate = EstimateTokens(greetingReply)
-                }, ct);
-                session.UpdatedAtUtc = DateTimeOffset.UtcNow;
-                await store.SaveChatSessionAsync(session, ct);
-            }
+            var greetingMsgId = await PersistChatTurnAsync(session, request.Query, greetingReply, [], greetingMetrics, ct);
             yield return new ChatStreamEvent("done", Metrics: greetingMetrics, SessionId: session?.Id, MessageId: greetingMsgId);
             yield break;
         }
@@ -242,41 +223,44 @@ public sealed partial class RagChatService(
             };
         }
 
-        Guid? messageId = null;
-        if (session is not null)
-        {
-            var questionId = Guid.NewGuid();
-            await store.SaveChatMessageAsync(new StoredChatMessage
-            {
-                Id = questionId,
-                TenantId = tenantContext.TenantId,
-                SessionId = session.Id,
-                Role = "user",
-                Content = request.Query,
-                TokenEstimate = EstimateTokens(request.Query)
-            }, ct);
-
-            var fullAnswer = answerBuilder.ToString();
-            messageId = Guid.NewGuid();
-            var persistedCitations = SelectPersistedCitations(fullAnswer, citations);
-            await store.SaveChatMessageAsync(new StoredChatMessage
-            {
-                Id = messageId.Value,
-                InReplyToId = questionId,
-                TenantId = tenantContext.TenantId,
-                SessionId = session.Id,
-                Role = "assistant",
-                Content = fullAnswer,
-                CitationsJson = JsonSerializer.Serialize(persistedCitations, JsonOpts),
-                MetricsJson = JsonSerializer.Serialize(metrics, JsonOpts),
-                TokenEstimate = EstimateTokens(fullAnswer)
-            }, ct);
-
-            session.UpdatedAtUtc = DateTimeOffset.UtcNow;
-            await store.SaveChatSessionAsync(session, ct);
-        }
-
+        var messageId = await PersistChatTurnAsync(session, request.Query, answerBuilder.ToString(), citations, metrics, ct);
         yield return new ChatStreamEvent("done", Metrics: metrics, SessionId: session?.Id, MessageId: messageId);
+    }
+
+    private async Task<Guid?> PersistChatTurnAsync(ChatSession? session, string query, string answer,
+        IReadOnlyList<Citation> citations, RetrievalMetrics metrics, CancellationToken ct)
+    {
+        if (session is null) return null;
+
+        var questionId = Guid.NewGuid();
+        await store.SaveChatMessageAsync(new StoredChatMessage
+        {
+            Id = questionId,
+            TenantId = tenantContext.TenantId,
+            SessionId = session.Id,
+            Role = "user",
+            Content = query,
+            TokenEstimate = EstimateTokens(query)
+        }, ct);
+
+        var messageId = Guid.NewGuid();
+        var persistedCitations = SelectPersistedCitations(answer, citations);
+        await store.SaveChatMessageAsync(new StoredChatMessage
+        {
+            Id = messageId,
+            InReplyToId = questionId,
+            TenantId = tenantContext.TenantId,
+            SessionId = session.Id,
+            Role = "assistant",
+            Content = answer,
+            CitationsJson = JsonSerializer.Serialize(persistedCitations, JsonOpts),
+            MetricsJson = JsonSerializer.Serialize(metrics, JsonOpts),
+            TokenEstimate = EstimateTokens(answer)
+        }, ct);
+
+        session.UpdatedAtUtc = DateTimeOffset.UtcNow;
+        await store.SaveChatSessionAsync(session, ct);
+        return messageId;
     }
 
     internal async Task<(IReadOnlyList<RetrievalResult> Hits, RetrievalMetrics Metrics, IReadOnlyList<RetrievalResult> Ranked)>
@@ -376,26 +360,7 @@ public sealed partial class RagChatService(
     }
 
     public static IReadOnlyList<Citation> BuildCitations(IReadOnlyList<RetrievalResult> hits)
-    {
-        return hits
-            .Select((h, idx) => new Citation(
-                Index: idx + 1,
-                ChunkId: h.ChunkId,
-                DocumentId: h.DocumentId,
-                FileName: h.FileName,
-                PageNumber: h.PageNumber,
-                SectionTitle: h.SectionTitle,
-                Snippet: h.Content.Length > 280 ? h.Content[..280] + "..." : h.Content,
-                Score: h.RrfScore,
-                IsOcr: h.IsOcr,
-                OcrConfidence: h.OcrConfidence,
-                NeedsReview: h.NeedsReview,
-                SourceMeta: h.SourceMeta,
-                VectorScore: h.VectorRanked || h.VectorScore != 0 ? h.VectorScore : null,
-                LexicalScore: h.LexicalRanked || h.LexicalScore != 0 ? h.LexicalScore : null,
-                RerankScore: h.RerankScore))
-            .ToList();
-    }
+        => CitationPolicy.BuildCitations(hits);
 
     internal static List<ChatMessage> BuildMessages(
         string policy, string query,
@@ -551,48 +516,8 @@ public sealed partial class RagChatService(
     private static int EstimateTokens(string text)
         => EmbeddingBatchExecutor.EstimateTokens(text ?? string.Empty);
 
-    private const int DefaultPersistedCitationCap = 24;
-    private const int MaxPersistedCitations = 128;
-
     internal static IReadOnlyList<Citation> SelectPersistedCitations(string answer, IReadOnlyList<Citation> citations)
-    {
-        if (citations.Count <= DefaultPersistedCitationCap)
-            return citations;
-
-        var cited = new HashSet<int>();
-        if (!string.IsNullOrEmpty(answer))
-        {
-            foreach (System.Text.RegularExpressions.Match match in System.Text.RegularExpressions.Regex.Matches(answer, @"\[(\d{1,4})\]"))
-            {
-                if (int.TryParse(match.Groups[1].Value, System.Globalization.NumberStyles.None,
-                    System.Globalization.CultureInfo.InvariantCulture, out var idx) && idx >= 1)
-                {
-                    cited.Add(idx);
-                }
-            }
-        }
-
-        if (cited.Count == 0)
-            return citations.Take(DefaultPersistedCitationCap).ToArray();
-
-        // Always keep every explicitly cited passage (preserving original Index so [39]/[43] resolve after reload),
-        // then pad with leading citations up to DefaultPersistedCitationCap.
-        var kept = new List<Citation>(Math.Min(citations.Count, MaxPersistedCitations));
-        var keptIndices = new HashSet<int>();
-        foreach (var c in citations)
-        {
-            if (cited.Contains(c.Index) && kept.Count < MaxPersistedCitations && keptIndices.Add(c.Index))
-                kept.Add(c);
-        }
-        foreach (var c in citations)
-        {
-            if (kept.Count >= DefaultPersistedCitationCap) break;
-            if (keptIndices.Add(c.Index))
-                kept.Add(c);
-        }
-        kept.Sort((a, b) => a.Index.CompareTo(b.Index));
-        return kept;
-    }
+        => CitationPolicy.SelectPersistedCitations(answer, citations);
 
     private static readonly HashSet<string> StandaloneGreetings = new(StringComparer.Ordinal)
     {

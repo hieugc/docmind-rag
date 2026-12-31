@@ -580,6 +580,55 @@ public sealed class V3Wave1And2ATests
         Assert.DoesNotContain("other.pdf", client.References);
     }
 
+    [PostgresFact]
+    public async Task GreetingAndFollowUpPersistLinkedTurnsBeforeDoneAndKeepAllStreamCitations()
+    {
+        using var f = new Fixture();
+        var notebook = await f.Store.EnsureDefaultNotebookAsync();
+        await AddFileAsync(f.Store, notebook, "book.pdf", 43);
+        using var client = new ScriptedChat("""{"steps":[{"tool":"search_documents"}]}""");
+        var chat = f.Chat(client, 40000);
+        Guid? sessionId = null;
+        foreach (var query in new[] { "Xin chào bạn!", "Xin chào bạn, giá bao nhiêu?" })
+        {
+            f.Db.ChangeTracker.Clear();
+            var greeting = sessionId is null;
+            var events = new List<ChatStreamEvent>();
+            await foreach (var ev in chat.StreamAnswerAsync(new(query, NotebookId: notebook.Id, SessionId: sessionId), "Mock"))
+            {
+                events.Add(ev);
+                if (ev.Type != "done") continue;
+                sessionId ??= ev.SessionId;
+                Assert.NotNull(sessionId);
+                Assert.NotNull(ev.MessageId);
+                var saved = await f.Store.ListChatMessagesAsync(sessionId.Value);
+                Assert.Equal(greeting ? 2 : 4, saved.Count);
+                var reply = Assert.Single(saved, m => m.Id == ev.MessageId);
+                var question = Assert.Single(saved, m => m.Id == reply.InReplyToId);
+                Assert.Equal("user", question.Role);
+                Assert.Equal(query, question.Content);
+                Assert.Equal("assistant", reply.Role);
+                Assert.Equal(string.Concat(events.Select(e => e.Delta)), reply.Content);
+                Assert.Equal(EmbeddingBatchExecutor.EstimateTokens(reply.Content), reply.TokenEstimate);
+                Assert.All(saved, m => Assert.Equal(f.Tenant.TenantId, m.TenantId));
+                Assert.Equal(ev.Metrics, System.Text.Json.JsonSerializer.Deserialize<RetrievalMetrics>(
+                    reply.MetricsJson!, System.Text.Json.JsonSerializerOptions.Web));
+                if (greeting) Assert.Equal("[]", reply.CitationsJson);
+                var persisted = System.Text.Json.JsonSerializer.Deserialize<Citation[]>(reply.CitationsJson!,
+                    System.Text.Json.JsonSerializerOptions.Web)!;
+                Assert.Equal(Enumerable.Range(1, greeting ? 0 : 24), persisted.Select(c => c.Index));
+            }
+            Assert.Equal("citations", events[0].Type);
+            Assert.Equal("done", events[^1].Type);
+            Assert.All(events, e => Assert.Equal(sessionId, e.SessionId));
+            Assert.NotEmpty(events[1..^1]);
+            Assert.All(events[1..^1], e => Assert.Equal("token", e.Type));
+            Assert.Equal(Enumerable.Range(1, greeting ? 0 : 43), events[0].Citations!.Select(c => c.Index));
+        }
+        Assert.Equal(1, client.Calls);
+        Assert.Equal(1, client.Streams);
+    }
+
     private sealed class TableBranches(RetrievalResult sixth, RetrievalResult seventh) : IParallelRetrieval
     {
         public int Calls { get; private set; }

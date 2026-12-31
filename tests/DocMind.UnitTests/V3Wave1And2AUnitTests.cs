@@ -135,4 +135,44 @@ public sealed class V3Wave1And2AUnitTests
         Assert.Equal(2, DocumentTreeContext.Expand([other], nodes, [next], 1).Count);
         Assert.Single(DocumentTreeContext.Expand([anchor], nodes, [next], 1, tokenBudget: 1));
     }
+
+    [Fact]
+    public void CitationsPreserveProofMetadataScoreAvailabilityAndOriginalIndicesAtBothCaps()
+    {
+        var meta = new DocumentSourceMeta(Page: 7, Bbox: [1, 2, 3, 4], RegionType: "figure");
+        var proof = new RetrievalResult(Guid.NewGuid(), Guid.NewGuid(), "source.pdf", 0, new string('x', 281),
+            "Evidence", 7, 0, 0, 0.125, true, 0.75, true, SourceMeta: meta, ContextExcerpt: "Summary", RerankScore: 0.8);
+        var hits = Enumerable.Range(0, 140).Select(i => proof with
+        {
+            ChunkId = Guid.NewGuid(), ChunkIndex = i, VectorRanked = i == 1, LexicalRanked = i == 1
+        }).ToArray();
+        var citations = RagChatService.BuildCitations(hits);
+        Assert.Equal(Enumerable.Range(1, 140), citations.Select(c => c.Index));
+        Assert.Equal(hits.Select(h => h.ChunkId), citations.Select(c => c.ChunkId));
+        var first = citations[0];
+        Assert.Equal(new string('x', 280) + "...", first.Snippet);
+        Assert.Equal(7, first.PageNumber);
+        Assert.Equal(meta, first.SourceMeta);
+        Assert.Equal(0.125, first.Score);
+        Assert.Equal(0.8, first.RerankScore);
+        Assert.True(first.IsOcr && first.NeedsReview);
+        Assert.Equal(0.75, first.OcrConfidence);
+        Assert.Null(first.VectorScore);
+        Assert.Null(first.LexicalScore);
+        Assert.Equal(0, citations[1].VectorScore);
+        Assert.Equal(0, citations[1].LexicalScore);
+        var boundary = RagChatService.BuildCitations([proof with { Content = new string('x', 280) }]);
+        Assert.Equal(280, Assert.Single(boundary).Snippet.Length);
+
+        var first24 = citations.Take(24).ToArray();
+        Assert.Equal(first24, RagChatService.SelectPersistedCitations("[24]", first24));
+        var at25 = RagChatService.SelectPersistedCitations("[25] [25] [0] [26]", citations.Take(25).ToArray());
+        Assert.Equal(Enumerable.Range(1, 23).Append(25), at25.Select(c => c.Index));
+        Assert.Equal(first24, RagChatService.SelectPersistedCitations("", citations));
+        var saved = RagChatService.SelectPersistedCitations("[43] [39] [43] [141]", citations);
+        Assert.Equal(Enumerable.Range(1, 22).Concat([39, 43]), saved.Select(c => c.Index));
+        var allCited = string.Join(" ", citations.Reverse().Select(c => $"[{c.Index}]"));
+        Assert.Equal(Enumerable.Range(1, 128),
+            RagChatService.SelectPersistedCitations(allCited, citations).Select(c => c.Index));
+    }
 }
