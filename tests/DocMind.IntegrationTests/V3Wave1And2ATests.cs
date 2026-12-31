@@ -209,6 +209,112 @@ public sealed class V3Wave1And2ATests
         Assert.Equal("XY", (await f.Store.GetAsync(doc.Id))!.ErrorMessage);
     }
 
+    private sealed class PositionEmbeddings : IEmbeddingGenerator<string, Embedding<float>>
+    {
+        public List<string> Inputs { get; } = [];
+
+        public Task<GeneratedEmbeddings<Embedding<float>>> GenerateAsync(
+            IEnumerable<string> values, EmbeddingGenerationOptions? options = null, CancellationToken cancellationToken = default)
+        {
+            var result = new GeneratedEmbeddings<Embedding<float>>();
+            foreach (var value in values)
+            {
+                Inputs.Add(value);
+                var vector = new float[1536];
+                vector[0] = Inputs.Count;
+                result.Add(new Embedding<float>(vector));
+            }
+            return Task.FromResult(result);
+        }
+
+        public object? GetService(Type serviceType, object? serviceKey = null) => null;
+        public void Dispose() { }
+    }
+
+    private const string SalesTable = "<table><tr><th>Item</th><th>Qty</th></tr><tr><td>Cable</td><td>10</td></tr></table>";
+
+    private sealed class PageFixture : IDocumentParser, IOcrPageStorage, IPageOcrService
+    {
+        private static DocumentSourceMeta Region(int index)
+            => new(Page: 2, FigureIndex: index, Bbox: [10 * index, 20, 30, 40], RegionType: "figure");
+
+        public bool CanParse(string fileName, string contentType) => true;
+
+        public Task<IReadOnlyList<ParsedSegment>> ParseAsync(Stream content, string fileName, CancellationToken ct = default)
+            => Task.FromResult<IReadOnlyList<ParsedSegment>>([
+                new(SalesTable, 1, "Sales", SourceMeta: new(Page: 1, RegionType: "table")),
+                new("Old A", 2, "Figure A", true, 0.8, false, Region(1)),
+                new("Old B", 2, "Figure B", true, 0.7, true, Region(2))]);
+
+        public Task<IReadOnlyList<OcrPageImageData>> GetPageImagesAsync(Guid documentId, int pageNumber, CancellationToken ct)
+        {
+            Assert.Equal(2, pageNumber);
+            return Task.FromResult<IReadOnlyList<OcrPageImageData>>([
+                new([1], "image/png", Region(1)), new([2], "image/png", Region(2))]);
+        }
+
+        public Task<IReadOnlyList<OcrResult>> ExtractPageAsync(
+            IReadOnlyList<OcrPageImageData> images, string contextHint, bool bypassCache, CancellationToken ct)
+        {
+            Assert.True(bypassCache);
+            Assert.Equal(2, images.Count);
+            return Task.FromResult<IReadOnlyList<OcrResult>>([new("New A", 0.95), new("New B", 0.45)]);
+        }
+
+        public Task<OcrResult> ExtractMarkdownAsync(byte[] bytes, string mimeType, string contextHint, CancellationToken ct)
+            => throw new NotSupportedException();
+
+        public Task SavePageImagesAsync(Guid id, int pageNumber, IReadOnlyList<OcrPageImageData> images, CancellationToken ct)
+            => throw new NotSupportedException();
+
+        public Task<IReadOnlyList<int>> ListStoredPageNumbersAsync(Guid id, CancellationToken ct)
+            => Task.FromResult<IReadOnlyList<int>>([2]);
+
+        public Task DeleteDocumentPagesAsync(Guid id, CancellationToken ct) => Task.CompletedTask;
+    }
+
+    [PostgresFact]
+    public async Task IngestAndReOcrKeepChunkVectorsRegionsAndUnchangedTableReferences()
+    {
+        using var f = new Fixture();
+        using var embeddings = new PositionEmbeddings();
+        var pages = new PageFixture();
+        DocumentIngestionService Service(string signature) => new([pages], new MarkdownAwareTextChunker(),
+            embeddings, f.Store, f.Tenant, new IngestionQueue(), pages, pages, f.Store,
+            embeddingPolicy: new(false, ModelSignature: signature));
+        using var input = new MemoryStream([1, 2]);
+        var service = Service("v1");
+        var doc = (await service.IngestAsync(input, "multi.pdf", "application/pdf", input.Length)).Document;
+        var original = await f.Db.Chunks.AsNoTracking().OrderBy(c => c.ChunkIndex).ToListAsync();
+        Assert.Equal([SalesTable, "Old A", "Old B"], original.Select(c => c.Content));
+        Assert.Equal([1f, 2f, 3f], original.Select(c => c.Embedding!.ToArray()[0]));
+        Assert.Equal([false, true, true], original.Select(c => c.IsOcr));
+        Assert.Equal([false, false, true], original.Select(c => c.NeedsReview));
+        Assert.Equal(doc.Chunks.Select(c => c.Id), original.Select(c => c.Id));
+        Assert.All(original, c => Assert.NotNull(c.NodeId));
+
+        f.Db.ChangeTracker.Clear();
+        await Assert.ThrowsAsync<InvalidOperationException>(() => Service("v2").ReOcrPageAsync(doc.Id, 2));
+        Assert.Equal(original.Select(c => c.Id), (await f.Store.ListChunksByDocumentAsync(doc.Id)).Select(c => c.Id));
+        Assert.Equal(3, embeddings.Inputs.Count);
+
+        var refreshed = Assert.IsType<ReOcrPageResult>(await service.ReOcrPageAsync(doc.Id, 2));
+        Assert.Equal(0.45, refreshed.Confidence);
+        Assert.True(refreshed.NeedsReview);
+        var current = await f.Db.Chunks.AsNoTracking().OrderBy(c => c.ChunkIndex).ToListAsync();
+        Assert.Equal([SalesTable, "New A", "New B"], current.Select(c => c.Content));
+        Assert.Equal([0, 1, 2], current.Select(c => c.ChunkIndex));
+        Assert.Equal([1f, 4f, 5f], current.Select(c => c.Embedding!.ToArray()[0]));
+        Assert.Equal([1, 2, 2], current.Select(c => c.PageNumber!.Value));
+        Assert.Equal([false, true, true], current.Select(c => c.IsOcr));
+        Assert.Equal([false, false, true], current.Select(c => c.NeedsReview));
+        Assert.Equal(original.Select(c => c.NodeId), current.Select(c => c.NodeId));
+        Assert.Equal(original.Select(c => c.SourceMetaJson), current.Select(c => c.SourceMetaJson));
+        Assert.Equal(original[0].Id, current[0].Id);
+        Assert.Equal(refreshed.UpdatedChunks.Select(c => c.Id), current.Skip(1).Select(c => c.Id));
+        Assert.Equal(current[0].NodeId, (await f.Db.Set<SpreadsheetRow>().AsNoTracking().SingleAsync()).NodeId);
+    }
+
     private sealed class CountingReranker : IReranker
     {
         public bool IsEnabled => true;

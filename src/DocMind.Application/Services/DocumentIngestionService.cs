@@ -305,7 +305,6 @@ public sealed partial class DocumentIngestionService(
             SummaryPending = true
         };
         var builder = new DocumentTreeBuilder(doc);
-        var drafts = new List<ChunkDraft>();
         var maxChars = chunkingPolicy?.MaxChars ?? 800;
         var overlapChars = chunkingPolicy?.OverlapChars ?? 150;
         segments = ConsolidateSegmentsForChunking(segments, maxChars);
@@ -316,13 +315,7 @@ public sealed partial class DocumentIngestionService(
             if (extractedTables.Sheets.Count > 0)
                 sheets = sheets.Count == 0 ? extractedTables.Sheets : [.. sheets, .. extractedTables.Sheets];
         }
-        for (var segmentIndex = 0; segmentIndex < segments.Count; segmentIndex++)
-        {
-            var segment = segments[segmentIndex];
-            var nodeId = builder.Add(segment, segmentIndex);
-            foreach (var draft in chunker.Chunk([segment], maxChars, overlapChars))
-                drafts.Add(draft with { NodeId = nodeId, Index = drafts.Count });
-        }
+        var drafts = CreateChunkDrafts(segments, builder, maxChars, overlapChars);
         if (drafts.Count == 0)
             throw new InvalidOperationException($"No extractable text found in '{fileName}'.");
 
@@ -384,21 +377,7 @@ public sealed partial class DocumentIngestionService(
         for (var i = 0; i < drafts.Count; i++)
         {
             var draft = drafts[i];
-            doc.Chunks.Add(new DocumentChunk
-            {
-                DocumentId = doc.Id,
-                ChunkIndex = draft.Index,
-                NodeId = draft.NodeId,
-                Content = draft.Content,
-                SectionTitle = draft.SectionTitle,
-                PageNumber = draft.PageNumber,
-                SourceMetaJson = DocumentSourceMeta.Serialize(draft.SourceMeta),
-                TokenEstimate = draft.TokenEstimate,
-                IsOcr = draft.IsOcr,
-                OcrConfidence = draft.OcrConfidence,
-                NeedsReview = draft.NeedsReview,
-                Embedding = embeddings[i]
-            });
+            doc.Chunks.Add(CreateDocumentChunk(doc.Id, draft, embeddings[i], draft.PageNumber, draft.IsOcr));
         }
 
         doc.Sheets.AddRange(SpreadsheetProfiles.Create(doc, sheets));
@@ -411,6 +390,38 @@ public sealed partial class DocumentIngestionService(
         }
         return doc;
     }
+
+    private List<ChunkDraft> CreateChunkDrafts(
+        IReadOnlyList<ParsedSegment> segments, DocumentTreeBuilder builder, int maxChars, int overlapChars)
+    {
+        var drafts = new List<ChunkDraft>();
+        for (var segmentIndex = 0; segmentIndex < segments.Count; segmentIndex++)
+        {
+            var segment = segments[segmentIndex];
+            var nodeId = builder.Add(segment, segmentIndex);
+            foreach (var draft in chunker.Chunk([segment], maxChars, overlapChars))
+                drafts.Add(draft with { NodeId = nodeId, Index = drafts.Count });
+        }
+        return drafts;
+    }
+
+    private static DocumentChunk CreateDocumentChunk(
+        Guid documentId, ChunkDraft draft, float[] embedding, int? pageNumber, bool isOcr)
+        => new()
+        {
+            DocumentId = documentId,
+            ChunkIndex = draft.Index,
+            NodeId = draft.NodeId,
+            Content = draft.Content,
+            SectionTitle = draft.SectionTitle,
+            PageNumber = pageNumber,
+            SourceMetaJson = DocumentSourceMeta.Serialize(draft.SourceMeta),
+            TokenEstimate = draft.TokenEstimate,
+            IsOcr = isOcr,
+            OcrConfidence = draft.OcrConfidence,
+            NeedsReview = draft.NeedsReview,
+            Embedding = embedding
+        };
 
     private static PageProgress BuildStage3SummaryProgress(Stage3SegmentsManifest manifest)
     {
@@ -604,13 +615,7 @@ public sealed partial class DocumentIngestionService(
         var minConfidence = segments.Min(segment => segment.OcrConfidence ?? 0);
         var needsReview = segments.Any(segment => segment.NeedsReview);
         var tree = new DocumentTreeBuilder(doc);
-        var drafts = new List<ChunkDraft>();
-        for (var index = 0; index < segments.Length; index++)
-        {
-            var nodeId = tree.Add(segments[index], index);
-            foreach (var draft in chunker.Chunk([segments[index]], maxChars, overlapChars))
-                drafts.Add(draft with { NodeId = nodeId, Index = drafts.Count });
-        }
+        var drafts = CreateChunkDrafts(segments, tree, maxChars, overlapChars);
         if (drafts.Count == 0)
             throw new InvalidOperationException($"No chunks generated after Re-OCR for page {pageNumber}.");
 
@@ -646,21 +651,7 @@ public sealed partial class DocumentIngestionService(
         for (var i = 0; i < drafts.Count; i++)
         {
             var draft = drafts[i];
-            newChunks.Add(new DocumentChunk
-            {
-                DocumentId = documentId,
-                ChunkIndex = draft.Index,
-                NodeId = draft.NodeId,
-                Content = draft.Content,
-                SectionTitle = draft.SectionTitle,
-                PageNumber = pageNumber,
-                TokenEstimate = draft.TokenEstimate,
-                IsOcr = true,
-                OcrConfidence = draft.OcrConfidence,
-                NeedsReview = draft.NeedsReview,
-                SourceMetaJson = DocumentSourceMeta.Serialize(draft.SourceMeta),
-                Embedding = embeddings[i]
-            });
+            newChunks.Add(CreateDocumentChunk(documentId, draft, embeddings[i], pageNumber, isOcr: true));
         }
 
         var replaced = await pageChunkStore.ReplacePageChunksAsync(documentId, pageNumber, newChunks, ct, tree.Build());
