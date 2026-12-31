@@ -96,4 +96,18 @@ public sealed class V3Wave1And2AUnitTests
         var scoped = DocumentTreeContext.Expand([last], nodes, [outside, first, middle], 8);
         Assert.Equal([5, 6, 7], scoped.Select(h => h.ChunkIndex));
     }
+
+    [Fact]
+    public void InventoryNamesAndIdentifiersKeepTheirMatchingBoundaries()
+    {
+        ScopedSource[] sources = [new(Guid.NewGuid(), "ABC.pdf"), new(Guid.NewGuid(), "BUDGET.xlsx")];
+        Assert.True(RagChatService.IsNotebookOverviewQuery("TÓM TẮT CÁC TÀI LIỆU"));
+        Assert.False(RagChatService.IsNotebookOverviewQuery("Tóm tắt các file SKU-010 và SKU-020"));
+        Assert.False(RagChatService.QueryMentionsSpecificFile("abc", sources));
+        Assert.True(RagChatService.QueryMentionsSpecificFile("abc.PDF", sources));
+        Assert.True(RagChatService.QueryMentionsSpecificFile("budget", sources));
+        Assert.Empty(RagChatService.ExtractDistinctIdentifierQueries("SKU-001 sku-001 2026-12-31"));
+        Assert.Equal(["SKU-001", "SKU-002", "SKU-003", "SKU-004", "SKU-005"],
+            RagChatService.ExtractDistinctIdentifierQueries("SKU-001 sku-001 SKU-002 SKU-003 SKU-004 SKU-005 SKU-006"));
+    }
 }

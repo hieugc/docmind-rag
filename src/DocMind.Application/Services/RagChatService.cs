@@ -320,7 +320,7 @@ public sealed partial class RagChatService(
             && rawHits.Any(h => h.LexicalScore > 0 || h.VectorScore >= 0.72)
             && store is IAgentDocumentStore catalog)
         {
-            var overview = await ReadOverviewAsync(query, scope, catalog, ct);
+            var overview = await ReadOverviewAsync(query, scope, catalog, OverviewMode.CutoffRecovery, ct);
             if (!overview.Metrics.RerankFallback && !overview.Metrics.Abstained && overview.Hits.Count > 0)
             {
                 evidence = overview.Hits.Take(topK).ToArray();

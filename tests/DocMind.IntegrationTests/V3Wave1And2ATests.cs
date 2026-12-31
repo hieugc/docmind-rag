@@ -411,6 +411,69 @@ public sealed class V3Wave1And2ATests
         Assert.Equal(0, client.Streams);
     }
 
+    [PostgresFact]
+    public async Task DisabledAndEmptyPlansUseTheSameAutomaticRoutes()
+    {
+        using var f = new Fixture();
+        var notebook = await f.Store.EnsureDefaultNotebookAsync();
+        await AddFileAsync(f.Store, notebook, "budget.xlsx", 3);
+        foreach (var enabled in new[] { false, true })
+        {
+            using var client = new ScriptedChat("""{"steps":[]}""");
+            var tables = new CountingTables();
+            var reranker = new CountingReranker();
+            var chat = new RagChatService(f.Embeddings, client, f.Store, reranker, f.Tenant, f.Prompts,
+                f.Store, tableQuery: tables, ragPolicy: new RagContextPolicy(FullContextMaxTokens: 40000),
+                agentPlanner: new AgentPlanner(client, f.Prompts, _ => ValueTask.FromResult(enabled)));
+
+            var named = await AskAsync(chat, new("Trong các file tóm tắt budget.xlsx", NotebookId: notebook.Id));
+            Assert.Equal("Overview", named.Metrics.ContextStrategy);
+            Assert.Single(named.Citations);
+            Assert.Equal(0, tables.Calls);
+            Assert.Equal(1, reranker.Calls);
+            Assert.Equal(27, named.Metrics.RerankMs);
+
+            var mixed = await AskAsync(chat, new("Tóm tắt các file và tính tổng chi phí", NotebookId: notebook.Id));
+            Assert.Equal("FullContext", mixed.Metrics.ContextStrategy);
+            Assert.Equal(3, mixed.Citations.Count);
+            Assert.Equal(1, tables.Calls);
+            Assert.Equal(2, reranker.Calls);
+
+            var ordinary = await AskAsync(chat, new("How much is the budget?", NotebookId: notebook.Id));
+            Assert.Equal("FullContext", ordinary.Metrics.ContextStrategy);
+            Assert.Equal(3, ordinary.Citations.Count);
+            Assert.Equal(2, tables.Calls);
+            Assert.Equal(2, reranker.Calls);
+            Assert.Equal(enabled ? 3 : 0, client.Calls);
+            Assert.Equal(3, client.Streams);
+        }
+    }
+
+    [PostgresFact]
+    public async Task EmptyTableFilterSkipsCalculationButSearchFallsBackOnlyToSelection()
+    {
+        using var f = new Fixture();
+        var notebook = await f.Store.EnsureDefaultNotebookAsync();
+        await AddFileAsync(f.Store, notebook, "allowed.pdf", 2);
+        await AddFileAsync(f.Store, notebook, "other.pdf", 1);
+        var sources = await f.Store.SourcesAsync(new(notebook.Id, null, null, null), CancellationToken.None);
+        var selected = sources.Single(s => s.FileName == "allowed.pdf");
+        var tables = new CountingTables();
+        using var client = new ScriptedChat("""
+            {"steps":[{"tool":"query_tables","fileName":"other.pdf"},
+                      {"tool":"search_documents","fileName":"other.pdf"}]}
+            """);
+        var result = await AskAsync(f.Chat(client, 40000, tables: tables),
+            new("Compare the expenses", NotebookId: notebook.Id, DocumentIds: [selected.Id]));
+        Assert.Equal(0, tables.Calls);
+        Assert.Equal(1, client.Calls);
+        Assert.Equal(2, result.Citations.Count);
+        Assert.All(result.Citations, c => Assert.Equal(selected.Id, c.DocumentId));
+        Assert.False(result.Metrics.RerankFallback);
+        Assert.False(result.Metrics.Abstained);
+        Assert.DoesNotContain("other.pdf", client.References);
+    }
+
     private sealed class TableBranches(RetrievalResult sixth, RetrievalResult seventh) : IParallelRetrieval
     {
         public int Calls { get; private set; }

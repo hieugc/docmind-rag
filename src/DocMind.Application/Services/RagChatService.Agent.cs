@@ -1,5 +1,4 @@
 using System.Diagnostics;
-using System.Text.RegularExpressions;
 using DocMind.Application.Abstractions;
 using DocMind.Domain.Models;
 
@@ -39,44 +38,26 @@ public sealed partial class RagChatService
         using var activity = DocMindTelemetry.ActivitySource.StartActivity("retrieval.agent");
         var watch = Stopwatch.StartNew();
         var catalog = store as IAgentDocumentStore;
-        var isOverviewIntent = catalog is not null && IsNotebookOverviewQuery(query);
-        var mentionsSpecificFile = false;
-        if (isOverviewIntent && catalog is not null)
+        var intent = NotebookIntent.Ordinary;
+        if (catalog is not null && IsNotebookOverviewQuery(query))
         {
-            // The planner sees only the first 20 files. A name outside that window still narrows the request.
-            mentionsSpecificFile = QueryMentionsSpecificFile(query, await catalog.SourcesAsync(scope, ct));
-            if (!mentionsSpecificFile && IsPureNotebookOverviewQuery(query))
+            // Check names outside the planner's 20-file window before taking the inventory shortcut.
+            intent = NotebookOverviewPolicy.ClassifyOverview(query, await catalog.SourcesAsync(scope, ct));
+            if (intent == NotebookIntent.Inventory)
             {
-                var overview = await ReadOverviewAsync(query, scope, catalog, ct, bypassCutoff: true, skipRerank: true);
+                var overview = await ReadOverviewAsync(query, scope, catalog, OverviewMode.Inventory, ct);
                 var inventory = overview.Metrics with { RetrievalMs = watch.ElapsedMilliseconds, ContextStrategy = "Overview" };
-                activity?.SetTag("retrieval.covered", overview.Hits.Count);
-                activity?.SetTag("retrieval.missing", 0);
-                activity?.SetTag("retrieval.table_calculation", false);
-                activity?.SetTag("retrieval.context_strategy", inventory.ContextStrategy);
+                RecordCoverage(activity, inventory, overview.Hits.Count, 0);
                 return new(overview.Hits, inventory, null, [], null, SummaryOnly: true);
             }
         }
+
         var plannerEnabled = agentPlanner is not null && await agentPlanner.IsEnabledAsync(ct);
         var plannerSources = catalog is null ? [] : await catalog.PlannerSourcesAsync(scope, ct);
         var planned = !plannerEnabled ? new AgentPlan([])
             : await agentPlanner!.PlanAsync(query, plannerSources, ct);
-        var plan = planned.Steps;
-        var automatic = plan.Count == 0;
-        if (automatic)
-            plan = (isOverviewIntent, mentionsSpecificFile) switch
-            {
-                (true, true) => [new("get_document_overview")],
-                (true, false) => [new("get_document_overview"), new("query_tables"), new("search_documents")],
-                _ => [new("query_tables"), new("search_documents")]
-            };
-        else if (isOverviewIntent && !mentionsSpecificFile)
-        {
-            // Coalesce per-file overviews without evicting a calculation or search from a full mixed plan.
-            var nonOverview = plan.Where(s => s.Tool != "get_document_overview").ToArray();
-            if (nonOverview.Length < 3) plan = [new("get_document_overview"), .. nonOverview];
-        }
-        else if (isOverviewIntent && plan.Count < 3 && !plan.Any(s => s.Tool == "get_document_overview"))
-            plan = [new("get_document_overview"), .. plan];
+        var automatic = planned.Steps.Count == 0;
+        var plan = NormalizeSteps(planned.Steps, intent);
         var hits = new List<RetrievalResult>();
         var expected = new Dictionary<Guid, string>();
         var metrics = new RetrievalMetrics(0, 0, 0, "");
@@ -88,7 +69,7 @@ public sealed partial class RagChatService
 
         // When the scope has spreadsheets/tables and the planner omitted query_tables (on non-overview
         // queries), probe table calculation outside the 3-step search cap so planner steps are never dropped.
-        if (!automatic && !isOverviewIntent && tableQuery is not null
+        if (!automatic && intent == NotebookIntent.Ordinary && tableQuery is not null
             && !plan.Any(s => s.Tool == "query_tables")
             && plannerSources.Any(s => s.HasTables))
         {
@@ -106,23 +87,8 @@ public sealed partial class RagChatService
         {
             ct.ThrowIfCancellationRequested();
             using var tool = DocMindTelemetry.ActivitySource.StartActivity("retrieval." + step.Tool);
-            var target = scope;
-            if (catalog is not null)
-            {
-                var filter = new EvidenceFilter(step.FileName, step.Page, step.Year, step.Quarter, step.Category, step.Tags);
-                if (filter is not (null, null, null, null, null, null)) target = scope with { Filter = filter };
-                var sources = await catalog.SourcesAsync(target, ct);
-                if (sources.Count == 0 && target.Filter is not null)
-                {
-                    if (step.Tool == "query_tables") continue;
-                    target = scope;
-                    sources = await catalog.SourcesAsync(scope, ct);
-                }
-                if (step.Tool != "query_tables")
-                {
-                    foreach (var source in sources) expected[source.Id] = source.FileName;
-                }
-            }
+            var target = catalog is null ? scope : await ResolveToolScopeAsync(step, scope, catalog, expected, ct);
+            if (target is null) continue;
 
             if (step.Tool == "query_tables")
             {
@@ -134,11 +100,11 @@ public sealed partial class RagChatService
                 exact = await tableQuery.TryAnswerAsync(tableInput, target, ct);
                 if (exact is null) continue;
                 hits.AddRange(exact.Evidence);
-                if (automatic && !isOverviewIntent) break;
+                if (automatic && intent == NotebookIntent.Ordinary) break;
             }
             else if (step.Tool == "get_document_overview" && catalog is not null)
             {
-                var overview = await ReadOverviewAsync(query, target, catalog, ct, bypassCutoff: true);
+                var overview = await ReadOverviewAsync(query, target, catalog, OverviewMode.Planned, ct);
                 metrics = MergeMetrics(metrics, overview.Metrics);
                 searched = true;
                 usedOverview = true;
@@ -188,26 +154,9 @@ public sealed partial class RagChatService
                 missing = missing.Except(hits.Select(h => h.DocumentId)).ToArray();
             }
         }
-        var tableCalculationUsed = exact is not null || tableCalculation is not null;
-        var contextStrategy = exact is not null && !searched
-            ? "ExactTableOnly"
-            : metrics.FullContextUsed
-                ? "FullContext"
-                : usedOverview && !usedSearch
-                    ? "Overview"
-                    : "AgentRetrieval";
-        activity?.SetTag("retrieval.covered", hits.Select(h => h.DocumentId).Distinct().Count());
-        activity?.SetTag("retrieval.missing", missing.Length);
-        activity?.SetTag("retrieval.table_calculation", tableCalculationUsed);
-        activity?.SetTag("retrieval.context_strategy", contextStrategy);
-        metrics = metrics with
-        {
-            RetrievalMs = watch.ElapsedMilliseconds,
-            CandidateCount = hits.Count,
-            Abstained = metrics.Abstained && hits.Count == 0,
-            TableCalculationUsed = tableCalculationUsed,
-            ContextStrategy = contextStrategy
-        };
+        metrics = CompleteMetrics(metrics, watch.ElapsedMilliseconds, hits.Count,
+            exact is not null || tableCalculation is not null, usedOverview, usedSearch);
+        RecordCoverage(activity, metrics, hits.Select(h => h.DocumentId).Distinct().Count(), missing.Length);
         return new(hits, metrics, exact, missing.Select(id => expected[id]).ToArray(), tableCalculation);
 
         async Task SearchAsync(AgentStep step, RetrievalScope target)
@@ -264,6 +213,72 @@ public sealed partial class RagChatService
         }
     }
 
+    private static IReadOnlyList<AgentStep> NormalizeSteps(IReadOnlyList<AgentStep> steps, NotebookIntent intent)
+    {
+        if (steps.Count == 0)
+            return intent switch
+            {
+                NotebookIntent.NamedFile => [new("get_document_overview")],
+                NotebookIntent.Mixed => [new("get_document_overview"), new("query_tables"), new("search_documents")],
+                _ => [new("query_tables"), new("search_documents")]
+            };
+
+        if (intent == NotebookIntent.Mixed)
+        {
+            // Coalesce per-file overviews without evicting a calculation or search from a full plan.
+            var remaining = steps.Where(s => s.Tool != "get_document_overview").ToArray();
+            if (remaining.Length < 3) return [new("get_document_overview"), .. remaining];
+        }
+        if (intent == NotebookIntent.NamedFile && steps.Count < 3 && !steps.Any(s => s.Tool == "get_document_overview"))
+            return [new("get_document_overview"), .. steps];
+        return steps;
+    }
+
+    private static async Task<RetrievalScope?> ResolveToolScopeAsync(
+        AgentStep step, RetrievalScope scope, IAgentDocumentStore catalog,
+        Dictionary<Guid, string> expected, CancellationToken ct)
+    {
+        var filter = new EvidenceFilter(step.FileName, step.Page, step.Year, step.Quarter, step.Category, step.Tags);
+        var target = filter is (null, null, null, null, null, null) ? scope : scope with { Filter = filter };
+        var sources = await catalog.SourcesAsync(target, ct);
+        if (sources.Count == 0 && target.Filter is not null)
+        {
+            if (step.Tool == "query_tables") return null;
+            target = scope;
+            sources = await catalog.SourcesAsync(scope, ct);
+        }
+        if (step.Tool != "query_tables")
+        {
+            foreach (var source in sources) expected[source.Id] = source.FileName;
+        }
+        return target;
+    }
+
+    private static RetrievalMetrics CompleteMetrics(RetrievalMetrics metrics, long elapsedMs, int count,
+        bool tableCalculationUsed, bool usedOverview, bool usedSearch)
+        => metrics with
+        {
+            RetrievalMs = elapsedMs,
+            CandidateCount = count,
+            Abstained = metrics.Abstained && count == 0,
+            TableCalculationUsed = tableCalculationUsed,
+            ContextStrategy = (tableCalculationUsed, usedOverview, usedSearch) switch
+            {
+                (true, false, false) => "ExactTableOnly",
+                _ when metrics.FullContextUsed => "FullContext",
+                (_, true, false) => "Overview",
+                _ => "AgentRetrieval"
+            }
+        };
+
+    private static void RecordCoverage(Activity? activity, RetrievalMetrics metrics, int covered, int missing)
+    {
+        activity?.SetTag("retrieval.covered", covered);
+        activity?.SetTag("retrieval.missing", missing);
+        activity?.SetTag("retrieval.table_calculation", metrics.TableCalculationUsed);
+        activity?.SetTag("retrieval.context_strategy", metrics.ContextStrategy);
+    }
+
     private async Task<IReadOnlyList<RetrievalResult>> ExpandFusedTablesAsync(
         IReadOnlyList<RetrievalResult> fused, IReadOnlyList<RetrievalResult> prior,
         RetrievalScope scope, int topK, int fullBudget, CancellationToken ct)
@@ -304,13 +319,14 @@ public sealed partial class RagChatService
                 + (hit.ContextExcerpt is { } excerpt ? EmbeddingBatchExecutor.EstimateTokens(excerpt) : 0);
     }
 
+    private enum OverviewMode { Inventory, Planned, CutoffRecovery }
+
     private async Task<(IReadOnlyList<RetrievalResult> Hits, RetrievalMetrics Metrics)> ReadOverviewAsync(
-        string query, RetrievalScope target, IAgentDocumentStore catalog, CancellationToken ct,
-        bool bypassCutoff = false, bool skipRerank = false)
+        string query, RetrievalScope target, IAgentDocumentStore catalog, OverviewMode mode, CancellationToken ct)
     {
         using var activity = DocMindTelemetry.ActivitySource.StartActivity("retrieval.overview");
         var summaries = await catalog.OverviewAsync(target, ct);
-        if (skipRerank || !reranker.IsEnabled || summaries.Count == 0) return (summaries, new(0, 0, summaries.Count, ""));
+        if (mode == OverviewMode.Inventory || !reranker.IsEnabled || summaries.Count == 0) return (summaries, new(0, 0, summaries.Count, ""));
         var inputs = summaries.Select(h => h with { Content = h.ContextExcerpt ?? h.Content }).ToArray();
         var ranked = await reranker.RerankAsync(query, inputs, inputs.Length, ct);
         var originals = summaries.ToDictionary(h => h.ChunkId);
@@ -319,7 +335,7 @@ public sealed partial class RagChatService
             RerankScore = ranked.Scores?.TryGetValue(r.ChunkId, out var score) == true ? score : null
         }).ToList();
 
-        if (bypassCutoff && hits.Count < summaries.Count)
+        if (mode == OverviewMode.Planned && hits.Count < summaries.Count)
         {
             // Whole-notebook overview queries ("what files are uploaded / summarize each file") must never be
             // abstained away by a strict lexical/passage MinScore cutoff.
@@ -334,107 +350,20 @@ public sealed partial class RagChatService
             }
         }
 
-        var abstained = !bypassCutoff && ranked.CutoffApplied && hits.Count == 0;
+        var abstained = mode == OverviewMode.CutoffRecovery && ranked.CutoffApplied && hits.Count == 0;
         return (hits, new(0, 0, hits.Count, "", ranked.RerankMs, ranked.Reranked, ranked.FallbackUsed,
             Abstained: abstained, TopRerankScore: ranked.TopScore,
-            FilteredByCutoffCount: bypassCutoff ? 0 : ranked.FilteredCount));
+            FilteredByCutoffCount: mode == OverviewMode.Planned ? 0 : ranked.FilteredCount));
     }
-
-    // Only shortcut a recognized inventory request when every remaining word describes the inventory
-    // or its presentation. Unknown topics, identifiers, calculations and currency codes need the planner.
-    private static readonly HashSet<string> OverviewTerms = AccentInsensitiveText.Terms("""
-        trong các những từng mỗi mọi tất cả toàn bộ file tài liệu notebook nguồn này trên ở đây
-        mình tôi bạn chúng ta của đã vừa mới tải lên đưa vào thêm chọn upload có gì bao gồm nào
-        tóm tắt chủ đề nội dung chính nói về ngắn gọn sơ lược liệt kê danh sách tên tiêu đề tiếng Việt Anh
-        hãy cho biết giúp với được không nhé vui lòng và hay là ra nêu mô tả bằng một câu dòng theo thứ tự
-        what which files documents sources each every all the a an of in my our this these are is there
-        have been were i we uploaded added selected to current can you please me give provide and their with
-        list names titles summarize summary summaries overview brief briefly short main topics contents about
-        one sentence per file english vietnamese
-        """).ToHashSet(StringComparer.Ordinal);
-
-    [GeneratedRegex(@"\btong quan\b|\b[0-9]{1,2}(?:\s*[-–—]\s*[0-9]{1,2})?\s+(?:cau|dong|sentences?|lines?)\b")]
-    private static partial Regex OverviewFormat();
-
-    private static bool IsPureNotebookOverviewQuery(string query)
-        => AccentInsensitiveText.Terms(OverviewFormat().Replace(AccentInsensitiveText.Fold(query), " ")).All(OverviewTerms.Contains);
 
     internal static bool IsNotebookOverviewQuery(string query)
-    {
-        if (string.IsNullOrWhiteSpace(query)) return false;
-        if (ExtractDistinctIdentifierQueries(query).Length >= 2) return false;
-        var norm = string.Join(' ', AccentInsensitiveText.Terms(query));
-        if (norm.Length == 0) return false;
-
-        var hasDocCollection = norm.Contains("cac file", StringComparison.Ordinal)
-            || norm.Contains("nhung file", StringComparison.Ordinal)
-            || norm.Contains("tung file", StringComparison.Ordinal)
-            || norm.Contains("moi file", StringComparison.Ordinal)
-            || norm.Contains("cac tai lieu", StringComparison.Ordinal)
-            || norm.Contains("tung tai lieu", StringComparison.Ordinal)
-            || norm.Contains("moi tai lieu", StringComparison.Ordinal)
-            || norm.Contains("tat ca tai lieu", StringComparison.Ordinal)
-            || norm.Contains("tat ca file", StringComparison.Ordinal)
-            || norm.Contains("toan bo tai lieu", StringComparison.Ordinal)
-            || norm.Contains("trong notebook", StringComparison.Ordinal)
-            || norm.Contains("files", StringComparison.Ordinal)
-            || norm.Contains("documents", StringComparison.Ordinal)
-            || norm.Contains("sources", StringComparison.Ordinal)
-            || norm.Contains("each file", StringComparison.Ordinal)
-            || norm.Contains("every file", StringComparison.Ordinal);
-        if (!hasDocCollection) return false;
-
-        return norm.Contains("co nhung gi", StringComparison.Ordinal)
-            || norm.Contains("co gi", StringComparison.Ordinal)
-            || norm.Contains("gom nhung gi", StringComparison.Ordinal)
-            || norm.Contains("tom tat", StringComparison.Ordinal)
-            || norm.Contains("tong quan", StringComparison.Ordinal)
-            || norm.Contains("chu de", StringComparison.Ordinal)
-            || norm.Contains("liet ke", StringComparison.Ordinal)
-            || norm.Contains("danh sach", StringComparison.Ordinal)
-            || norm.Contains("summarize", StringComparison.Ordinal)
-            || norm.Contains("summary", StringComparison.Ordinal)
-            || norm.Contains("overview", StringComparison.Ordinal)
-            || norm.Contains("what files", StringComparison.Ordinal)
-            || norm.Contains("what documents", StringComparison.Ordinal)
-            || norm.Contains("list all", StringComparison.Ordinal);
-    }
+        => NotebookOverviewPolicy.IsNotebookOverviewQuery(query);
 
     internal static bool QueryMentionsSpecificFile(string query, IReadOnlyList<ScopedSource> sources)
-    {
-        if (string.IsNullOrWhiteSpace(query) || sources.Count == 0) return false;
-        foreach (var source in sources)
-        {
-            if (string.IsNullOrWhiteSpace(source.FileName)) continue;
-            if (query.Contains(source.FileName, StringComparison.OrdinalIgnoreCase))
-                return true;
-            var stem = Path.GetFileNameWithoutExtension(source.FileName);
-            if (stem.Length >= 4 && query.Contains(stem, StringComparison.OrdinalIgnoreCase))
-                return true;
-        }
-        return false;
-    }
+        => NotebookOverviewPolicy.QueryMentionsSpecificFile(query, sources);
 
     internal static string[] ExtractDistinctIdentifierQueries(string query)
-    {
-        if (string.IsNullOrWhiteSpace(query)) return [];
-        var matches = System.Text.RegularExpressions.Regex.Matches(
-            query,
-            @"(?<![A-Za-z0-9-])(?:[A-Za-z]{1,6}[-_]?[0-9][A-Za-z0-9-]{2,}|[0-9]{2,4}-[0-9A-Za-z]{2,}|[0-9]{5,})(?![A-Za-z0-9-])");
-        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        var codes = new List<string>();
-        foreach (System.Text.RegularExpressions.Match m in matches)
-        {
-            var token = m.Value.Trim();
-            // Skip ISO dates (YYYY-MM-DD) or 4-digit years.
-            if (System.Text.RegularExpressions.Regex.IsMatch(token, @"^(?:19|20)\d{2}(?:-\d{2}-\d{2})?$"))
-                continue;
-            if (seen.Add(token))
-                codes.Add(token);
-            if (codes.Count >= 5) break;
-        }
-        return codes.Count >= 2 ? codes.ToArray() : [];
-    }
+        => NotebookOverviewPolicy.ExtractDistinctIdentifierQueries(query);
 
     private static IReadOnlyList<RetrievalResult> FuseMultiBranchHits(
         IReadOnlyList<IReadOnlyList<RetrievalResult>> branches, int topK)

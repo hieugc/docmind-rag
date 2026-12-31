@@ -1540,3 +1540,61 @@ Two further assertions failed during review. `MixedOverviewDoesNotEvictCalculati
 - Both Git whitespace checks passed. No credential files were staged.
 
 The 5-file overview and SS-4 row checks demonstrate the inputs sent to a scripted chat model. Live V3 answer quality remains unverified. A new phrasing outside the inventory vocabulary falls back to the planner. Layout and OCR losses, TEI benchmarking and the F5 user experience remain scheduled separately.
+
+### 31/12/2026 — Đồng bộ thời điểm truy cập cache embedding
+
+Bản sửa được duyệt riêng trước khi commit bảy đợt refactor V3. [Bộ tạo embedding](../src/DocMind.Infrastructure/AI/CachingEmbeddingGenerator.cs#L64) tính mốc hết hạn từ `TimeProvider`, trong khi lần đọc trúng cache lấy giờ hệ thống để cập nhật `LastAccessedAtUtc`. Khi chạy ngày 31/12/2026, giá trị thực này mới hơn mốc hết hạn giả lập 30/12/2026. Test gọi dịch vụ giả một lần thay vì hai lần.
+
+- Trên bản sạch `266ad54`, `dotnet test tests/DocMind.IntegrationTests --configuration Release --filter 'FullyQualifiedName~EmbeddingCacheTests'` có 1 đạt, 1 lỗi assertion tại [EmbeddingCacheTests.cs dòng 150](../tests/DocMind.IntegrationTests/EmbeddingCacheTests.cs#L150), 0 bỏ qua. Sau khi sửa, cùng lệnh đạt 2/2.
+- [PostgresDocumentStore](../src/DocMind.Infrastructure/Persistence/PostgresDocumentStore.cs#L16) nhận đồng hồ đã đăng ký. [GetManyAsync](../src/DocMind.Infrastructure/Persistence/PostgresDocumentStore.EmbeddingCache.cs#L38) dùng cùng đồng hồ khi cập nhật thời điểm truy cập. Khi khởi tạo trực tiếp không truyền đồng hồ, lớp dùng `TimeProvider.System`. Giữ nguyên ngưỡng cập nhật 24 giờ, TTL cấu hình, bộ lọc tenant, schema và test.
+- Kiểm tra `bash scripts/verify.sh backend` trước khi sửa có 236 đơn vị đạt, 370 tích hợp đạt, 1 lỗi TTL và 7 ca tùy chọn bỏ qua. Chạy riêng bản sửa trên cùng mã gốc trả mã 0, Release 0 cảnh báo, 0 lỗi, 236 đơn vị và 371 tích hợp đạt, 0 ca lỗi, 7 ca tùy chọn bỏ qua. Không bỏ qua ca PostgreSQL.
+
+### 31/12/2026 — Refactor backend V3
+
+Các đợt tách mã dùng mốc `266ad54` và tích lũy thay đổi của đợt trước. Kiểm thử mô tả hành vi được bổ sung trước khi tách từng phần. Red không áp dụng cho refactor thuần túy. Giữ nguyên API, DTO, POST SSE, SQL, schema, prompt, quota và hành vi OCR. Wave 2B và V4 có phạm vi riêng.
+
+#### Kết quả theo từng đợt
+
+Số ca đạt ghi theo thứ tự **đơn vị / tích hợp**. Hai cột trước và sau dùng cùng bộ lọc trên dữ liệu giả lập với PostgreSQL có pgvector. Mốc gốc đạt 80 / 157. Mỗi lần chạy theo bộ lọc có 0 ca lỗi và chỉ bỏ qua 1 ca MinIO.
+
+Sau khi sửa TTL, chạy `bash scripts/verify.sh backend` riêng trên mã tích lũy tới từng đợt. Đối chiếu nội dung `src`, `tests`, tệp solution và script kiểm tra với bản chuẩn bị commit. Mỗi lần kiểm tra toàn backend trong bảng trả mã 0, build Release có 0 cảnh báo, 0 lỗi, không ca nào thất bại và 7 ca tùy chọn bị bỏ qua.
+
+| Đợt | Mốc ngay trước commit | Nội dung đối chiếu | Trước | Sau | Toàn backend sau sửa TTL |
+| --- | --- | --- | --- | --- | --- |
+| 1 | `64d9210` | Phân loại tổng quan, tên file ngoài 20 nguồn, kế hoạch rỗng hoặc tắt, bộ lọc và thứ tự công cụ | 81 / 159 | 81 / 159 | 237 / 373 |
+
+Tên bảy ca tùy chọn bị bỏ qua khớp với mốc gốc trong mọi lần chạy toàn backend. MinIO thiếu cấu hình kiểm thử (1), `ConverterFact` cần tệp DOC và công cụ chuyển đổi (1 nhập liệu, 2 PDF thích ứng, 2 vùng PDF), TimeClocks cần PDF mẫu cục bộ (1). Không bỏ qua ca PostgreSQL.
+
+#### Lệnh kiểm tra V3
+
+Chạy từ thư mục gốc với `DOCMIND_TEST_POSTGRES` dành cho test. Các lệnh có bộ lọc bên dưới được dùng ở các mốc nêu trên.
+
+```bash
+dotnet test tests/DocMind.UnitTests --configuration Release --filter 'FullyQualifiedName~V3Wave1And2A'
+dotnet test tests/DocMind.IntegrationTests --configuration Release --filter 'FullyQualifiedName~V3Wave1And2A'
+unit_filter='FullyQualifiedName~V3Wave1And2A|FullyQualifiedName~DocumentTreeTests'
+unit_filter+='|FullyQualifiedName~ReciprocalRankFusionTests|FullyQualifiedName~Wave2ReliabilityTests'
+unit_filter+='|FullyQualifiedName~LayoutVisionChunkerTests|FullyQualifiedName~DocumentTextPostProcessorTests'
+unit_filter+='|FullyQualifiedName~Wave4FeaturesTests|FullyQualifiedName~ReferenceDataAndCitationFilterTests'
+unit_filter+='|FullyQualifiedName~OcrTableSheetExtractorTests'
+dotnet test tests/DocMind.UnitTests --configuration Release --filter "$unit_filter"
+
+integration_filter='FullyQualifiedName~V3Wave1And2A|FullyQualifiedName~DocumentTreeTests'
+integration_filter+='|FullyQualifiedName~AdaptiveRetrievalTests|FullyQualifiedName~LiveV2RemediationTests'
+integration_filter+='|FullyQualifiedName~FeedbackFollowupTests|FullyQualifiedName~ChatSessionScopeTests'
+integration_filter+='|FullyQualifiedName~DurableStorageTests|FullyQualifiedName~OcrCacheAndReOcrTests'
+integration_filter+='|FullyQualifiedName~ChatStreamFailureTests|FullyQualifiedName~RetrievalQualityTests'
+integration_filter+='|FullyQualifiedName~Wave4HardeningTests|FullyQualifiedName~RagPipelineApiTests'
+integration_filter+='|FullyQualifiedName~ContextualRetrievalTests'
+dotnet test tests/DocMind.IntegrationTests --configuration Release --filter "$integration_filter"
+
+dotnet test tests/DocMind.UnitTests --configuration Release --filter 'FullyQualifiedName~V3Wave1And2A|FullyQualifiedName~OcrTableSheetExtractorTests|FullyQualifiedName~DocumentTreeTests'
+dotnet test tests/DocMind.IntegrationTests --configuration Release --list-tests --filter 'FullyQualifiedName~V3Wave1And2A'
+dotnet test tests/DocMind.IntegrationTests --configuration Release --no-build --filter 'FullyQualifiedName~EmbeddingCacheTests'
+bash scripts/verify.sh backend
+git status --short --untracked-files=all
+git diff --stat
+git diff --check
+git diff --cached --stat
+git diff --cached --check
+```
