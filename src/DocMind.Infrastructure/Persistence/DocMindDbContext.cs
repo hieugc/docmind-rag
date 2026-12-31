@@ -27,6 +27,8 @@ public sealed class DocMindDbContext(
     public DbSet<OcrCacheEntry> OcrCacheEntries => Set<OcrCacheEntry>();
     public DbSet<EmbeddingCacheEntry> EmbeddingCacheEntries => Set<EmbeddingCacheEntry>();
     public DbSet<DocumentEntityLink> EntityLinks => Set<DocumentEntityLink>();
+    public DbSet<ExternalSyncSource> ExternalSyncSources => Set<ExternalSyncSource>();
+    public DbSet<ExternalSyncItem> ExternalSyncItems => Set<ExternalSyncItem>();
     internal DbSet<ExchangeRate> ExchangeRates => Set<ExchangeRate>();
     public DbSet<SystemSettings> SystemSettings => Set<SystemSettings>();
 
@@ -145,6 +147,33 @@ public sealed class DocMindDbContext(
                 .HasForeignKey(x => new { x.TenantId, x.NotebookId, x.DocumentId })
                 .HasPrincipalKey(d => new { d.TenantId, d.NotebookId, d.Id })
                 .OnDelete(DeleteBehavior.Cascade);
+            entity.HasQueryFilter(x => x.TenantId == tenantContext.TenantId);
+        });
+
+        modelBuilder.Entity<ExternalSyncSource>(entity =>
+        {
+            entity.ToTable("external_sync_sources");
+            entity.HasKey(x => x.Id);
+            entity.Property(x => x.RootUrl).HasMaxLength(2048).IsRequired();
+            entity.Property(x => x.AllowedHost).HasMaxLength(255).IsRequired();
+            entity.Property(x => x.CheckpointUrl).HasMaxLength(2048);
+            entity.Property(x => x.LastError).HasMaxLength(1000);
+            entity.HasIndex(x => new { x.TenantId, x.NotebookId, x.RootUrl }).IsUnique();
+            entity.HasMany(x => x.Items).WithOne()
+                .HasForeignKey(i => i.SourceId)
+                .OnDelete(DeleteBehavior.Cascade);
+            entity.HasQueryFilter(x => x.TenantId == tenantContext.TenantId);
+        });
+
+        modelBuilder.Entity<ExternalSyncItem>(entity =>
+        {
+            entity.ToTable("external_sync_items");
+            entity.HasKey(x => x.Id);
+            entity.Property(x => x.ExternalUrl).HasMaxLength(2048).IsRequired();
+            entity.Property(x => x.ContentHash).HasMaxLength(128);
+            entity.Property(x => x.LastError).HasMaxLength(512);
+            entity.HasIndex(x => new { x.SourceId, x.ExternalUrl }).IsUnique();
+            entity.HasIndex(x => new { x.TenantId, x.DocumentId });
             entity.HasQueryFilter(x => x.TenantId == tenantContext.TenantId);
         });
 

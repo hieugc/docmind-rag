@@ -1,12 +1,12 @@
 # Lộ trình nâng cấp DocMind RAG
 
-**31/12/2026 · V3 hoàn thành 7 đợt refactor và kiểm tra Wave 2B trên 3 PDF · V4 N1.1 tiếp theo**
+**01/01/2027 · Hoàn thành triển khai V3 Wave 2B và toàn bộ lộ trình V4 (N1.1–N7) với bộ kiểm thử tự động · Sẵn sàng chạy Live Acceptance V4 với model thật**
 
 ## Thứ tự triển khai
 
 1. **V3 đã thực hiện.** [Bảy đợt refactor](plans/v3-backend-refactor/implementation_plan.md) kết thúc ở `acdfe46`. [Wave 2B](plans/v4-retrieval-upgrade/implementation_plan.md#wave-2b) tiếp tục từ mốc này. [Kết quả trên ba PDF](walkthrough.md#wave-2b-live) gồm chú thích VAT, ô OMB và phân biệt giá hiện hành với giá bị gạch. Giá đã hủy vẫn có thể cần kiểm tra thủ công khi hai lần OCR mâu thuẫn. Tài liệu cũ cần xử lý lại từ Auto hoặc Layout để lấy vùng từng bị loại.
-2. **V4 N1.1 cần duyệt tiếp.** [Bộ đo](plans/v4-retrieval-upgrade/implementation_plan.md#n1) đã tách 23 tệp gốc khỏi chỉ mục cũ gồm 397 đoạn thuộc 21 tài liệu. Dùng chỉ mục cố định để đo xếp hạng và độ phủ. Dùng tệp gốc để đo toàn luồng từ nhập liệu tới trích dẫn. Ba ca OCR chưa đại diện cho toàn bộ Live V3.
-3. **Các đợt sau.** Hoàn tất N1.2 và N1.3. Sau N1, làm N2 và N4 song song nếu có đủ nguồn lực. Chỉ thử N3 sau khi N2 xác định được dữ kiện cần tìm bù. Thứ tự ưu tiên tiếp theo là N5, N6, N7.
+2. **V4 P0 (N1.1–N1.3) đã triển khai.** Hoàn tất bộ đo đa tài liệu (`Recall@K`, `MRR@K`, `SourceCoverage`, `FactCoverage`, `RecoveryCoverage`, `RefusalAccuracy`), đồng bộ hạn mức OCR hệ thống/tài khoản/hiệu lực (`N1.2`) và OTLP exporter tùy chọn kèm structured fallback/drop counters (`N1.3`).
+3. **V4 P1 (N2–N4) & P2 (N5–N7) đã triển khai.** Hoàn tất kiểm tra độ đầy đủ từng dữ kiện & grounding (`N2`), truy xuất bổ sung có giới hạn `Fast`/`Auto` tối đa 2 vòng (`N3`), chia đoạn tự thích ứng theo cấu trúc tài liệu (`N4`), MCP Server chỉ đọc `N5.1`/`N5.2` (`POST /api/mcp`), PageIndex nâng cao & PostgreSQL Entity Index (`N6`), và đồng bộ URL/sitemap có bảo vệ SSRF theo từng hop (`N7`). Các bài kiểm thử tự động dùng deterministic fakes trên PostgreSQL; bước đo đối chứng với model thật theo bộ V4 được tách riêng.
 
 ## Kết quả cần đạt từng đợt
 

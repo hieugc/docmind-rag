@@ -11,6 +11,7 @@ using DocMind.Infrastructure.Parsing;
 using DocMind.Infrastructure.Persistence;
 using DocMind.Infrastructure.Services;
 using DocMind.Infrastructure.Storage;
+using DocMind.Infrastructure.Sync;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.AI;
 using Microsoft.Extensions.Configuration;
@@ -55,6 +56,8 @@ public static class DependencyInjection
 
         services.AddHttpClient("ProviderCatalog").ConfigurePrimaryHttpMessageHandler(
             () => new HttpClientHandler { AllowAutoRedirect = false });
+        services.AddHttpClient("ExternalSync").ConfigurePrimaryHttpMessageHandler(
+            () => new HttpClientHandler { AllowAutoRedirect = false });
         services.AddHttpContextAccessor();
         services.AddScoped<MutableTenantContext>();
         services.AddScoped<ITenantContext, HttpTenantContext>();
@@ -87,6 +90,10 @@ public static class DependencyInjection
         services.AddScoped<IStructuredTableStore>(sp => (PostgresDocumentStore)sp.GetRequiredService<IDocumentStore>());
         services.AddScoped<IAdminOcrInspectorStore>(sp => (PostgresDocumentStore)sp.GetRequiredService<IDocumentStore>());
         services.AddScoped<IEntityIndexStore>(sp => (PostgresDocumentStore)sp.GetRequiredService<IDocumentStore>());
+        services.AddScoped<IExternalSyncStore>(sp => (PostgresDocumentStore)sp.GetRequiredService<IDocumentStore>());
+        services.AddSingleton<IDnsHostResolver, SystemDnsHostResolver>();
+        services.AddSingleton<IExternalUrlFetcher, SafeExternalHttpFetcher>();
+        services.AddScoped<ExternalUrlSyncService>();
         services.AddScoped<IReembedService, InPlaceReembedService>();
 
         var storage = configuration.GetSection(ObjectStorageOptions.SectionName).Get<ObjectStorageOptions>() ?? new();

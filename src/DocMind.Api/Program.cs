@@ -309,6 +309,7 @@ apiRoutes.MapDocumentTreeEndpoints();
 apiRoutes.MapDocumentContentEndpoints();
 apiRoutes.MapChatAndEvalEndpoints();
 apiRoutes.MapMcpEndpoints();
+apiRoutes.MapExternalSyncEndpoints();
 apiRoutes.MapStudioAndNotesEndpoints();
 
 app.Run();
