@@ -7,8 +7,9 @@ import Link from "next/link";
 import { ArrowUpRight, BookmarkPlus, ChevronDown, Headphones, Send, ShieldAlert, Sparkles, Square, ThumbsDown, ThumbsUp, X } from "lucide-react";
 import { apiJson, formatCitationLabel, jsonBody, partitionReferencedCitations } from "./api";
 import { CitedMarkdown } from "./CitedMarkdown";
+import { EvidenceStatusBadge } from "./EvidenceStatusBadge";
 import { Mindmap } from "./Mindmap";
-import type { AudioOverview, Citation, Message, SourceScope, StudioArtifact, WorkspaceFailure } from "./types";
+import type { AudioOverview, Citation, EvidenceLocation, Message, RetrievalMode, SourceScope, StudioArtifact, WorkspaceFailure } from "./types";
 
 const STUDIO = [
   { title: "Briefing Doc", type: 0, serverType: "Summary" },
@@ -18,9 +19,10 @@ const STUDIO = [
 ] as const;
 const PROMPTS = ["What is the remote work policy?", "What is the P1 incident SLA?", "Summarize the selected sources."];
 
-export function ChatWorkspacePanel({ notebookId, messages, scope, busy, failure, authReady, onSend, onStop, onDismissFailure, onVote, onCitation, onPin, onAudio, onFailure }: {
+export function ChatWorkspacePanel({ notebookId, messages, scope, busy, failure, authReady, retrievalMode = "Fast", onRetrievalModeChange, onSend, onStop, onDismissFailure, onVote, onCitation, onPin, onAudio, onFailure }: {
   notebookId: string; messages: Message[]; scope: SourceScope; busy: boolean; failure?: WorkspaceFailure;
-  authReady: boolean; onSend: (text: string) => Promise<boolean> | void; onStop?: () => void; onDismissFailure?: () => void;
+  authReady: boolean; retrievalMode?: RetrievalMode; onRetrievalModeChange?: (mode: RetrievalMode) => void;
+  onSend: (text: string) => Promise<boolean> | void; onStop?: () => void; onDismissFailure?: () => void;
   onVote?: (messageId: string, rating: "up" | "down") => Promise<void>;
   onCitation: (citation: Citation, all: Citation[]) => void;
   onPin: (text: string, citations?: Citation[]) => Promise<void>; onAudio: (audio: AudioOverview) => void; onFailure: (error: unknown) => void;
@@ -171,11 +173,33 @@ export function ChatWorkspacePanel({ notebookId, messages, scope, busy, failure,
                         >
                           <Sparkles size={13} /> DocMind
                         </span>
+                        {message.metrics?.retrievalRounds != null && message.metrics.retrievalRounds > 1 && (
+                          <span className="rounded border border-ws-line bg-ws-rail px-1.5 py-0.5 font-mono text-[10px] tabular-nums text-ws-muted">
+                            {message.metrics.retrievalMode ?? "Auto"} · {message.metrics.retrievalRounds} rounds
+                          </span>
+                        )}
                         {message.metrics?.ttftMs != null && (
                           <span className="font-mono text-[10px] text-ws-muted tabular-nums">
                             TTFT {message.metrics.ttftMs} ms
                           </span>
                         )}
+                        <EvidenceStatusBadge
+                          assessment={message.metrics?.evidenceAssessment}
+                          citations={message.citations}
+                          onOpenLocation={(loc: EvidenceLocation) => {
+                            const matched = message.citations?.find((c) => c.chunkId === loc.chunkId);
+                            onCitation(matched ?? {
+                              index: 1,
+                              chunkId: loc.chunkId,
+                              documentId: loc.documentId,
+                              fileName: loc.fileName,
+                              pageNumber: loc.page ?? null,
+                              snippet: "",
+                              score: 0,
+                              sourceMeta: { page: loc.page ?? null, sheet: loc.sheet ?? null, rowStart: loc.row ?? null },
+                            }, message.citations ?? []);
+                          }}
+                        />
                       </div>
                       {message.content && (
                         <div className="flex items-center gap-1">
@@ -281,6 +305,38 @@ export function ChatWorkspacePanel({ notebookId, messages, scope, busy, failure,
               }}
               disabled={locked || !scope.documentIds.length} placeholder={scope.documentIds.length ? `Ask across ${scope.selectedNodeIds?.length ?? scope.documentIds.length} selected sources…` : "Choose sources to start a chat"}
               className="min-w-0 flex-1 bg-transparent px-1.5 text-sm placeholder:text-ws-muted" />
+            {onRetrievalModeChange && (
+              <div
+                role="group"
+                aria-label="Retrieval mode"
+                className="inline-flex shrink-0 items-center rounded-md border border-ws-line bg-ws-rail p-0.5 font-mono text-[11px]"
+              >
+                <button
+                  type="button"
+                  aria-pressed={retrievalMode === "Fast"}
+                  disabled={busy || locked}
+                  title="Fast: single-round retrieval (lowest latency)"
+                  onClick={() => onRetrievalModeChange("Fast")}
+                  className={`rounded px-2 py-1 transition-colors ${
+                    retrievalMode === "Fast" ? "bg-primary text-white" : "text-ws-muted hover:text-foreground"
+                  }`}
+                >
+                  Fast
+                </button>
+                <button
+                  type="button"
+                  aria-pressed={retrievalMode === "Auto"}
+                  disabled={busy || locked}
+                  title="Auto: bounded up to 2 rounds for cross-references and missing facts"
+                  onClick={() => onRetrievalModeChange("Auto")}
+                  className={`rounded px-2 py-1 transition-colors ${
+                    retrievalMode === "Auto" ? "bg-primary text-white" : "text-ws-muted hover:text-foreground"
+                  }`}
+                >
+                  Auto
+                </button>
+              </div>
+            )}
             {busy && onStop ? (
               <button key="chat-stop-btn" type="button" onClick={onStop} className="ws-button border-rose-500/50 text-tone-rose">
                 <Square size={12} /> Stop

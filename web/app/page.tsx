@@ -8,13 +8,15 @@ import { SignOutConfirmModal } from "@/components/auth/SignOutConfirmModal";
 import { useGuardedSignOut } from "@/components/auth/useGuardedSignOut";
 import { AudioPlayer } from "@/components/workspace/AudioPlayer";
 import { ChatWorkspacePanel } from "@/components/workspace/ChatWorkspacePanel";
+import { EntityLookupPanel } from "@/components/workspace/EntityLookupPanel";
+import { ExternalSyncPanel } from "@/components/workspace/ExternalSyncPanel";
 import { GlobalUploadBadge } from "@/components/workspace/GlobalUploadBadge";
 import { NotesDrawer } from "@/components/workspace/NotesDrawer";
 import { SourceViewerPanel } from "@/components/workspace/SourceViewerPanel";
 import { sourceScope, TreeSourcesPanel, type TreeSelections } from "@/components/workspace/TreeSourcesPanel";
 import { AppTourButton } from "@/components/tour/AppTourButton";
 import { fetchSessionStatus, PUBLIC_DEMO_EMAIL } from "@/lib/authClient";
-import type { AudioOverview, Citation, SourceDocument } from "@/components/workspace/types";
+import type { AudioOverview, Citation, EntityLookupHit, SourceDocument } from "@/components/workspace/types";
 import { useWorkspace } from "@/components/workspace/useWorkspace";
 
 type Workspace = ReturnType<typeof useWorkspace>;
@@ -157,6 +159,7 @@ function NotebookWorkspace({ workspace, isAdminUser }: { workspace: Workspace; i
   const [audio, setAudio] = useState<AudioOverview>();
   const [right, setRight] = useState<"source" | "notes" | "audio" | null>(null);
   const [left, setLeft] = useState<"sources" | "history" | null>(null);
+  const [sourceTab, setSourceTab] = useState<"files" | "web" | "entities">("files");
   const { notebookId, docs, busy, failure, loading, messages, report } = workspace;
   const scope = sourceScope(docs, choices);
   const answer = siblings.length && messages.find((message) => message.citations === siblings)?.content || undefined;
@@ -170,6 +173,20 @@ function NotebookWorkspace({ workspace, isAdminUser }: { workspace: Workspace; i
 
   function preview(doc: SourceDocument) {
     openCitation({ index: 1, chunkId: "", documentId: doc.id, fileName: doc.fileName, snippet: "", score: 0 }, []);
+  }
+
+  function openEntityHit(hit: EntityLookupHit) {
+    openCitation({
+      index: 1,
+      chunkId: hit.chunkId,
+      documentId: hit.documentId,
+      fileName: hit.fileName,
+      pageNumber: hit.pageNumber ?? null,
+      sectionTitle: hit.sectionPath ?? hit.displayValue,
+      snippet: hit.displayValue,
+      score: 1,
+      sourceMeta: { page: hit.pageNumber ?? null },
+    }, []);
   }
 
   function pinned() {
@@ -213,32 +230,72 @@ function NotebookWorkspace({ workspace, isAdminUser }: { workspace: Workspace; i
               </div>)}
             </section>
           ) : (
-            <div className="min-h-0 flex-1">
-              <TreeSourcesPanel documents={docs} choices={choices}
-                onChoice={(id, selection) => setChoices((current) => ({ ...current, [id]: selection }))}
-                onFailure={report} onUpload={(files) => void workspace.upload(files)}
-                onSeed={() => void workspace.seedDemo()}
-                canSeedDemo={isAdminUser}
-                onDismissDocument={async (doc) => {
-                  await workspace.dismissDocument(doc.id);
-                  if (citation?.documentId === doc.id) {
-                    setCitation(null);
-                    setSiblings([]);
-                    if (right === "source") setRight(null);
-                  }
-                }}
-                uploading={workspace.uploadQueue.some((item) => item.status === "queued" || item.status === "uploading" || item.status === "processing")}
-                uploadQueue={workspace.uploadQueue}
-                onDismissQueueItem={workspace.dismissQueueItem}
-                onClearSettledQueue={workspace.clearSettledQueue}
-                maxDocuments={workspace.quota?.maxDocuments}
-                uploadProgress={workspace.uploadProgress} onPreview={preview} />
+            <div className="flex min-h-0 flex-1 flex-col">
+              <div role="tablist" aria-label="Source views" className="grid shrink-0 grid-cols-3 gap-1 border-b border-ws-line bg-ws-rail px-3 py-1.5 text-[11px]">
+                {(["files", "web", "entities"] as const).map((tabId) => (
+                  <button
+                    key={tabId}
+                    type="button"
+                    role="tab"
+                    aria-selected={sourceTab === tabId}
+                    onClick={() => setSourceTab(tabId)}
+                    className={`rounded-md px-2 py-1 font-medium transition-colors ${
+                      sourceTab === tabId
+                        ? "bg-primary text-white"
+                        : "text-ws-muted hover:bg-ws-hover hover:text-foreground"
+                    }`}
+                  >
+                    {tabId === "files" ? "Files" : tabId === "web" ? "Web" : "Entities"}
+                  </button>
+                ))}
+              </div>
+              <div className="min-h-0 flex-1">
+                {sourceTab === "files" ? (
+                  <TreeSourcesPanel documents={docs} choices={choices}
+                    onChoice={(id, selection) => setChoices((current) => ({ ...current, [id]: selection }))}
+                    onFailure={report} onUpload={(files) => void workspace.upload(files)}
+                    onSeed={() => void workspace.seedDemo()}
+                    canSeedDemo={isAdminUser}
+                    onDismissDocument={async (doc) => {
+                      await workspace.dismissDocument(doc.id);
+                      if (citation?.documentId === doc.id) {
+                        setCitation(null);
+                        setSiblings([]);
+                        if (right === "source") setRight(null);
+                      }
+                    }}
+                    uploading={workspace.uploadQueue.some((item) => item.status === "queued" || item.status === "uploading" || item.status === "processing")}
+                    uploadQueue={workspace.uploadQueue}
+                    onDismissQueueItem={workspace.dismissQueueItem}
+                    onClearSettledQueue={workspace.clearSettledQueue}
+                    maxDocuments={workspace.quota?.maxDocuments}
+                    uploadProgress={workspace.uploadProgress} onPreview={preview} />
+                ) : sourceTab === "web" ? (
+                  <ExternalSyncPanel
+                    notebookId={notebookId}
+                    disabled={loading || failure?.status === 401}
+                    onSynced={async () => {
+                      await workspace.reload(notebookId);
+                      void workspace.refreshQuota();
+                    }}
+                    onFailure={report}
+                  />
+                ) : (
+                  <EntityLookupPanel
+                    notebookId={notebookId}
+                    scope={scope}
+                    onSelectHit={openEntityHit}
+                    onFailure={report}
+                  />
+                )}
+              </div>
             </div>
           )}
         </div>
 
         <ChatWorkspacePanel notebookId={notebookId} messages={messages} scope={scope} busy={busy === "chat"}
           authReady={!loading && failure?.status !== 401 && failure?.code !== "DEMO_OFFLINE"} failure={failure}
+          retrievalMode={workspace.retrievalMode} onRetrievalModeChange={workspace.setRetrievalMode}
           onSend={(text) => workspace.send(text, scope)} onStop={workspace.stop}
           onDismissFailure={() => workspace.setFailure(undefined)} onVote={workspace.voteFeedback}
           onCitation={openCitation}

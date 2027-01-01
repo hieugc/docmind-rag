@@ -4,7 +4,12 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { apiJson, apiRequest, checkEngineReadiness, dismissWorkspaceDocument, failureFrom, formatCitation, jsonBody, messagesAfterChatError } from "./api";
 import { readChatStream, type ChatEvent } from "./chatStream";
 import { validateUploadFiles } from "./notebookUpload";
-import type { ChatSession, Citation, EngineStatus, Message, Notebook, Quota, SourceDocument, SourceScope, WorkspaceFailure } from "./types";
+import {
+  readSavedWorkspaceState,
+  resolveRestoredSessionId,
+  writeSavedWorkspaceState,
+} from "./sessionRestore";
+import type { ChatSession, Citation, EngineStatus, Message, Notebook, Quota, RetrievalMode, SourceDocument, SourceScope, WorkspaceFailure } from "./types";
 import { useGlobalUploadQueue } from "./useGlobalUploadQueue";
 import { globalUploadStore } from "./uploadQueueStore";
 
@@ -20,7 +25,9 @@ export function useWorkspace() {
   const [failure, setFailure] = useState<WorkspaceFailure>();
   const [busy, setBusy] = useState<"upload" | "chat" | null>(null);
   const [loading, setLoading] = useState(true);
+  const [retrievalMode, setRetrievalMode] = useState<RetrievalMode>("Fast");
   const notebookRef = useRef("");
+  const tenantIdRef = useRef<string | null>(null);
   const sessionRequests = useRef<AbortController | null>(null);
   const scopeRequests = useRef<AbortController | null>(null);
   const stream = useRef<AbortController | null>(null);
@@ -32,9 +39,13 @@ export function useWorkspace() {
 
   const refreshQuota = useCallback(async () => {
     try {
-      setQuota((await apiJson<{ quota: Quota }>("/api/auth/me")).quota);
+      const nextQuota = (await apiJson<{ quota: Quota }>("/api/auth/me")).quota;
+      tenantIdRef.current = nextQuota.tenantId ?? null;
+      setQuota(nextQuota);
+      return nextQuota;
     } catch {
       // Keep the last known quota when a refresh is unavailable.
+      return undefined;
     }
   }, []);
 
@@ -43,9 +54,10 @@ export function useWorkspace() {
       apiJson<SourceDocument[]>(`/api/documents?notebookId=${id}`, { signal }),
       apiJson<ChatSession[]>(`/api/notebooks/${id}/sessions`, { signal }),
     ]);
-    if (notebookRef.current !== id || signal?.aborted) return;
+    if (notebookRef.current !== id || signal?.aborted) return null;
     setDocs(documents);
     setSessions(chats);
+    return { documents, chats };
   }, []);
 
   const hasRunningJobs = docs.some(
@@ -75,7 +87,7 @@ export function useWorkspace() {
     };
   }, [hasRunningJobs, notebookId, refreshQuota]);
 
-  const selectNotebook = useCallback(async (id: string) => {
+  const selectNotebook = useCallback(async (id: string, options?: { restoreSession?: boolean; tenantId?: string | null }) => {
     scopeRequests.current?.abort();
     sessionRequests.current?.abort();
     stream.current?.abort();
@@ -90,8 +102,25 @@ export function useWorkspace() {
     setMessages([]);
     setBusy(null);
     setFailure(undefined);
+    const activeTenant = options?.tenantId ?? tenantIdRef.current;
+    if (id && !options?.restoreSession && typeof window !== "undefined") {
+      writeSavedWorkspaceState(window.sessionStorage, activeTenant, id, null);
+    }
     try {
-      if (id) await reload(id, request.signal);
+      if (id) {
+        const loaded = await reload(id, request.signal);
+        if (options?.restoreSession && loaded && !request.signal.aborted && typeof window !== "undefined") {
+          const saved = readSavedWorkspaceState(window.sessionStorage, activeTenant);
+          const restoredId = resolveRestoredSessionId(saved, id, loaded.chats.map((c) => c.id));
+          if (restoredId) {
+            const restoredMessages = await apiJson<Message[]>(`/api/sessions/${restoredId}/messages`, { signal: request.signal });
+            if (!request.signal.aborted && notebookRef.current === id) {
+              setSessionId(restoredId);
+              setMessages(restoredMessages);
+            }
+          }
+        }
+      }
     } catch (error) {
       report(error);
     }
@@ -102,16 +131,25 @@ export function useWorkspace() {
     void checkEngineReadiness(init.signal).then((status) => {
       if (!init.signal.aborted) setEngineStatus(status);
     }).catch(() => {});
-    void apiJson<Notebook[]>("/api/notebooks", { signal: init.signal }).then(async (items) => {
+    void Promise.all([
+      apiJson<Notebook[]>("/api/notebooks", { signal: init.signal }),
+      refreshQuota(),
+    ]).then(async ([items, currentQuota]) => {
+      if (init.signal.aborted) return;
       setNotebooks(items);
       if (items.length) {
         const requestedId = typeof window !== "undefined"
           ? new URLSearchParams(window.location.search).get("notebookId")
           : null;
-        const initial = items.find((item) => item.id === requestedId) ?? items[0];
-        await selectNotebook(initial.id);
+        const activeTenant = currentQuota?.tenantId ?? tenantIdRef.current;
+        const saved = typeof window !== "undefined"
+          ? readSavedWorkspaceState(window.sessionStorage, activeTenant)
+          : null;
+        const initial = items.find((item) => item.id === requestedId)
+          ?? items.find((item) => item.id === saved?.notebookId)
+          ?? items[0];
+        await selectNotebook(initial.id, { restoreSession: true, tenantId: activeTenant });
       }
-      await refreshQuota();
     }).catch(report).finally(() => {
       if (!init.signal.aborted) setLoading(false);
     });
@@ -138,6 +176,9 @@ export function useWorkspace() {
     setSessionId("");
     setMessages([]);
     setBusy((current) => current === "upload" ? current : null);
+    if (typeof window !== "undefined" && notebookRef.current) {
+      writeSavedWorkspaceState(window.sessionStorage, tenantIdRef.current, notebookRef.current, null);
+    }
   }
 
   async function selectSession(id: string) {
@@ -149,6 +190,9 @@ export function useWorkspace() {
       if (request.signal.aborted) return;
       setSessionId(id);
       setMessages(saved);
+      if (typeof window !== "undefined" && notebookRef.current) {
+        writeSavedWorkspaceState(window.sessionStorage, tenantIdRef.current, notebookRef.current, id);
+      }
     } catch (error) {
       report(error);
     }
@@ -248,7 +292,12 @@ export function useWorkspace() {
 
     function applyEvent(event: ChatEvent) {
       if (request.signal.aborted || notebookRef.current !== id) return;
-      if (event.sessionId) setSessionId(event.sessionId);
+      if (event.sessionId) {
+        setSessionId(event.sessionId);
+        if (typeof window !== "undefined") {
+          writeSavedWorkspaceState(window.sessionStorage, tenantIdRef.current, id, event.sessionId);
+        }
+      }
       if (event.type === "error") throw new Error(event.error ?? "The response was interrupted.");
       if (event.type === "token" && event.delta) receivedToken = true;
       if (event.type === "done" && (event.messageId || event.metrics)) {
@@ -267,7 +316,7 @@ export function useWorkspace() {
     try {
       const response = await apiRequest("/api/chat/stream", {
         ...jsonBody({
-          query, notebookId: id, sessionId: sessionId || undefined, topK: 5, ...selection,
+          query, notebookId: id, sessionId: sessionId || undefined, topK: 5, retrievalMode, ...selection,
           history: messages.slice(-6).map(({ role, content }) => ({ role, content })),
         }), signal: request.signal,
       });
@@ -312,7 +361,7 @@ export function useWorkspace() {
   }
 
   return {
-    notebooks, notebookId, sessionId, sessions, docs, messages, quota, engineStatus, failure, busy, loading, uploadQueue, uploadProgress, report, setFailure,
+    notebooks, notebookId, sessionId, sessions, docs, messages, quota, engineStatus, failure, busy, loading, retrievalMode, setRetrievalMode, uploadQueue, uploadProgress, report, setFailure,
     refreshQuota, selectNotebook, createNotebook, selectSession, deleteSession, dismissDocument, newChat, upload, dismissQueueItem, clearSettledQueue, seedDemo, send, stop, voteFeedback,
     noteFromAnswer, reload,
   };

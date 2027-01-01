@@ -3,6 +3,7 @@
 import { useState } from "react";
 import { useRouter } from "next/navigation";
 import { useActiveUploadCount } from "@/components/workspace/useGlobalUploadQueue";
+import { clearSavedWorkspaceState } from "@/components/workspace/sessionRestore";
 import { extractErrorMessage, logoutSession } from "@/lib/authClient";
 
 export function useGuardedSignOut(redirectPath: string, onError?: (error: unknown) => void) {
@@ -18,6 +19,7 @@ export function useGuardedSignOut(redirectPath: string, onError?: (error: unknow
     setError(null);
     try {
       await logoutSession();
+      clearSavedWorkspaceState(typeof window !== "undefined" ? window.sessionStorage : null);
       router.replace(redirectPath);
       router.refresh();
     } catch (err) {

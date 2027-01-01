@@ -1,8 +1,10 @@
 "use client";
 
 import { useEffect, useState } from "react";
-import { Activity, ChevronDown, MessageSquareWarning, Play, ThumbsDown, ThumbsUp } from "lucide-react";
+import { Activity, ChevronDown, FileJson, MessageSquareWarning, Play, ThumbsDown, ThumbsUp } from "lucide-react";
 import { apiJson, apiRequest, failureFrom, jsonBody } from "@/components/workspace/api";
+import type { Notebook } from "@/components/workspace/types";
+import { parseCustomEvalQueriesJson } from "./evalCustomPayload";
 import { evalCorpusKey, evidenceLabel, outcomeLabel, retrievalScores, summarizeEvalCoverage, type EvalReportData } from "./evalSummary";
 
 interface EvalRun {
@@ -59,6 +61,10 @@ export function EvalPanel() {
   const [running, setRunning] = useState(false);
   const [progressLabel, setProgressLabel] = useState<string | null>(null);
   const [pipeline, setPipeline] = useState("Default");
+  const [topK, setTopK] = useState(5);
+  const [notebooks, setNotebooks] = useState<Notebook[]>([]);
+  const [evalNotebookId, setEvalNotebookId] = useState("");
+  const [customJson, setCustomJson] = useState("");
   const [error, setError] = useState<string>();
   const [feedbackFilter, setFeedbackFilter] = useState<"down" | "all">("down");
   const [feedbackItems, setFeedbackItems] = useState<FeedbackSampleItem[]>([]);
@@ -71,6 +77,9 @@ export function EvalPanel() {
       setRuns(data);
       setExpanded(data[0]?.id);
     }).catch((failure) => { if (!request.signal.aborted) setError(failureFrom(failure).message); });
+    void apiJson<Notebook[]>("/api/notebooks", { signal: request.signal })
+      .then((items) => { if (!request.signal.aborted) setNotebooks(items); })
+      .catch(() => {});
     return () => request.abort();
   }, []);
 
@@ -88,11 +97,18 @@ export function EvalPanel() {
   }, [feedbackFilter]);
 
   async function evaluate() {
+    const parsedCustom = parseCustomEvalQueriesJson(customJson);
+    if (parsedCustom.error) {
+      setError(parsedCustom.error);
+      return;
+    }
     setRunning(true);
     setProgressLabel("Starting…");
     setError(undefined);
     try {
-      const response = await apiRequest(`/api/eval/run/stream?pipeline=${encodeURIComponent(pipeline)}`, jsonBody(null));
+      const qs = new URLSearchParams({ pipeline, topK: String(topK) });
+      if (evalNotebookId) qs.set("notebookId", evalNotebookId);
+      const response = await apiRequest(`/api/eval/run/stream?${qs.toString()}`, jsonBody(parsedCustom.queries));
       const reader = response.body?.pipeThrough(new TextDecoderStream()).getReader();
       if (reader) {
         let buffer = "";
@@ -224,11 +240,67 @@ export function EvalPanel() {
             <option value="Default">Default pipeline</option>
             {PIPELINES.map((item) => <option value={item.id} key={item.id}>{item.label}</option>)}
           </select>
+          <select className="ws-field py-1.5 font-mono text-xs tabular-nums" aria-label="Top K" value={topK}
+            onChange={(event) => setTopK(Number(event.target.value))}>
+            <option value={3}>Top-3</option>
+            <option value={5}>Top-5</option>
+            <option value={10}>Top-10</option>
+          </select>
+          {notebooks.length > 0 && (
+            <select className="ws-field max-w-48 py-1.5 text-xs" aria-label="Evaluation notebook scope" value={evalNotebookId}
+              onChange={(event) => setEvalNotebookId(event.target.value)}>
+              <option value="">All tenant notebooks</option>
+              {notebooks.map((nb) => <option value={nb.id} key={nb.id}>{nb.title}</option>)}
+            </select>
+          )}
           <button type="button" className="ws-button ws-primary" disabled={running || runningReviewed} onClick={() => void evaluate()}>
-            <Play size={13} /> {running ? (progressLabel ?? "Running Evaluation…") : "Run Evaluation"}
+            <Play size={13} /> {running ? (progressLabel ?? "Running Evaluation…") : customJson.trim() ? "Run Custom Eval" : "Run Evaluation"}
           </button>
         </div>
       </div>
+      <details className="ws-card p-3 text-xs">
+        <summary className="flex cursor-pointer list-none items-center justify-between gap-2 font-medium text-foreground">
+          <span className="inline-flex items-center gap-1.5">
+            <FileJson size={14} className="text-tone-indigo" /> Custom Eval Suite (JSON)
+            {customJson.trim() && <span className="rounded border border-indigo-500/40 bg-indigo-500/10 px-1.5 py-0.5 font-mono text-[10px] text-tone-indigo">Custom active</span>}
+          </span>
+          <ChevronDown size={14} className="text-ws-muted" />
+        </summary>
+        <div className="mt-3 space-y-2">
+          <p className="text-ws-muted">
+            Paste or load a v2 <code className="font-mono">EvalQuery[]</code> JSON payload (supporting <code className="font-mono">requiredSources</code>, <code className="font-mono">facts</code>, and <code className="font-mono">expectRefusal</code>). Leave empty to run the built-in default suite.
+          </p>
+          <textarea
+            rows={5}
+            aria-label="Custom EvalQuery JSON"
+            value={customJson}
+            onChange={(event) => setCustomJson(event.target.value)}
+            placeholder='[{"query":"So sánh giá TURB-900X","requiredSources":[{"documentId":"...","version":1,"facts":[{"text":"125,000","page":1}]}],"expectRefusal":false}]'
+            className="ws-field w-full font-mono text-[11px]"
+          />
+          <div className="flex flex-wrap items-center gap-2">
+            <label className="ws-button cursor-pointer">
+              Load .json file
+              <input
+                type="file"
+                accept=".json,application/json"
+                className="sr-only"
+                onChange={(event) => {
+                  const file = event.currentTarget.files?.[0];
+                  if (!file) return;
+                  void file.text().then(setCustomJson);
+                  event.currentTarget.value = "";
+                }}
+              />
+            </label>
+            {customJson.trim() && (
+              <button type="button" onClick={() => setCustomJson("")} className="ws-button">
+                Clear custom JSON
+              </button>
+            )}
+          </div>
+        </div>
+      </details>
       {error && <p className="rounded-lg border border-rose-500/50 bg-rose-500/10 p-3 text-xs text-tone-rose" role="alert">{error}</p>}
       <section aria-label="Latest evaluation metrics" className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
         {cards.map((metric) => (

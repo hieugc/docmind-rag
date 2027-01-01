@@ -85,6 +85,92 @@ export interface Citation {
   sourceMeta?: SourceMeta | null;
 }
 
+export type RetrievalMode = "Fast" | "Auto";
+
+export type EvidenceFactStatus =
+  | "Verified"
+  | "Missing"
+  | "Conflicting"
+  | "Uncertain"
+  | "OutsideIndexedPages";
+
+export interface EvidenceLocation {
+  documentId: string;
+  documentVersion?: number | null;
+  fileName: string;
+  chunkId: string;
+  page?: number | null;
+  regionType?: string | null;
+  row?: number | null;
+  sheet?: string | null;
+}
+
+export interface EvidenceFactFinding {
+  factType: string;
+  subject: string;
+  status: EvidenceFactStatus;
+  summary?: string | null;
+  locations: EvidenceLocation[];
+}
+
+export interface ClaimGroundingSummary {
+  totalClaims: number;
+  groundedClaims: number;
+  groundedRatio?: number | null;
+  gradable: boolean;
+}
+
+export interface EvidenceAssessment {
+  findings: EvidenceFactFinding[];
+  verifiedRequiredCount: number;
+  applicableRequiredCount: number;
+  evidenceCoverage?: number | null;
+  hasConflicts: boolean;
+  hasUnindexedGap: boolean;
+  missingFacts: string[];
+  conflictingFacts: string[];
+}
+
+export interface EntityLookupHit {
+  linkId: string;
+  documentId: string;
+  documentVersion: number;
+  fileName: string;
+  chunkId: string;
+  nodeId?: string | null;
+  entityType: "Sku" | "Vendor" | "Contract" | string;
+  normalizedKey: string;
+  displayValue: string;
+  vendorHint?: string | null;
+  pageNumber?: number | null;
+  sectionPath?: string | null;
+}
+
+export interface ExternalSyncSourceItem {
+  id: string;
+  externalUrl: string;
+  documentId?: string | null;
+  contentVersion: number;
+  status: string;
+  lastSyncedAtUtc?: string | null;
+  lastError?: string | null;
+}
+
+export interface ExternalSyncSourceRecord {
+  id: string;
+  notebookId: string;
+  kind: string;
+  rootUrl: string;
+  allowedHost: string;
+  status: string;
+  checkpointUrl?: string | null;
+  lastSyncedAtUtc?: string | null;
+  syncIntervalMinutes: number;
+  retentionDays: number;
+  lastError?: string | null;
+  items: ExternalSyncSourceItem[];
+}
+
 export interface RetrievalMetrics {
   retrievalMs: number;
   candidateCount: number;
@@ -103,6 +189,12 @@ export interface RetrievalMetrics {
   generationMs?: number | null;
   tableCalculationUsed?: boolean;
   contextStrategy?: string | null;
+  evidenceAssessment?: EvidenceAssessment | null;
+  claimGrounding?: ClaimGroundingSummary | null;
+  retrievalMode?: RetrievalMode | string | null;
+  retrievalRounds?: number | null;
+  toolCallsExecuted?: number | null;
+  supplementaryStopReason?: string | null;
 }
 
 export interface TruncatedSourceNotice {
