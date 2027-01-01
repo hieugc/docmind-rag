@@ -67,4 +67,72 @@ public sealed partial class PostgresDocumentStore
         }
         await db.SaveChangesAsync(ct);
     }
+
+    public async Task<IReadOnlyList<ExternalSyncSource>> ListDueSourcesForSchedulerAsync(
+        DateTimeOffset nowUtc, int maxBatch = 20, CancellationToken ct = default)
+    {
+        var limit = Math.Clamp(maxBatch, 1, 100);
+        // Scheduler runs cross-tenant; each returned source is later executed inside an isolated tenant scope.
+        var candidates = await db.ExternalSyncSources
+            .IgnoreQueryFilters()
+            .AsNoTracking()
+            .Where(s => s.Status == ExternalSourceStatus.Active || s.Status == ExternalSourceStatus.Partial)
+            .OrderBy(s => s.LastSyncedAtUtc ?? DateTimeOffset.MinValue)
+            .Take(limit * 4)
+            .ToListAsync(ct);
+
+        return candidates
+            .Where(s =>
+            {
+                if (s.Status == ExternalSourceStatus.Partial && !string.IsNullOrWhiteSpace(s.CheckpointUrl))
+                    return true;
+                var interval = TimeSpan.FromMinutes(Math.Clamp(s.SyncIntervalMinutes, 15, 43_200));
+                return s.LastSyncedAtUtc is null || s.LastSyncedAtUtc.Value + interval <= nowUtc;
+            })
+            .Take(limit)
+            .ToArray();
+    }
+
+    public async Task<int> PruneExpiredSyncItemsAsync(
+        DateTimeOffset nowUtc, int maxBatch = 50, CancellationToken ct = default)
+    {
+        var limit = Math.Clamp(maxBatch, 1, 200);
+        var sources = await db.ExternalSyncSources
+            .IgnoreQueryFilters()
+            .AsNoTracking()
+            .Include(s => s.Items)
+            .ToListAsync(ct);
+
+        var pruned = 0;
+        foreach (var source in sources)
+        {
+            if (pruned >= limit) break;
+            var cutoff = nowUtc - TimeSpan.FromDays(Math.Clamp(source.RetentionDays, 1, 365));
+            foreach (var item in source.Items)
+            {
+                if (pruned >= limit) break;
+                if (item.Status == ExternalSourceStatus.Active) continue;
+                var referenceTime = item.LastSyncedAtUtc ?? source.CreatedAtUtc;
+                if (referenceTime > cutoff) continue;
+
+                if (item.DocumentId is Guid docId)
+                {
+                    await db.Documents
+                        .IgnoreQueryFilters()
+                        .Where(d => d.TenantId == source.TenantId && d.Id == docId && d.DeletedFromWorkspaceAtUtc == null)
+                        .ExecuteUpdateAsync(u => u
+                            .SetProperty(d => d.DeletedFromWorkspaceAtUtc, nowUtc)
+                            .SetProperty(d => d.IsSelected, false), ct);
+                }
+
+                await db.ExternalSyncItems
+                    .IgnoreQueryFilters()
+                    .Where(i => i.TenantId == source.TenantId && i.Id == item.Id)
+                    .ExecuteDeleteAsync(ct);
+                pruned++;
+            }
+        }
+
+        return pruned;
+    }
 }

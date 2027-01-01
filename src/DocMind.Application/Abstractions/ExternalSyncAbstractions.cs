@@ -34,6 +34,8 @@ public interface IExternalSyncStore
     Task<ExternalSyncItem?> FindItemAsync(Guid sourceId, string externalUrl, CancellationToken ct = default);
     Task<IReadOnlyList<ExternalSyncItem>> ListItemsBySourceAsync(Guid sourceId, CancellationToken ct = default);
     Task SaveItemAsync(ExternalSyncItem item, CancellationToken ct = default);
+    Task<IReadOnlyList<ExternalSyncSource>> ListDueSourcesForSchedulerAsync(DateTimeOffset nowUtc, int maxBatch = 20, CancellationToken ct = default);
+    Task<int> PruneExpiredSyncItemsAsync(DateTimeOffset nowUtc, int maxBatch = 50, CancellationToken ct = default);
 }
 
 public sealed record SyncUrlRequest(

@@ -179,7 +179,7 @@ public sealed class V3Wave1And2AUnitTests
     [Theory]
     [InlineData("VND", true)]
     [InlineData("JPY", true)]
-    [InlineData("KRW", false)] // The current FX currency list excludes KRW.
+    [InlineData("KRW", true)]
     public void SheetCurrencyDisambiguatesGroupedDotsButKeepsUsDecimalsAndCellTypes(string currency, bool grouped)
     {
         var doc = Document("prices.xlsx");

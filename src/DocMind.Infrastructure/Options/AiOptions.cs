@@ -221,9 +221,9 @@ public sealed record ResolvedChatSettings(
 
     private static string DefaultChatModel(string provider) => provider.ToLowerInvariant() switch
     {
-        "gemini" => "gemini-3.5-flash-lite",
+        "gemini" => "gemini-2.5-flash",
         "ollama" => "qwen2.5-coder:7b",
-        "openai" => "gpt-6-luna",
+        "openai" => "gpt-4.1-mini",
         _ => "gpt-4o-mini"
     };
 

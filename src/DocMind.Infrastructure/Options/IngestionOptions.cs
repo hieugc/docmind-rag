@@ -45,6 +45,8 @@ public sealed class IngestionOptions
     public int MinCleanNativeCharsPerPage { get; set; } = 40;
     public double MaxNativeTextNoiseRatio { get; set; } = 0.18;
     public int OcrCacheTtlDays { get; set; } = 30;
+    public bool ExternalSyncWorkerEnabled { get; set; } = true;
+    public int ExternalSyncPollIntervalMinutes { get; set; } = 15;
 
     internal int OcrParallelism => Math.Clamp(MaxOcrParallelism, 1, 4);
 }

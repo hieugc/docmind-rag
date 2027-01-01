@@ -37,6 +37,7 @@ public sealed class QuoteCurrencyConversionTests
     [InlineData("Tổng giá quy đổi sang VND theo tỷ giá ngày 2026-12-29", "VND", "2026-12-29")]
     [InlineData("Tổng tiền tính bằng VND ngày 2026-12-29", "VND", "2026-12-29")]
     [InlineData("Total cost converted to VND as of 2026-12-29", "VND", "2026-12-29")]
+    [InlineData("SUM(Price) in KRW as of 2027-02-01", "KRW", "2027-02-01")]
     public void ParseInstruction_AcceptsNaturalVietnameseAndEnglishFxPhrasing(string query, string expectedCurrency, string expectedDate)
     {
         var parsed = QuoteCurrencyConversion.ParseInstruction(query);
@@ -44,5 +45,14 @@ public sealed class QuoteCurrencyConversionTests
         Assert.Null(parsed.Error);
         Assert.Equal(expectedCurrency, parsed.Currency);
         Assert.Equal(DateOnly.ParseExact(expectedDate, "yyyy-MM-dd", System.Globalization.CultureInfo.InvariantCulture), parsed.AsOf);
+    }
+
+    [Theory]
+    [InlineData("KRW", "KRW")]
+    [InlineData("krw", "KRW")]
+    [InlineData("₩", "KRW")]
+    public void NormalizeCurrency_SupportsKrwAndWonSymbol(string raw, string expected)
+    {
+        Assert.Equal(expected, QuoteCurrencyConversion.NormalizeCurrency(raw));
     }
 }

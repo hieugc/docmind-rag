@@ -1,6 +1,8 @@
 using System.Diagnostics;
+using System.Net;
 using System.Net.Http.Headers;
 using System.Net.Http.Json;
+using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 using DocMind.Application.Services;
@@ -10,10 +12,12 @@ using Microsoft.Extensions.Logging;
 namespace DocMind.Infrastructure.AI;
 
 public sealed partial class HttpCrossEncoderReranker(IHttpClientFactory clients, Uri endpoint, string api,
-    string? model, string? key, int timeoutMs, double? minScore = null, int maxConcurrency = 4,
+    string? model, string? key, int timeoutMs, double? minScore = null, int maxConcurrency = 2,
     ILogger<HttpCrossEncoderReranker>? logger = null) : IReranker
 {
-    // Process-wide bulkhead matching TEI --max-batch-requests (default 4) across all concurrent users/eval/overview.
+    private const int MaxRerankPassageChars = 2200;
+
+    // Process-wide bulkhead calibrated by live TEI INT8 CPU benchmark (conc=2 prevents 15s multi-branch timeouts).
     private readonly SemaphoreSlim _bulkhead = new(Math.Clamp(maxConcurrency, 1, 64), Math.Clamp(maxConcurrency, 1, 64));
 
     public bool IsEnabled => true;
@@ -115,7 +119,7 @@ public sealed partial class HttpCrossEncoderReranker(IHttpClientFactory clients,
         }
     }
 
-    private static string FormatPassage(RetrievalResult candidate)
+    internal static string FormatPassage(RetrievalResult candidate)
     {
         var parts = new List<string>(3);
         var cleanXpath = SimplifyXpath(candidate.SourceMeta?.Xpath);
@@ -132,7 +136,54 @@ public sealed partial class HttpCrossEncoderReranker(IHttpClientFactory clients,
             parts.Add(section);
         }
 
-        return parts.Count == 0 ? candidate.Content : $"[{string.Join(" | ", parts)}]\n{candidate.Content}";
+        // Compact HTML tables to structured plain text ONLY for the cross-encoder payload;
+        // original HTML stays untouched on candidate.Content for LLM synthesis and citations.
+        var body = CompactHtmlTablesForRerank(candidate.Content);
+        var formatted = parts.Count == 0 ? body : $"[{string.Join(" | ", parts)}]\n{body}";
+        return TruncateSafe(formatted, MaxRerankPassageChars);
+    }
+
+    internal static string CompactHtmlTablesForRerank(string content)
+    {
+        if (string.IsNullOrEmpty(content) || !content.Contains("<table", StringComparison.OrdinalIgnoreCase))
+            return content;
+
+        var converted = HtmlTableRegex().Replace(content, match =>
+        {
+            var sb = new StringBuilder(Math.Min(match.Length, MaxRerankPassageChars));
+            foreach (Match rowMatch in HtmlRowRegex().Matches(match.Value))
+            {
+                var cellMatches = HtmlCellRegex().Matches(rowMatch.Groups[1].Value);
+                if (cellMatches.Count == 0) continue;
+
+                var cells = new List<string>(cellMatches.Count);
+                var anyNonEmpty = false;
+                foreach (Match cellMatch in cellMatches)
+                {
+                    var raw = HtmlBreakRegex().Replace(cellMatch.Groups[1].Value, " ");
+                    raw = HtmlTagRegex().Replace(raw, " ");
+                    raw = WebUtility.HtmlDecode(raw);
+                    raw = MultiWhitespaceRegex().Replace(raw, " ").Trim();
+                    if (raw.Length > 0) anyNonEmpty = true;
+                    cells.Add(raw);
+                }
+
+                if (!anyNonEmpty) continue;
+                if (sb.Length > 0) sb.Append('\n');
+                sb.Append(string.Join(" | ", cells));
+                if (sb.Length >= MaxRerankPassageChars) break;
+            }
+            return sb.ToString();
+        });
+
+        return MultiBlankLinesRegex().Replace(converted, "\n\n").Trim();
+    }
+
+    private static string TruncateSafe(string text, int maxChars)
+    {
+        if (string.IsNullOrEmpty(text) || text.Length <= maxChars) return text;
+        var len = char.IsHighSurrogate(text[maxChars - 1]) ? maxChars - 1 : maxChars;
+        return text[..len];
     }
 
     private static string? SimplifyXpath(string? xpath)
@@ -154,4 +205,25 @@ public sealed partial class HttpCrossEncoderReranker(IHttpClientFactory clients,
 
     [GeneratedRegex(@"^\*\[local-name\(\)='([^']+)'[^\]]*\](\[\d+\])?$", RegexOptions.CultureInvariant)]
     private static partial Regex LocalNameStep();
+
+    [GeneratedRegex(@"<table\b[^>]*>[\s\S]*?</table>", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex HtmlTableRegex();
+
+    [GeneratedRegex(@"<tr\b[^>]*>([\s\S]*?)</tr>", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex HtmlRowRegex();
+
+    [GeneratedRegex(@"<t[hd]\b[^>]*>([\s\S]*?)</t[hd]>", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex HtmlCellRegex();
+
+    [GeneratedRegex(@"<br\s*/?>", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex HtmlBreakRegex();
+
+    [GeneratedRegex(@"<[^>]+>", RegexOptions.CultureInvariant)]
+    private static partial Regex HtmlTagRegex();
+
+    [GeneratedRegex(@"\s+", RegexOptions.CultureInvariant)]
+    private static partial Regex MultiWhitespaceRegex();
+
+    [GeneratedRegex(@"\n{3,}", RegexOptions.CultureInvariant)]
+    private static partial Regex MultiBlankLinesRegex();
 }

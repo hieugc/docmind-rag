@@ -10,7 +10,7 @@ public sealed partial class QuoteCurrencyConversion(IExchangeRateStore store, Ti
     private static readonly Lazy<TimeZoneInfo> BusinessZone = new(FindBusinessZone);
     private static readonly HashSet<string> SupportedCurrencies = new(StringComparer.Ordinal)
     {
-        "USD", "VND", "EUR", "JPY", "CAD", "GBP", "AUD", "CHF", "CNY", "SGD"
+        "USD", "VND", "EUR", "JPY", "KRW", "CAD", "GBP", "AUD", "CHF", "CNY", "SGD"
     };
 
     private static TimeZoneInfo FindBusinessZone()
@@ -28,6 +28,7 @@ public sealed partial class QuoteCurrencyConversion(IExchangeRateStore store, Ti
         var currency = code?.Trim().ToUpperInvariant() switch
         {
             "VNĐ" or "₫" or "Đ" or "ĐỒNG" or "DONG" => "VND",
+            "₩" or "WON" => "KRW",
             "US$" => "USD",
             "S$" => "SGD",
             "CA$" => "CAD",
@@ -66,11 +67,11 @@ public sealed partial class QuoteCurrencyConversion(IExchangeRateStore store, Ti
         return new(rate, null);
     }
 
-    [GeneratedRegex(@"\s+(?:(?:quy\s+đổi|quy\s+doi|đổi|doi|chuyển|chuyen|convert(?:ed)?)\s+)?(?:in|into|to|sang|theo|tính\s+bằng|tinh\s+bang|bằng|bang)\s+(?<code>[A-Z]{3}|VNĐ|₫)(?:\s+(?:as\s+of|on|(?:theo\s+(?:tỷ|ty)\s+(?:giá|gia)\s+)?(?:ngày|ngay))\s+(?<date>\S+?))?[?.!]?\s*$",
+    [GeneratedRegex(@"\s+(?:(?:quy\s+đổi|quy\s+doi|đổi|doi|chuyển|chuyen|convert(?:ed)?)\s+)?(?:in|into|to|sang|theo|tính\s+bằng|tinh\s+bang|bằng|bang)\s+(?<code>[A-Z]{3}|VNĐ|₫|₩)(?:\s+(?:as\s+of|on|(?:theo\s+(?:tỷ|ty)\s+(?:giá|gia)\s+)?(?:ngày|ngay))\s+(?<date>\S+?))?[?.!]?\s*$",
         RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.NonBacktracking)]
     private static partial Regex ExplicitTarget();
 
-    [GeneratedRegex(@"\s+(?:(?:quy\s+đổi|quy\s+doi|đổi|doi|chuyển|chuyen|convert(?:ed)?)\s+)?(?:in|into|to|sang|theo|tính\s+bằng|tinh\s+bang|bằng|bang)\s+(?<code>[A-Z]{3}\b|VNĐ\b|₫)",
+    [GeneratedRegex(@"\s+(?:(?:quy\s+đổi|quy\s+doi|đổi|doi|chuyển|chuyen|convert(?:ed)?)\s+)?(?:in|into|to|sang|theo|tính\s+bằng|tinh\s+bang|bằng|bang)\s+(?<code>[A-Z]{3}\b|VNĐ\b|₫|₩)",
         RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.NonBacktracking)]
     private static partial Regex TargetCandidate();
 }

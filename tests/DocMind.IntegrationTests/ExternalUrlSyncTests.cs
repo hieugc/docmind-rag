@@ -176,6 +176,109 @@ public sealed class ExternalUrlSyncTests
         Assert.Equal(3, source.GetProperty("items").GetArrayLength());
     }
 
+    [PostgresFact]
+    public async Task ExternalSyncWorker_RunsDueSourcesOnly_AndPrunesExpiredNonActiveItems()
+    {
+        var hitCount = new ConcurrentDictionary<string, int>(StringComparer.Ordinal);
+        var routes = new ConcurrentDictionary<string, (int Status, string Body)>(StringComparer.Ordinal)
+        {
+            ["https://docs.public.example/due"] = (200, "<html><body><p>Version 1 due content</p></body></html>"),
+            ["https://docs.public.example/fresh"] = (200, "<html><body><p>Fresh content</p></body></html>"),
+            ["https://docs.public.example/expired"] = (200, "<html><body><p>Soon removed</p></body></html>")
+        };
+
+        var fakeClock = new AdjustableTimeProvider(new DateTimeOffset(2027, 2, 1, 10, 0, 0, TimeSpan.Zero));
+        using var factory = new DocMindWebFactory().WithWebHostBuilder(builder =>
+        {
+            builder.UseSetting("Ingestion:ExternalSyncWorkerEnabled", "false");
+            builder.ConfigureTestServices(services =>
+            {
+                services.RemoveAll<TimeProvider>();
+                services.AddSingleton<TimeProvider>(fakeClock);
+                services.RemoveAll<IDnsHostResolver>();
+                services.RemoveAll<IExternalUrlFetcher>();
+                var dns = new StubDnsResolver(_ => [IPAddress.Parse("93.184.216.34")]);
+                var http = new StubHttpClientFactory(new MapHttpHandler(req =>
+                {
+                    var key = req.RequestUri!.ToString();
+                    hitCount.AddOrUpdate(key, 1, (_, c) => c + 1);
+                    if (!routes.TryGetValue(key, out var entry))
+                        return new HttpResponseMessage(HttpStatusCode.NotFound);
+                    return new HttpResponseMessage((HttpStatusCode)entry.Status)
+                    {
+                        Content = new StringContent(entry.Body, Encoding.UTF8, "text/html")
+                    };
+                }));
+                services.AddSingleton<IDnsHostResolver>(dns);
+                services.AddSingleton<IExternalUrlFetcher>(new SafeExternalHttpFetcher(http, dns));
+            });
+        });
+        using var client = factory.CreateClient();
+
+        // Seed 3 sources: due (interval 60m), fresh (interval 1440m), expired (retention 3d)
+        await (await client.PostAsJsonAsync("/api/sync/url", new
+        {
+            url = "https://docs.public.example/due",
+            syncIntervalMinutes = 60,
+            retentionDays = 30
+        })).EnsureSuccessStatusCode().Content.ReadAsStringAsync();
+
+        await (await client.PostAsJsonAsync("/api/sync/url", new
+        {
+            url = "https://docs.public.example/fresh",
+            syncIntervalMinutes = 1440,
+            retentionDays = 30
+        })).EnsureSuccessStatusCode().Content.ReadAsStringAsync();
+
+        await (await client.PostAsJsonAsync("/api/sync/url", new
+        {
+            url = "https://docs.public.example/expired",
+            syncIntervalMinutes = 1440,
+            retentionDays = 3
+        })).EnsureSuccessStatusCode().Content.ReadAsStringAsync();
+
+        // Mark expired source item as Removed (404) at t=0
+        routes["https://docs.public.example/expired"] = (404, "Not Found");
+        await (await client.PostAsJsonAsync("/api/sync/url", new
+        {
+            url = "https://docs.public.example/expired"
+        })).EnsureSuccessStatusCode().Content.ReadAsStringAsync();
+
+        // Advance clock by 2 hours (due is due; fresh is NOT due; expired is not past 3 days yet)
+        routes["https://docs.public.example/due"] = (200, "<html><body><p>Version 2 updated by worker</p></body></html>");
+        hitCount.Clear();
+        fakeClock.Advance(TimeSpan.FromHours(2));
+
+        var worker = factory.Services.GetServices<Microsoft.Extensions.Hosting.IHostedService>()
+            .OfType<DocMind.Infrastructure.Services.ExternalSyncWorker>()
+            .Single();
+        var (synced1, pruned1) = await worker.RunMaintenancePassAsync();
+        Assert.Equal(1, synced1);
+        Assert.Equal(0, pruned1);
+        Assert.Equal(1, hitCount.GetValueOrDefault("https://docs.public.example/due"));
+        Assert.Equal(0, hitCount.GetValueOrDefault("https://docs.public.example/fresh"));
+
+        // Verify due source bumped to version 2
+        var sourcesAfter1 = await client.GetFromJsonAsync<JsonElement[]>("/api/sync/sources");
+        var dueSource = Assert.Single(sourcesAfter1!, s => s.GetProperty("rootUrl").GetString() == "https://docs.public.example/due");
+        Assert.Equal(2, Assert.Single(dueSource.GetProperty("items").EnumerateArray()).GetProperty("contentVersion").GetInt32());
+
+        // Advance clock past 3 days -> expired Removed item must be pruned cleanly
+        fakeClock.Advance(TimeSpan.FromDays(4));
+        var (_, pruned2) = await worker.RunMaintenancePassAsync();
+        Assert.Equal(1, pruned2);
+        var sourcesAfter2 = await client.GetFromJsonAsync<JsonElement[]>("/api/sync/sources");
+        var expiredSource = Assert.Single(sourcesAfter2!, s => s.GetProperty("rootUrl").GetString() == "https://docs.public.example/expired");
+        Assert.Empty(expiredSource.GetProperty("items").EnumerateArray());
+    }
+
+    private sealed class AdjustableTimeProvider(DateTimeOffset start) : TimeProvider
+    {
+        private DateTimeOffset _now = start;
+        public override DateTimeOffset GetUtcNow() => _now;
+        public void Advance(TimeSpan delta) => _now += delta;
+    }
+
     private static Microsoft.AspNetCore.Mvc.Testing.WebApplicationFactory<Program> CreateFactoryWithFetcher(
         ConcurrentDictionary<string, (int Status, string Body)> routes)
         => new DocMindWebFactory().WithWebHostBuilder(builder =>

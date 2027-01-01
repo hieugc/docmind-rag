@@ -136,6 +136,7 @@ public static class DependencyInjection
         services.AddHostedService<DurableIngestionWorker>();
         services.AddHostedService<DocumentTreeSummaryWorker>();
         services.AddHostedService<ExpiredAccountCleanupWorker>();
+        services.AddHostedService<ExternalSyncWorker>();
 
         services.AddSingleton<IDocumentParser, MarkdownAndTextParser>();
         services.AddSingleton<ILayoutDetector, OnnxDocLayoutDetector>();
@@ -313,10 +314,12 @@ public static class DependencyInjection
             var minScore = configuration.GetValue<double?>("Rerank:MinScore");
             if (minScore.HasValue && !double.IsFinite(minScore.Value))
                 throw new InvalidOperationException("Invalid cross-encoder MinScore configuration.");
+            var maxConcurrency = Math.Clamp(configuration.GetValue("Rerank:MaxConcurrency", 2), 1, 64);
             services.AddHttpClient("CrossEncoder").ConfigurePrimaryHttpMessageHandler(
                 () => new HttpClientHandler { AllowAutoRedirect = false });
             services.AddSingleton<IReranker>(sp => new HttpCrossEncoderReranker(
                 sp.GetRequiredService<IHttpClientFactory>(), endpoint, api, model, key, timeoutMs, minScore,
+                maxConcurrency: maxConcurrency,
                 logger: sp.GetService<Microsoft.Extensions.Logging.ILogger<HttpCrossEncoderReranker>>()));
         }
         else if (provider == "llm" && !isMockChat)
