@@ -15,6 +15,7 @@ DocMind is a document research workspace with scoped retrieval, verifiable citat
   - `0:29` **Adaptive 3-Tier RAG & Citations** ([`docmind-rag-workflow.html`](docs/diagrams/docmind-rag-workflow.html), Form 1040 bbox auto-scroll, Tier-1 natural-language SQL totals, scoped Tier-2 XML XPath, Layer-1 TEI `MinScore` Hard Abstention)
   - `1:03` **Studio Mindmap, Audio Overview & Notes** (`Pin to Note`, Mermaid mindmap, two-host Audio script with Web Speech fallback)
   - `1:14` **Calibrated Eval, Settings & Account Quotas** (`76.0%` Recall@5 · `84.6%` Citation Accuracy · `90.0%` Faithfulness · `100%` Judge Coverage, decoupled providers, `demo.showcase@docmind.local`)
+- **[Live Test V4 Zero-Overlap 5-Case E2E Walkthrough (MP4, 720p · 231s · 3.13 MB)](docs/images/live-test-v4-walkthrough.mp4)** — 173-frame browser verification across 5 fresh domains (`35` files, `0` SHA-256 overlap with V1/V2/V3; `8` isolated accounts): Wave 1/2A/2B/2C/3 fixes (`0.0%` TEI fallback across 36 live queries, `44 ms` 6/6 Pure Overview, `F5` session restore), `N1.1` Custom Eval JSON UI, `N1.2` `30/20/30` OCR page caps, `N2` Evidence badges, `N3` `Fast`/`Auto` toggle, `N4` Adaptive Chunking, `N5` 6-tool read-only MCP (`0` DB writes), `N6` Entities UI & PageIndex, and `N7` Web Sync SSRF guard + idempotent re-sync.
 - **[Live Test V3 Zero-Overlap E2E Walkthrough (MP4, 720p · 112s · 1.58 MB)](docs/images/live-test-v3-walkthrough.mp4)** — 84-frame browser verification across 4 brand-new domains (`23` fresh files, `0` SHA-256 overlap with V1/V2: multi-currency `EUR`/`JPY` FX, `VNI-Times`, skewed/180°/blurred scans & `.png` inline preview, `IRS Form SS-4`, `arXiv ReAct`, `NIST CSF 2.0`, 6 Solar EPC OCR edge cases, and Admin `/manage`)
 - **Verified Demo API Cost (`Dec 2026` OpenAI Ledger):** **`$0.85`** total spend across **`1,574,930` tokens** and **`1,091` requests** (`gpt-4.1-mini` Chat/Vision OCR + `text-embedding-3-small`, `6.8%` prompt cache hit rate; stage/text SHA-256 caching + Tier-1 SQL + Layer-1 TEI abstention + pre-Stage-1 `1..20` PDF page capping).
 
@@ -408,14 +409,25 @@ Calibrated A/B results (`corpus-10-result.json` before routing/prompt/TEI tuning
 
 All `5/5` functional checks and `5/5` unanswerable trap queries passed (`2/5 -> 5/5`), with `0/25` false refusals (`Trap #1` `0.003475` and `Trap #3` `0.002606` triggered Layer-1 Hard Abstention; domain-adjacent traps passed via Layer-2 `chat.answer v2` refusal). [Calibrated 10-corpus results](docs/benchmarks/corpus-10-calibrated-result.json)
 
-### Live E2E Multi-Domain Acceptance Benchmarks (V2 & V3, Dec 2026)
+### Live E2E Multi-Domain Acceptance Benchmarks (V2, V3 & V4)
 
-Beyond fixed evaluation suites, end-to-end browser stress runs validate ingestion, OCR edge cases, deterministic FX/SQL tables, streaming UX, and server-side token revocation against live `OpenAI gpt-4.1-mini` + `text-embedding-3-small` + ARM64 TEI (`bge-reranker-v2-m3`) + `doclayout_yolo.onnx` + PostgreSQL 17 `pgvector`.
+Beyond fixed evaluation suites, end-to-end browser stress runs validate ingestion, OCR edge cases, deterministic FX/SQL tables, streaming UX, V4 retrieval/sync/MCP capabilities, and server-side token revocation against live `OpenAI gpt-4.1-mini` + `text-embedding-3-small` + ARM64 TEI (`bge-reranker-v2-m3`) + `doclayout_yolo.onnx` + PostgreSQL 17 `pgvector`.
 
 | Run | Commit | Corpus & Overlap | Indexing | Live Query & Edge-Case Score | Key UX / Security Gates |
 | --- | --- | --- | --- | --- | --- |
 | **Live V2** | `2e30098` | `21` files across 4 domains (HR/TCVN3/USD quotes, scans/password/0-byte, IRS W-9 + Lewis RAG + NIST AI RMF, 6 edge traps) | `20/20` valid `v1 Active` + `2/2` upload guards | `20/24` PASS · `3` PARTIAL · `1` FAIL (`6/6` OCR edge cases) | Surfaced `L1`–`L8` defects (all remediated in `33ff9ca` and re-verified `8/8` PASS) |
 | **Live V3** ([MP4](docs/images/live-test-v3-walkthrough.mp4)) | `33ff9ca` | `23` brand-new files across 4 fresh domains (`0` filename & `0` SHA-256 collisions vs V1/V2) | `21/21` valid `v1 Active` + `2/2` upload guards *(1 batch job stalled on `0x00`, succeeded on retry)* | `21/24` PASS · `3` PARTIAL · `0` FAIL (`TTFT 539–1,747 ms`) | `7/8` V2 remediation gates PASS (`L1`, `L2`, `L4` `5/5` DB revocations, `L5` `282 ms` Stop abort, `L6` `0` literal `<br>`/`---`, `L7` auto-redirect, `L8` collapsed pills) |
+| **Live V4** ([MP4](docs/images/live-test-v4-walkthrough.mp4)) | `561280c` | `35` brand-new files across 5 fresh domains (`0` filename & `0` SHA-256 collisions vs V1/V2/V3; `8` isolated accounts) | `33/33` valid `v1 Active` (`0` stalls/fails) + `2/2` upload guards + `v1 -> v2` replacement | `29/30` browser QA PASS (`6/6` Wind OCR edge cases, `7/7` Case 4, `9/9` Case 1, `8/8` Case 3) + `N1.2` `3/3` (`30/20/30`) + `N5` MCP `6/6` (`0` DB writes) | **Wave 2C `0.0%` TEI fallback (`0/36` queries)**, `Q3.1` `44 ms` `6/6` Pure Overview (`RerankMs=0`), `Q3.3` IRS 2848 `748 ms` TTFT, **Wave 3 `F5` session restore**, `Stop` `154 ms`, `N6` Entities click-to-PDF, `N7` SSRF IP+DNS block + idempotent HTTPS re-sync, `L4` `6/6` DB revocations |
+
+**Live V4 Per-Domain Breakdown (`561280c`, `Rerank__MaxConcurrency=2`, Wave 2C compact table rerank):**
+
+| Case | Fresh V4 Domain & Sources | Result | Verified Highlights & Honest Findings |
+| --- | --- | --- | --- |
+| **Case 1** | Aviation MRO & Multi-FX (`arXiv:2309.13310`, `.xlsx` with `CHF`/`AUD`/`CAD` + blank cell, mixed `VNI-Times` + `TCVN3` `.docx`, 5p catalog PDF, JP-VN PDF, SGN adjustment PDF) | **9/9 PASS** | `Q1.1a` Greeting `0 ms` + negative control `AVN-102` (`1,450 CHF`); `L1` regional totals; `L2` `CHF 28,900` + `AUD 16,700` = `129,315,000 VND` (`CAD-880` excluded); PDF↔XLSX `36.5M`; mixed `VNI+TCVN3`; Multi-SKU + Page 1 bbox; CJK JP; arXiv GRU `97.8%` / `LIME`. |
+| **Case 2** | Air Cargo scans & `v1 -> v2` (3.5° skewed 2p AWB, `180°` cert, noisy `.png` weigh slip, blurred ULD PDF, password PDF, 0-byte CSV, `v1 -> v2` safety policy `.md`) | **5/6 PASS · 1 PARTIAL** | `0-byte` & password PDF guards PASS; `AWB 6,410.80 CHF`, `180°` `99.85% / 2029-03-31`, `AIR-SEAL-7702 / 11,650 kg`; `.png` inline preview (`16,120 / 1,840 / 14,280 kg`) verified when isolated *(whole-notebook planner narrowed to AWB PDF first)*; `v2 Active` (`15 km/h`, `4 lần/ngày`) cleanly replaced `v1 Archived` (`25 km/h`). |
+| **Case 3** | Public standards (`IRS Form 2848`, `arXiv:2106.09685 LoRA`, `NIST SP 800-207 ZTA`, ZTA budget `.xlsx`, `.md`, namespaced `.xml`) & UX waves | **8/8 PASS** | **Wave 1** `Q3.1` Pure Overview **`6/6` files in `44 ms` (`RerankMs=0`)**; `Q3.2` Multi-Intent `3,820,000,000 VND`; **Wave 2A/2B/2C** `Q3.3` IRS 2848 `748 ms` TTFT (`0` TEI timeout, `OMB 1545-0150`, Circular 230); LoRA `10,000x/3x` + Abstract bbox; NIST+XML XPath; `L6` clean `<table>`/`<hr>`/`<ol>` + 👍 + **Wave 3 `F5` session restore**; `L5` Stop `154 ms`. |
+| **Case 4 & `/manage`** | 6 Wind EPC OCR edge cases (Wave 2B VAT 10% footnote, unit shift, strikethrough `2.45B` vs `2.18B`, hidden text `940k`, blank p.2 + rotated `90°` p.3 + physical p.4 `Phụ lục W-4`, red stamp + signature + barcode + QR), 3-vendor `TURB-900X` & Admin `/manage` | **7/7 Edge PASS + Admin PASS** | **All 6 OCR traps PASS** (`WND-GEN-85` `84M/92.4M` VAT 10% rescued; `BLT-M36-HDG` triggered `Conflicting sources (1)`; `edge_v4_03` read both `2.45B` & `2.18B`; `Page 4 of 4` bbox; stamp/sign/barcode/QR exact); `TURB-900X` `Verified 9/9` + **N6 Entities tab** (`26 -> 4`) click-to-PDF; Admin `L7` redirect, `N1.2` `30/20/30` accounts, **N1.1 Custom Eval JSON** (`Recall@3: —`, `Final sources 100%`, `Facts 100%`, `Reranker Fallback 0.0%`; *finding:* `FullContext` query #4 scored `Refusals 0.0%`). |
+| **Case 5 (`N1.2–N7`)** | 35p scanned handbook, `PUMP-X500` price list + addendum, `EPC-2027-V4` contract + `PL-2027-B9`, Q4/2026 financial report, MCP & Web Sync | **PASS (2 minor findings)** | `N1.2` `30/20/30` indexed caps + `1–30 / 35p` banner; `N2` Page 33 honest refusal *(finding: planner narrowed `Q5.1` to 1 of 2 `PUMP-X500` docs)*; `N3` `Fast`/`Auto` toggle returned full `PL-2027-B9` penalties; `N4` `1,480,000 triệu` / `82,500,000 nghìn` (`Quotation`/`Contract`/`FinancialReport` in DB); `N5` MCP `6/6` tools + `-32602` anti-spoof + `0` DB writes; `N6` Entities `EPC-2027-V4` + PageIndex `page..endPage`; `N7` SSRF blocked `127.0.0.1` & DNS-resolved `192.168.1.1` *(finding: failed initial source left a `0`-item connector row)*, `iana.org` synced `Active` + re-sync skipped unchanged. |
 
 **Live V3 Per-Domain Breakdown (`33ff9ca`):**
 
@@ -426,16 +438,16 @@ Beyond fixed evaluation suites, end-to-end browser stress runs validate ingestio
 | **Case 3** | Fresh public standards (`IRS Form SS-4 Rev. Dec 2026`, `arXiv:2210.03629 ReAct`, `NIST CSF 2.0`, CSF 2.0 budget `.xlsx`, governance `.md`) | **5/6 PASS**, **1 PARTIAL** | `0` `RepetitionLoop` on dense SS-4 checkboxes; ReAct `+34%`/`+10%` + Abstract PDF bbox; NIST CSF 2.0 6 Functions + Excel↔MD over-budget owners exact; `L6` clean table/`<hr>`/`<ol>` + 👍 persisted across `F5`; `L5` Stop aborted stream in `282 ms`. *Gap (P1):* `Q3.1` retrieved all `5/5` files (`L3`), but an extra planner `search_documents` step flooded `132` chunks so `gpt-4.1-mini` summarized only `2/5` files. |
 | **Case 4 & `/manage`** | 6 Solar EPC OCR edge cases (scale `nghìn VND` + VAT 8% footnote, page 1 `cuộn 100m` vs page 2 `1m`, strikethrough/`SUPERSEDED`, hidden PDF text trap, blank p.2 + rotated 90° p.3 + physical p.4 `Phụ lục C-2`, red stamp + signature + barcode + QR) & Admin Console | **4/6 PASS**, **2 PARTIAL** + **Admin PASS** | Unit shift, hidden-layer trap (`785.000` beat `210.000`), rotated p.3 + physical `Page 4 of 4` citation click, and `4/4` visual elements (red stamp `ĐÃ THẨM ĐỊNH / VERIFIED EPC · 2027`, signature `Lê Minh Tuấn`, barcode `8938509912345`, QR `EPC-2027-VN-088`, `12/12` Inspector regions, `0` noise) all passed; Admin `L7` auto-redirect & `5/5` DB token revocations passed. *Gaps:* bottom-margin VAT 8% footnote (`Q4.1`) dropped as YOLO `abandon`; double-struck `8` in superseded bid read as `9` (`Q4.3`, valid `1.62B` bid exact). |
 
-### Automated Verification Gate (`scripts/verify.sh` on `33ff9ca`)
+### Automated Verification Gate (`scripts/verify.sh` on `561280c`)
 
 | Suite | Result | Details |
 | --- | --- | --- |
 | .NET 10 Release Build | **PASS** | `0 Warning(s), 0 Error(s)` |
-| `DocMind.UnitTests` | **226 / 226 PASS** | `0 failed, 0 skipped` (architecture guardrails, XY-Cut, chunking, FX/table logic, VNI/TCVN3) |
-| `DocMind.IntegrationTests` (PostgreSQL 17 `pgvector`) | **356 PASS · 7 SKIP** | `0 failed`; 7 skips are optional external host fixtures (`MinIO`, `LibreOffice`, `AdaptivePdf` x2, `PdfRegion` x2, `TimeClocks`) |
-| Next.js `web/` (`pnpm lint`, `typecheck`, `test:contracts`, `build`, `build:cloudflare`, `legacy-scan`) | **51 / 51 PASS** | `0` ESLint errors/warnings, `0` `modern-web-guidance legacy-scan` findings |
+| `DocMind.UnitTests` | **288 / 288 PASS** | `0 failed, 0 skipped` (architecture guardrails, XY-Cut, Wave 2C compact table rerank, adaptive chunking, FX/KRW/table logic, VNI/TCVN3, SSRF guard) |
+| `DocMind.IntegrationTests` (PostgreSQL 17 `pgvector`) | **428 PASS · 7 SKIP** | `0 failed`; 7 skips are optional external host fixtures (`MinIO`, `LibreOffice`, `AdaptivePdf` x2, `PdfRegion` x2, `TimeClocks`) |
+| Next.js `web/` (`pnpm lint`, `typecheck`, `test:contracts`, `build`, `build:cloudflare`, `legacy-scan`) | **60 / 60 PASS** | `0` ESLint errors/warnings, `0` `modern-web-guidance legacy-scan` findings (includes V4 N1.1/N2/N3/N6/N7 UI & Wave 3 F5 restore contracts) |
 | Cloudflare Worker (`cloudflare/`) | **31 / 31 PASS** | `tsc --noEmit` + D1/FTS5/Vectorize/proxy contract suite |
-| **Total Automated Tests** | **664 PASS** | `0 failed` across backend, frontend, and edge worker |
+| **Total Automated Tests** | **807 PASS** | `0 failed` across backend, frontend, and edge worker |
 
 ## PostgreSQL migrations
 
@@ -463,7 +475,7 @@ connectivity and vector availability only. It cannot confirm schema currency.
 ## Documentation and verification
 
 - [System Architecture Diagram (HTML)](docs/diagrams/docmind-architecture.html) · [3-Tier RAG Workflow (HTML)](docs/diagrams/docmind-rag-workflow.html) · [PDF Ingestion Workflow (HTML)](docs/diagrams/docmind-pdf-ingestion.html)
-- [Product Showcase Video (1080p MP4)](docs/images/docmind-showcase.mp4) · [Live Test V3 Walkthrough (720p MP4)](docs/images/live-test-v3-walkthrough.mp4) · [Highlight Preview (GIF)](docs/images/docmind-showcase.gif) · [Demo Script](docs/DEMO-SCRIPT.md)
+- [Product Showcase Video (1080p MP4)](docs/images/docmind-showcase.mp4) · [Live Test V4 Walkthrough (720p MP4)](docs/images/live-test-v4-walkthrough.mp4) · [Live Test V3 Walkthrough (720p MP4)](docs/images/live-test-v3-walkthrough.mp4) · [Highlight Preview (GIF)](docs/images/docmind-showcase.gif) · [Demo Script](docs/DEMO-SCRIPT.md)
 - [Live Feature Inventory (`docs/FEATURES.md`)](docs/FEATURES.md)
 - [Specification](docs/SPEC.md)
 - [Business Specification (v3.1 Invariants)](docs/BUSINESS-SPEC.md)
