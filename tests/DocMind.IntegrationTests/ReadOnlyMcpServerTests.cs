@@ -186,6 +186,41 @@ public sealed class ReadOnlyMcpServerTests
         Assert.Equal(usedBefore + 2, meAfterReject.GetProperty("quota").GetProperty("requestsUsedToday").GetInt32());
     }
 
+    [PostgresFact]
+    public async Task V4Review_McpHandshake_AcceptsInitializedNotificationWith202EmptyBody()
+    {
+        using var app = new DocMindWebFactory();
+        using var client = app.CreateClient();
+
+        var initRes = await client.PostAsJsonAsync("/api/mcp", new
+        {
+            jsonrpc = "2.0",
+            id = 1,
+            method = "initialize",
+            @params = new { protocolVersion = "2025-03-26", capabilities = new { }, clientInfo = new { name = "review", version = "1.0" } }
+        });
+        initRes.EnsureSuccessStatusCode();
+
+        var notifRes = await client.PostAsJsonAsync("/api/mcp", new
+        {
+            jsonrpc = "2.0",
+            method = "notifications/initialized"
+        });
+        var notifBody = await notifRes.Content.ReadAsStringAsync();
+        Assert.Equal(HttpStatusCode.Accepted, notifRes.StatusCode);
+        Assert.Equal(0, notifBody.Length);
+
+        var toolsRes = await client.PostAsJsonAsync("/api/mcp", new
+        {
+            jsonrpc = "2.0",
+            id = 2,
+            method = "tools/list"
+        });
+        toolsRes.EnsureSuccessStatusCode();
+        var toolsJson = await toolsRes.Content.ReadFromJsonAsync<JsonElement>();
+        Assert.NotEmpty(toolsJson.GetProperty("result").GetProperty("tools").EnumerateArray());
+    }
+
     private static async Task<(Guid AccountId, Guid TenantId)> CreateAndLoginAsync(
         HttpClient admin, HttpClient user, string email, int maxRequestsPerDay)
     {

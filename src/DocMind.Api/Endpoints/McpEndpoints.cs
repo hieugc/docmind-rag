@@ -123,7 +123,8 @@ public static class McpEndpoints
             using (body)
             {
                 var root = body.RootElement;
-                object? id = root.TryGetProperty("id", out var idEl) ? ExtractId(idEl) : null;
+                var hasId = root.TryGetProperty("id", out var idEl) && idEl.ValueKind != JsonValueKind.Null;
+                object? id = hasId ? ExtractId(idEl) : null;
                 if (root.ValueKind != JsonValueKind.Object
                     || !root.TryGetProperty("jsonrpc", out var ver) || ver.GetString() != "2.0"
                     || !root.TryGetProperty("method", out var methodEl) || methodEl.ValueKind != JsonValueKind.String)
@@ -132,6 +133,12 @@ public static class McpEndpoints
                 }
 
                 var method = methodEl.GetString()!;
+                // MCP 2025-03-26 Streamable HTTP transport: accepted JSON-RPC notifications (no id) return HTTP 202 with an empty body.
+                if (!hasId && method.StartsWith("notifications/", StringComparison.Ordinal))
+                {
+                    return Results.StatusCode(StatusCodes.Status202Accepted);
+                }
+
                 return method switch
                 {
                     "initialize" => Results.Ok(JsonRpcResult(id, new

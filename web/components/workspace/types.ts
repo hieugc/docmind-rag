@@ -118,6 +118,8 @@ export interface ClaimGroundingSummary {
   groundedClaims: number;
   groundedRatio?: number | null;
   gradable: boolean;
+  citedClaims?: number;
+  contradictedClaims?: number;
 }
 
 export interface EvidenceAssessment {

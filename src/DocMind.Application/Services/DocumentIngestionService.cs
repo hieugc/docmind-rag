@@ -44,11 +44,13 @@ public sealed partial class DocumentIngestionService(
         long fileSizeBytes,
         Guid? notebookId = null,
         CancellationToken ct = default,
-        int? maxLogicalDocuments = null)
+        int? maxLogicalDocuments = null,
+        string? logicalDocKeyOverride = null)
     {
         if (objectStorage is not null && durableStore is not null)
         {
-            var outcome = await UploadDurablyAsync(content, fileName, contentType, fileSizeBytes, notebookId, null, maxLogicalDocuments, ct);
+            var outcome = await UploadDurablyAsync(content, fileName, contentType, fileSizeBytes, notebookId, null, maxLogicalDocuments, ct,
+                logicalDocKeyOverride: logicalDocKeyOverride);
             if (outcome.Deduplicated && outcome.Document.Status == DocumentStatus.Indexed)
                 return new IngestionOutcome(outcome.Document, Deduplicated: true);
             if (outcome.Job is null) throw new InvalidOperationException("The document was not queued for ingestion.");

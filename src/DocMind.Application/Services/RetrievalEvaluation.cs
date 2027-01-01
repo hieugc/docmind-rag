@@ -24,10 +24,10 @@ internal sealed class RetrievalTrace
     public void Record(string tool, IReadOnlyList<RetrievalResult> evidence, IReadOnlyList<RetrievalResult>? ranked = null)
         => Steps.Add(new(tool, evidence, ranked, 1));
 
-    public void Recover(IReadOnlyList<RetrievalResult> before, IReadOnlyList<RetrievalResult> recovered)
+    public void Recover(IReadOnlyList<RetrievalResult> before, IReadOnlyList<RetrievalResult> recovered, string tool = "crag")
     {
         BeforeRecovery = before.ToArray();
-        Steps.Add(new("crag", recovered, null, 2));
+        Steps.Add(new(tool, recovered, null, 2));
     }
 }
 

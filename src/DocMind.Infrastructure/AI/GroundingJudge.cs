@@ -146,8 +146,21 @@ public sealed partial class GroundingJudge(
     }
 
     private static bool IsRefusal(string answer)
-        => answer.StartsWith("I could not find relevant information", StringComparison.Ordinal)
-            || answer.StartsWith("Không tìm thấy bằng chứng đủ liên quan", StringComparison.Ordinal);
+    {
+        var trimmed = answer.Trim();
+        if (trimmed.StartsWith("I could not find relevant information", StringComparison.Ordinal)
+            || trimmed.StartsWith("Không tìm thấy bằng chứng đủ liên quan", StringComparison.Ordinal))
+        {
+            return true;
+        }
+
+        // Recognize concise natural-language EN/VI refusals (e.g. FullContext answers without citations)
+        // so expectRefusal evaluations do not misclassify honest refusals as 0% faithfulness claims.
+        if (trimmed.Length <= 700 && !CitationPattern().IsMatch(trimmed) && NaturalRefusalPattern().IsMatch(trimmed))
+            return true;
+
+        return false;
+    }
 
     internal static Claim[] ExtractClaims(string answer)
     {
@@ -334,6 +347,9 @@ public sealed partial class GroundingJudge(
 
     [GeneratedRegex(@"^\s*(?:#{1,6}\s+|[-*+•]\s+|\d{1,3}[.)]\s+)", RegexOptions.CultureInvariant)]
     private static partial Regex LeadingListOrHeading();
+
+    [GeneratedRegex(@"(?:không\s+(?:có|tìm\s+thấy|chứa|cung\s+cấp|đề\s+cập(?:\s+đến)?)\s+(?:thông\s+tin|dữ\s+liệu|nội\s+dung|bằng\s+chứng|chi\s+tiết|mức|giá|quy\s+định)|tài\s+liệu\s+(?:được\s+cung\s+cấp\s+|tham\s+chiếu\s+|hiện\s+có\s+)?không\s+(?:có|đề\s+cập|cung\s+cấp|chứa)|không\s+thể\s+(?:trả\s+lời|cung\s+cấp\s+thông\s+tin|xác\s+định)|(?:do|does)\s+not\s+(?:contain|mention|provide|include|have)\s+(?:any\s+)?(?:information|data|details|evidence)|no\s+(?:relevant\s+)?information\s+(?:about|regarding|on|found|is\s+provided)|cannot\s+(?:find|provide|determine|answer)\s+(?:any\s+)?(?:information|details|this))", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex NaturalRefusalPattern();
 
     [GeneratedRegex(@"^\s*\d{1,3}[.)]\s+", RegexOptions.CultureInvariant)]
     private static partial Regex LeadingOrdinal();

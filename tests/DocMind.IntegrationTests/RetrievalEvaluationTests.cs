@@ -390,4 +390,19 @@ public sealed class RetrievalEvaluationTests
         Assert.Equal(0, score.Final.FactCoverage);
         Assert.Equal([doc.Chunks[0].Id], score.Final.ChunkIds);
     }
+
+    [PostgresFact]
+    public async Task V4Review_FullPipeline_MissingEvidenceUsesSamePromptAsChat()
+    {
+        using var app = new DocMindWebFactory();
+        using var scope = app.Services.CreateScope();
+        var store = scope.ServiceProvider.GetRequiredService<IDocumentStore>();
+        var book = await store.EnsureDefaultNotebookAsync();
+        var doc = await Seed(store, book, "a.pdf", "quartz");
+        using var client = new Chat("""{"steps":[{"tool":"search_documents","query":"quartz"}]}""");
+        var (rag, evaluator) = Services(scope.ServiceProvider, client);
+        var result = Assert.Single((await evaluator.EvaluateAsync([new("Find VAT for quartz", doc.FileName, [])],
+            3, pipeline: EvaluationPipeline.FullPipeline, notebookId: book.Id)).Cases);
+        await AssertChatParity(rag, client, book.Id, result);
+    }
 }

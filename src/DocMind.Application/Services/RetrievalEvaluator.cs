@@ -59,10 +59,11 @@ public sealed class RetrievalEvaluator(
             string? tier = null;
             string? precomputedAnswer = null;
             string? tableCalculation = null;
+            EvidenceAssessment? evidenceAssessment = null;
 
             if (rag is not null && pipeline == EvaluationPipeline.FullPipeline)
             {
-                var full = await rag.EvaluateFullPipelineAsync(item.Query, scope, topK, trace, ct);
+                var full = await rag.EvaluateFullPipelineAsync(item.Query, scope, topK, trace, ct, documents);
                 evidence = RagChatService.PromptEvidence(full.Hits, full.SummaryOnly);
                 truncated = RagChatService.TruncatedSources(documents, scope, evidence);
                 missing = full.Missing;
@@ -75,6 +76,7 @@ public sealed class RetrievalEvaluator(
                 tier = full.Tier;
                 precomputedAnswer = full.Exact?.Text;
                 tableCalculation = full.TableCalculation;
+                evidenceAssessment = full.EvidenceAssessment;
             }
             else if (rag is not null)
             {
@@ -145,7 +147,7 @@ public sealed class RetrievalEvaluator(
                         try
                         {
                             var response = await chat.GetResponseAsync(
-                                RagChatService.BuildMessages(prompt.Body, item.Query, [], evidence, truncated, missing, tableCalculation),
+                                RagChatService.BuildMessages(prompt.Body, item.Query, [], evidence, truncated, missing, tableCalculation, evidenceAssessment),
                                 chatOptions, answerDeadline.Token);
                             rawAnswer = response.Text ?? "";
                             break;

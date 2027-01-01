@@ -71,4 +71,50 @@ public sealed partial class PostgresDocumentStore
 
         return results;
     }
+
+    private async Task ResyncEntityLinksForDocumentAsync(
+        KnowledgeDocument doc,
+        IReadOnlyList<DocumentChunkEntity> allChunks,
+        CancellationToken ct)
+    {
+        var snapshot = new KnowledgeDocument
+        {
+            Id = doc.Id,
+            TenantId = doc.TenantId,
+            NotebookId = doc.NotebookId,
+            FileName = doc.FileName,
+            ContentType = doc.ContentType,
+            ContentHash = doc.ContentHash,
+            Version = doc.Version,
+            Chunks = allChunks
+                .OrderBy(c => c.ChunkIndex)
+                .Select(c => new DocumentChunk
+                {
+                    Id = c.Id,
+                    DocumentId = c.DocumentId,
+                    ChunkIndex = c.ChunkIndex,
+                    NodeId = c.NodeId,
+                    Content = c.Content,
+                    SectionTitle = c.SectionTitle,
+                    PageNumber = c.PageNumber,
+                    SourceMetaJson = c.SourceMetaJson,
+                    TokenEstimate = c.TokenEstimate,
+                    IsOcr = c.IsOcr,
+                    OcrConfidence = c.OcrConfidence,
+                    NeedsReview = c.NeedsReview
+                })
+                .ToList()
+        };
+
+        var freshLinks = DocumentEntityExtractor.Extract(snapshot);
+        await db.EntityLinks.Where(link => link.DocumentId == doc.Id).ExecuteDeleteAsync(ct);
+        foreach (var link in freshLinks)
+        {
+            link.TenantId = doc.TenantId;
+            link.NotebookId = doc.NotebookId;
+            link.DocumentId = doc.Id;
+        }
+        if (freshLinks.Count > 0)
+            db.EntityLinks.AddRange(freshLinks);
+    }
 }

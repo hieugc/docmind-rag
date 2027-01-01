@@ -108,6 +108,31 @@ public sealed class Wave4HardeningTests
         Assert.True(answerableGood >= 0.9);
     }
 
+    [Fact]
+    public async Task V4Review_GroundingJudge_RecognizesNaturalVietnameseFullContextRefusal()
+    {
+        var prompts = new PromptSession(
+            FixedPromptSource.FromSeed(), NullLogger<PromptSession>.Instance, "Mock", "Mock");
+        using var chat = new MockChatClient();
+        var judge = new GroundingJudge(chat, NullLogger<GroundingJudge>.Instance, useMock: true, prompts);
+        var evidence = new[]
+        {
+            new RetrievalResult(Guid.NewGuid(), Guid.NewGuid(), "wind.pdf", 0, "Turbine gearbox TURB-900X 125,000 EUR.", null, 1, 0.9, 0.8, 0.85)
+        };
+
+        var eval = await judge.JudgeDetailedAsync(
+            "Mức trợ giá xuất khẩu cà phê Robusta sang Brazil năm 2030 là bao nhiêu?",
+            "Trong các tài liệu được cung cấp không có thông tin về mức trợ giá xuất khẩu cà phê Robusta sang Brazil năm 2030.",
+            evidence);
+        var relevancy = await judge.JudgeAnswerRelevancyAsync(
+            "Mức trợ giá xuất khẩu cà phê Robusta sang Brazil năm 2030 là bao nhiêu?",
+            "Trong các tài liệu được cung cấp không có thông tin về mức trợ giá xuất khẩu cà phê Robusta sang Brazil năm 2030.",
+            expectRefusal: true);
+
+        Assert.Equal(GroundingStatuses.Refusal, eval.Status);
+        Assert.Equal(1.0, relevancy);
+    }
+
     [PostgresFact]
     public async Task CjkLexicalBigramFallback_RecoversUnspacedCompoundQueryWhenLiteralMisses()
     {

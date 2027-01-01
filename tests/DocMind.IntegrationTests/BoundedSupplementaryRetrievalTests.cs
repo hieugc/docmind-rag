@@ -139,6 +139,90 @@ public sealed class BoundedSupplementaryRetrievalTests
         Assert.Equal("no_new_evidence", metrics.GetProperty("supplementaryStopReason").GetString());
     }
 
+    [PostgresFact]
+    public async Task V4Review_CragAndAuto_RespectOneRoundAndOneToolCallBudget()
+    {
+        var planner = new ScriptedPlannerClient(
+            round1Plan: """{"requireCoverage":true,"steps":[{"tool":"search_documents","query":"ALPHA-ITEM"}]}""",
+            round2Rewrite: "BETA-ITEM");
+        using var parent = CreateFactory(planner, retrievalMode: "Auto");
+        using var app = parent.WithWebHostBuilder(b =>
+            b.UseSetting("Rag:MaxRetrievalRounds", "1").UseSetting("Rag:MaxToolCallsPerRequest", "1"));
+        using var client = app.CreateClient();
+
+        var a = await UploadMarkdownAsync(client, "a.md", "# Quote A\nALPHA-ITEM price 10.000.000 VND");
+        var b = await UploadMarkdownAsync(client, "b.md", "# Quote B\nBETA-ITEM price 12.000.000 VND");
+
+        using var scope = app.Services.CreateScope();
+        var policy = scope.ServiceProvider.GetRequiredService<DocMind.Application.Services.RagContextPolicy>();
+        Assert.Equal(1, policy.MaxRetrievalRounds);
+        Assert.Equal(1, policy.MaxToolCallsPerRequest);
+
+        var events = await StreamEventsAsync(client, new ChatRequest(
+            "So sanh gia va VAT giua Quote A va Quote B", DocumentIds: [a, b], TopK: 1));
+        var metrics = Assert.Single(events, e => e.GetProperty("type").GetString() == "citations").GetProperty("metrics");
+        Assert.True(metrics.GetProperty("retrievalRounds").GetInt32() <= 1,
+            $"Expected rounds <= 1, got {metrics.GetProperty("retrievalRounds").GetInt32()}");
+        Assert.True(metrics.GetProperty("toolCallsExecuted").GetInt32() <= 1,
+            $"Expected toolCalls <= 1, got {metrics.GetProperty("toolCallsExecuted").GetInt32()}");
+        Assert.Equal("budget_exhausted", metrics.GetProperty("supplementaryStopReason").GetString());
+    }
+
+    [PostgresFact]
+    public async Task V4Review_AutoNoNewEvidenceRound2_RecordedInFullPipelineTraceAsSupplementaryRetrieval()
+    {
+        var planner = new ScriptedPlannerClient(
+            round1Plan: """{"steps":[{"tool":"search_documents","query":"PUMP-882"}]}""",
+            round2Rewrite: "PUMP-882");
+        using var factory = CreateFactory(planner, retrievalMode: "Auto");
+        using var client = factory.CreateClient();
+
+        await UploadMarkdownAsync(client, "missing_tax_only.md",
+            "# Quote Sheet\nSKU: PUMP-882\nGia hieu luc: 9.000.000 VND");
+        const string question = "Gia va thue VAT cua PUMP-882 la bao nhieu?";
+        var events = await StreamEventsAsync(client, new ChatRequest(question, TopK: 3));
+        var metrics = Assert.Single(events, e => e.GetProperty("type").GetString() == "citations").GetProperty("metrics");
+        Assert.Equal(2, metrics.GetProperty("retrievalRounds").GetInt32());
+        Assert.Equal("no_new_evidence", metrics.GetProperty("supplementaryStopReason").GetString());
+
+        planner.PlanCalls = 0;
+        using var scope = factory.Services.CreateScope();
+        var evaluator = scope.ServiceProvider.GetRequiredService<DocMind.Application.Services.RetrievalEvaluator>();
+        var report = await evaluator.EvaluateAsync([new(question, "missing_tax_only.md", [])],
+            3, pipeline: EvaluationPipeline.FullPipeline);
+        var trace = Assert.Single(report.Cases).Retrieval!;
+        var round2 = Assert.Single(trace.Steps, step => step.Round == 2);
+        Assert.Equal("supplementary_retrieval", round2.Tool);
+    }
+
+    [PostgresFact]
+    public async Task V4Review_PlannerSingleFileFilter_WithMultiFileEntitySku_ExpandsScopeAndDetectsConflict()
+    {
+        // Simulates Live V4 Q5.1: planner narrows to bang_gia_goc.md even though PUMP-X500 also appears in phu_luc_dieu_chinh.md.
+        var planner = new ScriptedPlannerClient(
+            round1Plan: """{"steps":[{"tool":"search_documents","query":"PUMP-X500","fileName":"bang_gia_goc.md"}]}""",
+            round2Rewrite: "PUMP-X500");
+        using var factory = CreateFactory(planner, retrievalMode: "Fast");
+        using var client = factory.CreateClient();
+
+        var docBase = await UploadMarkdownAsync(client, "bang_gia_goc.md",
+            "# Bang gia goc 2027\nSKU: PUMP-X500\nDon gia: 45,000,000 VND (chua VAT 10%)");
+        var docAddendum = await UploadMarkdownAsync(client, "phu_luc_dieu_chinh.md",
+            "# Phu luc dieu chinh 01\nSKU: PUMP-X500\nDon gia moi: 51,500,000 VND (chua VAT 10%)");
+
+        var events = await StreamEventsAsync(client, new ChatRequest(
+            "Don gia niem yet cua may bom PUMP-X500 la bao nhieu VND?",
+            DocumentIds: [docBase, docAddendum],
+            TopK: 5));
+
+        var citationsEvent = Assert.Single(events, e => e.GetProperty("type").GetString() == "citations");
+        var citedFiles = citationsEvent.GetProperty("citations").EnumerateArray()
+            .Select(c => c.GetProperty("fileName").GetString()).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        Assert.Contains("bang_gia_goc.md", citedFiles);
+        Assert.Contains("phu_luc_dieu_chinh.md", citedFiles);
+        Assert.True(citationsEvent.GetProperty("metrics").GetProperty("evidenceAssessment").GetProperty("hasConflicts").GetBoolean());
+    }
+
     private static Microsoft.AspNetCore.Mvc.Testing.WebApplicationFactory<Program> CreateFactory(
         ScriptedPlannerClient planner, string retrievalMode)
         => new DocMindWebFactory().WithWebHostBuilder(builder =>

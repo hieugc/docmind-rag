@@ -60,7 +60,8 @@ public sealed partial class DocumentIngestionService
 
     private async Task<QueuedIngestionOutcome> UploadDurablyAsync(Stream content, string fileName, string contentType,
         long fileSizeBytes, Guid? notebookId, Guid? replacesDocumentId, int? maxLogicalDocuments, CancellationToken ct,
-        string? reprocessHash = null, bool? reprocessOverride = null, IngestionStage startStage = IngestionStage.Auto)
+        string? reprocessHash = null, bool? reprocessOverride = null, IngestionStage startStage = IngestionStage.Auto,
+        string? logicalDocKeyOverride = null)
     {
         _ = ResolveParser(fileName, contentType);
         var target = notebookId ?? (await store.EnsureDefaultNotebookAsync(ct)).Id;
@@ -75,7 +76,9 @@ public sealed partial class DocumentIngestionService
         {
             Id = id, TenantId = tenant, NotebookId = target,
             FileName = fileName, ContentType = contentType, FileSizeBytes = fileSizeBytes, ContentHash = hash,
-            LogicalDocKey = DocumentVersionKey.FromFileName(fileName),
+            LogicalDocKey = string.IsNullOrWhiteSpace(logicalDocKeyOverride)
+                ? DocumentVersionKey.FromFileName(fileName)
+                : logicalDocKeyOverride,
             OriginalObjectKey = key, Status = DocumentStatus.Processing, IsActive = false
         };
         var job = new IngestionJob

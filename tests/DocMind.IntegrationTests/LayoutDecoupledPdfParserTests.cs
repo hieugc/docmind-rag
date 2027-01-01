@@ -266,6 +266,32 @@ public sealed class LayoutDecoupledPdfParserTests
     }
 
     [Fact]
+    public async Task V4Review_DeduplicatesIdenticalOrHighOverlapBoxesAcrossConfidenceLevels()
+    {
+        var page1Regions = new[]
+        {
+            new LayoutRegion("title", 20, 10, 180, 30, 0.98),
+            new LayoutRegion("title", 22, 10, 178, 30, 0.72), // High IoU duplicate with lower confidence
+            new LayoutRegion("figure", 20, 50, 180, 120, 0.96),
+            new LayoutRegion("figure", 20, 50, 180, 120, 0.69) // Exact same bbox, different confidence
+        };
+
+        var renderer = new StubRenderer(delayPageOneMs: 0);
+        var detector = new StubDetector(page => page == 1 ? page1Regions : []);
+        var ocr = new RecordingBatchOcrService();
+        var parser = new LayoutDecoupledPdfParser(
+            detector, ocr, renderer, new ReadyPdfEngine(), new NoOpOcrPageStorage(),
+            Options.Create(new IngestionOptions { MaxRegionsPerBatch = 6, RegionCropPaddingPx = 4, MaxOcrParallelism = 1 }));
+
+        await using var stream = new MemoryStream(CreateThreePagePdf());
+        var segments = await parser.ParseAsync(stream, "edge-v4-03-dedup.pdf");
+
+        Assert.Equal(2, segments.Count);
+        Assert.Equal(1, segments.Count(s => s.SourceMeta?.RegionType == "title"));
+        Assert.Equal(1, segments.Count(s => s.SourceMeta?.RegionType == "figure"));
+    }
+
+    [Fact]
     public async Task VisionOcrCacheKeyDiscriminatesBytesRegionTypeAndPromptVersion()
     {
         var chat = new SequentialJsonChatClient(

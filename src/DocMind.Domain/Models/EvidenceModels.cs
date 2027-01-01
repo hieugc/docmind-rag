@@ -53,7 +53,9 @@ public sealed record ClaimGroundingSummary(
     int TotalClaims,
     int GroundedClaims,
     double? GroundedRatio,
-    bool Gradable);
+    bool Gradable,
+    int CitedClaims = 0,
+    int ContradictedClaims = 0);
 
 public sealed record EvidenceAssessment(
     IReadOnlyList<EvidenceFactFinding> Findings,

@@ -141,11 +141,9 @@ public sealed partial class LayoutDecoupledPdfParser
                     detected = RescueSignalAbandonRegions(original, workImage);
                     var xySw = Stopwatch.StartNew();
                     var discardedNoise = detected.Count(r => r.IsNoise);
-                    var firstIndex = new Dictionary<LayoutRegion, int>();
-                    for (var i = 0; i < detected.Count; i++)
-                        if (!detected[i].IsNoise) firstIndex.TryAdd(detected[i], i);
-                    var duplicateCount = detected.Count - discardedNoise - firstIndex.Count;
-                    var ordered = XyCutReadingOrder.Sort(firstIndex.Keys.ToArray());
+                    var (keptByRaw, firstIndex) = DeduplicateOverlappingRegions(detected, original);
+                    var duplicateCount = detected.Count - discardedNoise - keptByRaw.Count;
+                    var ordered = XyCutReadingOrder.Sort(keptByRaw.Keys.ToArray());
                     if (ordered.Count > policy.MaxRegionsPerPage)
                         throw new InvalidDataException("Layout page exceeds region budget.");
 
@@ -173,7 +171,7 @@ public sealed partial class LayoutDecoupledPdfParser
                     {
                         var r = detected[rawIdx];
                         var isNoise = r.IsNoise;
-                        var isDuplicate = !isNoise && firstIndex[r] != rawIdx;
+                        var isDuplicate = !isNoise && (!firstIndex.TryGetValue(r, out var ownerIdx) || ownerIdx != rawIdx);
                         int? keptOrder = !isNoise && !isDuplicate && orderByRegion.TryGetValue(r, out var ord) ? ord : null;
                         var mappedRaw = MapRegionFromRotation(r, appliedRotation, image.Width, image.Height);
                         var rawType = original[rawIdx].RegionType;
@@ -388,11 +386,60 @@ public sealed partial class LayoutDecoupledPdfParser
         }
     }
 
+    private static (Dictionary<LayoutRegion, int> Kept, Dictionary<LayoutRegion, int> FirstIndex) DeduplicateOverlappingRegions(
+        IReadOnlyList<LayoutRegion> detected,
+        IReadOnlyList<LayoutRegion> original)
+    {
+        // Deduplicate both exact value duplicates and high-overlap geometric duplicates (IoU >= 0.85)
+        // across different confidence scores or rescued abandon detections, preferring native higher-confidence boxes.
+        var candidates = new List<(LayoutRegion Region, int RawIndex, bool Rescued)>();
+        for (var i = 0; i < detected.Count; i++)
+        {
+            if (detected[i].IsNoise) continue;
+            var rescued = !string.Equals(original[i].RegionType, detected[i].RegionType, StringComparison.Ordinal);
+            candidates.Add((detected[i], i, rescued));
+        }
+
+        var ordered = candidates
+            .OrderBy(c => c.Rescued ? 1 : 0)
+            .ThenByDescending(c => c.Region.Confidence)
+            .ThenBy(c => c.RawIndex)
+            .ToArray();
+
+        var kept = new Dictionary<LayoutRegion, int>();
+        var keptList = new List<(LayoutRegion Region, int RawIndex)>();
+        foreach (var cand in ordered)
+        {
+            if (keptList.Any(existing => ComputeIoU(existing.Region, cand.Region) >= 0.85))
+                continue;
+            if (kept.TryAdd(cand.Region, cand.RawIndex))
+                keptList.Add((cand.Region, cand.RawIndex));
+        }
+
+        return (kept, kept);
+    }
+
+    private static double ComputeIoU(LayoutRegion a, LayoutRegion b)
+    {
+        var interLeft = Math.Max(a.Left, b.Left);
+        var interTop = Math.Max(a.Top, b.Top);
+        var interRight = Math.Min(a.Right, b.Right);
+        var interBottom = Math.Min(a.Bottom, b.Bottom);
+        var interW = Math.Max(0d, interRight - interLeft);
+        var interH = Math.Max(0d, interBottom - interTop);
+        var interArea = interW * interH;
+        if (interArea <= 0d) return 0d;
+        var areaA = Math.Max(0d, a.Right - a.Left) * Math.Max(0d, a.Bottom - a.Top);
+        var areaB = Math.Max(0d, b.Right - b.Left) * Math.Max(0d, b.Bottom - b.Top);
+        var union = areaA + areaB - interArea;
+        return union <= 0d ? 0d : interArea / union;
+    }
+
     private string ComputeStage2ConfigHash(RuntimePolicy policy)
     {
         var modelSig = GetModelSignature(detector, policy.LayoutModelPath);
         var payload = FormattableString.Invariant(
-            $"s2|v5|{modelSig}|{policy.LayoutConfidenceThreshold:R}|{policy.CropPaddingPx}|{policy.MinImageDimensionPx}|{policy.MinImageBytes}|{policy.MaxRegionsPerPage}|{policy.RenderScalePx}|{policy.HighDpiRegionScalePx}");
+            $"s2|v6|{modelSig}|{policy.LayoutConfidenceThreshold:R}|{policy.CropPaddingPx}|{policy.MinImageDimensionPx}|{policy.MinImageBytes}|{policy.MaxRegionsPerPage}|{policy.RenderScalePx}|{policy.HighDpiRegionScalePx}");
         return HashPrefix32(payload);
     }
 

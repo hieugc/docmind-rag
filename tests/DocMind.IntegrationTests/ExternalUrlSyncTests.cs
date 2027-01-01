@@ -6,6 +6,7 @@ using System.Text.Json;
 using DocMind.Application.Abstractions;
 using DocMind.Domain.Models;
 using DocMind.Infrastructure.Sync;
+using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.TestHost;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
@@ -270,6 +271,121 @@ public sealed class ExternalUrlSyncTests
         var sourcesAfter2 = await client.GetFromJsonAsync<JsonElement[]>("/api/sync/sources");
         var expiredSource = Assert.Single(sourcesAfter2!, s => s.GetProperty("rootUrl").GetString() == "https://docs.public.example/expired");
         Assert.Empty(expiredSource.GetProperty("items").EnumerateArray());
+    }
+
+    [PostgresFact]
+    public async Task V4Review_SyncUrl_DistinctQueryUrls_StayTwoActiveDocuments_AndUpdatingOnePreservesOther()
+    {
+        var routes = new ConcurrentDictionary<string, (int Status, string Body)>(StringComparer.Ordinal)
+        {
+            ["https://docs.public.example/post?id=1"] = (200, "<html><body>Article one about apples</body></html>"),
+            ["https://docs.public.example/post?id=2"] = (200, "<html><body>Article two about pears</body></html>")
+        };
+        using var factory = CreateFactoryWithFetcher(routes);
+        using var client = factory.CreateClient();
+
+        foreach (var url in routes.Keys.Order())
+            (await client.PostAsJsonAsync("/api/sync/url", new { url })).EnsureSuccessStatusCode();
+
+        var docs = (await client.GetFromJsonAsync<JsonElement[]>("/api/documents"))!;
+        Assert.Equal(2, docs.Count(d => d.GetProperty("isActive").GetBoolean()));
+
+        // Updating ?id=1 must create v2 of ?id=1 while keeping ?id=2 active.
+        routes["https://docs.public.example/post?id=1"] = (200, "<html><body>Article one revised apples v2</body></html>");
+        (await client.PostAsJsonAsync("/api/sync/url", new { url = "https://docs.public.example/post?id=1" })).EnsureSuccessStatusCode();
+        var docsAfter = (await client.GetFromJsonAsync<JsonElement[]>("/api/documents"))!;
+        Assert.Equal(2, docsAfter.Count(d => d.GetProperty("isActive").GetBoolean()));
+    }
+
+    [PostgresFact]
+    public async Task V4Review_SyncSitemap_InvalidHtmlMalformedOrSitemapIndex_PreservesPreviousPages()
+    {
+        const string sitemapUrl = "https://docs.public.example/sitemap.xml";
+        var routes = new ConcurrentDictionary<string, (int Status, string Body)>(StringComparer.Ordinal)
+        {
+            [sitemapUrl] = (200, "<urlset><url><loc>https://docs.public.example/p1</loc></url></urlset>"),
+            ["https://docs.public.example/p1"] = (200, "<html><body>Published page content</body></html>")
+        };
+        using var factory = CreateFactoryWithFetcher(routes);
+        using var client = factory.CreateClient();
+
+        (await client.PostAsJsonAsync("/api/sync/sitemap", new { sitemapUrl })).EnsureSuccessStatusCode();
+        Assert.Single((await client.GetFromJsonAsync<JsonElement[]>("/api/documents"))!);
+
+        // 1. Maintenance HTML page (well-formed XML but not <urlset>) must NOT dismiss existing docs.
+        routes[sitemapUrl] = (200, "<html><body>Temporarily unavailable</body></html>");
+        var htmlRes = await client.PostAsJsonAsync("/api/sync/sitemap", new { sitemapUrl });
+        Assert.Equal(HttpStatusCode.BadRequest, htmlRes.StatusCode);
+        Assert.Single((await client.GetFromJsonAsync<JsonElement[]>("/api/documents"))!);
+
+        // 2. Malformed XML must return 400 and keep prior docs.
+        routes[sitemapUrl] = (200, "<urlset><url><loc>broken");
+        var badXmlRes = await client.PostAsJsonAsync("/api/sync/sitemap", new { sitemapUrl });
+        Assert.Equal(HttpStatusCode.BadRequest, badXmlRes.StatusCode);
+        Assert.Single((await client.GetFromJsonAsync<JsonElement[]>("/api/documents"))!);
+
+        // 3. Unsupported <sitemapindex> must return 400 and keep prior docs.
+        routes[sitemapUrl] = (200, "<sitemapindex><sitemap><loc>https://docs.public.example/sub.xml</loc></sitemap></sitemapindex>");
+        var indexRes = await client.PostAsJsonAsync("/api/sync/sitemap", new { sitemapUrl });
+        Assert.Equal(HttpStatusCode.BadRequest, indexRes.StatusCode);
+        Assert.Single((await client.GetFromJsonAsync<JsonElement[]>("/api/documents"))!);
+
+        // 4. Legitimately empty <urlset></urlset> is valid sitemap XML and reconciles removed pages.
+        routes[sitemapUrl] = (200, "<urlset xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\"></urlset>");
+        var emptyRes = await client.PostAsJsonAsync("/api/sync/sitemap", new { sitemapUrl });
+        emptyRes.EnsureSuccessStatusCode();
+        Assert.Empty((await client.GetFromJsonAsync<JsonElement[]>("/api/documents"))!);
+    }
+
+    [PostgresFact]
+    public async Task V4Review_Sync_EnforcesAccountMaxDocumentsCap_AndLeavesNoOrphanSourceOnSsrfBlock()
+    {
+        const string sitemapUrl = "https://docs.public.example/sitemap.xml";
+        var routes = new ConcurrentDictionary<string, (int Status, string Body)>(StringComparer.Ordinal)
+        {
+            [sitemapUrl] = (200, "<urlset><url><loc>https://docs.public.example/p1</loc></url><url><loc>https://docs.public.example/p2</loc></url></urlset>"),
+            ["https://docs.public.example/p1"] = (200, "<html><body>Page one</body></html>"),
+            ["https://docs.public.example/p2"] = (200, "<html><body>Page two</body></html>"),
+            ["https://docs.public.example/p3"] = (200, "<html><body>Page three</body></html>")
+        };
+        using var root = CreateFactoryWithFetcher(routes);
+        using var factory = root.WithWebHostBuilder(builder =>
+        {
+            builder.UseSetting("Auth:Mode", "Enforced");
+            builder.UseSetting("Auth:AdminApiKey", "test-admin-key");
+        });
+        using var admin = factory.CreateClient();
+        (await admin.PostAsJsonAsync("/api/auth/admin/login", new { adminKey = "test-admin-key" })).EnsureSuccessStatusCode();
+
+        const string email = "quota-review@example.com";
+        const string password = "Password123!";
+        (await admin.PostAsJsonAsync("/api/admin/accounts", new
+        {
+            label = "Quota review", email, password, maxDocuments = 1, maxRequestsPerDay = 50, seedSampleDocs = false
+        })).EnsureSuccessStatusCode();
+
+        using var client = factory.CreateClient();
+        (await client.PostAsJsonAsync("/api/auth/login", new { email, password })).EnsureSuccessStatusCode();
+        var me = await client.GetFromJsonAsync<JsonElement>("/api/auth/me");
+        Assert.Equal(1, me.GetProperty("quota").GetProperty("maxDocuments").GetInt32());
+
+        // SSRF blocked URL must NOT persist an orphan connector row.
+        var ssrfRes = await client.PostAsJsonAsync("/api/sync/url", new { url = "http://127.0.0.1:5080/api/health" });
+        Assert.Equal(HttpStatusCode.BadRequest, ssrfRes.StatusCode);
+        var sourcesAfterSsrf = (await client.GetFromJsonAsync<JsonElement[]>("/api/sync/sources"))!;
+        Assert.Empty(sourcesAfterSsrf);
+
+        // Sitemap with 2 pages under MaxDocuments=1 must cap active docs at 1 and stay Partial (not completed).
+        var sitemapRes = await client.PostAsJsonAsync("/api/sync/sitemap", new { sitemapUrl });
+        sitemapRes.EnsureSuccessStatusCode();
+        var sitemapBody = await sitemapRes.Content.ReadFromJsonAsync<JsonElement>();
+        Assert.Equal("Partial", sitemapBody.GetProperty("status").GetString());
+        var docs = (await client.GetFromJsonAsync<JsonElement[]>("/api/documents"))!;
+        Assert.Equal(1, docs.Count(d => d.GetProperty("isActive").GetBoolean()));
+
+        // Direct single URL sync beyond MaxDocuments=1 must return 429 document_limit_exceeded.
+        var extraUrlRes = await client.PostAsJsonAsync("/api/sync/url", new { url = "https://docs.public.example/p3" });
+        Assert.Equal(HttpStatusCode.TooManyRequests, extraUrlRes.StatusCode);
     }
 
     private sealed class AdjustableTimeProvider(DateTimeOffset start) : TimeProvider

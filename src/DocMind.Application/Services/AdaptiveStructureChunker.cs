@@ -102,33 +102,78 @@ public static partial class AdaptiveStructureChunker
 
     private static IReadOnlyList<ParsedSegment> PrepareQuotation(IReadOnlyList<ParsedSegment> segments)
     {
-        // Collect per-page VAT/tax footnotes (including separate OCR footnote regions) and attach concisely
-        // to table segments on the same page without modifying any cell values or dropping original metadata.
-        var notesByPage = new Dictionary<int, List<string>>();
-        foreach (var seg in segments)
+        // Map table segment indices per page so multi-table pages bind tax/VAT footnotes only to their owning table.
+        var tablesByPage = new Dictionary<int, List<int>>();
+        var tableCodesByIndex = new Dictionary<int, HashSet<string>>();
+        for (var i = 0; i < segments.Count; i++)
         {
+            if (!IsTableSegment(segments[i])) continue;
+            var page = segments[i].PageNumber ?? 0;
+            if (!tablesByPage.TryGetValue(page, out var list)) tablesByPage[page] = list = [];
+            list.Add(i);
+            tableCodesByIndex[i] = EvidenceCompletenessVerifier.ExtractExplicitQueryCodes(segments[i].Text)
+                .ToHashSet(StringComparer.OrdinalIgnoreCase);
+        }
+
+        if (tablesByPage.Count == 0)
+            return segments;
+
+        var notesByTableIndex = new Dictionary<int, List<string>>();
+        for (var i = 0; i < segments.Count; i++)
+        {
+            var seg = segments[i];
             if (IsTableSegment(seg)) continue;
             var page = seg.PageNumber ?? 0;
+            if (!tablesByPage.TryGetValue(page, out var pageTables) || pageTables.Count == 0)
+                continue;
+
+            var isFootnoteRegion = string.Equals(seg.SourceMeta?.RegionType, "table_footnote", StringComparison.OrdinalIgnoreCase);
+            var precedingTable = pageTables.Where(tIdx => tIdx < i).LastOrDefault(-1);
+
             foreach (var rawLine in seg.Text.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
             {
                 if (rawLine.Length is < 10 or > 320) continue;
-                if (QuotationNoteLineRegex().IsMatch(rawLine))
+                if (!QuotationNoteLineRegex().IsMatch(rawLine)) continue;
+
+                int? targetTable = null;
+                if (pageTables.Count == 1)
                 {
-                    if (!notesByPage.TryGetValue(page, out var list)) notesByPage[page] = list = [];
+                    targetTable = pageTables[0];
+                }
+                else
+                {
+                    var noteCodes = EvidenceCompletenessVerifier.ExtractExplicitQueryCodes(rawLine);
+                    if (noteCodes.Length > 0)
+                    {
+                        var matchingTables = pageTables
+                            .Where(tIdx => noteCodes.Any(code => tableCodesByIndex[tIdx].Contains(code)))
+                            .ToArray();
+                        if (matchingTables.Length == 1)
+                            targetTable = matchingTables[0];
+                    }
+                    else if (precedingTable >= 0 && (i == precedingTable + 1 || isFootnoteRegion))
+                    {
+                        targetTable = precedingTable;
+                    }
+                }
+
+                if (targetTable is int dest)
+                {
+                    if (!notesByTableIndex.TryGetValue(dest, out var list)) notesByTableIndex[dest] = list = [];
                     if (!list.Contains(rawLine, StringComparer.OrdinalIgnoreCase))
                         list.Add(rawLine);
                 }
             }
         }
 
-        if (notesByPage.Count == 0)
+        if (notesByTableIndex.Count == 0)
             return segments;
 
         var result = new List<ParsedSegment>(segments.Count);
-        foreach (var seg in segments)
+        for (var i = 0; i < segments.Count; i++)
         {
-            var page = seg.PageNumber ?? 0;
-            if (IsTableSegment(seg) && notesByPage.TryGetValue(page, out var notes))
+            var seg = segments[i];
+            if (notesByTableIndex.TryGetValue(i, out var notes))
             {
                 var missingNotes = notes.Where(n => !seg.Text.Contains(n, StringComparison.OrdinalIgnoreCase)).Take(3).ToArray();
                 if (missingNotes.Length > 0)

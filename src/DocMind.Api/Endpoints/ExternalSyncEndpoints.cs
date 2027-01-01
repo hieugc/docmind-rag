@@ -43,14 +43,16 @@ public static class ExternalSyncEndpoints
             SyncUrlRequest request,
             ExternalUrlSyncService syncService,
             IQuotaService quotaService,
+            ISystemSettingsProvider settingsProvider,
             CancellationToken ct) =>
         {
             var quota = await quotaService.TryConsumeRequestAsync(ct);
             if (!quota.Allowed) return EndpointHelpers.MapQuotaFailure(quota);
+            var effectiveMaxDocs = await ResolveMaxLogicalDocumentsAsync(quotaService, settingsProvider, ct);
 
             try
             {
-                var outcome = await syncService.SyncUrlAsync(request, ct);
+                var outcome = await syncService.SyncUrlAsync(request, ct, effectiveMaxDocs);
                 return Results.Ok(outcome);
             }
             catch (SsrfBlockedException ex)
@@ -60,6 +62,10 @@ public static class ExternalSyncEndpoints
             catch (InvalidDataException ex)
             {
                 return Results.BadRequest(new { error = ex.Message, code = "invalid_external_content" });
+            }
+            catch (LogicalDocumentQuotaException ex)
+            {
+                return Results.Json(new { error = ex.Message, code = "document_limit_exceeded" }, statusCode: 429);
             }
         }).RequireRateLimiting("rag-api");
 
@@ -67,14 +73,16 @@ public static class ExternalSyncEndpoints
             SyncSitemapRequest request,
             ExternalUrlSyncService syncService,
             IQuotaService quotaService,
+            ISystemSettingsProvider settingsProvider,
             CancellationToken ct) =>
         {
             var quota = await quotaService.TryConsumeRequestAsync(ct);
             if (!quota.Allowed) return EndpointHelpers.MapQuotaFailure(quota);
+            var effectiveMaxDocs = await ResolveMaxLogicalDocumentsAsync(quotaService, settingsProvider, ct);
 
             try
             {
-                var outcome = await syncService.SyncSitemapAsync(request, ct);
+                var outcome = await syncService.SyncSitemapAsync(request, ct, effectiveMaxDocs);
                 return Results.Ok(outcome);
             }
             catch (SsrfBlockedException ex)
@@ -85,6 +93,21 @@ public static class ExternalSyncEndpoints
             {
                 return Results.BadRequest(new { error = ex.Message, code = "invalid_external_content" });
             }
+            catch (LogicalDocumentQuotaException ex)
+            {
+                return Results.Json(new { error = ex.Message, code = "document_limit_exceeded" }, statusCode: 429);
+            }
         }).RequireRateLimiting("rag-api");
+    }
+
+    private static async Task<int?> ResolveMaxLogicalDocumentsAsync(
+        IQuotaService quotaService,
+        ISystemSettingsProvider settingsProvider,
+        CancellationToken ct)
+    {
+        var current = await quotaService.GetCurrentQuotaAsync(ct);
+        if (current is { IsBypass: false } && current.Role.Equals("Admin", StringComparison.OrdinalIgnoreCase))
+            return null;
+        return current?.MaxDocuments ?? (await settingsProvider.GetCurrentAsync(ct)).DefaultMaxDocumentsPerAccount;
     }
 }

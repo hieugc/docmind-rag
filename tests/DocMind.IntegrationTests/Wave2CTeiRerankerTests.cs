@@ -123,14 +123,14 @@ public sealed class Wave2CTeiRerankerTests
         var caps = await catalog.GetCapabilitiesAsync();
 
         var openAi = Assert.Single(caps.Providers, p => p.Provider == "OpenAI");
+        Assert.Contains("gpt-6-luna", openAi.Models);
         Assert.Contains("gpt-4.1-mini", openAi.Models);
-        Assert.Contains("gpt-4.1", openAi.Models);
-        Assert.DoesNotContain("gpt-6-luna", openAi.Models);
+        Assert.DoesNotContain("gpt-4.1", openAi.Models);
 
         var gemini = Assert.Single(caps.Providers, p => p.Provider == "Gemini");
-        Assert.Contains("gemini-2.5-flash", gemini.Models);
-        Assert.Contains("gemini-2.5-pro", gemini.Models);
-        Assert.DoesNotContain("gemini-3.5-flash-lite", gemini.Models);
+        Assert.Contains("gemini-3.5-flash-lite", gemini.Models);
+        Assert.Contains("gemini-3.5-flash", gemini.Models);
+        Assert.DoesNotContain("gemini-2.5-flash", gemini.Models);
 
         var hostedNames = factory.Services.GetServices<IHostedService>().Select(s => s.GetType().Name).ToArray();
         Assert.Contains("ExternalSyncWorker", hostedNames);

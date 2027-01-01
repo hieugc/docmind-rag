@@ -3,6 +3,8 @@ using DocMind.Application.Services;
 using DocMind.Domain.Entities;
 using DocMind.Infrastructure.Auth;
 using DocMind.Infrastructure.Options;
+using DocMind.Infrastructure.Persistence;
+using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
@@ -63,6 +65,15 @@ internal sealed class ExternalSyncWorker(
                 using var tenantScope = scopes.CreateScope();
                 tenantScope.ServiceProvider.GetRequiredService<MutableTenantContext>()
                     .Set(source.TenantId, null, "System", true);
+                var db = tenantScope.ServiceProvider.GetService<DocMindDbContext>();
+                int? accountMaxDocs = null;
+                if (db is not null)
+                {
+                    var acct = await db.ProvisionedAccounts.AsNoTracking()
+                        .FirstOrDefaultAsync(a => a.TenantId == source.TenantId && !a.IsRevoked, ct);
+                    if (acct is not null && acct.Role != AccountRole.Admin)
+                        accountMaxDocs = acct.MaxDocuments;
+                }
                 var syncService = tenantScope.ServiceProvider.GetRequiredService<ExternalUrlSyncService>();
 
                 if (source.Kind == ExternalSourceKind.Sitemap)
@@ -73,7 +84,7 @@ internal sealed class ExternalSyncWorker(
                         MaxItems: 25,
                         ResetCheckpoint: false,
                         SyncIntervalMinutes: source.SyncIntervalMinutes,
-                        RetentionDays: source.RetentionDays), ct);
+                        RetentionDays: source.RetentionDays), ct, accountMaxDocs);
                 }
                 else
                 {
@@ -81,7 +92,7 @@ internal sealed class ExternalSyncWorker(
                         source.RootUrl,
                         source.NotebookId,
                         SyncIntervalMinutes: source.SyncIntervalMinutes,
-                        RetentionDays: source.RetentionDays), ct);
+                        RetentionDays: source.RetentionDays), ct, accountMaxDocs);
                 }
 
                 synced++;

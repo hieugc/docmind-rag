@@ -49,4 +49,22 @@ public sealed class AdaptiveStructureChunkerTests
         Assert.Contains("nghin dong", prepared[3].Text, StringComparison.OrdinalIgnoreCase);
         Assert.DoesNotContain("trieu dong", prepared[3].Text, StringComparison.OrdinalIgnoreCase);
     }
+
+    [Fact]
+    public void V4Review_Quotation_MultiTableSamePage_DoesNotCrossBindTaxNotesBetweenTables()
+    {
+        var (_, parts) = AdaptiveStructureChunker.Prepare("quotation.pdf", [
+            new ParsedSegment("| SKU | Price |\n| --- | --- |\n| SKU-A | 10 |", 1, "Table A",
+                SourceMeta: new DocumentSourceMeta(Page: 1, RegionType: "table")),
+            new("Note for SKU-A: VAT 8%", 1, "Note A"),
+            new("| SKU | Price |\n| --- | --- |\n| SKU-B | 12 |", 1, "Table B",
+                SourceMeta: new DocumentSourceMeta(Page: 1, RegionType: "table")),
+            new("Note for SKU-B: VAT 10%", 1, "Note B")
+        ], 800);
+
+        Assert.Contains("VAT 8%", parts[0].Text, StringComparison.Ordinal);
+        Assert.DoesNotContain("VAT 10%", parts[0].Text, StringComparison.Ordinal);
+        Assert.Contains("VAT 10%", parts[2].Text, StringComparison.Ordinal);
+        Assert.DoesNotContain("VAT 8%", parts[2].Text, StringComparison.Ordinal);
+    }
 }

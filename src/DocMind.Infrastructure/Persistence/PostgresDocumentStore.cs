@@ -481,16 +481,19 @@ public sealed partial class PostgresDocumentStore(
         entity.NeedsReview = needsReview;
         await InvalidateSummariesAsync(doc, [entity.NodeId], ct);
 
+        var allChunks = await db.Chunks
+            .Where(c => c.DocumentId == doc.Id)
+            .OrderBy(c => c.ChunkIndex)
+            .ToListAsync(ct);
+
         if (!SpreadsheetProfiles.IsSpreadsheet(doc.FileName)
             && (prevHadSheet || LooksLikeTableContent(content)
                 || await db.Sheets.AnyAsync(s => s.DocumentId == doc.Id, ct)))
         {
-            var allChunks = await db.Chunks
-                .Where(c => c.DocumentId == doc.Id)
-                .OrderBy(c => c.ChunkIndex)
-                .ToListAsync(ct);
             await ResyncOcrSheetsForDocumentAsync(doc, allChunks, ct);
         }
+
+        await ResyncEntityLinksForDocumentAsync(doc, allChunks, ct);
 
         await db.SaveChangesAsync(ct);
         await tx.CommitAsync(ct);
@@ -586,6 +589,7 @@ public sealed partial class PostgresDocumentStore(
         {
             await ResyncOcrSheetsForDocumentAsync(doc, remaining, ct);
         }
+        await ResyncEntityLinksForDocumentAsync(doc, remaining, ct);
         await db.SaveChangesAsync(ct);
         await tx.CommitAsync(ct);
 

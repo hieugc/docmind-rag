@@ -70,4 +70,72 @@ public sealed class EvidenceCompletenessTests
         Assert.Contains("&lt;/evidence_status>", formatted, StringComparison.Ordinal);
         Assert.Contains("&lt;evidence_status>", formatted, StringComparison.Ordinal);
     }
+
+    [Theory]
+    [InlineData("What is the price?", "Price USD 12500.", "12500")]
+    [InlineData("What is the price?", "Total cost: $12,500.50.", "12,500.50")]
+    [InlineData("What is the price?", "Unit rate: 12500 KRW.", "12500")]
+    [InlineData("What is the price of AVN-102?", "| AVN-102 | Pitot Probe | 1,450.00 | CHF |", "1,450.00")]
+    public void V4Review_Assess_CapturesFullAmountsAndSplitCurrencyColumns(string query, string text, string expectedSubstring)
+    {
+        var hit = new RetrievalResult(Guid.NewGuid(), Guid.NewGuid(), "quote.pdf", 0, text, null, 1, 0.9, 0.8, 0.85);
+        var assessment = EvidenceCompletenessVerifier.Assess(query, [hit]);
+        Assert.NotNull(assessment);
+        var finding = Assert.Single(assessment!.Findings, f => f.FactType == "price");
+        Assert.Equal(EvidenceFactStatus.Verified, finding.Status);
+        Assert.Contains(expectedSubstring, finding.Summary ?? "", StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData("VAT on page 45?", "The VAT is 8% on this page.", EvidenceFactStatus.OutsideIndexedPages)]
+    [InlineData("What is the price of SKU-B?", "SKU-A costs 15.000.000 VND.", EvidenceFactStatus.Missing)]
+    [InlineData("What is the VAT rate?", "VAT is not yet available.", EvidenceFactStatus.Missing)]
+    [InlineData("Tần số truyền tín hiệu telemetry ở trang 33 là bao nhiêu?", "Trang 1: áp suất danh định 40 bar.", EvidenceFactStatus.OutsideIndexedPages)]
+    public void V4Review_Assess_EnforcesPageScopeSkuScopeNonNegatedVatAndUnindexedPageNotice(
+        string query, string text, EvidenceFactStatus expectedStatus)
+    {
+        var hit = new RetrievalResult(Guid.NewGuid(), Guid.NewGuid(), "quote.pdf", 0, text, null, 1, 0.9, 0.8, 0.85);
+        var assessment = EvidenceCompletenessVerifier.Assess(query, [hit], [], [new(hit.DocumentId, "quote.pdf", 20, 50)]);
+        Assert.NotNull(assessment);
+        var finding = assessment!.Findings.First();
+        Assert.Equal(expectedStatus, finding.Status);
+    }
+
+    [Fact]
+    public void V4Review_Assess_DoesNotMisclassifyVietnameseAuthorCompoundAsPriceQuery()
+    {
+        var hit = new RetrievalResult(Guid.NewGuid(), Guid.NewGuid(), "arxiv.pdf", 0,
+            "We explain the GRU model predictions using LIME.", null, 1, 0.9, 0.8, 0.85);
+        var assessment = EvidenceCompletenessVerifier.Assess(
+            "Nhóm tác giả dùng kỹ thuật XAI nào để giải thích mô hình?", [hit]);
+        Assert.Null(assessment);
+    }
+
+    [Fact]
+    public void V4Review_VerifyAnswerClaims_RejectsDirectNumericContradictionAgainstCitedExcerpt()
+    {
+        var citations = new[]
+        {
+            new Citation(1, Guid.NewGuid(), Guid.NewGuid(), "quote.pdf", 1, null, "VAT 8%", 1.0)
+        };
+        var summary = EvidenceCompletenessVerifier.VerifyAnswerClaims("VAT on this order is 18% [1].", citations);
+        Assert.Equal(0, summary.GroundedClaims);
+        Assert.Equal(1, summary.CitedClaims);
+        Assert.Equal(1, summary.ContradictedClaims);
+    }
+
+    [Fact]
+    public void V4Review_Assess_VerifiesFxDateFromStructuredTableCalculation()
+    {
+        var hit = new RetrievalResult(Guid.NewGuid(), Guid.NewGuid(), "quote.xlsx", 0,
+            "| AVN-102 | 1,450.00 | CHF |", null, 1, 0.9, 0.8, 0.85);
+        var assessment = EvidenceCompletenessVerifier.Assess(
+            "Tính tổng đơn giá AVN-102 quy đổi sang VND theo tỷ giá ngày 2027-02-01",
+            [hit],
+            tableCalculation: "SUM(UnitPrice) in VND as of 2027-02-01 = 41,905,000 VND (FX rate CHF/VND=28900)");
+
+        Assert.NotNull(assessment);
+        Assert.Contains(assessment!.Findings, f => f.FactType == "fx_date" && f.Status == EvidenceFactStatus.Verified);
+        Assert.Contains(assessment.Findings, f => f.FactType == "price" && f.Status == EvidenceFactStatus.Verified);
+    }
 }

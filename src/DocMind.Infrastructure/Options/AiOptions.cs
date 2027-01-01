@@ -7,7 +7,7 @@ public sealed class AiOptions
     public string Provider { get; set; } = "Mock";
     public string? ApiKey { get; set; }
     public string? BaseUrl { get; set; }
-    public string ChatModel { get; set; } = "gpt-4o-mini";
+    public string ChatModel { get; set; } = "gpt-6-luna";
     public string EmbeddingModel { get; set; } = "text-embedding-3-small";
     public int EmbeddingDimensions { get; set; } = 1536;
     public bool RequestEmbeddingDimensions { get; set; }
@@ -186,7 +186,7 @@ public sealed record ResolvedChatSettings(
             explicitModel,
             matchesAiProvider ? ai.ChatModel : null,
             catalogEntry?.PresetModels.FirstOrDefault(),
-            DefaultChatModel(provider)) ?? "gpt-4o-mini";
+            DefaultChatModel(provider)) ?? "gpt-6-luna";
 
         var aiIsExplicitlyMock = ai.Provider.Equals("Mock", StringComparison.OrdinalIgnoreCase) && !allowOverrideOutOfMock;
         var isMock = aiIsExplicitlyMock || string.IsNullOrWhiteSpace(apiKey);
@@ -221,10 +221,10 @@ public sealed record ResolvedChatSettings(
 
     private static string DefaultChatModel(string provider) => provider.ToLowerInvariant() switch
     {
-        "gemini" => "gemini-2.5-flash",
+        "gemini" => "gemini-3.5-flash-lite",
         "ollama" => "qwen2.5-coder:7b",
-        "openai" => "gpt-4.1-mini",
-        _ => "gpt-4o-mini"
+        "openai" => "gpt-6-luna",
+        _ => "gpt-6-luna"
     };
 
     private static string? FirstNonEmpty(params string?[] values)

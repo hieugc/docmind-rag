@@ -352,9 +352,14 @@ public sealed partial class StructuredTableQueryService(
             _ => request.Operation.ToString().ToUpperInvariant()
         };
         var primary = $"{(grouped ? group + ": " : "")}{label}({request.Column}) = {number}";
-        return includeCellCount && request.Operation is Operation.Sum or Operation.Average && value.Count > 0
-            ? $"{primary}\n  (non-empty numeric cells: {value.Count})"
-            : primary;
+        if (includeCellCount && request.Operation is Operation.Sum or Operation.Average && value.Count > 0)
+        {
+            var scaleHint = request.Operation == Operation.Sum && Math.Abs(value.Sum) >= 1_000_000_000m
+                ? $"; scale: {(value.Sum / 1_000_000_000m).ToString("0.##", CultureInfo.InvariantCulture)} billion / {(value.Sum / 1_000_000_000m).ToString("0.##", CultureInfo.InvariantCulture)} tỷ"
+                : "";
+            return $"{primary}\n  (non-empty numeric cells: {value.Count}{scaleHint})";
+        }
+        return primary;
 
         string Display(decimal amount) => Format(digits is int precision
             ? decimal.Round(amount, precision, MidpointRounding.AwayFromZero) : amount);

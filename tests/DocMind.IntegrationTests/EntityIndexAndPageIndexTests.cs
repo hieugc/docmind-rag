@@ -3,8 +3,10 @@ using System.Net.Http.Headers;
 using System.Net.Http.Json;
 using System.Text;
 using System.Text.Json;
+using DocMind.Application.Abstractions;
 using DocMind.Domain.Entities;
 using DocMind.Domain.Models;
+using Microsoft.Extensions.DependencyInjection;
 
 namespace DocMind.IntegrationTests;
 
@@ -100,6 +102,61 @@ public sealed class EntityIndexAndPageIndexTests
         Assert.Equal(HttpStatusCode.NoContent, delRes.StatusCode);
         var afterDelete = await client.GetFromJsonAsync<JsonElement[]>("/api/entities/lookup?key=NEW-SKU-200&type=Sku");
         Assert.Empty(afterDelete!);
+    }
+
+    [PostgresFact]
+    public async Task V4Review_EntityIndex_PatchChunkUpdatesSkuAndVendorHintAtomically()
+    {
+        using var factory = new DocMindWebFactory();
+        using var client = factory.CreateClient();
+
+        await UploadMarkdownAsync(client, "catalog.md",
+            "# Catalog\nVendor: Wind Supply Co\nSKU: OLD-SKU-100\nPrice: 10.000.000 VND");
+        async Task<JsonElement[]> Lookup(string key)
+            => (await client.GetFromJsonAsync<JsonElement[]>($"/api/entities/lookup?key={key}&type=Sku"))!;
+
+        var row = Assert.Single(await Lookup("OLD-SKU-100"));
+        var chunkId = row.GetProperty("chunkId").GetGuid();
+
+        var patch = await client.PatchAsJsonAsync($"/api/chunks/{chunkId}",
+            new UpdateChunkRequest("# Catalog\nVendor: Renewed Wind Corp\nSKU: NEW-SKU-200\nPrice: 10.000.000 VND"));
+        patch.EnsureSuccessStatusCode();
+
+        var oldHits = await Lookup("OLD-SKU-100");
+        var newHits = await Lookup("NEW-SKU-200");
+        Assert.Empty(oldHits);
+        var updated = Assert.Single(newHits);
+        Assert.Contains("Renewed Wind Corp", updated.GetProperty("vendorHint").GetString() ?? "", StringComparison.OrdinalIgnoreCase);
+
+        // Also verify ReplacePageChunksAsync (used by ReOcrPageAsync) atomically replaces stale entity links.
+        var docId = updated.GetProperty("documentId").GetGuid();
+        using var scope = factory.Services.CreateScope();
+        var pageStore = scope.ServiceProvider.GetRequiredService<IPageChunkStore>();
+        var docStore = scope.ServiceProvider.GetRequiredService<IDocumentStore>();
+        var existingChunks = await docStore.ListChunksByDocumentAsync(docId);
+        var pageNum = existingChunks[0].PageNumber ?? 1;
+        // Mark chunk as OCR so ReplacePageChunksAsync replaces page chunks on that page.
+        await pageStore.ReplacePageChunksAsync(docId, pageNum,
+        [
+            new DocumentChunk
+            {
+                Id = Guid.NewGuid(),
+                DocumentId = docId,
+                ChunkIndex = 0,
+                NodeId = existingChunks[0].NodeId,
+                Content = "# Re-OCR Catalog\nVendor: ReOcr Vendor LLC\nSKU: REOCR-SKU-300\nPrice: 20.000.000 VND",
+                SectionTitle = "Catalog",
+                PageNumber = pageNum,
+                TokenEstimate = 30,
+                IsOcr = true,
+                OcrConfidence = 0.96,
+                NeedsReview = false,
+                Embedding = new float[1536]
+            }
+        ]);
+        var reOcrHits = await Lookup("REOCR-SKU-300");
+        var reOcrHit = Assert.Single(reOcrHits);
+        Assert.Contains("ReOcr Vendor LLC", reOcrHit.GetProperty("vendorHint").GetString() ?? "", StringComparison.OrdinalIgnoreCase);
     }
 
     private static async Task<Guid> UploadMarkdownAsync(HttpClient client, string fileName, string markdown)

@@ -132,7 +132,8 @@ public sealed partial class RagChatService(
         var truncatedSources = TruncatedSources(scopedDocs, scope, hits);
         if (truncatedSources.Count > 0)
             metrics = metrics with { TruncatedSources = truncatedSources };
-        var evidenceAssessment = EvidenceCompletenessVerifier.Assess(request.Query, hits, scopedDocs, truncatedSources);
+        var evidenceAssessment = EvidenceCompletenessVerifier.Assess(
+            request.Query, hits, scopedDocs, truncatedSources, result.TableCalculation ?? exact?.Text);
         if (evidenceAssessment is not null)
             metrics = metrics with { EvidenceAssessment = evidenceAssessment };
         var citations = BuildCitations(hits);
@@ -228,7 +229,8 @@ public sealed partial class RagChatService(
         var truncatedSources = TruncatedSources(scopedDocs, scope, hits);
         if (truncatedSources.Count > 0)
             metrics = metrics with { TruncatedSources = truncatedSources };
-        var evidenceAssessment = EvidenceCompletenessVerifier.Assess(request.Query, hits, scopedDocs, truncatedSources);
+        var evidenceAssessment = EvidenceCompletenessVerifier.Assess(
+            request.Query, hits, scopedDocs, truncatedSources, result.TableCalculation ?? exact?.Text);
         if (evidenceAssessment is not null)
             metrics = metrics with { EvidenceAssessment = evidenceAssessment };
         var citations = BuildCitations(hits);

@@ -438,16 +438,16 @@ Beyond fixed evaluation suites, end-to-end browser stress runs validate ingestio
 | **Case 3** | Fresh public standards (`IRS Form SS-4 Rev. Dec 2026`, `arXiv:2210.03629 ReAct`, `NIST CSF 2.0`, CSF 2.0 budget `.xlsx`, governance `.md`) | **5/6 PASS**, **1 PARTIAL** | `0` `RepetitionLoop` on dense SS-4 checkboxes; ReAct `+34%`/`+10%` + Abstract PDF bbox; NIST CSF 2.0 6 Functions + Excel↔MD over-budget owners exact; `L6` clean table/`<hr>`/`<ol>` + 👍 persisted across `F5`; `L5` Stop aborted stream in `282 ms`. *Gap (P1):* `Q3.1` retrieved all `5/5` files (`L3`), but an extra planner `search_documents` step flooded `132` chunks so `gpt-4.1-mini` summarized only `2/5` files. |
 | **Case 4 & `/manage`** | 6 Solar EPC OCR edge cases (scale `nghìn VND` + VAT 8% footnote, page 1 `cuộn 100m` vs page 2 `1m`, strikethrough/`SUPERSEDED`, hidden PDF text trap, blank p.2 + rotated 90° p.3 + physical p.4 `Phụ lục C-2`, red stamp + signature + barcode + QR) & Admin Console | **4/6 PASS**, **2 PARTIAL** + **Admin PASS** | Unit shift, hidden-layer trap (`785.000` beat `210.000`), rotated p.3 + physical `Page 4 of 4` citation click, and `4/4` visual elements (red stamp `ĐÃ THẨM ĐỊNH / VERIFIED EPC · 2027`, signature `Lê Minh Tuấn`, barcode `8938509912345`, QR `EPC-2027-VN-088`, `12/12` Inspector regions, `0` noise) all passed; Admin `L7` auto-redirect & `5/5` DB token revocations passed. *Gaps:* bottom-margin VAT 8% footnote (`Q4.1`) dropped as YOLO `abandon`; double-struck `8` in superseded bid read as `9` (`Q4.3`, valid `1.62B` bid exact). |
 
-### Automated Verification Gate (`scripts/verify.sh` on `561280c`)
+### Automated Verification Gate (`scripts/verify.sh`)
 
 | Suite | Result | Details |
 | --- | --- | --- |
 | .NET 10 Release Build | **PASS** | `0 Warning(s), 0 Error(s)` |
-| `DocMind.UnitTests` | **288 / 288 PASS** | `0 failed, 0 skipped` (architecture guardrails, XY-Cut, Wave 2C compact table rerank, adaptive chunking, FX/KRW/table logic, VNI/TCVN3, SSRF guard) |
-| `DocMind.IntegrationTests` (PostgreSQL 17 `pgvector`) | **428 PASS · 7 SKIP** | `0 failed`; 7 skips are optional external host fixtures (`MinIO`, `LibreOffice`, `AdaptivePdf` x2, `PdfRegion` x2, `TimeClocks`) |
+| `DocMind.UnitTests` | **300 / 300 PASS** | `0 failed, 0 skipped` (architecture guardrails, XY-Cut, Wave 2C compact table rerank, adaptive chunking, evidence/contradiction checks, FX/KRW/table logic, VNI/TCVN3, SSRF guard) |
+| `DocMind.IntegrationTests` (PostgreSQL 17 `pgvector`) | **439 PASS · 7 SKIP** | `0 failed`; 7 skips are optional external host fixtures (`MinIO`, `LibreOffice`, `AdaptivePdf` x2, `PdfRegion` x2, `TimeClocks`) |
 | Next.js `web/` (`pnpm lint`, `typecheck`, `test:contracts`, `build`, `build:cloudflare`, `legacy-scan`) | **60 / 60 PASS** | `0` ESLint errors/warnings, `0` `modern-web-guidance legacy-scan` findings (includes V4 N1.1/N2/N3/N6/N7 UI & Wave 3 F5 restore contracts) |
 | Cloudflare Worker (`cloudflare/`) | **31 / 31 PASS** | `tsc --noEmit` + D1/FTS5/Vectorize/proxy contract suite |
-| **Total Automated Tests** | **807 PASS** | `0 failed` across backend, frontend, and edge worker |
+| **Total Automated Tests** | **830 PASS** | `0 failed` across backend, frontend, and edge worker |
 
 ## PostgreSQL migrations
 
