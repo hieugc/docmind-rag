@@ -234,7 +234,7 @@ export function SettingsPanel() {
               {isAdminSession ? "Admin session active" : "DemoBypass active"}
             </span>
           ) : (
-            <Link href="/login?tab=admin&next=/manage?tab=settings" className="dm-button">
+            <Link href="/login?tab=admin&next=%2Fmanage%3Ftab%3Dsettings" className="dm-button">
               Admin Login
             </Link>
           )}

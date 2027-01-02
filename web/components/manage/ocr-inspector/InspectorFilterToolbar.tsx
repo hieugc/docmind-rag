@@ -176,7 +176,7 @@ export function InspectorFilterToolbar({
             {isAdminSession ? "Admin session active" : "DemoBypass active"}
           </span>
         ) : (
-          <Link href="/login?tab=admin&next=/manage?tab=ocr-inspector" className="dm-button h-8 text-xs">
+          <Link href="/login?tab=admin&next=%2Fmanage%3Ftab%3Docr" className="dm-button h-8 text-xs">
             Admin Login
           </Link>
         )}

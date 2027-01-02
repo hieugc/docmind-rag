@@ -179,7 +179,7 @@ export function AccountsPanel() {
               {isAdminSession ? "Admin session active" : "DemoBypass active"}
             </span>
           ) : (
-            <Link href="/login?tab=admin&next=/manage?tab=accounts" className="dm-button">
+            <Link href="/login?tab=admin&next=%2Fmanage%3Ftab%3Daccounts" className="dm-button">
               Admin Login
             </Link>
           )}

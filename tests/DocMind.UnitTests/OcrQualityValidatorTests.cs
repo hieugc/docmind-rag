@@ -123,6 +123,67 @@ public sealed class OcrQualityValidatorTests
     }
 
     [Fact]
+    public void Validate_FullPageFormWithBlankHtmlTableRowsAndSignatureLines_DoesNotFalseFlagRepetitionLoop()
+    {
+        var form2848Page2 = """
+            Form 2848 (Rev. 1-2021)　　　　　　　　　　　　　　Page **2**
+
+            **7　Taxpayer declaration and signature.**
+
+            ______________________________　　　　　________________
+            Signature　　　　　　　　　　　　　　　Date
+            ______________________________　　　　　________________
+            Print name　　　　　　　　　　　　　　Title
+            ______________________________　　　　　________________
+            Witness signature　　　　　　　　　　Date
+            ______________________________　　　　　________________
+            Co-signer signature　　　　　　　　　Date
+
+            <table>
+            <tr><th>Designation</th><th>Licensing jurisdiction</th><th>Bar number</th><th>Signature</th><th>Date</th></tr>
+            <tr><td>&nbsp;</td><td>&nbsp;</td><td>&nbsp;</td><td>&nbsp;</td><td>&nbsp;</td></tr>
+            <tr><td>&nbsp;</td><td>&nbsp;</td><td>&nbsp;</td><td>&nbsp;</td><td>&nbsp;</td></tr>
+            <tr><td>&nbsp;</td><td>&nbsp;</td><td>&nbsp;</td><td>&nbsp;</td><td>&nbsp;</td></tr>
+            <tr><td>&nbsp;</td><td>&nbsp;</td><td>&nbsp;</td><td>&nbsp;</td><td>&nbsp;</td></tr>
+            </table>
+            """;
+
+        var validResult = OcrQualityValidator.Validate(form2848Page2, "full_page", 0.95, 0.75);
+        Assert.True(validResult.IsValid, $"Expected full_page Form 2848 page 2 to be valid, got '{validResult.FailureReason}'.");
+        Assert.False(validResult.ForceNeedsReview);
+
+        // Real semantic table repetition inside full_page must still be flagged.
+        var loopedTable = """
+            # Invoice Summary
+            <table>
+            <tr><th>Item</th><th>Description</th><th>Amount</th></tr>
+            <tr><td>SKU-01</td><td>Repeated line item description error</td><td>100,000 VND</td></tr>
+            <tr><td>SKU-01</td><td>Repeated line item description error</td><td>100,000 VND</td></tr>
+            <tr><td>SKU-01</td><td>Repeated line item description error</td><td>100,000 VND</td></tr>
+            <tr><td>SKU-01</td><td>Repeated line item description error</td><td>100,000 VND</td></tr>
+            <tr><td>SKU-01</td><td>Repeated line item description error</td><td>100,000 VND</td></tr>
+            </table>
+            """;
+        var tableLoop = OcrQualityValidator.Validate(loopedTable, "full_page", 0.95, 0.75);
+        Assert.False(tableLoop.IsValid);
+        Assert.Equal("RepetitionLoop", tableLoop.FailureReason);
+        Assert.True(tableLoop.ForceNeedsReview);
+
+        // Real prose repetition outside tables on full_page must still be flagged.
+        var loopedProse = string.Join("\n",
+            "Header paragraph with table below.",
+            "<table><tr><th>A</th></tr><tr><td>1</td></tr></table>",
+            "The taxpayer authorizes representative John Doe for federal tax matters.",
+            "The taxpayer authorizes representative John Doe for federal tax matters.",
+            "The taxpayer authorizes representative John Doe for federal tax matters.",
+            "The taxpayer authorizes representative John Doe for federal tax matters.");
+        var proseLoop = OcrQualityValidator.Validate(loopedProse, "full_page", 0.95, 0.75);
+        Assert.False(proseLoop.IsValid);
+        Assert.Equal("RepetitionLoop", proseLoop.FailureReason);
+        Assert.True(proseLoop.ForceNeedsReview);
+    }
+
+    [Fact]
     public void BuildTaskGroupedBatches_CapsDenseTableBatchesAtTwo()
     {
         var tables = Enumerable.Range(0, 5)

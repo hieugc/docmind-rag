@@ -15,7 +15,7 @@ public sealed record OcrValidationResult(
 /// </summary>
 public static partial class OcrQualityValidator
 {
-    public const string ValidatorVersion = "v4";
+    public const string ValidatorVersion = "v5";
 
     internal static OcrResult Assess(OcrResult result, string? regionType, double threshold, bool ignoreScalarConfidence = false)
     {
@@ -89,14 +89,30 @@ public static partial class OcrQualityValidator
 
     private static bool HasRepetitionLoop(string text, string? regionType)
     {
-        if (string.Equals(regionType, "table", StringComparison.OrdinalIgnoreCase)
-            && text.Contains("<table", StringComparison.OrdinalIgnoreCase))
+        var proseText = text;
+        if (text.Contains("<table", StringComparison.OrdinalIgnoreCase))
         {
-            return HasHtmlTableRepetitionLoop(text);
+            if (string.Equals(regionType, "table", StringComparison.OrdinalIgnoreCase))
+                return HasHtmlTableRepetitionLoop(text);
+
+            // Evaluate embedded HTML tables (e.g., fullpage_v2 tax/contract forms) semantically at the <tr>
+            // level so blank placeholder rows (<tr><td>&nbsp;</td>...</tr>) do not trip prose line streaks,
+            // then inspect only the surrounding non-table prose below.
+            var tableBlocks = HtmlTableBlockRegex().Matches(text);
+            foreach (Match block in tableBlocks)
+            {
+                if (HasHtmlTableRepetitionLoop(block.Value))
+                    return true;
+            }
+            if (tableBlocks.Count > 0)
+                proseText = HtmlTableBlockRegex().Replace(text, "\n");
         }
 
-        var lines = text.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
-            .Where(line => line.Length >= 10 && !TableDividerRegex().IsMatch(line) && !HtmlTagOnlyRegex().IsMatch(line))
+        var lines = proseText.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+            .Where(line => line.Length >= 10
+                && line.Count(char.IsLetterOrDigit) >= 2
+                && !TableDividerRegex().IsMatch(line)
+                && !HtmlTagOnlyRegex().IsMatch(line))
             .ToArray();
 
         var streak = 1;
@@ -120,7 +136,7 @@ public static partial class OcrQualityValidator
                 return true;
         }
 
-        foreach (var line in text.Split('\n'))
+        foreach (var line in proseText.Split('\n'))
         {
             if (line.Length >= 60 && InlineLoopRegex().IsMatch(line))
                 return true;
@@ -260,6 +276,9 @@ public static partial class OcrQualityValidator
 
     [GeneratedRegex(@"\\begin\{[^}]+\}", RegexOptions.CultureInvariant)]
     private static partial Regex LatexBeginRegex();
+
+    [GeneratedRegex(@"<table\b[^>]*>[\s\S]*?</table>", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex HtmlTableBlockRegex();
 
     [GeneratedRegex(@"<tr\b[^>]*>[\s\S]*?</tr>", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
     private static partial Regex HtmlTrBlockRegex();

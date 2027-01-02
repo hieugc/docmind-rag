@@ -1861,3 +1861,17 @@ git diff --cached --check
   - `/manage?tab=ocr`: HTTP `200`, `0` console/page errors, `0` failed requests post-login, `0` horizontal overflow; `"Needs Review"` filtered `133 → 5` including `01_irs_form_2848_poa.pdf` (`NeedsReview · fullpage_v2`, `2. Layout Detection · Skipped (fullpage_v2)`, raster preview HTTP `200`, `Approve`/`Reject` controls, and 8-option `OCR correction error category` dropdown).
   - `/manage?tab=notebooks`: HTTP `200`, `0` errors, `0` overflow; expanded Notebook Agent Prompt editor (`46 / 4000 chars`, `Save Prompt`, `Hide Prompt`).
 - **Honest Residual Note:** OpenAI `gpt-6-luna` returned `prompt_tokens_details.cache_write_tokens = 2411, cached_tokens = 0` on back-to-back direct probes (`prompt_cache_key` routing left optional); static-prefix byte identity is verified by unit/integration tests. Default `Ingestion:OcrPipelineMode` remains `layout_v1` pending an explicit `BUSINESS-SPEC.md` v4.0 upgrade request.
+
+### 02/01/2027 — Post-Live V5 Polish: `OcrQualityValidator` `v5` Full-Page Form Table Handling & Admin Re-Login Tab Slugs
+
+- **Scope (0 EF migrations, 0 auth/security policy changes):**
+  - **`OcrQualityValidator.cs` (`v4` → `v5`):** Updated `HasRepetitionLoop` so embedded `<table>...</table>` blocks on `full_page` (and mixed) OCR output are evaluated semantically at the `<tr>` level via `HasHtmlTableRepetitionLoop` (ignoring blank form rows such as `<tr><td>&nbsp;</td>...</tr>` while still catching real semantic table loops) and stripped before prose line-streak checks; ignored pure divider/signature placeholder lines (`< 2` letters/digits) in prose streak checks.
+  - **Admin Re-Login Tab Redirects (`web/`):** Fixed `InspectorFilterToolbar.tsx` (`/login?tab=admin&next=%2Fmanage%3Ftab%3Docr`, replacing the broken `tab=ocr-inspector` slug) and URL-encoded sibling `next=` params in `SettingsPanel.tsx` and `AccountsPanel.tsx`.
+  - **Local Env Hygiene:** Synced untracked local `.env.local` `Chat__Model` from `gpt-4.1-mini` → `gpt-6-luna`.
+- **True Red → Green Evidence:**
+  - Pre-fix Red: `OcrQualityValidatorTests.Validate_FullPageFormWithBlankHtmlTableRowsAndSignatureLines_DoesNotFalseFlagRepetitionLoop` failed with `'RepetitionLoop'` (`0` compile errors); `web/tests/workspace.test.mjs` failed on `tab=ocr-inspector`.
+  - Post-fix Green: `OcrQualityValidatorTests` `19/19` PASS; `workspace.test.mjs` ManageTab redirect contract test PASS; `.NET Release` `0` warnings.
+- **Live Verification (`fullpage_v2` + Real Browser):**
+  - Reprocessed `01_irs_form_2848_poa.pdf` live on `gpt-6-luna` (`fullpage_v2`, `v5`): `v1 (v4)` `OcrQualityStatus = 2 (NeedsReview)`, `NeedsReviewPageCount = 1` → **`v2 (v5)` `OcrQualityStatus = 1 (Verified)`, `NeedsReviewPageCount = 0`** (`0/13` p1, `0/10` p2).
+  - Real browser (`http://127.0.0.1:3000/login?tab=admin&next=%2Fmanage%3Ftab%3Docr` → Admin sign-in): landed directly on `/manage?tab=ocr` with `OCR Inspector` active, `0` console/page/network errors post-login, `0` horizontal overflow.
+  - Direct OpenAI SDK check: `OpenAI` 2.15.0 `ChatCompletionOptions` does not expose `PromptCacheKey`, and live `gpt-6-luna` HTTP probe with raw `prompt_cache_key` still returned `cache_write_tokens = 2411, cached_tokens = 0`; skipped brittle SDK reflection while preserving byte-identical static prefixes.

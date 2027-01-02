@@ -1167,3 +1167,37 @@ test("Phase 3 Admin OCR Inspector & Notebook Agent Prompt contracts", async (t) 
   );
   assert.equal(fullPageStages[1].primary, "Skipped (fullpage_v2)");
 });
+
+test("Manage panel admin re-login links encode valid ManageTab slugs (including ?tab=ocr)", async () => {
+  const { readFileSync } = await import("node:fs");
+  const { resolve } = await import("node:path");
+  const { sanitizeNextPath } = await import("../lib/authClient.ts");
+
+  const managePageSrc = readFileSync(resolve("app/manage/page.tsx"), "utf8");
+  const tabMatch = managePageSrc.match(/type\s+ManageTab\s*=\s*([^;]+);/);
+  assert.ok(tabMatch, "Expected ManageTab union in app/manage/page.tsx");
+  const validTabs = new Set([...tabMatch[1].matchAll(/"([^"]+)"/g)].map((m) => m[1]));
+  assert.ok(validTabs.has("ocr"));
+
+  const targets = [
+    ["components/manage/ocr-inspector/InspectorFilterToolbar.tsx", "/manage?tab=ocr"],
+    ["components/manage/SettingsPanel.tsx", "/manage?tab=settings"],
+    ["components/manage/AccountsPanel.tsx", "/manage?tab=accounts"],
+  ];
+
+  for (const [relPath, expectedNext] of targets) {
+    const src = readFileSync(resolve(relPath), "utf8");
+    const hrefMatch = src.match(/href="(\/login\?tab=admin&next=[^"]+)"/);
+    assert.ok(hrefMatch, `Expected admin re-login href in ${relPath}`);
+    const href = hrefMatch[1];
+    assert.ok(
+      href.includes(`next=${encodeURIComponent(expectedNext)}`),
+      `${relPath} should URL-encode next=${expectedNext}, got ${href}`,
+    );
+    const parsedUrl = new URL(href, "https://docmind.invalid");
+    const nextVal = sanitizeNextPath(parsedUrl.searchParams.get("next"));
+    assert.equal(nextVal, expectedNext);
+    const tabSlug = new URL(nextVal, "https://docmind.invalid").searchParams.get("tab");
+    assert.ok(validTabs.has(tabSlug), `Tab slug '${tabSlug}' in ${relPath} must exist in ManageTab`);
+  }
+});
