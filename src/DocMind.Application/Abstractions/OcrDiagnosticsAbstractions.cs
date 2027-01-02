@@ -78,7 +78,8 @@ public sealed record OcrPageDiagnostics(
     IReadOnlyList<OcrInspectedRegion> Regions,
     IReadOnlyList<OcrBatchDiagnostic> Batches,
     DateTimeOffset CapturedAtUtc,
-    int? RenderScalePx = null);
+    int? RenderScalePx = null,
+    IReadOnlyList<ExtractedVisualCode>? ExtractedCodes = null);
 
 public sealed record AdminInspectedDocumentSummary(
     Guid DocumentId,

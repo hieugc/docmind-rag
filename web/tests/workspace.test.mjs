@@ -1201,3 +1201,40 @@ test("Manage panel admin re-login links encode valid ManageTab slugs (including 
     assert.ok(validTabs.has(tabSlug), `Tab slug '${tabSlug}' in ${relPath} must exist in ManageTab`);
   }
 });
+
+test("OCR learning analytics and golden dataset export API helpers build expected admin routes", async (t) => {
+  const { API_URL: origin } = await import("../lib/httpClient.ts");
+  const { fetchOcrAnalytics, exportOcrGoldenDataset } = await import(
+    "../components/manage/ocr-inspector/adminApi.ts"
+  );
+
+  const calls = [];
+  t.mock.method(globalThis, "fetch", async (url, init) => {
+    calls.push({ url, init });
+    return Response.json({
+      totalOcrDocuments: 10,
+      verifiedDocuments: 9,
+      needsReviewDocuments: 1,
+      rejectedDocuments: 0,
+      needsReviewRate: 0.1,
+      totalCorrections: 2,
+      averageCer: 0.04,
+      byPipelineMode: [],
+      correctionsByCategory: [],
+      correctionsByModel: [],
+      schemaVersion: "docmind-ocr-golden-v1",
+      exportedAtUtc: "2027-01-02T00:00:00Z",
+      sampleCount: 0,
+      samples: [],
+    });
+  });
+
+  await fetchOcrAnalytics("tenant-123");
+  assert.equal(calls[0].url, `${origin}/api/admin/ocr-inspector/analytics?tenantId=tenant-123`);
+
+  await exportOcrGoldenDataset({ tenantId: "tenant-123", limit: 150, anonymized: true });
+  assert.equal(
+    calls[1].url,
+    `${origin}/api/admin/ocr-inspector/golden-dataset?tenantId=tenant-123&limit=150&anonymized=true`,
+  );
+});

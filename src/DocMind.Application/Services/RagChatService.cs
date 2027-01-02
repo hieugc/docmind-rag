@@ -129,9 +129,15 @@ public sealed partial class RagChatService(
             : await ragPolicy.ResolveRuntimeBudgetAsync(ct);
 
         var explicitFx = QuoteCurrencyConversion.ParseInstruction(request.Query) is not null;
+        var plannerHandlesRewrite = agentPlanner is not null
+            && history.Count > 0
+            && !explicitFx
+            && ragPolicy?.EnableQueryRewrite != false
+            && await agentPlanner.IsEnabledAsync(ct);
+
         long? rewriteMs = null;
         string effectiveQuery;
-        if (queryRewriter is not null && history.Count > 0 && ragPolicy?.EnableQueryRewrite != false)
+        if (!plannerHandlesRewrite && queryRewriter is not null && history.Count > 0 && ragPolicy?.EnableQueryRewrite != false)
         {
             var rewriteSw = Stopwatch.StartNew();
             effectiveQuery = await queryRewriter.RewriteAsync(request.Query, history, ct);
@@ -150,7 +156,11 @@ public sealed partial class RagChatService(
         var documentDiagnostics = BuildDocumentDiagnostics(request, scopedDocs, tenantPolicy?.LowOcrQualityAction ?? LowOcrQualityAction.ServeWithWarning);
         var (subordinatePrompt, agentPromptHash) = await ResolveSubordinatePromptAsync(request, scopedDocs, tenantPolicy, ct);
         var result = await CollectAsync(effectiveQuery, scope, Math.Clamp(request.TopK, 1, 15),
-            effectiveFullContextMaxTokens, ct, retrievalMode: effectiveMode, scopedDocs: scopedDocs);
+            effectiveFullContextMaxTokens, ct, retrievalMode: effectiveMode, scopedDocs: scopedDocs,
+            history: plannerHandlesRewrite ? history : null,
+            fallbackRewriter: plannerHandlesRewrite ? queryRewriter : null);
+        if (!string.IsNullOrWhiteSpace(result.EffectiveQuery))
+            effectiveQuery = result.EffectiveQuery;
         var hits = result.Hits;
         var exact = result.Exact;
         var metrics = result.Metrics with

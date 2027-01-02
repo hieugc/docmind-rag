@@ -4,6 +4,7 @@ using System.Runtime.CompilerServices;
 using System.Security.Cryptography;
 using System.Text;
 using DocMind.Application.Abstractions;
+using DocMind.Application.Services;
 using DocMind.Infrastructure.Options;
 using Microsoft.Extensions.AI;
 using Microsoft.Extensions.Options;
@@ -71,6 +72,22 @@ public sealed class AiModelRouter(
         var sdkClient = GetOrCreateSdkClient(resolved.Provider, resolved.BaseUrl, resolved.ApiKey!, boundedNoSdkRetry);
         var cacheKey = $"{role}:{boundedNoSdkRetry}:{resolved.Provider}:{resolved.BaseUrl}:{resolved.Model}:{HashKey(resolved.ApiKey!)}";
         return _chatClients.GetOrAdd(cacheKey, _ => sdkClient.GetChatClient(resolved.Model).AsIChatClient());
+    }
+
+    public async ValueTask<(IChatClient Client, string PrimaryProvider, string FailoverProvider, string FailoverModel)?> TryGetChatFailoverClientAsync(
+        bool boundedNoSdkRetry,
+        CancellationToken ct = default)
+    {
+        var primary = await ResolveRoleSettingsAsync(AiRoutingRole.Chat, ct);
+        var failover = ResolvedChatSettings.ResolveChatFailover(aiOptions.Value, providersOptions.Value, primary);
+        if (failover is null || failover.IsMock || string.IsNullOrWhiteSpace(failover.ApiKey))
+            return null;
+
+        LocalEndpointGuard.EnsureAllowedProvider(aiOptions.Value.LocalOnly, "ChatFailover", failover.Provider, failover.IsMock, failover.BaseUrl);
+        var sdkClient = GetOrCreateSdkClient(failover.Provider, failover.BaseUrl, failover.ApiKey, boundedNoSdkRetry);
+        var cacheKey = $"ChatFailover:{boundedNoSdkRetry}:{failover.Provider}:{failover.BaseUrl}:{failover.Model}:{HashKey(failover.ApiKey)}";
+        var client = _chatClients.GetOrAdd(cacheKey, _ => sdkClient.GetChatClient(failover.Model).AsIChatClient());
+        return (client, primary.Provider, failover.Provider, failover.Model);
     }
 
     public async ValueTask<IEmbeddingGenerator<string, Embedding<float>>> GetEmbeddingGeneratorAsync(CancellationToken ct = default)
@@ -162,8 +179,22 @@ public sealed class DynamicAiRoleChatClient(
         ChatOptions? options = null,
         CancellationToken cancellationToken = default)
     {
+        var materialized = messages as IReadOnlyList<ChatMessage> ?? messages.ToList();
         var inner = await router.GetChatClientAsync(role, boundedNoSdkRetry, cancellationToken);
-        return await inner.GetResponseAsync(messages, options, cancellationToken);
+        try
+        {
+            return await inner.GetResponseAsync(materialized, options, cancellationToken);
+        }
+        catch (Exception ex) when (role == AiRoutingRole.Chat && IsFailoverEligible(ex, cancellationToken))
+        {
+            var fallback = await router.TryGetChatFailoverClientAsync(boundedNoSdkRetry, cancellationToken);
+            if (fallback is null) throw;
+            DocMindTelemetry.ChatFailover.Add(1,
+                new KeyValuePair<string, object?>("from_provider", fallback.Value.PrimaryProvider),
+                new KeyValuePair<string, object?>("to_provider", fallback.Value.FailoverProvider),
+                new KeyValuePair<string, object?>("reason", ex.GetType().Name));
+            return await fallback.Value.Client.GetResponseAsync(materialized, options, cancellationToken);
+        }
     }
 
     public async IAsyncEnumerable<ChatResponseUpdate> GetStreamingResponseAsync(
@@ -171,11 +202,62 @@ public sealed class DynamicAiRoleChatClient(
         ChatOptions? options = null,
         [EnumeratorCancellation] CancellationToken cancellationToken = default)
     {
+        var materialized = messages as IReadOnlyList<ChatMessage> ?? messages.ToList();
         var inner = await router.GetChatClientAsync(role, boundedNoSdkRetry, cancellationToken);
-        await foreach (var update in inner.GetStreamingResponseAsync(messages, options, cancellationToken))
+        var emittedAnyText = false;
+        var shouldFailover = false;
+        Exception? primaryFailure = null;
+
+        await using (var enumerator = inner.GetStreamingResponseAsync(materialized, options, cancellationToken)
+            .GetAsyncEnumerator(cancellationToken))
+        {
+            while (true)
+            {
+                bool moved;
+                try
+                {
+                    moved = await enumerator.MoveNextAsync();
+                }
+                catch (Exception ex) when (role == AiRoutingRole.Chat && !emittedAnyText && IsFailoverEligible(ex, cancellationToken))
+                {
+                    shouldFailover = true;
+                    primaryFailure = ex;
+                    break;
+                }
+                if (!moved) break;
+                var current = enumerator.Current;
+                if (!string.IsNullOrEmpty(current.Text))
+                    emittedAnyText = true;
+                yield return current;
+            }
+        }
+
+        if (!shouldFailover)
+            yield break;
+
+        var fallback = await router.TryGetChatFailoverClientAsync(boundedNoSdkRetry, cancellationToken);
+        if (fallback is null)
+            throw primaryFailure!;
+
+        DocMindTelemetry.ChatFailover.Add(1,
+            new KeyValuePair<string, object?>("from_provider", fallback.Value.PrimaryProvider),
+            new KeyValuePair<string, object?>("to_provider", fallback.Value.FailoverProvider),
+            new KeyValuePair<string, object?>("reason", primaryFailure!.GetType().Name));
+
+        await foreach (var update in fallback.Value.Client.GetStreamingResponseAsync(materialized, options, cancellationToken))
         {
             yield return update;
         }
+    }
+
+    private static bool IsFailoverEligible(Exception ex, CancellationToken callerCt)
+    {
+        if (callerCt.IsCancellationRequested)
+            return false;
+        if (RetryPolicy.IsRateLimitedOrOverloaded(ex))
+            return true;
+        return ex is HttpRequestException or TimeoutException
+            || ex is ClientResultException { Status: 429 or >= 500 };
     }
 
     public object? GetService(Type serviceType, object? serviceKey = null)

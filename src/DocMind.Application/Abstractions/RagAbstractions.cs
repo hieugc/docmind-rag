@@ -50,10 +50,53 @@ public interface IAdminAuditStore
     Task<IReadOnlyList<AdminAuditEvent>> ListAuditEventsAsync(Guid? targetTenantId = null, Guid? documentId = null, int limit = 100, CancellationToken ct = default);
 }
 
+public sealed record OcrPipelineModeBreakdown(string PipelineMode, int Documents, int NeedsReviewDocuments);
+
+public sealed record OcrCategoryBreakdown(string ErrorCategory, int Count, double AverageCer);
+
+public sealed record OcrModelBreakdown(string OcrProvider, string OcrModel, int Count, double AverageCer);
+
+public sealed record OcrLearningAnalytics(
+    int TotalOcrDocuments,
+    int VerifiedDocuments,
+    int NeedsReviewDocuments,
+    int RejectedDocuments,
+    double NeedsReviewRate,
+    int TotalCorrections,
+    double? AverageCer,
+    IReadOnlyList<OcrPipelineModeBreakdown> ByPipelineMode,
+    IReadOnlyList<OcrCategoryBreakdown> CorrectionsByCategory,
+    IReadOnlyList<OcrModelBreakdown> CorrectionsByModel);
+
+public sealed record OcrGoldenSample(
+    Guid CorrectionId,
+    Guid? DocumentId,
+    string? FileName,
+    string ContentHash,
+    int PageNumber,
+    string OcrPipelineMode,
+    string OcrProvider,
+    string OcrModel,
+    string? PromptHash,
+    string ErrorCategory,
+    string BeforeText,
+    string ExpectedText,
+    double CharacterErrorRate,
+    DateTimeOffset CreatedAtUtc);
+
+public sealed record OcrGoldenDatasetExport(
+    string SchemaVersion,
+    DateTimeOffset ExportedAtUtc,
+    int SampleCount,
+    double? AverageCer,
+    IReadOnlyList<OcrGoldenSample> Samples);
+
 public interface IOcrCorrectionStore
 {
     Task RecordCorrectionAsync(OcrCorrection correction, CancellationToken ct = default);
     Task<IReadOnlyList<OcrCorrection>> ListCorrectionsAsync(Guid? tenantId = null, Guid? documentId = null, int limit = 100, CancellationToken ct = default);
+    Task<OcrLearningAnalytics> GetOcrLearningAnalyticsAsync(Guid? tenantId = null, CancellationToken ct = default);
+    Task<OcrGoldenDatasetExport> ExportGoldenDatasetAsync(Guid? tenantId = null, int limit = 200, bool anonymized = false, CancellationToken ct = default);
 }
 
 public sealed record AdminRepairTarget(

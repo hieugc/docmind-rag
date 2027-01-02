@@ -42,12 +42,14 @@ public sealed partial class RagChatService
 
     private sealed record Collected(IReadOnlyList<RetrievalResult> Hits, RetrievalMetrics Metrics,
         StructuredTableAnswer? Exact, IReadOnlyList<string> Missing, string? TableCalculation,
-        bool SummaryOnly = false, string? CorpusOverview = null);
+        bool SummaryOnly = false, string? CorpusOverview = null, string? EffectiveQuery = null);
 
     private async Task<Collected> CollectAsync(string query, RetrievalScope scope, int topK, int fullBudget, CancellationToken ct,
         RetrievalTrace? trace = null,
         RetrievalMode? retrievalMode = null,
-        IReadOnlyList<KnowledgeDocument>? scopedDocs = null)
+        IReadOnlyList<KnowledgeDocument>? scopedDocs = null,
+        IReadOnlyList<ChatTurn>? history = null,
+        IQueryRewriter? fallbackRewriter = null)
     {
         using var activity = DocMindTelemetry.ActivitySource.StartActivity("retrieval.agent");
         var watch = Stopwatch.StartNew();
@@ -81,13 +83,14 @@ public sealed partial class RagChatService
                 };
                 RecordCoverage(activity, inventory, overview.Hits.Count, 0);
                 trace?.Record("get_document_overview", PromptEvidence(overview.Hits, true));
-                return new(overview.Hits, inventory, null, [], null, SummaryOnly: true);
+                return new(overview.Hits, inventory, null, [], null, SummaryOnly: true, EffectiveQuery: query);
             }
         }
 
         var plannerEnabled = agentPlanner is not null && await agentPlanner.IsEnabledAsync(ct);
         var plannerSources = catalog is null ? [] : await catalog.PlannerSourcesAsync(scope, ct);
         long? plannerMs = null;
+        long? fallbackRewriteMs = null;
         AgentPlan planned;
         if (!plannerEnabled)
         {
@@ -96,10 +99,27 @@ public sealed partial class RagChatService
         else
         {
             var plannerSw = Stopwatch.StartNew();
-            planned = await agentPlanner!.PlanAsync(query, plannerSources, ct);
+            planned = await agentPlanner!.PlanAsync(query, plannerSources, history, ct);
             plannerSw.Stop();
             plannerMs = plannerSw.ElapsedMilliseconds;
         }
+
+        // 1-call Unified Planner: adopt standaloneQuery from AgentPlanner when available; otherwise fall back
+        // to the dedicated QueryRewriter only when history is present and planner omitted standaloneQuery.
+        if (!string.IsNullOrWhiteSpace(planned.StandaloneQuery))
+        {
+            query = planned.StandaloneQuery;
+            fallbackRewriteMs = 0;
+        }
+        else if (history is { Count: > 0 } && fallbackRewriter is not null)
+        {
+            var rewriteSw = Stopwatch.StartNew();
+            query = await fallbackRewriter.RewriteAsync(query, history, ct);
+            rewriteSw.Stop();
+            fallbackRewriteMs = rewriteSw.ElapsedMilliseconds;
+            DocMindTelemetry.StepDurationMs.Record(fallbackRewriteMs.Value, new KeyValuePair<string, object?>("step", "rewrite"));
+        }
+
         long? tableQueryMs = null;
         var automatic = planned.Steps.Count == 0;
         var plan = NormalizeSteps(planned.Steps, intent);
@@ -114,9 +134,10 @@ public sealed partial class RagChatService
         string? corpusOverview = null;
 
         // When the scope has spreadsheets/tables and the planner omitted query_tables (on non-overview
-        // queries), probe table calculation outside the 3-step search cap so planner steps are never dropped.
-        // Skip auto-probing if the request has a 1-tool-call budget and planner already scheduled a search step.
+        // queries), auto-probe table calculation ONLY if the planner did not explicitly set needsTableQuery=false
+        // (preserving L1 safety for legacy plans where NeedsTableQuery is null while cutting wasted 1-2.5s calls).
         if (!automatic && intent == NotebookIntent.Ordinary && tableQuery is not null
+            && planned.NeedsTableQuery != false
             && !plan.Any(s => s.Tool == "query_tables")
             && plannerSources.Any(s => s.HasTables)
             && toolCallsExecuted < maxToolCalls
@@ -330,11 +351,12 @@ public sealed partial class RagChatService
             ToolCallsExecuted = toolCallsExecuted,
             SupplementaryStopReason = supplementaryStopReason,
             PlannerMs = plannerMs,
+            RewriteMs = fallbackRewriteMs ?? metrics.RewriteMs,
             TableQueryMs = tableQueryMs
         };
         RecordCoverage(activity, metrics, hits.Select(h => h.DocumentId).Distinct().Count(), missing.Length);
         return new(hits, metrics, exact, missing.Select(id => expected[id]).ToArray(), tableCalculation,
-            CorpusOverview: corpusOverview);
+            CorpusOverview: corpusOverview, EffectiveQuery: query);
 
         async Task SearchAsync(AgentStep step, RetrievalScope target)
         {

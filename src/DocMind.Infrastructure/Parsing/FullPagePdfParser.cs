@@ -27,7 +27,8 @@ public sealed class FullPagePdfParser(
     IOcrPageDiagnosticsStore? diagnostics = null,
     ISystemSettingsProvider? settingsProvider = null,
     IOptions<AiOptions>? aiOptions = null,
-    IServiceScopeFactory? scopeFactory = null) : IStageAwarePdfParser
+    IServiceScopeFactory? scopeFactory = null,
+    IVisualCodeDecoder? visualCodeDecoder = null) : IStageAwarePdfParser
 {
     public const string PipelineMode = "fullpage_v2";
     private const string SkippedStage2Hash = "fullpage_v2_skipped";
@@ -270,6 +271,7 @@ public sealed class FullPagePdfParser(
 
                     var pageMeta = new DocumentSourceMeta(Page: page, Bbox: null, RegionType: "full_page", ExtractionMethod: PipelineMode);
                     var pageImage = new OcrPageImageData(pagePng, "image/png", pageMeta);
+                    var extractedCodes = visualCodeDecoder is not null ? visualCodeDecoder.Decode(pagePng) : [];
                     if (activeDocId is Guid saveDocId)
                         await storage.SavePageImagesAsync(saveDocId, page, [pageImage], token);
                     if (storage is ObjectOcrPageStorage previewStore)
@@ -293,7 +295,8 @@ public sealed class FullPagePdfParser(
                             throw new InvalidDataException("Full-page Vision OCR did not return a page result.");
 
                         assessed = OcrQualityValidator.Assess(extracted[0], "full_page", policy.NeedsReviewThreshold, ignoreScalarConfidence: true);
-                        var indexText = OcrQualityValidator.IndexText(assessed);
+                        var indexText = VisualCodeEnrichment.AppendMissingCodes(
+                            OcrQualityValidator.IndexText(assessed), extractedCodes);
                         var regTel = telemetry.Regions[0];
                         var cacheHit = regTel?.CacheHit ?? assessed.CacheHit;
                         var regionOutcome = regTel?.Outcome ?? (string.IsNullOrWhiteSpace(assessed.MarkdownText) ? "Empty" : "Pass");
@@ -348,7 +351,8 @@ public sealed class FullPagePdfParser(
                         inspectedRegion.CacheHit ? 1 : 0, inspectedRegion.CacheHit ? 0 : 1,
                         pageOutcome, pageError,
                         new OcrPipelineTimings(s1.RenderDurationMs, 0, 0, 0, ocrSw.ElapsedMilliseconds),
-                        [], [inspectedRegion], [batchDiag], DateTimeOffset.UtcNow, policy.RenderScalePx);
+                        [], [inspectedRegion], [batchDiag], DateTimeOffset.UtcNow, policy.RenderScalePx,
+                        extractedCodes.Count > 0 ? extractedCodes : null);
 
                     if (diagnostics is not null && activeDocId is Guid okDocId && activeTenantId is Guid okTid && !token.IsCancellationRequested)
                         await diagnostics.SavePageDiagnosticsAsync(okTid, okDocId, pageDiag, pagePng, CancellationToken.None);
@@ -398,7 +402,7 @@ public sealed class FullPagePdfParser(
             promptHash = $"{pinned.Version}:{pinned.Hash}";
         }
         var payload = FormattableString.Invariant(
-            $"{PipelineMode}|{OcrQualityValidator.ValidatorVersion}|{policy.RenderScalePx}|{policy.AiProvider}|{policy.AiChatModel}|{policy.OcrEscalationProvider}|{policy.OcrEscalationModel}|{promptHash}");
+            $"{PipelineMode}|{OcrQualityValidator.ValidatorVersion}|bc1|{policy.RenderScalePx}|{policy.AiProvider}|{policy.AiChatModel}|{policy.OcrEscalationProvider}|{policy.OcrEscalationModel}|{promptHash}");
         return Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(payload)))[..24];
     }
 

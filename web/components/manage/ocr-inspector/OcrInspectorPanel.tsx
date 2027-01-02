@@ -6,6 +6,7 @@ import { useAdminAuth } from "@/lib/useAdminAuth";
 import { ConfirmDialog } from "../../ui/ConfirmDialog";
 import { PipelineStagePills } from "../PipelineStagePills";
 import { InspectorFilterToolbar } from "./InspectorFilterToolbar";
+import { OcrAnalyticsStrip } from "./OcrAnalyticsStrip";
 import { PageDetectionCanvas } from "./PageDetectionCanvas";
 import { RegionDiagnosticsDrawer } from "./RegionDiagnosticsDrawer";
 import {
@@ -50,6 +51,7 @@ export function OcrInspectorPanel({ initialDocumentId, initialPage }: OcrInspect
   const [reprocessStage, setReprocessStage] = useState<IngestionStageName>("auto");
   const [workingAction, setWorkingAction] = useState<string | null>(null);
   const [actionFeedback, setActionFeedback] = useState<string | null>(null);
+  const [analyticsTick, setAnalyticsTick] = useState(0);
 
   const syncSelectionForPage = useCallback((data: AdminInspectorPageResponse, box?: OverlayBox | null) => {
     const boxes = buildOverlayBoxes(data.pageDiagnostics, { showAbandon: true, orderMode: "xycut" });
@@ -167,6 +169,7 @@ export function OcrInspectorPanel({ initialDocumentId, initialPage }: OcrInspect
       );
       setErrorCategory("");
       setActionFeedback(`Saved & re-embedded Chunk #${updated.chunkIndex + 1}.`);
+      setAnalyticsTick((n) => n + 1);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to save chunk.");
     } finally {
@@ -182,6 +185,7 @@ export function OcrInspectorPanel({ initialDocumentId, initialPage }: OcrInspect
     try {
       await adminApproveDocument(selectedDocId, "Approved in OCR Inspector");
       setActionFeedback("Document approved as Verified and searchable.");
+      setAnalyticsTick((n) => n + 1);
       refreshInspector(true);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Approve request failed.");
@@ -198,6 +202,7 @@ export function OcrInspectorPanel({ initialDocumentId, initialPage }: OcrInspect
     try {
       await adminRejectDocument(selectedDocId, "Rejected in OCR Inspector");
       setActionFeedback("Document marked Rejected and excluded from retrieval.");
+      setAnalyticsTick((n) => n + 1);
       refreshInspector(true);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Reject request failed.");
@@ -218,6 +223,7 @@ export function OcrInspectorPanel({ initialDocumentId, initialPage }: OcrInspect
       setPageData(null);
       setSelectedDocId("");
       setActionFeedback("Permanently purged document and retained OCR logs.");
+      setAnalyticsTick((n) => n + 1);
       refreshInspector(false);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Purge request failed.");
@@ -283,6 +289,12 @@ export function OcrInspectorPanel({ initialDocumentId, initialPage }: OcrInspect
         onApproveDoc={() => void handleApproveDocument()}
         onRejectDoc={() => void handleRejectDocument()}
         onPurge={() => setConfirmPurgeOpen(true)}
+      />
+
+      <OcrAnalyticsStrip
+        tenantFilter={tenantFilter}
+        refreshTick={analyticsTick}
+        onError={(msg) => setError(msg)}
       />
 
       {error && (
@@ -356,6 +368,20 @@ export function OcrInspectorPanel({ initialDocumentId, initialPage }: OcrInspect
                   );
                 })}
               </div>
+
+              {pageData.pageDiagnostics.extractedCodes && pageData.pageDiagnostics.extractedCodes.length > 0 && (
+                <div className="flex flex-wrap items-center gap-1.5 border-t border-ws-line pt-2 text-[11px]">
+                  <span className="font-medium text-ws-muted">Detected Codes (CPU):</span>
+                  {pageData.pageDiagnostics.extractedCodes.map((code) => (
+                    <span
+                      key={`${code.format}:${code.value}`}
+                      className="rounded border border-emerald-500/30 bg-emerald-500/10 px-2 py-0.5 font-mono text-tone-emerald"
+                    >
+                      {code.format}: {code.value}
+                    </span>
+                  ))}
+                </div>
+              )}
             </section>
 
             <div className="grid min-h-0 flex-1 grid-cols-1 gap-4 lg:grid-cols-[minmax(22rem,44%)_minmax(0,1fr)]">

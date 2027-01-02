@@ -156,6 +156,7 @@ public static class DependencyInjection
         services.AddSingleton<IDocumentParser, MarkdownAndTextParser>();
         services.AddSingleton<ILayoutDetector, OnnxDocLayoutDetector>();
         services.AddSingleton<IPdfPageRenderer, PopplerPdfRenderer>();
+        services.AddSingleton<IVisualCodeDecoder, SkiaZxingVisualCodeDecoder>();
         services.AddSingleton(sp => new LayoutDecoupledPdfParser(
             sp.GetRequiredService<ILayoutDetector>(), sp.GetRequiredService<IOcrService>(),
             sp.GetRequiredService<IPdfPageRenderer>(), sp.GetRequiredService<PdfEngineReadiness>(),
@@ -163,7 +164,8 @@ public static class DependencyInjection
             sp.GetService<IOcrPageDiagnosticsStore>(),
             sp.GetService<ISystemSettingsProvider>(),
             sp.GetService<Microsoft.Extensions.Options.IOptions<AiOptions>>(),
-            sp.GetService<IServiceScopeFactory>()));
+            sp.GetService<IServiceScopeFactory>(),
+            sp.GetService<IVisualCodeDecoder>()));
         services.AddSingleton(sp => new FullPagePdfParser(
             sp.GetRequiredService<IOcrService>(),
             sp.GetRequiredService<IPdfPageRenderer>(),
@@ -173,7 +175,8 @@ public static class DependencyInjection
             sp.GetService<IOcrPageDiagnosticsStore>(),
             sp.GetService<ISystemSettingsProvider>(),
             sp.GetService<Microsoft.Extensions.Options.IOptions<AiOptions>>(),
-            sp.GetService<IServiceScopeFactory>()));
+            sp.GetService<IServiceScopeFactory>(),
+            sp.GetService<IVisualCodeDecoder>()));
         services.AddSingleton(sp => new PdfEngineReadiness(
             sp.GetService<ILayoutDetector>(),
             sp.GetRequiredService<IOcrService>(),

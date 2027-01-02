@@ -11,6 +11,8 @@ import type {
   AdminInspectorPageResponse,
   AdminAiDiagnosticsResult,
   IngestionStageName,
+  OcrGoldenDatasetExport,
+  OcrLearningAnalytics,
   OcrPageDiagnostics,
   OverlayBox,
   PipelineStageCard,
@@ -166,6 +168,29 @@ export async function adminRejectDocument(
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ reason: reason || null }),
   });
+  return res.json();
+}
+
+export async function fetchOcrAnalytics(
+  tenantId?: string,
+  signal?: AbortSignal,
+): Promise<OcrLearningAnalytics> {
+  const q = tenantId ? `?tenantId=${encodeURIComponent(tenantId)}` : "";
+  const res = await adminRequest(`/api/admin/ocr-inspector/analytics${q}`, { signal });
+  return res.json();
+}
+
+export async function exportOcrGoldenDataset(options?: {
+  tenantId?: string;
+  limit?: number;
+  anonymized?: boolean;
+}): Promise<OcrGoldenDatasetExport> {
+  const params = new URLSearchParams();
+  if (options?.tenantId) params.set("tenantId", options.tenantId);
+  if (options?.limit) params.set("limit", String(options.limit));
+  if (options?.anonymized) params.set("anonymized", "true");
+  const q = params.toString();
+  const res = await adminRequest(`/api/admin/ocr-inspector/golden-dataset${q ? `?${q}` : ""}`);
   return res.json();
 }
 

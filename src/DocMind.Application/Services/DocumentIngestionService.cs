@@ -593,7 +593,9 @@ public sealed partial class DocumentIngestionService(
         long? expectedRowVersion,
         string? errorCategory,
         Guid? actorAccountId,
-        CancellationToken ct = default)
+        CancellationToken ct = default,
+        string? ocrProvider = null,
+        string? ocrModel = null)
     {
         var normalized = TextNormalizer.Normalize(updatedContent);
         if (string.IsNullOrWhiteSpace(normalized))
@@ -622,7 +624,7 @@ public sealed partial class DocumentIngestionService(
         var tokenEstimate = EmbeddingBatchExecutor.EstimateTokens(normalized);
         return await store.UpdateChunkWithCorrectionAsync(
             chunkId, normalized, embedding, tokenEstimate, !markReviewed,
-            expectedRowVersion, errorCategory, actorAccountId, ct: ct);
+            expectedRowVersion, errorCategory, actorAccountId, ocrProvider: ocrProvider, ocrModel: ocrModel, ct: ct);
     }
 
     public async Task<ReOcrPageResult?> ReOcrPageAsync(

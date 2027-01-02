@@ -322,6 +322,7 @@ public static class AdminOcrInspectorEndpoints
             DocMindDbContext db,
             IAdminDocumentAccess adminAccess,
             IPdfStageStore stageStore,
+            ISystemSettingsProvider settingsProvider,
             CancellationToken ct) =>
         {
             var owner = await db.Chunks.IgnoreQueryFilters().AsNoTracking()
@@ -353,13 +354,14 @@ public static class AdminOcrInspectorEndpoints
             }
 
             var actor = ResolveActor(httpContext);
+            var effective = await settingsProvider.GetCurrentAsync(ct);
             var beforeHash = AuthTokenService.HashToken(owner.Content);
             try
             {
                 var updated = await adminAccess.RunInTargetScopeAsync(
                     new AdminRepairTarget(owner.TenantId, owner.OwnerUserId, owner.Id, actor.AccountId, actor.Label, "admin_edit_chunk", req.Reason ?? req.ErrorCategory),
                     (sp, innerCt) => sp.GetRequiredService<DocumentIngestionService>()
-                        .ReindexChunkAsync(chunkId, req.Content, req.MarkReviewed, expectedRowVersion, req.ErrorCategory, actor.AccountId, innerCt),
+                        .ReindexChunkAsync(chunkId, req.Content, req.MarkReviewed, expectedRowVersion, req.ErrorCategory, actor.AccountId, innerCt, effective.OcrProvider, effective.OcrModel),
                     ct,
                     beforeHash: beforeHash,
                     afterHashSelector: chunk => chunk is null ? null : AuthTokenService.HashToken(chunk.Content));
@@ -447,12 +449,12 @@ public static class AdminOcrInspectorEndpoints
             Guid? tenantId,
             Guid? documentId,
             int? limit,
-            bool anonymized,
+            bool? anonymized,
             IOcrCorrectionStore correctionStore,
             CancellationToken ct) =>
         {
             var rows = await correctionStore.ListCorrectionsAsync(tenantId, documentId, limit ?? 100, ct);
-            if (anonymized)
+            if (anonymized == true)
             {
                 return Results.Ok(rows.Select(r => new
                 {
@@ -466,6 +468,26 @@ public static class AdminOcrInspectorEndpoints
                 }));
             }
             return Results.Ok(rows);
+        });
+
+        app.MapGet("/api/admin/ocr-inspector/analytics", async (
+            Guid? tenantId,
+            IOcrCorrectionStore correctionStore,
+            CancellationToken ct) =>
+        {
+            var analytics = await correctionStore.GetOcrLearningAnalyticsAsync(tenantId, ct);
+            return Results.Ok(analytics);
+        });
+
+        app.MapGet("/api/admin/ocr-inspector/golden-dataset", async (
+            Guid? tenantId,
+            int? limit,
+            bool? anonymized,
+            IOcrCorrectionStore correctionStore,
+            CancellationToken ct) =>
+        {
+            var export = await correctionStore.ExportGoldenDatasetAsync(tenantId, limit ?? 200, anonymized == true, ct);
+            return Results.Ok(export);
         });
 
         app.MapDelete("/api/admin/ocr-inspector/documents/{documentId:guid}", async (

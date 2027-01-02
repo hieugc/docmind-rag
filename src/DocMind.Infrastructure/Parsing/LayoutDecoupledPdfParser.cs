@@ -16,7 +16,7 @@ public sealed partial class LayoutDecoupledPdfParser(ILayoutDetector detector, I
     IPdfPageRenderer renderer, PdfEngineReadiness readiness, IOcrPageStorage storage,
     IOptions<IngestionOptions> options, IOcrPageDiagnosticsStore? diagnostics = null,
     ISystemSettingsProvider? settingsProvider = null, IOptions<AiOptions>? aiOptions = null,
-    IServiceScopeFactory? scopeFactory = null) : IStageAwarePdfParser
+    IServiceScopeFactory? scopeFactory = null, IVisualCodeDecoder? visualCodeDecoder = null) : IStageAwarePdfParser
 {
     private static readonly ConcurrentDictionary<(string Path, long Length, long LastWriteTicks), string> ModelHashCache = new();
     private static readonly string[] OcrPromptTasks =

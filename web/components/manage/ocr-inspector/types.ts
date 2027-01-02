@@ -132,6 +132,69 @@ export interface OcrPageDiagnostics {
   batches: OcrBatchDiagnostic[];
   capturedAtUtc: string;
   renderScalePx?: number | null;
+  extractedCodes?: ExtractedVisualCode[] | null;
+}
+
+export interface ExtractedVisualCode {
+  format: string;
+  value: string;
+}
+
+export interface OcrPipelineModeBreakdown {
+  pipelineMode: string;
+  documents: number;
+  needsReviewDocuments: number;
+}
+
+export interface OcrCategoryBreakdown {
+  errorCategory: string;
+  count: number;
+  averageCer: number;
+}
+
+export interface OcrModelBreakdown {
+  ocrProvider: string;
+  ocrModel: string;
+  count: number;
+  averageCer: number;
+}
+
+export interface OcrLearningAnalytics {
+  totalOcrDocuments: number;
+  verifiedDocuments: number;
+  needsReviewDocuments: number;
+  rejectedDocuments: number;
+  needsReviewRate: number;
+  totalCorrections: number;
+  averageCer?: number | null;
+  byPipelineMode: OcrPipelineModeBreakdown[];
+  correctionsByCategory: OcrCategoryBreakdown[];
+  correctionsByModel: OcrModelBreakdown[];
+}
+
+export interface OcrGoldenSample {
+  correctionId: string;
+  documentId?: string | null;
+  fileName?: string | null;
+  contentHash: string;
+  pageNumber: number;
+  ocrPipelineMode: string;
+  ocrProvider: string;
+  ocrModel: string;
+  promptHash?: string | null;
+  errorCategory: string;
+  beforeText: string;
+  expectedText: string;
+  characterErrorRate: number;
+  createdAtUtc: string;
+}
+
+export interface OcrGoldenDatasetExport {
+  schemaVersion: string;
+  exportedAtUtc: string;
+  sampleCount: number;
+  averageCer?: number | null;
+  samples: OcrGoldenSample[];
 }
 
 export interface EffectiveOcrSettings {

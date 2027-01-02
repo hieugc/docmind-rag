@@ -46,6 +46,9 @@ public static class DocMindTelemetry
     public static readonly Counter<long> OcrEscalation =
         Meter.CreateCounter<long>("docmind.ocr.escalation");
 
+    public static readonly Counter<long> ChatFailover =
+        Meter.CreateCounter<long>("docmind.chat.failover");
+
     public static readonly UpDownCounter<long> IngestionQueueDepth =
         Meter.CreateUpDownCounter<long>("docmind.ingestion.queue_depth");
 }

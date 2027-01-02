@@ -150,6 +150,51 @@ public sealed record ResolvedChatSettings(
             allowOverrideOutOfMock: hasOverride);
     }
 
+    /// <summary>
+    /// Resolves a cross-family secondary cloud chat provider (<c>OpenAI ↔ Gemini</c>) for automatic failover
+    /// on transient 429/5xx/timeout errors. Never fails over local/Ollama/Mock traffic or when <c>Ai:LocalOnly</c> is enabled.
+    /// </summary>
+    public static ResolvedChatSettings? ResolveChatFailover(
+        AiOptions ai,
+        ProvidersOptions? providers,
+        ResolvedChatSettings primary)
+    {
+        if (ai.LocalOnly || primary.IsMock || providers is null)
+            return null;
+
+        string secondaryProvider;
+        string defaultModel;
+        if (primary.Provider.Equals("OpenAI", StringComparison.OrdinalIgnoreCase))
+        {
+            secondaryProvider = "Gemini";
+            defaultModel = "gemini-3.5-flash-lite";
+        }
+        else if (primary.Provider.Equals("Gemini", StringComparison.OrdinalIgnoreCase))
+        {
+            secondaryProvider = "OpenAI";
+            defaultModel = "gpt-6-luna";
+        }
+        else
+        {
+            return null;
+        }
+
+        var entry = providers.Get(secondaryProvider);
+        if (entry is null || string.IsNullOrWhiteSpace(entry.ApiKey))
+            return null;
+
+        var configuredModel = entry.PresetModels.FirstOrDefault(m => !string.IsNullOrWhiteSpace(m)) ?? defaultModel;
+        var model = DeprecatedModelRemapper.Remap(configuredModel, secondaryProvider) ?? defaultModel;
+        return new ResolvedChatSettings(
+            secondaryProvider,
+            IsMock: false,
+            ApiKey: entry.ApiKey.Trim(),
+            BaseUrl: string.IsNullOrWhiteSpace(entry.BaseUrl) ? null : entry.BaseUrl.Trim(),
+            Model: model,
+            ContextWindowTokens: primary.ContextWindowTokens,
+            MaxOutputTokens: primary.MaxOutputTokens);
+    }
+
     private static ResolvedChatSettings ResolveCore(
         AiOptions ai,
         string? explicitProvider,

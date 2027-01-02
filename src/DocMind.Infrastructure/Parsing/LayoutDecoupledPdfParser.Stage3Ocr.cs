@@ -257,13 +257,34 @@ public sealed partial class LayoutDecoupledPdfParser
                 var stage3Segments = stage3ByOrder.OfType<Stage3SegmentData>().ToList();
                 var materialSegments = materialByOrder.OfType<ParsedSegment>().ToList();
 
+                var extractedCodes = visualCodeDecoder is not null && preview is { Length: > 0 }
+                    ? visualCodeDecoder.Decode(preview)
+                    : [];
+                if (extractedCodes.Count > 0)
+                {
+                    var combinedPageText = string.Join('\n', materialSegments.Select(s => s.Text));
+                    var missingCodes = VisualCodeEnrichment.FilterMissing(combinedPageText, extractedCodes);
+                    if (VisualCodeEnrichment.FormatBlock(missingCodes) is { } codeBlock)
+                    {
+                        var codeMeta = new DocumentSourceMeta(
+                            Page: page, Bbox: null, ExtractionMethod: "VisualCodeDecoder", RegionType: "visual_code");
+                        stage3Segments.Add(new Stage3SegmentData(
+                            codeBlock, page, $"Page {page} — Visual Codes", true, 1.0, false, codeMeta, null, null));
+                        materialSegments.Add(new ParsedSegment(
+                            codeBlock, page, $"Page {page} — Visual Codes", true, 1.0, false, codeMeta, null));
+                    }
+                }
+
                 var completedDiag = new OcrPageDiagnostics(
                     page, stage2.ImageWidthPx, stage2.ImageHeightPx, "LayoutDecoupledVision",
                     Path.GetFileName(policy.LayoutModelPath), policy.CropPaddingPx, policy.MaxRegionsPerBatch,
                     stage2.RawDetections.Count, stage2.DiscardedNoiseCount, stage2.DuplicateCount, stage2.KeptRegions.Count,
                     cacheHits, cacheMisses, pageOutcome, pageError,
                     new OcrPipelineTimings(stage1Artifacts[page - 1]?.RenderDurationMs ?? 0, stage2.OnnxMs, stage2.XyCutMs, stage2.CropMs, ocrSw.ElapsedMilliseconds),
-                    stage2.RawDetections, inspectedRegions, batchDiagnostics, DateTimeOffset.UtcNow, policy.RenderScalePx);
+                    stage2.RawDetections, inspectedRegions, batchDiagnostics, DateTimeOffset.UtcNow, policy.RenderScalePx,
+                    extractedCodes.Count > 0 ? extractedCodes : null);
+                if (extractedCodes.Count > 0 && diagnostics is not null && activeDocId is Guid okDocId && activeTenantId is Guid okTid && !token.IsCancellationRequested)
+                    await diagnostics.SavePageDiagnosticsAsync(okTid, okDocId, completedDiag, preview, CancellationToken.None);
                 var pageArtifact = new Stage3PageArtifact(
                     page, "LayoutDecoupledVision",
                     stage3Segments.Count == 0 || stage3Segments.Any(s => s.NeedsReview),
@@ -384,7 +405,7 @@ public sealed partial class LayoutDecoupledPdfParser
 
         var promptSig = string.Join(';', promptParts);
         var payload = FormattableString.Invariant(
-            $"s3|v2|{stage2Hash}|{policy.AiProvider}|{policy.AiChatModel}|{policy.AiBaseUrl}|{policy.OcrEscalationProvider}|{policy.OcrEscalationModel}|{OcrQualityValidator.ValidatorVersion}|{policy.MaxRegionsPerBatch}|{policy.NeedsReviewThreshold:R}|{policy.MaxOcrPagesPerFile}|{promptSig}");
+            $"s3|v3|{stage2Hash}|{policy.AiProvider}|{policy.AiChatModel}|{policy.AiBaseUrl}|{policy.OcrEscalationProvider}|{policy.OcrEscalationModel}|{OcrQualityValidator.ValidatorVersion}|{policy.MaxRegionsPerBatch}|{policy.NeedsReviewThreshold:R}|{policy.MaxOcrPagesPerFile}|{promptSig}");
         return HashPrefix32(payload);
     }
 
