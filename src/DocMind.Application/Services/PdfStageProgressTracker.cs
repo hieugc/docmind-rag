@@ -105,6 +105,36 @@ public sealed class PdfStageProgressTracker
         }
     }
 
+    public void MarkStageSkipped(IngestionStage stage, int totalCount = 0)
+    {
+        lock (_sync)
+        {
+            switch (stage)
+            {
+                case IngestionStage.Render:
+                    _renderStatus = "Skipped";
+                    _renderCompleted = 0;
+                    _renderTotal = totalCount;
+                    break;
+                case IngestionStage.Layout:
+                    _layoutStatus = "Skipped";
+                    _layoutCompleted = 0;
+                    _layoutTotal = totalCount;
+                    break;
+                case IngestionStage.Ocr:
+                    _ocrStatus = "Skipped";
+                    _ocrCompleted = 0;
+                    _ocrTotal = totalCount;
+                    break;
+                case IngestionStage.Embed:
+                    _embedStatus = "Skipped";
+                    _embedCompleted = 0;
+                    _embedTotal = totalCount;
+                    break;
+            }
+        }
+    }
+
     public void MarkStageSkippedReady(IngestionStage stage, int count, int cachedCount = 0, long durationMs = 0)
     {
         lock (_sync)

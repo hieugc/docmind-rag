@@ -55,7 +55,24 @@ public static class TenantAuthMiddlewareExtensions
 
                 if (!string.IsNullOrWhiteSpace(rawToken))
                 {
-                    var parsed = tokenSvc.ValidateToken(rawToken);
+                    if (!usedCookieAuth && rawToken.Count(c => c == '.') == 2)
+                    {
+                        var tenantPolicy = context.RequestServices.GetService<ITenantPolicyStore>();
+                        if (tenantPolicy is not null)
+                        {
+                            var jwtClaims = await tokenSvc.ValidateHostJwtAsync(
+                                rawToken,
+                                async (tid, tokenCt) => (await tenantPolicy.GetTenantAsync(tid, tokenCt))?.SigningKeyRef,
+                                context.RequestAborted);
+                            if (jwtClaims is not null)
+                            {
+                                claims = jwtClaims;
+                                authSource = "HostJwt";
+                            }
+                        }
+                    }
+
+                    var parsed = claims is null ? tokenSvc.ValidateToken(rawToken) : null;
                     if (parsed is not null)
                     {
                         var lookupCt = path.Equals("/api/auth/logout", StringComparison.OrdinalIgnoreCase)

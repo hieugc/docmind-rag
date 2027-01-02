@@ -1,8 +1,12 @@
 using System.Text;
 using System.Text.RegularExpressions;
 using DocMind.Application.Abstractions;
+using DocMind.Domain.Models;
 
 namespace DocMind.Application.Services;
+
+public enum MarkdownBlockKind { Heading, Paragraph, Table, HtmlTable, FencedCode, DisplayMath }
+public sealed record MarkdownBlock(MarkdownBlockKind Kind, string Text);
 
 /// <summary>
 /// Structural Markdown chunker preserving headings, Markdown tables (with repeated headers on split),
@@ -63,7 +67,7 @@ public sealed partial class MarkdownAwareTextChunker : ITextChunker
 
             foreach (var block in blocks)
             {
-                if (block.Kind == BlockKind.Heading)
+                if (block.Kind == MarkdownBlockKind.Heading)
                 {
                     if (current.Length > 0) FlushCurrent();
                     activeHeading = block.Text;
@@ -79,7 +83,7 @@ public sealed partial class MarkdownAwareTextChunker : ITextChunker
                     continue;
                 }
 
-                if (block.Kind == BlockKind.HtmlTable)
+                if (block.Kind == MarkdownBlockKind.HtmlTable)
                 {
                     FlushCurrent();
                     foreach (var piece in SplitHtmlTable(block.Text, maxChars))
@@ -87,7 +91,7 @@ public sealed partial class MarkdownAwareTextChunker : ITextChunker
                     continue;
                 }
 
-                if (block.Kind == BlockKind.Table)
+                if (block.Kind == MarkdownBlockKind.Table)
                 {
                     var separator = current.Length > 0 ? "\n\n" : string.Empty;
                     if (current.Length + separator.Length + block.Text.Length <= maxChars)
@@ -110,7 +114,7 @@ public sealed partial class MarkdownAwareTextChunker : ITextChunker
                     continue;
                 }
 
-                if (block.Kind is BlockKind.FencedCode or BlockKind.DisplayMath)
+                if (block.Kind is MarkdownBlockKind.FencedCode or MarkdownBlockKind.DisplayMath)
                 {
                     var separator = current.Length > 0 ? "\n\n" : string.Empty;
                     if (current.Length + separator.Length + block.Text.Length <= maxChars)
@@ -131,7 +135,7 @@ public sealed partial class MarkdownAwareTextChunker : ITextChunker
                         FlushCurrent();
                         drafts.Add(CreateDraft(chunkIndex++, block.Text, segment));
                     }
-                    else if (block.Kind is BlockKind.FencedCode or BlockKind.DisplayMath && block.Text.Length > maxChars * 4)
+                    else if (block.Kind is MarkdownBlockKind.FencedCode or MarkdownBlockKind.DisplayMath && block.Text.Length > maxChars * 4)
                     {
                         FlushCurrent();
                         foreach (var piece in SplitTextOnWordBounds(block.Text, maxChars))
@@ -176,7 +180,98 @@ public sealed partial class MarkdownAwareTextChunker : ITextChunker
         return drafts;
     }
 
-    private static List<MarkdownBlock> ParseBlocks(string text)
+    /// <summary>
+    /// Partitions a full-page OCR markdown transcript into typed segments (<c>plain_text</c>,
+    /// <c>table</c>, <c>isolate_formula</c>) with <c>Bbox = null</c> while preserving malformed
+    /// unclosed HTML tables as <c>table</c> so downstream validators and table extractors inspect them.
+    /// </summary>
+    public static IReadOnlyList<ParsedSegment> SplitIntoTypedSegments(
+        string pageMarkdown,
+        int pageNumber,
+        bool isOcr,
+        double? ocrConfidence,
+        bool pageNeedsReview,
+        string extractionMethod = "fullpage_v2")
+    {
+        if (string.IsNullOrWhiteSpace(pageMarkdown)) return [];
+        var blocks = ParseBlocks(pageMarkdown.Replace("\r\n", "\n").Replace('\r', '\n'));
+        var segments = new List<ParsedSegment>(blocks.Count);
+        var proseBuffer = new StringBuilder();
+        string? latestHeading = null;
+
+        void FlushProse()
+        {
+            if (proseBuffer.Length == 0) return;
+            var prose = proseBuffer.ToString().Trim();
+            proseBuffer.Clear();
+            if (prose.Length == 0) return;
+            var meta = new DocumentSourceMeta(Page: pageNumber, Bbox: null, RegionType: "plain_text", ExtractionMethod: extractionMethod);
+            var title = string.IsNullOrWhiteSpace(latestHeading)
+                ? $"Page {pageNumber} — plain_text"
+                : latestHeading.TrimStart('#', ' ');
+            segments.Add(new ParsedSegment(prose, pageNumber, title, isOcr, ocrConfidence, pageNeedsReview, meta));
+        }
+
+        foreach (var block in blocks)
+        {
+            switch (block.Kind)
+            {
+                case MarkdownBlockKind.HtmlTable:
+                case MarkdownBlockKind.Table:
+                {
+                    FlushProse();
+                    var tableText = block.Text.Trim();
+                    if (tableText.Length == 0) break;
+                    var check = OcrQualityValidator.Validate(tableText, "table", ocrConfidence ?? 0.9, 0.75, ignoreScalarConfidence: true);
+                    var meta = new DocumentSourceMeta(Page: pageNumber, Bbox: null, RegionType: "table", ExtractionMethod: extractionMethod);
+                    segments.Add(new ParsedSegment(
+                        tableText,
+                        pageNumber,
+                        $"Page {pageNumber} — table",
+                        isOcr,
+                        ocrConfidence,
+                        pageNeedsReview || check.ForceNeedsReview,
+                        meta));
+                    break;
+                }
+                case MarkdownBlockKind.DisplayMath:
+                {
+                    FlushProse();
+                    var formulaText = block.Text.Trim();
+                    if (formulaText.Length == 0) break;
+                    var check = OcrQualityValidator.Validate(formulaText, "isolate_formula", ocrConfidence ?? 0.9, 0.75, ignoreScalarConfidence: true);
+                    var meta = new DocumentSourceMeta(Page: pageNumber, Bbox: null, RegionType: "isolate_formula", ExtractionMethod: extractionMethod);
+                    segments.Add(new ParsedSegment(
+                        formulaText,
+                        pageNumber,
+                        $"Page {pageNumber} — isolate_formula",
+                        isOcr,
+                        ocrConfidence,
+                        pageNeedsReview || check.ForceNeedsReview,
+                        meta));
+                    break;
+                }
+                case MarkdownBlockKind.Heading:
+                {
+                    latestHeading = block.Text;
+                    if (proseBuffer.Length > 0) proseBuffer.Append("\n\n");
+                    proseBuffer.Append(block.Text);
+                    break;
+                }
+                default:
+                {
+                    if (proseBuffer.Length > 0) proseBuffer.Append("\n\n");
+                    proseBuffer.Append(block.Text);
+                    break;
+                }
+            }
+        }
+
+        FlushProse();
+        return segments;
+    }
+
+    public static List<MarkdownBlock> ParseBlocks(string text)
     {
         var lines = text.Split('\n');
         var blocks = new List<MarkdownBlock>();
@@ -206,13 +301,13 @@ public sealed partial class MarkdownAwareTextChunker : ITextChunker
                     openCount += CountOccurrencesIgnoreCase(nextLine, "<table");
                     closeCount += CountOccurrencesIgnoreCase(nextLine, "</table>");
                 }
-                blocks.Add(new MarkdownBlock(BlockKind.HtmlTable, table.ToString()));
+                blocks.Add(new MarkdownBlock(MarkdownBlockKind.HtmlTable, table.ToString()));
                 continue;
             }
 
             if (HeadingRegex().IsMatch(trimmed))
             {
-                blocks.Add(new MarkdownBlock(BlockKind.Heading, TextNormalizer.Normalize(trimmed)));
+                blocks.Add(new MarkdownBlock(MarkdownBlockKind.Heading, TextNormalizer.Normalize(trimmed)));
                 i++;
                 continue;
             }
@@ -222,7 +317,6 @@ public sealed partial class MarkdownAwareTextChunker : ITextChunker
             {
                 var sb = new StringBuilder(line);
                 var bodySb = new StringBuilder();
-                var closed = false;
                 i++;
                 while (i < lines.Length)
                 {
@@ -231,22 +325,18 @@ public sealed partial class MarkdownAwareTextChunker : ITextChunker
                     var closing = currentLine.Trim();
                     var closingLength = FenceLength(closing);
                     if (closingLength >= fenceLength && closing[0] == trimmed[0] && closingLength == closing.Length)
-                    {
-                        closed = true;
                         break;
-                    }
                     if (bodySb.Length > 0) bodySb.Append('\n');
                     bodySb.Append(currentLine);
                 }
-                var unwrapped = closed ? bodySb.ToString().Trim() : string.Empty;
-                if (closed && unwrapped.StartsWith("<table", StringComparison.OrdinalIgnoreCase)
-                    && unwrapped.EndsWith("</table>", StringComparison.OrdinalIgnoreCase))
+                var unwrapped = bodySb.ToString().Trim();
+                if (unwrapped.StartsWith("<table", StringComparison.OrdinalIgnoreCase))
                 {
-                    blocks.Add(new MarkdownBlock(BlockKind.HtmlTable, unwrapped));
+                    blocks.Add(new MarkdownBlock(MarkdownBlockKind.HtmlTable, unwrapped));
                 }
                 else
                 {
-                    blocks.Add(new MarkdownBlock(BlockKind.FencedCode, sb.ToString()));
+                    blocks.Add(new MarkdownBlock(MarkdownBlockKind.FencedCode, sb.ToString()));
                 }
                 continue;
             }
@@ -265,7 +355,7 @@ public sealed partial class MarkdownAwareTextChunker : ITextChunker
                         if (mathLine.TrimEnd().EndsWith("$$", StringComparison.Ordinal)) break;
                     }
                 }
-                blocks.Add(new MarkdownBlock(BlockKind.DisplayMath, sb.ToString()));
+                blocks.Add(new MarkdownBlock(MarkdownBlockKind.DisplayMath, sb.ToString()));
                 continue;
             }
 
@@ -278,7 +368,7 @@ public sealed partial class MarkdownAwareTextChunker : ITextChunker
                     sb.Append('\n').Append(lines[i]);
                     i++;
                 }
-                blocks.Add(new MarkdownBlock(BlockKind.Table, sb.ToString().Trim()));
+                blocks.Add(new MarkdownBlock(MarkdownBlockKind.Table, sb.ToString().Trim()));
                 continue;
             }
 
@@ -291,7 +381,7 @@ public sealed partial class MarkdownAwareTextChunker : ITextChunker
             }
             var normalized = TextNormalizer.Normalize(para.ToString());
             if (normalized.Length > 0)
-                blocks.Add(new MarkdownBlock(BlockKind.Paragraph, normalized));
+                blocks.Add(new MarkdownBlock(MarkdownBlockKind.Paragraph, normalized));
         }
 
         return blocks;
@@ -699,7 +789,4 @@ public sealed partial class MarkdownAwareTextChunker : ITextChunker
 
     [GeneratedRegex(@"</?(?:table|thead|tr)\b[^>]*>", RegexOptions.IgnoreCase)]
     private static partial Regex HtmlStructureTagRegex();
-
-    private enum BlockKind { Heading, Paragraph, Table, HtmlTable, FencedCode, DisplayMath }
-    private sealed record MarkdownBlock(BlockKind Kind, string Text);
 }

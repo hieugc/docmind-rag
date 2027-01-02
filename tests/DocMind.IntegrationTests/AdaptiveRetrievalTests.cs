@@ -107,8 +107,13 @@ public sealed class AdaptiveRetrievalTests
     [PostgresFact]
     public async Task NativeCallUsesValidatedScopeAndEmptyFilterRecoversWithinSelection()
     {
+        // Planner-inferred fileName applies as a soft boost (#1 rank) without hiding sibling docs in selection.
         var native = await Run("native", topK: 3);
-        Assert.Equal("b-2025-Q2.pdf", Assert.Single(native.Hits).FileName);
+        Assert.Equal("b-2025-Q2.pdf", native.Hits[0].FileName);
+        Assert.DoesNotContain(native.Hits, h => h.FileName == "outside.pdf");
+        // Explicit user mention of the fileName retains hard filtering.
+        var explicitMention = await Run("native", topK: 3, query: "VAT in b-2025-Q2.pdf");
+        Assert.Equal("b-2025-Q2.pdf", Assert.Single(explicitMention.Hits).FileName);
         var narrow = await Run("""{"steps":[{"tool":"search_documents","page":99}]}""", topK: 3);
         Assert.Equal(3, narrow.Hits.Count);
         Assert.DoesNotContain(narrow.Hits, h => h.FileName == "outside.pdf");
@@ -171,7 +176,7 @@ public sealed class AdaptiveRetrievalTests
     public async Task PlannerReceivesScopedCatalogAndAbbreviatedFileNameResolves()
     {
         var result = await Run("""{"steps":[{"tool":"search_documents","query":"VAT","fileName":"B-2025-q2"}]}""", topK: 3);
-        Assert.Equal("b-2025-Q2.pdf", Assert.Single(result.Hits).FileName);
+        Assert.Equal("b-2025-Q2.pdf", result.Hits[0].FileName);
         Assert.Contains("b-2025-Q2.pdf", result.PlannerInput);
         Assert.Contains("Finance", result.PlannerInput);
         Assert.Contains("quote", result.PlannerInput);

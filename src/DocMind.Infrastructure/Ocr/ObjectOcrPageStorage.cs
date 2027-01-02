@@ -5,7 +5,11 @@ using DocMind.Application.Abstractions;
 using DocMind.Application.Services;
 using DocMind.Domain.Entities;
 using DocMind.Domain.Models;
+using DocMind.Infrastructure.Auth;
 using DocMind.Infrastructure.Options;
+using DocMind.Infrastructure.Persistence;
+using Microsoft.AspNetCore.Http;
+using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Options;
 
@@ -16,7 +20,8 @@ public sealed partial class ObjectOcrPageStorage(
     IServiceScopeFactory scopes,
     FileSystemOcrPageStorage legacy,
     IOptions<IngestionOptions>? ingestionOptions = null,
-    ISystemSettingsProvider? settingsProvider = null) : IOcrPageStorage, IOcrPageDiagnosticsStore
+    ISystemSettingsProvider? settingsProvider = null,
+    IHttpContextAccessor? httpContextAccessor = null) : IOcrPageStorage, IOcrPageDiagnosticsStore
 {
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
 
@@ -222,7 +227,25 @@ public sealed partial class ObjectOcrPageStorage(
     private async Task<KnowledgeDocument?> FindDocumentAsync(Guid documentId, CancellationToken ct)
     {
         using var scope = scopes.CreateScope();
-        return await scope.ServiceProvider.GetRequiredService<IDocumentStore>().GetAsync(documentId, ct);
+        var sp = scope.ServiceProvider;
+        if (OcrIngestionScope.CurrentTenantId is Guid scopeTenant && scopeTenant != Guid.Empty)
+        {
+            var db = sp.GetService<DocMindDbContext>();
+            if (db is not null)
+            {
+                return await db.Documents.IgnoreQueryFilters().AsNoTracking()
+                    .FirstOrDefaultAsync(d => d.Id == documentId && d.TenantId == scopeTenant && d.DeletedFromWorkspaceAtUtc == null, ct);
+            }
+            sp.GetRequiredService<MutableTenantContext>()
+                .Set(scopeTenant, OcrIngestionScope.CurrentAccountId, "System", true);
+        }
+        else if (httpContextAccessor?.HttpContext?.RequestServices.GetService<ITenantContext>() is { } reqTenant)
+        {
+            sp.GetRequiredService<MutableTenantContext>().Set(
+                reqTenant.TenantId, reqTenant.AccountId, reqTenant.Role, reqTenant.IsAuthenticated,
+                reqTenant.GetOwnerUserId(), reqTenant.GetScopeMode());
+        }
+        return await sp.GetRequiredService<IDocumentStore>().GetMetadataAsync(documentId, ct);
     }
 
     private async Task<ImageLocation[]> GetManifestAsync(string prefix, CancellationToken ct)

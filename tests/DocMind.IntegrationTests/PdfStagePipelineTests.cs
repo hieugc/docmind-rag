@@ -297,7 +297,12 @@ public sealed class PdfStagePipelineTests
             // Tenant A uploads v1 -> creates Tenant A's stage folder
             var (v1Id, v1JobId) = await UploadPdfAsync(client, jwtA, "shared.pdf", pdf);
             Assert.Equal("Ready", (await WaitForJobTerminalAsync(client, v1JobId, jwtA)).GetProperty("status").GetString());
-            var tenantAStageDir = Path.Combine(storageRoot.FullName, "tenants", tenantA.ToString("N"), "pdf-stages", contentHash);
+            var tenantAStageRoot = Path.Combine(storageRoot.FullName, "tenants", tenantA.ToString("N"), "pdf-stages");
+            string? FindHashDir(string stageRoot) => Directory.Exists(stageRoot)
+                ? Directory.EnumerateDirectories(stageRoot, contentHash, SearchOption.AllDirectories).FirstOrDefault()
+                : null;
+            var tenantAStageDir = FindHashDir(tenantAStageRoot);
+            Assert.NotNull(tenantAStageDir);
             Assert.True(Directory.Exists(tenantAStageDir));
 
             // Tenant B uploads identical PDF bytes -> MUST NOT read Tenant A's stage artifacts
@@ -329,7 +334,8 @@ public sealed class PdfStagePipelineTests
             Assert.False(Directory.Exists(tenantAStageDir));
 
             // Tenant B's own stage directory remains intact until Tenant B deletes its doc
-            var tenantBStageDir = Path.Combine(storageRoot.FullName, "tenants", tenantB.ToString("N"), "pdf-stages", contentHash);
+            var tenantBStageDir = FindHashDir(Path.Combine(storageRoot.FullName, "tenants", tenantB.ToString("N"), "pdf-stages"));
+            Assert.NotNull(tenantBStageDir);
             Assert.True(Directory.Exists(tenantBStageDir));
             using var delB = new HttpRequestMessage(HttpMethod.Delete, $"/api/documents/{bId:D}");
             delB.Headers.Authorization = new AuthenticationHeaderValue("Bearer", jwtB);

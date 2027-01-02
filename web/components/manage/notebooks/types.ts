@@ -4,6 +4,8 @@ export interface ManageNotebook {
   id: string;
   title: string;
   description?: string | null;
+  agentPrompt?: string | null;
+  agentPromptHash?: string | null;
 }
 
 export interface ManageDocItem {

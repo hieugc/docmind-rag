@@ -329,7 +329,7 @@ public static class PromptComparison
         public Task SaveArtifactAsync(StudioArtifact artifact, CancellationToken ct = default) => Task.CompletedTask;
         public Task<Notebook> EnsureDefaultNotebookAsync(CancellationToken ct = default) => throw new NotSupportedException();
         public Task<IReadOnlyList<Notebook>> ListNotebooksAsync(CancellationToken ct = default) => throw new NotSupportedException();
-        public Task<Notebook?> GetNotebookAsync(Guid id, CancellationToken ct = default) => throw new NotSupportedException();
+        public Task<Notebook?> GetNotebookAsync(Guid id, CancellationToken ct = default) => Task.FromResult<Notebook?>(null);
         public Task SaveNotebookAsync(Notebook notebook, CancellationToken ct = default) => throw new NotSupportedException();
         public Task<bool> DeleteNotebookAsync(Guid id, CancellationToken ct = default) => throw new NotSupportedException();
         public Task<bool> DismissNotebookFromWorkspaceAsync(Guid id, CancellationToken ct = default) => throw new NotSupportedException();

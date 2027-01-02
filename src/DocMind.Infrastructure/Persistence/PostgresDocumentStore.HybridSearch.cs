@@ -85,7 +85,14 @@ public sealed partial class PostgresDocumentStore
             ? []
             : await RouteDocumentScoresAsync(query, queryEmbedding, scope, Math.Clamp(topK, 3, 5), ct);
         var routedDocIds = routed.Select(r => r.DocumentId).ToArray();
-        var docBoosts = routed.Count > 0 ? routed.ToDictionary(r => r.DocumentId, r => r.Score) : null;
+        Dictionary<Guid, double>? docBoosts = routed.Count > 0 ? routed.ToDictionary(r => r.DocumentId, r => r.Score) : null;
+        if (scope.SoftDocumentBoosts is { Count: > 0 } softBoosts)
+        {
+            docBoosts ??= new Dictionary<Guid, double>(softBoosts.Count);
+            foreach (var (docId, boost) in softBoosts)
+                docBoosts[docId] = docBoosts.TryGetValue(docId, out var existing) ? Math.Max(existing, boost) : boost;
+            routedDocIds = routedDocIds.Concat(softBoosts.Keys).Distinct().ToArray();
+        }
 
         var activeEmbSig = await GetActiveEmbeddingSignatureAsync(ct);
 

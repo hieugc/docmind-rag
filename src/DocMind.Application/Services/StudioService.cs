@@ -13,17 +13,20 @@ public sealed class StudioAudioCache
     private static readonly TimeSpan SlidingExpiration = TimeSpan.FromMinutes(30);
 
     private readonly object _lock = new();
-    private readonly Dictionary<(Guid TenantId, Guid AudioId), LinkedListNode<CacheItem>> _map = new();
+    private readonly Dictionary<(Guid TenantId, string OwnerUserId, Guid AudioId), LinkedListNode<CacheItem>> _map = new();
     private readonly LinkedList<CacheItem> _lru = new();
     private long _currentBytes;
 
-    public void Set(Guid tenantId, Guid id, byte[] bytes) => Set(tenantId, id, bytes, null);
+    public void Set(Guid tenantId, Guid id, byte[] bytes) => Set(tenantId, AccessOwnership.SystemOwner, id, bytes, null);
 
     public void Set(Guid tenantId, Guid id, byte[] bytes, Guid? notebookId)
+        => Set(tenantId, AccessOwnership.SystemOwner, id, bytes, notebookId);
+
+    public void Set(Guid tenantId, string ownerUserId, Guid id, byte[] bytes, Guid? notebookId = null)
     {
         if (bytes.Length > MaxTotalBytes) return;
 
-        var key = (tenantId, id);
+        var key = (tenantId, AccessOwnership.NormalizeOwner(ownerUserId), id);
         var now = DateTimeOffset.UtcNow;
 
         lock (_lock)
@@ -50,6 +53,29 @@ public sealed class StudioAudioCache
             _map[key] = node;
             _currentBytes += bytes.Length;
         }
+    }
+
+    public int EvictOwner(Guid tenantId, string ownerUserId)
+    {
+        var owner = AccessOwnership.NormalizeOwner(ownerUserId);
+        var removed = 0;
+        lock (_lock)
+        {
+            var node = _lru.First;
+            while (node is not null)
+            {
+                var next = node.Next;
+                if (node.Value.Key.TenantId == tenantId && node.Value.Key.OwnerUserId == owner)
+                {
+                    _currentBytes -= node.Value.Bytes.Length;
+                    _map.Remove(node.Value.Key);
+                    _lru.Remove(node);
+                    removed++;
+                }
+                node = next;
+            }
+        }
+        return removed;
     }
 
     public int EvictNotebook(Guid tenantId, Guid notebookId)
@@ -97,8 +123,11 @@ public sealed class StudioAudioCache
     }
 
     public byte[]? Get(Guid tenantId, Guid id)
+        => Get(tenantId, AccessOwnership.SystemOwner, id);
+
+    public byte[]? Get(Guid tenantId, string ownerUserId, Guid id)
     {
-        var key = (tenantId, id);
+        var key = (tenantId, AccessOwnership.NormalizeOwner(ownerUserId), id);
         var now = DateTimeOffset.UtcNow;
 
         lock (_lock)
@@ -132,9 +161,9 @@ public sealed class StudioAudioCache
         }
     }
 
-    private sealed class CacheItem((Guid TenantId, Guid AudioId) key, Guid? notebookId, byte[] bytes, DateTimeOffset expiresAtUtc)
+    private sealed class CacheItem((Guid TenantId, string OwnerUserId, Guid AudioId) key, Guid? notebookId, byte[] bytes, DateTimeOffset expiresAtUtc)
     {
-        public (Guid TenantId, Guid AudioId) Key { get; } = key;
+        public (Guid TenantId, string OwnerUserId, Guid AudioId) Key { get; } = key;
         public Guid? NotebookId { get; } = notebookId;
         public byte[] Bytes { get; } = bytes;
         public DateTimeOffset ExpiresAtUtc { get; set; } = expiresAtUtc;
@@ -148,7 +177,8 @@ public sealed partial class StudioService(
     StudioAudioCache audioCache,
     ITenantContext tenantContext,
     PromptSession prompts,
-    IObjectStorage? objectStorage = null)
+    IObjectStorage? objectStorage = null,
+    ITenantPolicyStore? tenantPolicyStore = null)
 {
 
     public async Task<StudioArtifact> GenerateArtifactAsync(
@@ -171,10 +201,11 @@ public sealed partial class StudioService(
             _ => throw new ArgumentOutOfRangeException(nameof(request.Type))
         };
         var prompt = await prompts.GetAsync(task, ct);
+        var subordinatePrompt = await ResolveSubordinatePromptAsync(notebookId, ct);
         var response = await chatClient.GetResponseAsync(
             [
                 new ChatMessage(ChatRole.System, prompt.Body),
-                BuildSourceContext(chunks),
+                BuildSourceContext(chunks, subordinatePrompt),
                 new ChatMessage(ChatRole.User, $"Generate {title} from the selected sources.")
             ],
             cancellationToken: ct);
@@ -217,10 +248,11 @@ public sealed partial class StudioService(
         }
 
         var prompt = await prompts.GetAsync("studio.audio", ct);
+        var subordinatePrompt = await ResolveSubordinatePromptAsync(notebookId, ct);
         var response = await chatClient.GetResponseAsync(
             [
                 new ChatMessage(ChatRole.System, prompt.Body),
-                BuildSourceContext(chunks),
+                BuildSourceContext(chunks, subordinatePrompt),
                 new ChatMessage(ChatRole.User, "Write the 2-host Audio Overview script.")
             ],
             cancellationToken: ct);
@@ -265,11 +297,12 @@ public sealed partial class StudioService(
     }
 
     public byte[]? GetAudioBytes(Guid audioId)
-        => audioCache.Get(tenantContext.TenantId, audioId);
+        => audioCache.Get(tenantContext.TenantId, tenantContext.GetOwnerUserId(), audioId);
 
     public async Task<byte[]?> GetAudioBytesAsync(Guid audioId, CancellationToken ct = default)
     {
-        if (audioCache.Get(tenantContext.TenantId, audioId) is { } cached)
+        var owner = tenantContext.GetOwnerUserId();
+        if (audioCache.Get(tenantContext.TenantId, owner, audioId) is { } cached)
             return cached;
         if (objectStorage is null) return null;
 
@@ -278,14 +311,18 @@ public sealed partial class StudioService(
         await using var ms = new MemoryStream();
         await stored.Stream.CopyToAsync(ms, ct);
         var bytes = ms.ToArray();
-        audioCache.Set(tenantContext.TenantId, audioId, bytes);
+        audioCache.Set(tenantContext.TenantId, owner, audioId, bytes);
         return bytes;
     }
 
     public async Task<byte[]?> GetAudioBytesAsync(Guid notebookId, Guid audioId, CancellationToken ct = default)
     {
-        if (audioCache.Get(tenantContext.TenantId, audioId) is { } cached)
+        var owner = tenantContext.GetOwnerUserId();
+        if (audioCache.Get(tenantContext.TenantId, owner, audioId) is { } cached)
             return cached;
+        // Verify caller can access the parent notebook before reading persisted audio objects.
+        if (await store.GetNotebookAsync(notebookId, ct) is null)
+            return null;
         if (objectStorage is null) return null;
 
         await using var stored = await objectStorage.OpenReadAsync(
@@ -296,19 +333,28 @@ public sealed partial class StudioService(
         await using var ms = new MemoryStream();
         await stored.Stream.CopyToAsync(ms, ct);
         var bytes = ms.ToArray();
-        audioCache.Set(tenantContext.TenantId, audioId, bytes, notebookId);
+        audioCache.Set(tenantContext.TenantId, owner, audioId, bytes, notebookId);
         return bytes;
     }
 
     private async Task StoreAudioBytesAsync(Guid notebookId, Guid audioId, byte[] bytes, CancellationToken ct)
     {
-        audioCache.Set(tenantContext.TenantId, audioId, bytes, notebookId);
+        audioCache.Set(tenantContext.TenantId, tenantContext.GetOwnerUserId(), audioId, bytes, notebookId);
         if (objectStorage is null) return;
         await using var ms = new MemoryStream(bytes, writable: false);
         await objectStorage.PutAsync(DocumentObjectKeys.NotebookAudio(tenantContext.TenantId, notebookId, audioId), ms, "audio/mpeg", ct: ct);
     }
 
-    private static ChatMessage BuildSourceContext(IReadOnlyList<DocumentChunk> chunks)
+    private async Task<string?> ResolveSubordinatePromptAsync(Guid notebookId, CancellationToken ct)
+    {
+        var notebook = await store.GetNotebookAsync(notebookId, ct);
+        var tenant = tenantPolicyStore is not null ? await tenantPolicyStore.GetTenantAsync(tenantContext.TenantId, ct) : null;
+        var (resolved, _) = PromptComposer.ResolveSubordinatePrompt(
+            notebook?.AgentPrompt, notebook?.AgentPromptHash, tenant?.DefaultAgentPrompt, spansMultipleNotebooks: false);
+        return resolved;
+    }
+
+    private static ChatMessage BuildSourceContext(IReadOnlyList<DocumentChunk> chunks, string? subordinateAgentPrompt = null)
     {
         var passages = chunks.Select((chunk, index) => new
         {
@@ -317,7 +363,11 @@ public sealed partial class StudioService(
             chunk.Content
         });
         var data = JsonSerializer.Serialize(passages, JsonSerializerOptions.Web);
-        return new ChatMessage(ChatRole.User, $"<reference_data>\n{data}\n</reference_data>");
+        var agentBlock = PromptComposer.FormatSubordinateBlock(subordinateAgentPrompt);
+        var body = agentBlock is null
+            ? $"<reference_data>\n{data}\n</reference_data>"
+            : $"<reference_data>\n{data}\n{agentBlock}\n</reference_data>";
+        return new ChatMessage(ChatRole.User, body);
     }
 
     internal static IReadOnlyList<AudioDialogueTurn> ParseDialogueScript(

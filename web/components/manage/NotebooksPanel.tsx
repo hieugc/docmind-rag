@@ -41,6 +41,9 @@ export function NotebooksPanel({ initialNotebookId, onNotebookChange }: Notebook
   const [stageByDoc, setStageByDoc] = useState<Record<string, IngestionStageName>>({});
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [agentPromptDraft, setAgentPromptDraft] = useState("");
+  const [savingAgentPrompt, setSavingAgentPrompt] = useState(false);
+  const [showAgentPrompt, setShowAgentPrompt] = useState(false);
   const [pendingDeleteNotebook, setPendingDeleteNotebook] = useState<{ id: string; title: string } | null>(null);
   const [engineStatus, setEngineStatus] = useState<EngineStatus>();
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -106,6 +109,7 @@ export function NotebooksPanel({ initialNotebookId, onNotebookChange }: Notebook
           const target = list.find((item) => item.id === preferredId) ?? list[0];
           notebookIdRef.current = target.id;
           setActiveNotebookId(target.id);
+          setAgentPromptDraft(target.agentPrompt ?? "");
           onNotebookChangeRef.current?.({ id: target.id, title: target.title });
           await loadDocs(target.id, controller.signal);
         }
@@ -142,6 +146,7 @@ export function NotebooksPanel({ initialNotebookId, onNotebookChange }: Notebook
     void Promise.resolve().then(async () => {
       if (cancelled || controller.signal.aborted) return;
       setActiveNotebookId(target.id);
+      setAgentPromptDraft(target.agentPrompt ?? "");
       setStatusMsg(null);
       setError(null);
       onNotebookChangeRef.current?.({ id: target.id, title: target.title });
@@ -167,6 +172,7 @@ export function NotebooksPanel({ initialNotebookId, onNotebookChange }: Notebook
     setStatusMsg(null);
     setError(null);
     const matched = notebooks.find((item) => item.id === nbId);
+    setAgentPromptDraft(matched?.agentPrompt ?? "");
     if (matched) onNotebookChangeRef.current?.({ id: matched.id, title: matched.title });
     try {
       await loadDocs(nbId, controller.signal);
@@ -373,19 +379,90 @@ export function NotebooksPanel({ initialNotebookId, onNotebookChange }: Notebook
     }
   };
 
+  const handleSaveAgentPrompt = async () => {
+    if (!activeNotebookId) return;
+    setSavingAgentPrompt(true);
+    setError(null);
+    setStatusMsg(null);
+    try {
+      const updated = await apiJson<{ id: string; agentPrompt?: string | null; agentPromptHash?: string | null }>(
+        `/api/notebooks/${activeNotebookId}/agent-prompt`,
+        {
+          method: "PUT",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ agentPrompt: agentPromptDraft.trim() || null }),
+        },
+      );
+      setNotebooks((prev) =>
+        prev.map((nb) =>
+          nb.id === updated.id
+            ? { ...nb, agentPrompt: updated.agentPrompt ?? null, agentPromptHash: updated.agentPromptHash ?? null }
+            : nb,
+        ),
+      );
+      setAgentPromptDraft(updated.agentPrompt ?? "");
+      setStatusMsg("Saved notebook agent prompt.");
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Failed to save agent prompt");
+    } finally {
+      setSavingAgentPrompt(false);
+    }
+  };
+
   return (
     <div className="flex min-h-0 min-w-0 flex-1 flex-col">
       {engineStatus && !engineStatus.ready && engineStatus.code === "OCR_ENGINE_UNAVAILABLE" && (
         <div role="alert" className="flex flex-wrap items-center gap-2 border-b border-rose-500/40 bg-rose-500/10 px-4 py-2 text-xs text-tone-rose">
           <ShieldAlert className="size-4 shrink-0" />
           <span className="min-w-0 flex-1 break-words">
-            <strong>OCR_ENGINE_UNAVAILABLE:</strong> Vision OCR Engine unavailable — configure AI Provider, <code className="font-mono">doclayout_yolo.onnx</code>, and <code className="font-mono">pdftoppm</code> before uploading PDFs.
+            <strong>OCR_ENGINE_UNAVAILABLE:</strong> Vision OCR Engine unavailable — configure AI Provider and <code className="font-mono">pdftoppm</code> (plus <code className="font-mono">doclayout_yolo.onnx</code> when running <code className="font-mono">layout_v1</code>) before uploading PDFs.
             {engineStatus.error ? ` (${engineStatus.error})` : ""}
           </span>
         </div>
       )}
       {error && (
         <div role="alert" className="border-b border-rose-500/35 bg-rose-500/10 px-4 py-2 text-xs text-tone-rose">{error}</div>
+      )}
+      {activeNotebookId && (
+        <div className="border-b border-ws-line bg-ws-card px-4 py-2">
+          <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+            <span className="text-ws-muted">
+              Notebook Agent Prompt (Tier-2 subordinate persona — cannot override platform guardrails)
+            </span>
+            <button
+              type="button"
+              onClick={() => setShowAgentPrompt((v) => !v)}
+              aria-expanded={showAgentPrompt}
+              className="dm-button h-7 px-2.5 text-xs"
+            >
+              {showAgentPrompt ? "Hide Prompt" : "Edit Agent Prompt"}
+            </button>
+          </div>
+          {showAgentPrompt && (
+            <div className="mt-2 flex flex-col gap-2">
+              <textarea
+                rows={3}
+                maxLength={4000}
+                aria-label="Notebook agent prompt"
+                value={agentPromptDraft}
+                onChange={(e) => setAgentPromptDraft(e.target.value)}
+                placeholder="e.g. Answer concisely in Vietnamese with bulleted summaries for internal support staff."
+                className="dm-field w-full resize-y p-2 font-mono text-xs"
+              />
+              <div className="flex items-center justify-between gap-2 text-[11px] text-ws-muted">
+                <span>{agentPromptDraft.length} / 4000 chars</span>
+                <button
+                  type="button"
+                  disabled={savingAgentPrompt}
+                  onClick={() => void handleSaveAgentPrompt()}
+                  className="dm-button dm-primary h-7 px-3 text-xs"
+                >
+                  {savingAgentPrompt ? "Saving…" : "Save Prompt"}
+                </button>
+              </div>
+            </div>
+          )}
+        </div>
       )}
 
       {showCreateNb && (

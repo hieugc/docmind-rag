@@ -188,8 +188,8 @@ public interface IPdfStageStore
     Task<Stage4EmbedManifest?> TryGetStage4Async(Guid tenantId, string contentHash, string stage4ConfigHash, CancellationToken ct = default);
     Task SaveStage4Async(Guid tenantId, string contentHash, string stage4ConfigHash, Stage4EmbedManifest manifest, CancellationToken ct = default);
 
-    Task InvalidateFromStageAsync(Guid tenantId, string contentHash, IngestionStage fromStage, CancellationToken ct = default);
-    Task DeleteContentStagesAsync(Guid tenantId, string contentHash, CancellationToken ct = default);
+    Task InvalidateFromStageAsync(Guid tenantId, string contentHash, IngestionStage fromStage, CancellationToken ct = default, string? cacheOwnerKey = null);
+    Task DeleteContentStagesAsync(Guid tenantId, string contentHash, CancellationToken ct = default, string? cacheOwnerKey = null);
 }
 
 public interface IStageAwarePdfParser : IDocumentParser

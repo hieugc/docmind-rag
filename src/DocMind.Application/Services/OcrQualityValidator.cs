@@ -15,18 +15,24 @@ public sealed record OcrValidationResult(
 /// </summary>
 public static partial class OcrQualityValidator
 {
-    public const string ValidatorVersion = "v3";
+    public const string ValidatorVersion = "v4";
 
-    internal static OcrResult Assess(OcrResult result, string? regionType, double threshold)
-        => Apply(result, Validate(result.MarkdownText, regionType, result.Confidence, threshold), threshold);
-
-    internal static OcrResult Apply(OcrResult result, OcrValidationResult check, double threshold)
+    internal static OcrResult Assess(OcrResult result, string? regionType, double threshold, bool ignoreScalarConfidence = false)
     {
+        var ignoreScalar = ignoreScalarConfidence || IsFullPageRegion(regionType);
+        return Apply(result, Validate(result.MarkdownText, regionType, result.Confidence, threshold, ignoreScalar, result.IsTruncated),
+            threshold, ignoreScalar);
+    }
+
+    internal static OcrResult Apply(OcrResult result, OcrValidationResult check, double threshold, bool ignoreScalarConfidence = false)
+    {
+        var ignoreScalar = ignoreScalarConfidence;
         var verified = result.AmountVerified && check.FailureReason == OcrAmountReview.Unverified;
+        var confidenceNeedsReview = !ignoreScalar && check.AdjustedConfidence < threshold;
         return result with
         {
             Confidence = check.AdjustedConfidence,
-            ForceNeedsReview = result.ForceNeedsReview || check.AdjustedConfidence < threshold || (check.ForceNeedsReview && !verified),
+            ForceNeedsReview = result.ForceNeedsReview || confidenceNeedsReview || (check.ForceNeedsReview && !verified),
             ValidationWarning = result.ValidationWarning ?? (verified ? null : check.FailureReason),
             Warning = result.Warning ?? (check.IsValid ? null : check.FailureReason)
         };
@@ -39,10 +45,16 @@ public static partial class OcrQualityValidator
         string? markdown,
         string? regionType,
         double rawConfidence,
-        double needsReviewThreshold)
+        double needsReviewThreshold,
+        bool ignoreScalarConfidence = false,
+        bool isTruncated = false)
     {
+        var ignoreScalar = ignoreScalarConfidence || IsFullPageRegion(regionType);
         var clamped = Math.Clamp(rawConfidence, 0, 1);
         var downgraded = Math.Min(clamped, Math.Max(0.1, needsReviewThreshold - 0.15));
+
+        if (isTruncated)
+            return new(false, "TruncatedOutput", downgraded, true);
 
         if (string.IsNullOrWhiteSpace(markdown))
             return new(false, "EmptyOutput", 0, true);
@@ -54,19 +66,26 @@ public static partial class OcrQualityValidator
         if (HasRepetitionLoop(trimmed, regionType))
             return new(false, "RepetitionLoop", downgraded, true);
 
-        if (string.Equals(regionType, "table", StringComparison.OrdinalIgnoreCase)
-            && DetectTableDefect(trimmed) is { } tableFailure)
+        var checkTables = string.Equals(regionType, "table", StringComparison.OrdinalIgnoreCase)
+            || IsFullPageRegion(regionType)
+            || trimmed.Contains("<table", StringComparison.OrdinalIgnoreCase);
+        if (checkTables && DetectTableDefect(trimmed) is { } tableFailure)
             return new(false, tableFailure, downgraded, true);
 
-        if (string.Equals(regionType, "isolate_formula", StringComparison.OrdinalIgnoreCase)
-            && HasUnbalancedFormula(trimmed))
+        var checkFormula = string.Equals(regionType, "isolate_formula", StringComparison.OrdinalIgnoreCase)
+            || trimmed.Contains("$$", StringComparison.Ordinal)
+            || trimmed.Contains("\\begin{", StringComparison.Ordinal);
+        if (checkFormula && HasUnbalancedFormula(trimmed))
             return new(false, "UnbalancedFormula", downgraded, true);
 
         if (OcrAmountReview.Required(trimmed))
             return new(true, OcrAmountReview.Unverified, clamped, true);
 
-        return new(true, null, clamped, clamped < needsReviewThreshold);
+        return new(true, null, clamped, !ignoreScalar && clamped < needsReviewThreshold);
     }
+
+    private static bool IsFullPageRegion(string? regionType)
+        => string.Equals(regionType, "full_page", StringComparison.OrdinalIgnoreCase);
 
     private static bool HasRepetitionLoop(string text, string? regionType)
     {

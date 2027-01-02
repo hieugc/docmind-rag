@@ -37,7 +37,7 @@ services:
       Ai__Provider: ${DOCMIND_AI_PROVIDER:-Mock}
       Ai__ApiKey: ${DOCMIND_AI_API_KEY:-}
       Ai__BaseUrl: ${DOCMIND_AI_BASE_URL:-}
-      Ai__ChatModel: ${DOCMIND_AI_CHAT_MODEL:-gpt-4o-mini}
+      Ai__ChatModel: ${DOCMIND_AI_CHAT_MODEL:-gpt-6-luna}
       Ai__EmbeddingModel: ${DOCMIND_AI_EMBEDDING_MODEL:-text-embedding-3-small}
       Ai__RequestEmbeddingDimensions: ${DOCMIND_AI_REQUEST_EMBEDDING_DIMENSIONS:-false}
       Embedding__Provider: ${DOCMIND_EMBEDDING_PROVIDER:-}

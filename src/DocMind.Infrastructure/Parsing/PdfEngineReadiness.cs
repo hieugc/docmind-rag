@@ -7,12 +7,14 @@ using Microsoft.Extensions.Options;
 namespace DocMind.Infrastructure.Parsing;
 
 public class PdfEngineReadiness(
-    ILayoutDetector detector,
+    ILayoutDetector? detector,
     IOcrService ocr,
     IOptions<AiOptions> ai,
     IOptions<EmbeddingOptions>? embedding = null,
     IOptions<ProvidersOptions>? providers = null,
-    ISystemSettingsProvider? settingsProvider = null)
+    ISystemSettingsProvider? settingsProvider = null,
+    IOptions<IngestionOptions>? ingestion = null,
+    bool workersEnabled = true)
 {
     private volatile bool _rendererVerified;
 
@@ -54,7 +56,13 @@ public class PdfEngineReadiness(
             return $"OpenAI Embedding:ApiKey is required when OCR runs with {resolvedOcr.Provider} and Embedding uses {resolvedEmb.Provider}.";
         if (!IsValidHttpEndpoint(resolvedEmb.BaseUrl))
             return "The Embedding endpoint is invalid.";
-        if (detector.UnavailableReason is { } reason) return reason;
+        if (!workersEnabled)
+            return null;
+        if (ingestion?.Value.IsFullPageMode != true)
+        {
+            if (detector is null) return "Layout detector is unavailable.";
+            if (detector.UnavailableReason is { } reason) return reason;
+        }
         return await IsRendererAvailableAsync(ct) ? null : "Poppler renderer pdftoppm is unavailable.";
     }
 

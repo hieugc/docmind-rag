@@ -10,6 +10,7 @@ interface UseInspectorPollingArgs {
   tenantFilter: string;
   notebookFilter: string;
   statusFilter: string;
+  needsReviewOnly: boolean;
   initialDocumentId?: string;
   initialPage?: number;
   onPageSynced: (data: AdminInspectorPageResponse) => void;
@@ -19,6 +20,7 @@ export function useInspectorPolling({
   tenantFilter,
   notebookFilter,
   statusFilter,
+  needsReviewOnly,
   initialDocumentId,
   initialPage,
   onPageSynced,
@@ -48,6 +50,7 @@ export function useInspectorPolling({
         tenantId: tenantFilter || undefined,
         notebookId: notebookFilter || undefined,
         status: statusFilter || undefined,
+        needsReview: needsReviewOnly || undefined,
       },
       controller.signal,
     )
@@ -71,7 +74,7 @@ export function useInspectorPolling({
       });
 
     return () => controller.abort();
-  }, [tenantFilter, notebookFilter, statusFilter, listTick]);
+  }, [tenantFilter, notebookFilter, statusFilter, needsReviewOnly, listTick]);
 
   useEffect(() => {
     if (!selectedDocId) return;

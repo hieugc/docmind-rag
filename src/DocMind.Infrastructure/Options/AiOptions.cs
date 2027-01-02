@@ -182,11 +182,12 @@ public sealed record ResolvedChatSettings(
             catalogEntry?.BaseUrl,
             DefaultBaseUrl(provider));
 
-        var model = FirstNonEmpty(
+        var rawModel = FirstNonEmpty(
             explicitModel,
             matchesAiProvider ? ai.ChatModel : null,
             catalogEntry?.PresetModels.FirstOrDefault(),
             DefaultChatModel(provider)) ?? "gpt-6-luna";
+        var model = DeprecatedModelRemapper.Remap(rawModel, provider) ?? rawModel;
 
         var aiIsExplicitlyMock = ai.Provider.Equals("Mock", StringComparison.OrdinalIgnoreCase) && !allowOverrideOutOfMock;
         var isMock = aiIsExplicitlyMock || string.IsNullOrWhiteSpace(apiKey);
@@ -234,5 +235,23 @@ public sealed record ResolvedChatSettings(
             if (!string.IsNullOrWhiteSpace(v)) return v.Trim();
         }
         return null;
+    }
+}
+
+public static class DeprecatedModelRemapper
+{
+    public static bool IsDeprecated(string? model) => model?.Trim().ToLowerInvariant() is
+        "gpt-4.1-mini" or "gpt-4.1" or "gpt-4o-mini" or "gemini-2.5-flash";
+
+    public static string? Remap(string? model, string? provider = null)
+    {
+        if (string.IsNullOrWhiteSpace(model)) return model;
+        var trimmed = model.Trim();
+        return trimmed.ToLowerInvariant() switch
+        {
+            "gpt-4.1-mini" or "gpt-4.1" or "gpt-4o-mini" => "gpt-6-luna",
+            "gemini-2.5-flash" => "gemini-3.5-flash-lite",
+            _ => trimmed
+        };
     }
 }

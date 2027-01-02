@@ -35,7 +35,8 @@ public sealed partial class DocumentIngestionService(
     IOcrPageDiagnosticsStore? diagnosticsStore = null,
     IEmbeddingTargetResolver? embeddingTargetResolver = null,
     IDocumentTreeStore? treeStore = null,
-    UploadSizeBudget? uploadSizeBudget = null)
+    UploadSizeBudget? uploadSizeBudget = null,
+    ITenantPolicyStore? tenantPolicyStore = null)
 {
     public async Task<IngestionOutcome> IngestAsync(
         Stream content,
@@ -243,13 +244,18 @@ public sealed partial class DocumentIngestionService(
         Guid? accountId,
         CancellationToken ct,
         Guid? assetAttemptId = null,
+        string? cacheOwnerKey = null,
         PdfCheckpoints? checkpoints = null,
         PdfStageRunContext? stageContext = null)
     {
         IReadOnlyList<ParsedSegment> segments = [];
         IReadOnlyList<ParsedSheet> sheets = [];
         PageProgress? stage3FinalProgress = null;
-        using var ocrScope = OcrIngestionScope.Begin(documentId, tenantId, accountId, assetAttemptId, prompts, checkpoints, stageContext);
+        var resolvedCacheOwnerKey = string.IsNullOrWhiteSpace(cacheOwnerKey)
+            ? (tenantContext is IAccessContext ac ? ac.OwnerUserId : AccessOwnership.NormalizeOwner(tenantContext.AccountId?.ToString("D")))
+            : cacheOwnerKey;
+        using var ocrScope = OcrIngestionScope.Begin(documentId, tenantId, accountId, assetAttemptId, prompts, checkpoints,
+            stageContext, resolvedCacheOwnerKey, hash);
         var reusedStage3 = false;
         if (stageContext?.StageStore is { } activeStore
             && parser is IStageAwarePdfParser stageParser
@@ -321,6 +327,30 @@ public sealed partial class DocumentIngestionService(
         var drafts = CreateChunkDrafts(adaptiveSegments, builder, maxChars, overlapChars);
         if (drafts.Count == 0)
             throw new InvalidOperationException($"No extractable text found in '{fileName}'.");
+
+        var isOcrDocument = drafts.Any(d => d.IsOcr) || segments.Any(s => s.IsOcr);
+        var pipelineMode = segments.Any(s => string.Equals(s.SourceMeta?.ExtractionMethod, "fullpage_v2", StringComparison.OrdinalIgnoreCase))
+            ? "fullpage_v2"
+            : isOcrDocument ? "layout_v1" : "native";
+        var needsReviewPages = drafts
+            .Where(d => d.NeedsReview)
+            .Select(d => d.PageNumber ?? 1)
+            .Distinct()
+            .Order()
+            .ToArray();
+        var tenantPolicy = tenantPolicyStore is not null ? await tenantPolicyStore.GetTenantAsync(tenantId, ct) : null;
+        var lowQualityAction = tenantPolicy?.LowOcrQualityAction ?? LowOcrQualityAction.ServeWithWarning;
+        doc.OcrPipelineMode = pipelineMode;
+        doc.NeedsReviewPageCount = needsReviewPages.Length;
+        doc.OcrQualityStatus = !isOcrDocument
+            ? OcrQualityStatus.NotApplicable
+            : needsReviewPages.Length == 0
+                ? OcrQualityStatus.Verified
+                : lowQualityAction == LowOcrQualityAction.RejectRequestReupload
+                    ? OcrQualityStatus.Rejected
+                    : OcrQualityStatus.NeedsReview;
+        if (needsReviewPages.Length > 0)
+            doc.OcrQualityIssuesJson = JsonSerializer.Serialize(new { reviewPages = needsReviewPages, pipelineMode });
 
         var builtNodes = builder.Build();
         if (builtNodes.Count > 0 && builtNodes[0].NodeType == DocumentNodeType.Document)
@@ -549,10 +579,20 @@ public sealed partial class DocumentIngestionService(
                 .Prefix(draft.Content)
             : draft.Content;
 
+    public Task<DocumentChunk?> ReindexChunkAsync(
+        Guid chunkId,
+        string updatedContent,
+        bool markReviewed,
+        CancellationToken ct = default)
+        => ReindexChunkAsync(chunkId, updatedContent, markReviewed, expectedRowVersion: null, errorCategory: null, actorAccountId: tenantContext.AccountId, ct: ct);
+
     public async Task<DocumentChunk?> ReindexChunkAsync(
         Guid chunkId,
         string updatedContent,
         bool markReviewed,
+        long? expectedRowVersion,
+        string? errorCategory,
+        Guid? actorAccountId,
         CancellationToken ct = default)
     {
         var normalized = TextNormalizer.Normalize(updatedContent);
@@ -576,10 +616,13 @@ public sealed partial class DocumentIngestionService(
                 $"Cannot reindex a single chunk because the document uses embedding signature '{context.DocumentEmbeddingSignature}' while active embedding is '{activeSig}'. Re-embed the full document first.");
         }
 
+        // Compute replacement embedding BEFORE opening the DB transaction so external HTTP I/O never holds DB locks.
         var input = activePolicy?.ContextualPrefix == true ? context.Prefix(normalized) : normalized;
         var embedding = await EmbeddingBatchExecutor.GenerateSingleAsync(activeGenerator, input, activePolicy, ct);
         var tokenEstimate = EmbeddingBatchExecutor.EstimateTokens(normalized);
-        return await store.UpdateChunkAsync(chunkId, normalized, embedding, tokenEstimate, !markReviewed, ct);
+        return await store.UpdateChunkWithCorrectionAsync(
+            chunkId, normalized, embedding, tokenEstimate, !markReviewed,
+            expectedRowVersion, errorCategory, actorAccountId, ct: ct);
     }
 
     public async Task<ReOcrPageResult?> ReOcrPageAsync(

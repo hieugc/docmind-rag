@@ -12,12 +12,14 @@ public sealed class S3ObjectStorage : IObjectStorage, IObjectStorageReadiness
     private const string ShaMetadata = "x-amz-meta-docmind-sha256";
     private readonly IAmazonS3 client;
     private readonly string _bucket;
+    private readonly bool _disablePayloadSigning;
 
     public S3ObjectStorage(IAmazonS3 client, IOptions<ObjectStorageOptions> options, IOptions<AiOptions>? aiOptions = null)
     {
         this.client = client;
         _bucket = options.Value.Bucket ??
             throw new InvalidOperationException("Storage:Bucket is required for the S3 provider.");
+        _disablePayloadSigning = options.Value.DisablePayloadSigning;
         LocalEndpointGuard.EnsureAllowedEndpoint(aiOptions?.Value.LocalOnly == true, "Storage (S3)", options.Value.ServiceUrl);
     }
 
@@ -36,7 +38,8 @@ public sealed class S3ObjectStorage : IObjectStorage, IObjectStorageReadiness
         var request = new PutObjectRequest
         {
             BucketName = _bucket, Key = key, InputStream = content, ContentType = contentType,
-            AutoCloseStream = false, AutoResetStreamPosition = false
+            AutoCloseStream = false, AutoResetStreamPosition = false,
+            DisablePayloadSigning = _disablePayloadSigning
         };
         if (!string.IsNullOrEmpty(sha256)) request.Metadata[ShaMetadata] = sha256;
         await client.PutObjectAsync(request, ct);

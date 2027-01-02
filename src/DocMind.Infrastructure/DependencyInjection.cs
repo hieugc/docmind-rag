@@ -60,7 +60,10 @@ public static class DependencyInjection
             () => new HttpClientHandler { AllowAutoRedirect = false });
         services.AddHttpContextAccessor();
         services.AddScoped<MutableTenantContext>();
-        services.AddScoped<ITenantContext, HttpTenantContext>();
+        services.AddScoped<HttpTenantContext>();
+        services.AddScoped<ITenantContext>(sp => sp.GetRequiredService<HttpTenantContext>());
+        services.AddScoped<IAccessContext>(sp => sp.GetRequiredService<HttpTenantContext>());
+        services.AddSingleton<IAdminDocumentAccess, AdminDocumentAccess>();
         services.AddSingleton<AuthTokenService>();
         services.AddScoped<IQuotaService, DbQuotaService>();
         services.AddSingleton(TimeProvider.System);
@@ -70,7 +73,7 @@ public static class DependencyInjection
 
         var rawConnStr = configuration.GetConnectionString("DefaultConnection")
             ?? throw new InvalidOperationException("ConnectionStrings:DefaultConnection is required.");
-        var connStr = ApplySafePoolDefaults(rawConnStr);
+        var connStr = ApplySafePoolDefaults(rawConnStr, configuration.GetValue<int?>("Database:MaxPoolSize"));
 
         services.AddSingleton<IPromptSource>(sp => new PostgresPromptSource(connStr,
             sp.GetRequiredService<TimeProvider>(), configuration.GetValue("Prompts:RefreshSeconds", 30),
@@ -91,6 +94,9 @@ public static class DependencyInjection
         services.AddScoped<IAdminOcrInspectorStore>(sp => (PostgresDocumentStore)sp.GetRequiredService<IDocumentStore>());
         services.AddScoped<IEntityIndexStore>(sp => (PostgresDocumentStore)sp.GetRequiredService<IDocumentStore>());
         services.AddScoped<IExternalSyncStore>(sp => (PostgresDocumentStore)sp.GetRequiredService<IDocumentStore>());
+        services.AddScoped<ITenantPolicyStore>(sp => (PostgresDocumentStore)sp.GetRequiredService<IDocumentStore>());
+        services.AddScoped<IAdminAuditStore>(sp => (PostgresDocumentStore)sp.GetRequiredService<IDocumentStore>());
+        services.AddScoped<IOcrCorrectionStore>(sp => (PostgresDocumentStore)sp.GetRequiredService<IDocumentStore>());
         services.AddSingleton<IDnsHostResolver, SystemDnsHostResolver>();
         services.AddSingleton<IExternalUrlFetcher, SafeExternalHttpFetcher>();
         services.AddScoped<ExternalUrlSyncService>();
@@ -103,6 +109,11 @@ public static class DependencyInjection
             services.AddSingleton<IAmazonS3>(_ =>
             {
                 var config = new AmazonS3Config { ForcePathStyle = storage.ForcePathStyle };
+                if (storage.DisablePayloadSigning)
+                {
+                    config.RequestChecksumCalculation = Amazon.Runtime.RequestChecksumCalculation.WHEN_REQUIRED;
+                    config.ResponseChecksumValidation = Amazon.Runtime.ResponseChecksumValidation.WHEN_REQUIRED;
+                }
                 if (string.IsNullOrWhiteSpace(storage.ServiceUrl))
                     config.RegionEndpoint = RegionEndpoint.GetBySystemName(storage.Region);
                 else
@@ -132,17 +143,20 @@ public static class DependencyInjection
         services.AddSingleton<IPdfStageStore, ObjectPdfStageStore>();
         services.AddSingleton<IIngestionLeaseRunner, IngestionLeaseRunner>();
 
+        var workersEnabled = configuration.GetValue("Workers:Enabled", true);
         services.AddSingleton(new IngestionQueue(ingestionOptions.ChannelCapacity));
-        services.AddHostedService<DurableIngestionWorker>();
-        services.AddHostedService<DocumentTreeSummaryWorker>();
-        services.AddHostedService<ExpiredAccountCleanupWorker>();
-        services.AddHostedService<ExternalSyncWorker>();
+        if (workersEnabled)
+        {
+            services.AddHostedService<DurableIngestionWorker>();
+            services.AddHostedService<DocumentTreeSummaryWorker>();
+            services.AddHostedService<ExpiredAccountCleanupWorker>();
+            services.AddHostedService<ExternalSyncWorker>();
+        }
 
         services.AddSingleton<IDocumentParser, MarkdownAndTextParser>();
         services.AddSingleton<ILayoutDetector, OnnxDocLayoutDetector>();
         services.AddSingleton<IPdfPageRenderer, PopplerPdfRenderer>();
-        services.AddSingleton<PdfEngineReadiness>();
-        services.AddSingleton<IDocumentParser>(sp => new LayoutDecoupledPdfParser(
+        services.AddSingleton(sp => new LayoutDecoupledPdfParser(
             sp.GetRequiredService<ILayoutDetector>(), sp.GetRequiredService<IOcrService>(),
             sp.GetRequiredService<IPdfPageRenderer>(), sp.GetRequiredService<PdfEngineReadiness>(),
             sp.GetRequiredService<IOcrPageStorage>(), sp.GetRequiredService<Microsoft.Extensions.Options.IOptions<IngestionOptions>>(),
@@ -150,6 +164,26 @@ public static class DependencyInjection
             sp.GetService<ISystemSettingsProvider>(),
             sp.GetService<Microsoft.Extensions.Options.IOptions<AiOptions>>(),
             sp.GetService<IServiceScopeFactory>()));
+        services.AddSingleton(sp => new FullPagePdfParser(
+            sp.GetRequiredService<IOcrService>(),
+            sp.GetRequiredService<IPdfPageRenderer>(),
+            sp.GetRequiredService<PdfEngineReadiness>(),
+            sp.GetRequiredService<IOcrPageStorage>(),
+            sp.GetRequiredService<Microsoft.Extensions.Options.IOptions<IngestionOptions>>(),
+            sp.GetService<IOcrPageDiagnosticsStore>(),
+            sp.GetService<ISystemSettingsProvider>(),
+            sp.GetService<Microsoft.Extensions.Options.IOptions<AiOptions>>(),
+            sp.GetService<IServiceScopeFactory>()));
+        services.AddSingleton(sp => new PdfEngineReadiness(
+            sp.GetService<ILayoutDetector>(),
+            sp.GetRequiredService<IOcrService>(),
+            sp.GetRequiredService<Microsoft.Extensions.Options.IOptions<AiOptions>>(),
+            sp.GetService<Microsoft.Extensions.Options.IOptions<EmbeddingOptions>>(),
+            sp.GetService<Microsoft.Extensions.Options.IOptions<ProvidersOptions>>(),
+            sp.GetService<ISystemSettingsProvider>(),
+            sp.GetService<Microsoft.Extensions.Options.IOptions<IngestionOptions>>(),
+            workersEnabled: workersEnabled));
+        services.AddSingleton<IDocumentParser, SwitchingPdfParser>();
         services.AddSingleton<DocxDocumentParser>();
         services.AddSingleton<IDocumentParser>(sp => sp.GetRequiredService<DocxDocumentParser>());
         services.AddSingleton<IDocumentParser, LegacyDocParser>();
@@ -167,7 +201,8 @@ public static class DependencyInjection
             var enabled = configuration.GetValue<bool?>("Rag:EnableAgentPlanner");
             return new AgentPlanner(sp.GetRequiredKeyedService<IChatClient>("bounded-retry"),
                 sp.GetRequiredService<PromptSession>(),
-                async ct => enabled ?? !(await router.ResolveRoleSettingsAsync(AiRoutingRole.Chat, ct)).IsMock);
+                async ct => enabled ?? !(await router.ResolveRoleSettingsAsync(AiRoutingRole.Chat, ct)).IsMock,
+                sp.GetService<Microsoft.Extensions.Logging.ILogger<AgentPlanner>>());
         });
         services.AddScoped<IExchangeRateStore, PostgresExchangeRateStore>();
         services.AddScoped<QuoteCurrencyConversion>();
@@ -315,12 +350,17 @@ public static class DependencyInjection
             if (minScore.HasValue && !double.IsFinite(minScore.Value))
                 throw new InvalidOperationException("Invalid cross-encoder MinScore configuration.");
             var maxConcurrency = Math.Clamp(configuration.GetValue("Rerank:MaxConcurrency", 2), 1, 64);
+            var httpTimeoutMs = Math.Clamp(configuration.GetValue<int?>("Rerank:HttpTimeoutMs") ?? timeoutMs, 100, 60000);
+            var queueTimeoutMs = Math.Clamp(configuration.GetValue<int?>("Rerank:QueueTimeoutMs") ?? timeoutMs, 100, 60000);
+            var fallbackMinVectorScore = configuration.GetValue("Rerank:FallbackMinVectorScore", 0.25);
             services.AddHttpClient("CrossEncoder").ConfigurePrimaryHttpMessageHandler(
                 () => new HttpClientHandler { AllowAutoRedirect = false });
             services.AddSingleton<IReranker>(sp => new HttpCrossEncoderReranker(
-                sp.GetRequiredService<IHttpClientFactory>(), endpoint, api, model, key, timeoutMs, minScore,
+                sp.GetRequiredService<IHttpClientFactory>(), endpoint, api, model, key, httpTimeoutMs, minScore,
                 maxConcurrency: maxConcurrency,
-                logger: sp.GetService<Microsoft.Extensions.Logging.ILogger<HttpCrossEncoderReranker>>()));
+                logger: sp.GetService<Microsoft.Extensions.Logging.ILogger<HttpCrossEncoderReranker>>(),
+                queueTimeoutMs: queueTimeoutMs,
+                fallbackMinVectorScore: fallbackMinVectorScore));
         }
         else if (provider == "llm" && !isMockChat)
         {
@@ -598,7 +638,7 @@ public static class DependencyInjection
                 ct => resolveTarget(sp, ct)));
     }
 
-    private static string ApplySafePoolDefaults(string connectionString)
+    private static string ApplySafePoolDefaults(string connectionString, int? configuredMaxPoolSize = null)
     {
         var builder = new NpgsqlConnectionStringBuilder(connectionString);
         var keys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -609,7 +649,7 @@ public static class DependencyInjection
         }
 
         if (builder.Pooling && !keys.Contains("Maximum Pool Size") && !keys.Contains("MaxPoolSize"))
-            builder.MaxPoolSize = 25;
+            builder.MaxPoolSize = Math.Clamp(configuredMaxPoolSize ?? 25, 5, 200);
         if (!keys.Contains("Timeout"))
             builder.Timeout = 15;
         if (!keys.Contains("Command Timeout") && !keys.Contains("CommandTimeout"))

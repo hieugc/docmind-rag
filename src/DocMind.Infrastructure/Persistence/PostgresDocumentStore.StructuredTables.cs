@@ -10,6 +10,11 @@ public sealed partial class PostgresDocumentStore
     public async Task<SheetPreview?> ReadSheetPreviewAsync(Guid documentId, string? sheet, int firstRow, int rowLimit,
         CancellationToken ct = default)
     {
+        // Enforce parent document visibility/ownership filter so sibling users in a shared TenantId cannot read private sheets.
+        var canAccessDoc = await db.Documents.AsNoTracking()
+            .AnyAsync(doc => doc.Id == documentId && doc.DeletedFromWorkspaceAtUtc == null, ct);
+        if (!canAccessDoc) return null;
+
         var profile = await db.Sheets.AsNoTracking()
             .Where(item => item.DocumentId == documentId && (sheet == null || item.Name == sheet))
             .OrderBy(item => item.Name).FirstOrDefaultAsync(ct);

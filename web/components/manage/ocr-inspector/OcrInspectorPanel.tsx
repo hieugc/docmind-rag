@@ -9,7 +9,9 @@ import { InspectorFilterToolbar } from "./InspectorFilterToolbar";
 import { PageDetectionCanvas } from "./PageDetectionCanvas";
 import { RegionDiagnosticsDrawer } from "./RegionDiagnosticsDrawer";
 import {
+  adminApproveDocument,
   adminPurgeDocument,
+  adminRejectDocument,
   adminReOcrPage,
   adminReprocessDocument,
   adminSaveChunk,
@@ -35,6 +37,7 @@ export function OcrInspectorPanel({ initialDocumentId, initialPage }: OcrInspect
   const [tenantFilter, setTenantFilter] = useState("");
   const [notebookFilter, setNotebookFilter] = useState("");
   const [statusFilter, setStatusFilter] = useState("");
+  const [needsReviewOnly, setNeedsReviewOnly] = useState(false);
 
   const [selectedBox, setSelectedBox] = useState<OverlayBox | null>(null);
   const [showOrderNumbers, setShowOrderNumbers] = useState(true);
@@ -43,6 +46,7 @@ export function OcrInspectorPanel({ initialDocumentId, initialPage }: OcrInspect
   const [orderMode, setOrderMode] = useState<"xycut" | "onnx">("xycut");
 
   const [draftMarkdown, setDraftMarkdown] = useState("");
+  const [errorCategory, setErrorCategory] = useState("");
   const [reprocessStage, setReprocessStage] = useState<IngestionStageName>("auto");
   const [workingAction, setWorkingAction] = useState<string | null>(null);
   const [actionFeedback, setActionFeedback] = useState<string | null>(null);
@@ -83,6 +87,7 @@ export function OcrInspectorPanel({ initialDocumentId, initialPage }: OcrInspect
     tenantFilter,
     notebookFilter,
     statusFilter,
+    needsReviewOnly,
     initialDocumentId,
     initialPage,
     onPageSynced: syncSelectionForPage,
@@ -151,15 +156,51 @@ export function OcrInspectorPanel({ initialDocumentId, initialPage }: OcrInspect
     setError(null);
     setActionFeedback(null);
     try {
-      const updated = await adminSaveChunk(matchedChunk.id, draftMarkdown.trim());
+      const updated = await adminSaveChunk(matchedChunk.id, draftMarkdown.trim(), {
+        rowVersion: matchedChunk.rowVersion,
+        errorCategory: errorCategory || undefined,
+      });
       setPageData((prev) =>
         prev
           ? { ...prev, chunks: prev.chunks.map((c) => (c.id === updated.id ? updated : c)) }
           : prev,
       );
+      setErrorCategory("");
       setActionFeedback(`Saved & re-embedded Chunk #${updated.chunkIndex + 1}.`);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to save chunk.");
+    } finally {
+      setWorkingAction(null);
+    }
+  }
+
+  async function handleApproveDocument() {
+    if (!selectedDocId || workingAction !== null) return;
+    setWorkingAction("approve");
+    setError(null);
+    setActionFeedback(null);
+    try {
+      await adminApproveDocument(selectedDocId, "Approved in OCR Inspector");
+      setActionFeedback("Document approved as Verified and searchable.");
+      refreshInspector(true);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Approve request failed.");
+    } finally {
+      setWorkingAction(null);
+    }
+  }
+
+  async function handleRejectDocument() {
+    if (!selectedDocId || workingAction !== null) return;
+    setWorkingAction("reject");
+    setError(null);
+    setActionFeedback(null);
+    try {
+      await adminRejectDocument(selectedDocId, "Rejected in OCR Inspector");
+      setActionFeedback("Document marked Rejected and excluded from retrieval.");
+      refreshInspector(true);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Reject request failed.");
     } finally {
       setWorkingAction(null);
     }
@@ -204,6 +245,7 @@ export function OcrInspectorPanel({ initialDocumentId, initialPage }: OcrInspect
         tenantFilter={tenantFilter}
         notebookFilter={notebookFilter}
         statusFilter={statusFilter}
+        needsReviewOnly={needsReviewOnly}
         selectedDocId={selectedDocId}
         availablePages={availablePages}
         pageNumber={pageNumber}
@@ -224,6 +266,10 @@ export function OcrInspectorPanel({ initialDocumentId, initialPage }: OcrInspect
           setStatusFilter(value);
           setLoadingList(true);
         }}
+        onNeedsReviewOnlyChange={(value) => {
+          setNeedsReviewOnly(value);
+          setLoadingList(true);
+        }}
         onSelectDoc={(docId) => {
           setSelectedDocId(docId);
           setPageNumber(1);
@@ -234,6 +280,8 @@ export function OcrInspectorPanel({ initialDocumentId, initialPage }: OcrInspect
         onReprocessStageChange={setReprocessStage}
         onReprocess={() => void handleReprocess()}
         onReOcrPage={() => void handleReOcrPage()}
+        onApproveDoc={() => void handleApproveDocument()}
+        onRejectDoc={() => void handleRejectDocument()}
         onPurge={() => setConfirmPurgeOpen(true)}
       />
 
@@ -337,6 +385,8 @@ export function OcrInspectorPanel({ initialDocumentId, initialPage }: OcrInspect
                 orderMode={orderMode}
                 draftMarkdown={draftMarkdown}
                 onDraftChange={setDraftMarkdown}
+                errorCategory={errorCategory}
+                onErrorCategoryChange={setErrorCategory}
                 matchedChunk={matchedChunk}
                 onReOcrPage={() => void handleReOcrPage()}
                 onSaveChunk={() => void handleSaveChunk()}
@@ -401,6 +451,10 @@ function findChunkForRegion(
   const typeIndex = sameTypeRegions.findIndex((r) => r.orderIndex === region.orderIndex);
   const byType = chunks.filter((c) => c.sourceMeta?.regionType === region.regionType);
   if (typeIndex >= 0 && byType[typeIndex]) return byType[typeIndex];
+
+  if (region.regionType === "full_page") {
+    return chunks[0] ?? null;
+  }
 
   return isSynthesized ? chunks[region.orderIndex] ?? null : null;
 }

@@ -13,7 +13,9 @@ namespace DocMind.Infrastructure.AI;
 
 public sealed partial class HttpCrossEncoderReranker(IHttpClientFactory clients, Uri endpoint, string api,
     string? model, string? key, int timeoutMs, double? minScore = null, int maxConcurrency = 2,
-    ILogger<HttpCrossEncoderReranker>? logger = null) : IReranker
+    ILogger<HttpCrossEncoderReranker>? logger = null,
+    int? queueTimeoutMs = null,
+    double fallbackMinVectorScore = 0.25) : IReranker
 {
     private const int MaxRerankPassageChars = 2200;
 
@@ -30,8 +32,9 @@ public sealed partial class HttpCrossEncoderReranker(IHttpClientFactory clients,
         if (count <= 0 || candidates.Count == 0) return new(candidates.Take(count).ToArray(), 0, false, false);
         using var activity = DocMindTelemetry.ActivitySource.StartActivity("retrieval.rerank");
         var clock = Stopwatch.StartNew();
-        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        deadline.CancelAfter(timeoutMs);
+        var effectiveQueueTimeoutMs = Math.Clamp(queueTimeoutMs ?? timeoutMs, 100, 60_000);
+        var effectiveHttpTimeoutMs = Math.Clamp(timeoutMs, 100, 60_000);
+        var phase = "init";
         try
         {
             using var client = clients.CreateClient("CrossEncoder");
@@ -45,10 +48,26 @@ public sealed partial class HttpCrossEncoderReranker(IHttpClientFactory clients,
             };
             if (!string.IsNullOrWhiteSpace(key))
                 request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", key);
-            await _bulkhead.WaitAsync(deadline.Token);
-            using var response = await SendUnderBulkheadAsync(client, request, deadline.Token);
+
+            phase = "queue";
+            var queueSw = Stopwatch.StartNew();
+            using (var queueDeadline = CancellationTokenSource.CreateLinkedTokenSource(ct))
+            {
+                queueDeadline.CancelAfter(effectiveQueueTimeoutMs);
+                await _bulkhead.WaitAsync(queueDeadline.Token);
+            }
+            queueSw.Stop();
+            DocMindTelemetry.StepDurationMs.Record(queueSw.ElapsedMilliseconds, new KeyValuePair<string, object?>("step", "rerank_queue"));
+
+            phase = "http";
+            var httpSw = Stopwatch.StartNew();
+            using var httpDeadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            httpDeadline.CancelAfter(effectiveHttpTimeoutMs);
+            using var response = await SendUnderBulkheadAsync(client, request, httpDeadline.Token);
             response.EnsureSuccessStatusCode();
-            using var json = JsonDocument.Parse(await response.Content.ReadAsByteArrayAsync(deadline.Token));
+            using var json = JsonDocument.Parse(await response.Content.ReadAsByteArrayAsync(httpDeadline.Token));
+            httpSw.Stop();
+            DocMindTelemetry.StepDurationMs.Record(httpSw.ElapsedMilliseconds, new KeyValuePair<string, object?>("step", "rerank_http"));
             var rows = tei ? json.RootElement : json.RootElement.GetProperty("results");
             if (rows.GetArrayLength() > candidates.Count)
                 throw new InvalidDataException();
@@ -60,7 +79,7 @@ public sealed partial class HttpCrossEncoderReranker(IHttpClientFactory clients,
                 if ((uint)index >= candidates.Count || !double.IsFinite(score) || !scores.TryAdd(index, score))
                     throw new InvalidDataException();
             }
-            deadline.Token.ThrowIfCancellationRequested();
+            httpDeadline.Token.ThrowIfCancellationRequested();
             var topScore = scores.Count > 0 ? (double?)Math.Round(scores.Values.Max(), 6) : null;
             var rankedPairs = scores.OrderByDescending(p => p.Value).ThenBy(p => p.Key)
                 .Take(count)
@@ -84,7 +103,7 @@ public sealed partial class HttpCrossEncoderReranker(IHttpClientFactory clients,
             or OperationCanceledException or KeyNotFoundException or FormatException or InvalidDataException or TimeoutException)
         {
             ct.ThrowIfCancellationRequested();
-            var reason = ClassifyFallbackReason(ex);
+            var reason = ClassifyFallbackReason(ex, phase);
             activity?.SetTag("rerank.fallback", reason);
             DocMindTelemetry.RerankerFallback.Add(
                 1,
@@ -93,12 +112,27 @@ public sealed partial class HttpCrossEncoderReranker(IHttpClientFactory clients,
             logger?.LogWarning(
                 "Cross-encoder reranker fallback triggered (reason={Reason}, api={Api}, elapsedMs={ElapsedMs}, candidates={CandidateCount})",
                 reason, api, clock.ElapsedMilliseconds, candidates.Count);
-            return new(candidates.Take(count).ToArray(), clock.ElapsedMilliseconds, false, true);
+
+            var fallbackCandidates = candidates.Take(count).ToArray();
+            if (minScore is double threshold && double.IsFinite(threshold))
+            {
+                var floor = double.IsFinite(fallbackMinVectorScore) ? Math.Clamp(fallbackMinVectorScore, 0.0, 1.0) : 0.25;
+                var kept = fallbackCandidates
+                    .Where(c => c.LexicalScore > 0 || c.VectorScore >= floor)
+                    .ToArray();
+                return new(kept, clock.ElapsedMilliseconds, false, true,
+                    CutoffApplied: true,
+                    FilteredCount: fallbackCandidates.Length - kept.Length);
+            }
+
+            return new(fallbackCandidates, clock.ElapsedMilliseconds, false, true);
         }
     }
 
-    private static string ClassifyFallbackReason(Exception ex) => ex switch
+    private static string ClassifyFallbackReason(Exception ex, string phase) => ex switch
     {
+        OperationCanceledException or TimeoutException when phase == "queue" => "bulkhead_queue_timeout",
+        OperationCanceledException or TimeoutException when phase == "http" => "http_timeout",
         OperationCanceledException or TimeoutException => "timeout",
         HttpRequestException => "http_error",
         JsonException or InvalidDataException or FormatException or KeyNotFoundException => "invalid_response",

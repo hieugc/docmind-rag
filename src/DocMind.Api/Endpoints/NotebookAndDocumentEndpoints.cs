@@ -38,6 +38,26 @@ public static class NotebookAndDocumentEndpoints
             return Results.Created($"/api/notebooks/{notebook.Id}", notebook);
         });
 
+        app.MapPut("/api/notebooks/{id:guid}/agent-prompt", async (
+            Guid id,
+            UpdateNotebookAgentPromptRequest req,
+            IDocumentStore store,
+            CancellationToken ct) =>
+        {
+            try
+            {
+                var (normalized, hash) = PromptComposer.NormalizeAndHash(req.AgentPrompt);
+                var updated = await store.UpdateNotebookAgentPromptAsync(id, normalized, hash, ct);
+                return updated is null
+                    ? Results.NotFound()
+                    : Results.Ok(new { updated.Id, updated.AgentPrompt, updated.AgentPromptHash });
+            }
+            catch (InvalidOperationException ex)
+            {
+                return Results.BadRequest(new { error = ex.Message, code = "invalid_agent_prompt" });
+            }
+        }).RequireRateLimiting("rag-api");
+
         app.MapDelete("/api/notebooks/{id:guid}", async (Guid id, IDocumentStore store,
             IDurableIngestionStore durableStore, IOcrPageStorage pageStorage, IPdfStageStore stageStore,
             IObjectStorage objectStorage, StudioAudioCache audioCache,
@@ -61,19 +81,21 @@ public static class NotebookAndDocumentEndpoints
             foreach (var doc in docs)
                 await pageStorage.DeleteDocumentPagesAsync(doc.Id, ct);
 
-            foreach (var pair in docs.Select(d => (d.TenantId, d.ContentHash)).Distinct())
+            foreach (var pair in docs.Select(d => (d.TenantId, d.ContentHash, d.CacheOwnerKey)).Distinct())
             {
-                if (!await durableStore.HasContentHashReferenceAsync(pair.TenantId, pair.ContentHash, ct))
-                    await stageStore.DeleteContentStagesAsync(pair.TenantId, pair.ContentHash, ct);
+                if (!await durableStore.HasContentHashReferenceAsync(pair.TenantId, pair.ContentHash, ct, pair.CacheOwnerKey))
+                    await stageStore.DeleteContentStagesAsync(pair.TenantId, pair.ContentHash, ct, pair.CacheOwnerKey);
             }
 
             return Results.NoContent();
         });
 
-        app.MapGet("/api/documents", async (Guid? notebookId, IDocumentStore store, CancellationToken ct) =>
+        app.MapGet("/api/documents", async (Guid? notebookId, IDocumentStore store, ITenantPolicyStore? tenantPolicy, ITenantContext tenantCtx, CancellationToken ct) =>
         {
             var docs = await store.ListAsync(notebookId, ct);
             var jobs = await store.GetLatestJobsByDocumentIdsAsync(docs.Select(d => d.Id).ToArray(), ct);
+            var tenant = tenantPolicy is not null ? await tenantPolicy.GetTenantAsync(tenantCtx.TenantId, ct) : null;
+            var lowQualityAction = tenant?.LowOcrQualityAction ?? LowOcrQualityAction.ServeWithWarning;
             return Results.Ok(docs.Select(d =>
             {
                 jobs.TryGetValue(d.Id, out var job);
@@ -81,10 +103,17 @@ public static class NotebookAndDocumentEndpoints
                 {
                     d.Id,
                     d.NotebookId,
+                    d.OwnerUserId,
+                    visibility = d.Visibility.ToString(),
                     d.FileName,
                     d.ContentType,
                     d.FileSizeBytes,
                     status = d.Status.ToString(),
+                    lifecycleStatus = AccessOwnership.ComputeWireLifecycleStatus(d.Status, job?.Status, d.OcrQualityStatus, lowQualityAction),
+                    ocrQualityStatus = d.OcrQualityStatus.ToString(),
+                    d.OcrPipelineMode,
+                    d.NeedsReviewPageCount,
+                    d.RowVersion,
                     d.IsSelected,
                     d.IsActive,
                     d.Version,
@@ -303,8 +332,8 @@ public static class NotebookAndDocumentEndpoints
                 await pageStorage.DeleteDocumentPagesAsync(id, ct);
             }
 
-            if (existing is not null && !await durableStore.HasContentHashReferenceAsync(existing.TenantId, existing.ContentHash, ct))
-                await stageStore.DeleteContentStagesAsync(existing.TenantId, existing.ContentHash, ct);
+            if (existing is not null && !await durableStore.HasContentHashReferenceAsync(existing.TenantId, existing.ContentHash, ct, existing.CacheOwnerKey))
+                await stageStore.DeleteContentStagesAsync(existing.TenantId, existing.ContentHash, ct, existing.CacheOwnerKey);
             return Results.NoContent();
         });
 

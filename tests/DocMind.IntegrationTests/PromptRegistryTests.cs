@@ -126,8 +126,12 @@ public sealed class PromptRegistryTests
             var tenant = Guid.NewGuid();
             var existing = new EvalRun { TenantId = tenant, Provider = "Mock", ReportJson = """{"TotalQueries":1,"Cases":[]}""" };
             context.EvalRuns.Add(existing);
-            context.Notebooks.Add(new Notebook { TenantId = tenant, Title = "Existing" });
             await context.SaveChangesAsync();
+            // Insert legacy pre-multi-user notebook row using only the columns present at 20261222000600_AddDurableDocumentVersions.
+            await context.Database.ExecuteSqlInterpolatedAsync($"""
+                INSERT INTO notebooks ("Id", "TenantId", "Title", "CreatedAtUtc")
+                VALUES ({Guid.NewGuid()}, {tenant}, {"Existing"}, {DateTimeOffset.UtcNow})
+                """);
             context.ChangeTracker.Clear();
             await migrator.MigrateAsync();
             Assert.Equal(tenant, (await context.Notebooks.IgnoreQueryFilters().SingleAsync()).TenantId);

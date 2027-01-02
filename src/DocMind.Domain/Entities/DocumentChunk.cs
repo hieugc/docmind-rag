@@ -14,6 +14,7 @@ public sealed class DocumentChunk
     public bool IsOcr { get; set; }
     public double? OcrConfidence { get; set; }
     public bool NeedsReview { get; set; }
+    public long RowVersion { get; set; }
     public float[]? Embedding { get; set; }
     public KnowledgeDocument? Document { get; init; }
 }

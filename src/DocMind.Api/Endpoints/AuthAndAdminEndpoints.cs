@@ -353,12 +353,17 @@ public static class AuthAndAdminEndpoints
 
             var rawToken = $"dm_{Convert.ToHexStringLower(RandomNumberGenerator.GetBytes(16))}";
             var maxUploadBytes = Math.Clamp(apiOptions.Value.MaxUploadBytes, 1024L, 512L * 1024 * 1024);
+            var targetTenantId = req.TenantId is Guid explicitTenant && explicitTenant != Guid.Empty
+                ? explicitTenant
+                : Guid.NewGuid();
+            var role = Enum.IsDefined(req.Role) ? req.Role : AccountRole.Recruiter;
             var account = new ProvisionedAccount
             {
                 Label = req.Label.Trim(),
                 Email = normalizedEmail,
                 PasswordHash = passwordHash,
-                Role = AccountRole.Recruiter,
+                Role = role,
+                TenantId = targetTenantId,
                 InviteTokenHash = AuthTokenService.HashToken(rawToken),
                 MaxNotebooks = Math.Clamp(req.MaxNotebooks, 1, 50),
                 MaxDocuments = maxDocuments,
@@ -370,6 +375,8 @@ public static class AuthAndAdminEndpoints
                 ExpiresAtUtc = DateTimeOffset.UtcNow.AddHours(Math.Clamp(req.TtlHours, 1, 24 * 30))
             };
 
+            if (httpContext.RequestServices.GetService<ITenantPolicyStore>() is { } tenantStore)
+                await tenantStore.EnsureTenantAsync(account.TenantId, account.Label, ct);
             await store.SaveAccountAsync(account, ct);
 
             if (req.SeedSampleDocs)
@@ -377,22 +384,23 @@ public static class AuthAndAdminEndpoints
                 var sampleDir = EndpointHelpers.ResolveSampleDocsDirectory(env);
                 if (sampleDir is not null)
                 {
-                    var hadClaims = httpContext.Items.TryGetValue(AuthItemKeys.Claims, out var originalClaims);
-                    httpContext.Items[AuthItemKeys.Claims] = new AuthClaimPayload(account.Id, account.TenantId,
-                        account.Role.ToString(), account.Label, account.ExpiresAtUtc);
-                    try
+                    // Seed inside an isolated child DI scope instead of mutating HttpContext.Items in place.
+                    var scopeFactory = httpContext.RequestServices.GetRequiredService<IServiceScopeFactory>();
+                    await using var childScope = scopeFactory.CreateAsyncScope();
+                    var sp = childScope.ServiceProvider;
+                    sp.GetRequiredService<MutableTenantContext>().Set(
+                        account.TenantId,
+                        account.Id,
+                        account.Role.ToString(),
+                        isAuthenticated: true,
+                        ownerUserId: account.Id.ToString("D"));
+                    var scopedStore = sp.GetRequiredService<IDocumentStore>();
+                    var scopedIngestion = sp.GetRequiredService<DocumentIngestionService>();
+                    var nb = await scopedStore.EnsureDefaultNotebookAsync(ct);
+                    foreach (var path in Directory.GetFiles(sampleDir, "*.md"))
                     {
-                        var nb = await store.EnsureDefaultNotebookAsync(ct);
-                        foreach (var path in Directory.GetFiles(sampleDir, "*.md"))
-                        {
-                            await using var fs = File.OpenRead(path);
-                            await ingestion.IngestAsync(fs, Path.GetFileName(path), "text/markdown", fs.Length, nb.Id, ct);
-                        }
-                    }
-                    finally
-                    {
-                        if (hadClaims) httpContext.Items[AuthItemKeys.Claims] = originalClaims;
-                        else httpContext.Items.Remove(AuthItemKeys.Claims);
+                        await using var fs = File.OpenRead(path);
+                        await scopedIngestion.IngestAsync(fs, Path.GetFileName(path), "text/markdown", fs.Length, nb.Id, ct);
                     }
                 }
             }
@@ -401,6 +409,7 @@ public static class AuthAndAdminEndpoints
             {
                 account.Id,
                 account.Label,
+                role = account.Role.ToString(),
                 email = account.Email,
                 hasPassword = !string.IsNullOrEmpty(account.PasswordHash),
                 account.TenantId,
@@ -512,6 +521,71 @@ public static class AuthAndAdminEndpoints
             {
                 return Results.Conflict(new { error = ex.Message, code = "cannot_purge_protected_account" });
             }
+        });
+
+        app.MapGet("/api/admin/tenants/{tenantId:guid}", async (
+            Guid tenantId,
+            ITenantPolicyStore tenantStore,
+            CancellationToken ct) =>
+        {
+            var tenant = await tenantStore.GetTenantAsync(tenantId, ct);
+            return tenant is null ? Results.NotFound() : Results.Ok(tenant);
+        });
+
+        app.MapPut("/api/admin/tenants/{tenantId:guid}", async (
+            Guid tenantId,
+            UpdateTenantPolicyRequest req,
+            ITenantPolicyStore tenantStore,
+            IAdminAuditStore auditStore,
+            ITenantContext actor,
+            CancellationToken ct) =>
+        {
+            try
+            {
+                var existing = await tenantStore.EnsureTenantAsync(tenantId, req.Name, ct);
+                string? normalizedPrompt = existing.DefaultAgentPrompt;
+                if (req.DefaultAgentPrompt is not null)
+                    (normalizedPrompt, _) = PromptComposer.NormalizeAndHash(req.DefaultAgentPrompt);
+
+                var updated = await tenantStore.UpsertTenantAsync(new Tenant
+                {
+                    Id = tenantId,
+                    Name = string.IsNullOrWhiteSpace(req.Name) ? existing.Name : req.Name.Trim(),
+                    DefaultAgentPrompt = normalizedPrompt,
+                    LowOcrQualityAction = req.LowOcrQualityAction ?? existing.LowOcrQualityAction,
+                    RequireExplicitDocuments = req.RequireExplicitDocuments ?? existing.RequireExplicitDocuments,
+                    MaxDailySpendUsd = req.MaxDailySpendUsd ?? existing.MaxDailySpendUsd,
+                    MaxOcrCallsPerDay = req.MaxOcrCallsPerDay ?? existing.MaxOcrCallsPerDay,
+                    SigningKeyRef = req.SigningKeyRef is not null ? (string.IsNullOrWhiteSpace(req.SigningKeyRef) ? null : req.SigningKeyRef.Trim()) : existing.SigningKeyRef,
+                    CreatedAtUtc = existing.CreatedAtUtc
+                }, ct);
+
+                await auditStore.RecordAuditEventAsync(new AdminAuditEvent
+                {
+                    ActorAccountId = actor.AccountId,
+                    ActorLabel = actor.Role,
+                    TargetTenantId = tenantId,
+                    TargetOwnerUserId = AccessOwnership.SystemOwner,
+                    Action = "tenant_policy_updated"
+                }, ct);
+
+                return Results.Ok(updated);
+            }
+            catch (InvalidOperationException ex)
+            {
+                return Results.BadRequest(new { error = ex.Message, code = "invalid_tenant_policy" });
+            }
+        });
+
+        app.MapGet("/api/admin/audit-events", async (
+            Guid? tenantId,
+            Guid? documentId,
+            int? limit,
+            IAdminAuditStore auditStore,
+            CancellationToken ct) =>
+        {
+            var events = await auditStore.ListAuditEventsAsync(tenantId, documentId, limit ?? 100, ct);
+            return Results.Ok(events);
         });
     }
 

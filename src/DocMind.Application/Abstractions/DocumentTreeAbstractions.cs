@@ -12,9 +12,11 @@ public sealed record RetrievalScope(
     IReadOnlyList<Guid>? NodeIds)
 {
     public EvidenceFilter? Filter { get; init; }
+    public IReadOnlyDictionary<Guid, double>? SoftDocumentBoosts { get; init; }
 
     public bool Allows(KnowledgeDocument document)
         => document.Status == DocumentStatus.Indexed && document.IsActive
+            && document.OcrQualityStatus != OcrQualityStatus.Rejected
             && (!NotebookId.HasValue || document.NotebookId == NotebookId)
             && (DocumentIds is { Count: > 0 } ? DocumentIds.Contains(document.Id)
                 : DocumentId.HasValue ? document.Id == DocumentId : document.IsSelected);
@@ -24,7 +26,7 @@ public sealed record DocumentTreeSnapshot(
     KnowledgeDocument Document, IReadOnlyList<DocumentNode> Nodes, IReadOnlyList<DocumentChunk> Chunks,
     IReadOnlyList<SpreadsheetSheet>? RebuiltSheets = null);
 
-public sealed record PendingDocumentTree(Guid TenantId, Guid DocumentId);
+public sealed record PendingDocumentTree(Guid TenantId, Guid DocumentId, string OwnerUserId = AccessOwnership.SystemOwner);
 
 public sealed record RoutedDocumentScore(Guid DocumentId, double Score);
 

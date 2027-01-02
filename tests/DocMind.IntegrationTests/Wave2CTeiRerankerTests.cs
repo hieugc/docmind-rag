@@ -124,7 +124,7 @@ public sealed class Wave2CTeiRerankerTests
 
         var openAi = Assert.Single(caps.Providers, p => p.Provider == "OpenAI");
         Assert.Contains("gpt-6-luna", openAi.Models);
-        Assert.Contains("gpt-4.1-mini", openAi.Models);
+        Assert.DoesNotContain("gpt-4.1-mini", openAi.Models);
         Assert.DoesNotContain("gpt-4.1", openAi.Models);
 
         var gemini = Assert.Single(caps.Providers, p => p.Provider == "Gemini");

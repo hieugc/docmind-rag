@@ -86,7 +86,8 @@ public sealed partial class DocumentIngestionService
             TenantId = tenant, NotebookId = target, DocumentId = id,
             FileName = fileName, ContentType = contentType, ContentHash = hash, FileSizeBytes = fileSizeBytes,
             StagingPath = "", Status = IngestionJobStatus.Uploading, AccountId = tenantContext.AccountId,
-            StartStage = startStage.ToWireName()
+            StartStage = startStage.ToWireName(),
+            TraceParent = System.Diagnostics.Activity.Current?.Id
         };
         var reserved = await durableStore!.ReserveUploadAsync(
             doc, job, replacesDocumentId, maxLogicalDocuments, ct, reprocessOverride ?? reprocessHash is not null);
@@ -185,10 +186,11 @@ public sealed partial class DocumentIngestionService
             // Only invalidate requested downstream stages once before the first stage starts on this job,
             // so a reclaimed lease mid-run preserves newly written partial stage artifacts.
             if (string.IsNullOrEmpty(job.CurrentStage) && startStage != IngestionStage.Auto && stageStore is not null)
-                await stageStore.InvalidateFromStageAsync(tenant, job.ContentHash, startStage, ct);
+                await stageStore.InvalidateFromStageAsync(tenant, job.ContentHash, startStage, ct, document.CacheOwnerKey);
 
             var indexed = await BuildIndexedDocumentAsync(parser, spool, job.FileName, job.ContentType, job.FileSizeBytes,
-                job.ContentHash, job.NotebookId, tenant, document.Id, job.AccountId, ct, lease.LeaseId, checkpoints, stageContext);
+                job.ContentHash, job.NotebookId, tenant, document.Id, job.AccountId, ct, lease.LeaseId,
+                document.CacheOwnerKey, checkpoints, stageContext);
             indexed.OriginalObjectKey = original;
             if (await durableStore.FinalizeAsync(lease, indexed, ct))
             {

@@ -21,10 +21,13 @@ public static class DocumentTreeEndpoints
 
         routes.MapPost("/api/documents/{id:guid}/rebuild-tree", async (
             Guid id, HttpRequest request, IDocumentTreeStore store, DocumentIngestionService ingestion,
-            IObjectStorage objects, IQuotaService quota, IOptions<IngestionOptions> options, CancellationToken ct) =>
+            IObjectStorage objects, IQuotaService quota, IOptions<IngestionOptions> options, ITenantContext tenantCtx, CancellationToken ct) =>
         {
             var snapshot = await store.GetTreeAsync(id, ct);
             if (snapshot is null) return Results.NotFound();
+            if (!tenantCtx.IsAdmin && (snapshot.Document.Visibility == DocumentVisibility.TenantShared
+                || snapshot.Document.OwnerUserId != tenantCtx.GetOwnerUserId()))
+                return Results.Forbid();
             if (snapshot.Document.Status != DocumentStatus.Indexed)
                 return Results.Conflict(new { code = "document_not_indexed" });
 

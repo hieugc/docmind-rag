@@ -43,6 +43,11 @@ export interface AdminInspectedDocumentSummary {
   stages?: PdfStageSummary | null;
   isWorkspaceDeleted?: boolean;
   deletedFromWorkspaceAtUtc?: string | null;
+  ownerUserId?: string;
+  ocrQualityStatus?: string;
+  needsReviewPageCount?: number;
+  ocrPipelineMode?: string | null;
+  rowVersion?: number;
 }
 
 export interface AdminInspectorListResponse {
@@ -282,8 +287,20 @@ export interface AdminInspectorChunk {
   isOcr: boolean;
   ocrConfidence?: number | null;
   needsReview: boolean;
+  rowVersion?: number;
   sourceMeta?: AdminSourceMeta | null;
 }
+
+export const OCR_ERROR_CATEGORIES = [
+  { value: "", label: "Category (optional)" },
+  { value: "digit_strikethrough", label: "Digit / Strikethrough" },
+  { value: "missing_margin", label: "Missing Margin / Footnote" },
+  { value: "table_misaligned", label: "Table Misaligned" },
+  { value: "formula_error", label: "Formula / LaTeX" },
+  { value: "language_diacritic", label: "Diacritic / Language" },
+  { value: "truncation", label: "Output Truncation" },
+  { value: "other", label: "Other" },
+] as const;
 
 export interface AdminInspectorPageResponse {
   document: AdminInspectedDocumentSummary & {

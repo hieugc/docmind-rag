@@ -3,6 +3,12 @@ using DocMind.Domain.Models;
 
 namespace DocMind.Application.Abstractions;
 
+public enum AccessScopeMode
+{
+    SelfOnly = 0,
+    AdminRepair = 1
+}
+
 public interface ITenantContext
 {
     Guid TenantId { get; }
@@ -10,6 +16,63 @@ public interface ITenantContext
     string Role { get; }
     bool IsAdmin { get; }
     bool IsAuthenticated { get; }
+}
+
+public interface IAccessContext : ITenantContext
+{
+    string OwnerUserId { get; }
+    AccessScopeMode ScopeMode { get; }
+}
+
+public static class TenantContextExtensions
+{
+    public static string GetOwnerUserId(this ITenantContext context)
+        => context is IAccessContext access
+            ? access.OwnerUserId
+            : AccessOwnership.NormalizeOwner(context.AccountId?.ToString("D"));
+
+    public static AccessScopeMode GetScopeMode(this ITenantContext context)
+        => context is IAccessContext access ? access.ScopeMode : AccessScopeMode.SelfOnly;
+}
+
+public sealed class ConcurrencyConflictException(string message) : InvalidOperationException(message);
+
+public interface ITenantPolicyStore
+{
+    Task<Tenant?> GetTenantAsync(Guid tenantId, CancellationToken ct = default);
+    Task<Tenant> EnsureTenantAsync(Guid tenantId, string? defaultName = null, CancellationToken ct = default);
+    Task<Tenant> UpsertTenantAsync(Tenant tenant, CancellationToken ct = default);
+}
+
+public interface IAdminAuditStore
+{
+    Task RecordAuditEventAsync(AdminAuditEvent auditEvent, CancellationToken ct = default);
+    Task<IReadOnlyList<AdminAuditEvent>> ListAuditEventsAsync(Guid? targetTenantId = null, Guid? documentId = null, int limit = 100, CancellationToken ct = default);
+}
+
+public interface IOcrCorrectionStore
+{
+    Task RecordCorrectionAsync(OcrCorrection correction, CancellationToken ct = default);
+    Task<IReadOnlyList<OcrCorrection>> ListCorrectionsAsync(Guid? tenantId = null, Guid? documentId = null, int limit = 100, CancellationToken ct = default);
+}
+
+public sealed record AdminRepairTarget(
+    Guid TenantId,
+    string OwnerUserId,
+    Guid? DocumentId,
+    Guid? ActorAccountId,
+    string ActorLabel,
+    string Action,
+    string? Reason = null);
+
+public interface IAdminDocumentAccess
+{
+    Task<TResult> RunInTargetScopeAsync<TResult>(
+        AdminRepairTarget target,
+        Func<IServiceProvider, CancellationToken, Task<TResult>> action,
+        CancellationToken ct = default,
+        string? beforeHash = null,
+        Func<TResult, string?>? afterHashSelector = null);
 }
 
 public sealed record QuotaCheckResult(
@@ -53,6 +116,7 @@ public sealed record OcrResult(string MarkdownText, double Confidence, string? W
     public bool AmountVerified { get; init; }
     public bool ForceNeedsReview { get; init; }
     public string? ValidationWarning { get; init; }
+    public bool IsTruncated { get; init; }
 }
 
 public interface IOcrService
@@ -158,6 +222,13 @@ public interface IDocumentStore
     Task<RetrievalResult?> GetScopedCitationAsync(Guid chunkId, CancellationToken ct = default)
         => Task.FromResult<RetrievalResult?>(null);
     Task<Services.EmbeddingContext?> GetEmbeddingContextAsync(Guid chunkId, CancellationToken ct = default);
+    Task<Notebook?> UpdateNotebookAgentPromptAsync(
+        Guid notebookId,
+        string? agentPrompt,
+        string? agentPromptHash,
+        CancellationToken ct = default)
+        => Task.FromResult<Notebook?>(null);
+
     Task<DocumentChunk?> UpdateChunkAsync(
         Guid chunkId,
         string content,
@@ -165,6 +236,29 @@ public interface IDocumentStore
         int tokenEstimate,
         bool needsReview,
         CancellationToken ct = default);
+
+    Task<DocumentChunk?> UpdateChunkWithCorrectionAsync(
+        Guid chunkId,
+        string content,
+        float[] embedding,
+        int tokenEstimate,
+        bool needsReview,
+        long? expectedRowVersion,
+        string? errorCategory,
+        Guid? actorAccountId,
+        string? ocrProvider = null,
+        string? ocrModel = null,
+        string? promptHash = null,
+        CancellationToken ct = default)
+        => UpdateChunkAsync(chunkId, content, embedding, tokenEstimate, needsReview, ct);
+
+    Task<KnowledgeDocument?> UpdateDocumentQualityStatusAsync(
+        Guid documentId,
+        OcrQualityStatus qualityStatus,
+        int? needsReviewPageCount = null,
+        string? qualityIssuesJson = null,
+        CancellationToken ct = default)
+        => Task.FromResult<KnowledgeDocument?>(null);
 
     Task SaveJobAsync(IngestionJob job, CancellationToken ct = default);
     Task<IngestionJob?> GetJobAsync(Guid jobId, CancellationToken ct = default);
@@ -225,7 +319,8 @@ public sealed record AccountDataPurgeResult(
     int DeletedNotebooks,
     int DeletedSessions,
     IReadOnlyList<Guid> PurgedDocumentIds,
-    bool Revoked);
+    bool Revoked,
+    bool SoleTenantOwner = true);
 
 public sealed class ProtectedAccountPurgeException(Guid accountId)
     : InvalidOperationException($"Account {accountId} is protected and cannot be purged.");

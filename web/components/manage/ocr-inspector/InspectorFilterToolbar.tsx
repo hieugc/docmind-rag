@@ -1,7 +1,7 @@
 "use client";
 
 import Link from "next/link";
-import { ChevronLeft, ChevronRight, History, RefreshCw, RotateCcw, Trash2 } from "lucide-react";
+import { Check, ChevronLeft, ChevronRight, History, RefreshCw, RotateCcw, Trash2, XCircle } from "lucide-react";
 import { REPROCESS_STAGE_OPTIONS } from "../PipelineStagePills";
 import type {
   AdminInspectedDocumentSummary,
@@ -18,6 +18,7 @@ interface InspectorFilterToolbarProps {
   tenantFilter: string;
   notebookFilter: string;
   statusFilter: string;
+  needsReviewOnly: boolean;
   selectedDocId: string;
   availablePages: number[];
   pageNumber: number;
@@ -28,11 +29,14 @@ interface InspectorFilterToolbarProps {
   onTenantFilterChange: (value: string) => void;
   onNotebookFilterChange: (value: string) => void;
   onStatusFilterChange: (value: string) => void;
+  onNeedsReviewOnlyChange: (value: boolean) => void;
   onSelectDoc: (docId: string) => void;
   onPageChange: (page: number) => void;
   onReprocessStageChange: (stage: IngestionStageName) => void;
   onReprocess: () => void;
   onReOcrPage: () => void;
+  onApproveDoc: () => void;
+  onRejectDoc: () => void;
   onPurge: () => void;
 }
 
@@ -45,6 +49,7 @@ export function InspectorFilterToolbar({
   tenantFilter,
   notebookFilter,
   statusFilter,
+  needsReviewOnly,
   selectedDocId,
   availablePages,
   pageNumber,
@@ -55,11 +60,14 @@ export function InspectorFilterToolbar({
   onTenantFilterChange,
   onNotebookFilterChange,
   onStatusFilterChange,
+  onNeedsReviewOnlyChange,
   onSelectDoc,
   onPageChange,
   onReprocessStageChange,
   onReprocess,
   onReOcrPage,
+  onApproveDoc,
+  onRejectDoc,
   onPurge,
 }: InspectorFilterToolbarProps) {
   const currentIdx = availablePages.indexOf(pageNumber);
@@ -106,6 +114,16 @@ export function InspectorFilterToolbar({
           <option value="Processing">Processing</option>
         </select>
 
+        <label className="inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-md border border-ws-line bg-background px-2.5 text-xs text-foreground">
+          <input
+            type="checkbox"
+            checked={needsReviewOnly}
+            onChange={(e) => onNeedsReviewOnlyChange(e.target.checked)}
+            className="size-3.5 accent-amber-500"
+          />
+          <span>Needs Review</span>
+        </label>
+
         <div className="flex min-w-0 max-w-full items-center gap-1.5">
           <select
             aria-label="Select document"
@@ -129,6 +147,20 @@ export function InspectorFilterToolbar({
               }`}
             >
               {selectedDoc.jobStatus ?? selectedDoc.documentStatus}
+            </span>
+          )}
+          {selectedDoc?.ocrQualityStatus && selectedDoc.ocrQualityStatus !== "NotApplicable" && (
+            <span
+              className={`shrink-0 rounded px-2 py-0.5 text-[11px] font-medium ${
+                selectedDoc.ocrQualityStatus === "Rejected"
+                  ? "bg-rose-500/15 text-tone-rose"
+                  : selectedDoc.ocrQualityStatus === "NeedsReview"
+                    ? "bg-amber-500/15 text-tone-amber"
+                    : "bg-emerald-500/15 text-tone-emerald"
+              }`}
+            >
+              {selectedDoc.ocrQualityStatus}
+              {selectedDoc.ocrPipelineMode ? ` · ${selectedDoc.ocrPipelineMode}` : ""}
             </span>
           )}
           {isWorkspaceDeleted && (
@@ -205,6 +237,28 @@ export function InspectorFilterToolbar({
         >
           <RefreshCw className={`size-3.5 ${workingAction === "reocr" ? "animate-spin" : ""}`} />
           Re-OCR Page
+        </button>
+
+        <button
+          type="button"
+          disabled={!selectedDocId || workingAction !== null || Boolean(isWorkspaceDeleted)}
+          onClick={onApproveDoc}
+          title="Approve OCR quality as-is (marks Verified and searchable)"
+          className="dm-button hover:border-emerald-500/40 hover:bg-emerald-500/10 hover:text-tone-emerald disabled:opacity-45"
+        >
+          <Check className="size-3.5" />
+          Approve
+        </button>
+
+        <button
+          type="button"
+          disabled={!selectedDocId || workingAction !== null || Boolean(isWorkspaceDeleted)}
+          onClick={onRejectDoc}
+          title="Reject OCR output (excludes document from retrieval)"
+          className="dm-button hover:border-rose-500/40 hover:bg-rose-500/10 hover:text-tone-rose disabled:opacity-45"
+        >
+          <XCircle className="size-3.5" />
+          Reject
         </button>
 
         <button

@@ -30,4 +30,22 @@ public static class DocMindTelemetry
 
     public static readonly Histogram<double> GenerationDurationMs =
         Meter.CreateHistogram<double>("docmind.chat.generation_ms", "ms");
+
+    public static readonly Histogram<double> StepDurationMs =
+        Meter.CreateHistogram<double>("docmind.step.duration_ms", "ms");
+
+    public static readonly Counter<long> AiTokens =
+        Meter.CreateCounter<long>("docmind.ai.tokens");
+
+    public static readonly Counter<long> PlannerFallback =
+        Meter.CreateCounter<long>("docmind.planner.fallback");
+
+    public static readonly Counter<long> OcrValidationFailure =
+        Meter.CreateCounter<long>("docmind.ocr.validation_failure");
+
+    public static readonly Counter<long> OcrEscalation =
+        Meter.CreateCounter<long>("docmind.ocr.escalation");
+
+    public static readonly UpDownCounter<long> IngestionQueueDepth =
+        Meter.CreateUpDownCounter<long>("docmind.ingestion.queue_depth");
 }

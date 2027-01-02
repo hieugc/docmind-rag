@@ -86,7 +86,7 @@ builder.Services.AddCors(options =>
         policy.WithOrigins(allowedOrigins)
             .AllowAnyHeader()
             .AllowAnyMethod()
-            .WithExposedHeaders("Accept-Ranges", "Content-Range", "Content-Disposition")
+            .WithExposedHeaders("Accept-Ranges", "Content-Range", "Content-Disposition", "ETag")
             .AllowCredentials());
 });
 
@@ -95,10 +95,13 @@ builder.Services.AddRateLimiter(options =>
     options.RejectionStatusCode = StatusCodes.Status429TooManyRequests;
     options.AddPolicy("rag-api", httpContext =>
     {
-        var tenant = httpContext.RequestServices.GetService<ITenantContext>()?.TenantId.ToString()
+        var tenantCtx = httpContext.RequestServices.GetService<ITenantContext>();
+        var tenantId = tenantCtx?.TenantId.ToString("D")
             ?? httpContext.Connection.RemoteIpAddress?.ToString()
             ?? "anon";
-        return RateLimitPartition.GetSlidingWindowLimiter(tenant, _ => new SlidingWindowRateLimiterOptions
+        var owner = tenantCtx?.GetOwnerUserId() ?? "anon";
+        var perUserKey = $"{tenantId}:{owner}";
+        return RateLimitPartition.GetSlidingWindowLimiter(perUserKey, _ => new SlidingWindowRateLimiterOptions
         {
             PermitLimit = ragPermitsPerMin,
             Window = TimeSpan.FromMinutes(1),
@@ -232,10 +235,25 @@ var preAuthIpLimiter = PartitionedRateLimiter.Create<HttpContext, string>(contex
         QueueLimit = 0
     });
 });
+var tenantAggregateLimiter = PartitionedRateLimiter.Create<HttpContext, string>(context =>
+{
+    var tenantId = context.RequestServices.GetService<ITenantContext>()?.TenantId.ToString("D")
+        ?? context.Connection.RemoteIpAddress?.ToString()
+        ?? "anon";
+    var tenantCeiling = Math.Max(ragPermitsPerMin, ragPermitsPerMin * 3);
+    return RateLimitPartition.GetSlidingWindowLimiter($"tenant-agg:{tenantId}", _ => new SlidingWindowRateLimiterOptions
+    {
+        PermitLimit = tenantCeiling,
+        Window = TimeSpan.FromMinutes(1),
+        SegmentsPerWindow = 4,
+        QueueLimit = 0
+    });
+});
 app.Lifetime.ApplicationStopping.Register(() =>
 {
     preAuthAdminKeyLimiter.Dispose();
     preAuthIpLimiter.Dispose();
+    tenantAggregateLimiter.Dispose();
 });
 
 app.Use(async (context, next) =>
@@ -269,6 +287,24 @@ app.Use(async (context, next) =>
 
 app.UseCors();
 app.UseTenantAuth();
+app.Use(async (context, next) =>
+{
+    var path = context.Request.Path.Value ?? string.Empty;
+    if (path.StartsWith("/api/", StringComparison.OrdinalIgnoreCase)
+        && !HttpMethods.IsGet(context.Request.Method)
+        && !HttpMethods.IsHead(context.Request.Method)
+        && !path.Equals("/api/auth/logout", StringComparison.OrdinalIgnoreCase))
+    {
+        using var lease = tenantAggregateLimiter.AttemptAcquire(context, 1);
+        if (!lease.IsAcquired)
+        {
+            context.Response.StatusCode = StatusCodes.Status429TooManyRequests;
+            await context.Response.WriteAsJsonAsync(new { error = "Tenant aggregate rate limit exceeded.", code = "tenant_rate_limited" }, context.RequestAborted);
+            return;
+        }
+    }
+    await next();
+});
 app.UseRateLimiter();
 
 if (app.Environment.IsDevelopment() || app.Configuration.GetValue<bool>("OpenApi:Enabled"))

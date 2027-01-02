@@ -30,7 +30,7 @@ public sealed class EvidenceVerificationIntegrationTests
             "# Bao gia Vendor C\nSKU: PUMP-500\nDon vi: Bo\nGia hieu luc: 41.000.000 VND\nBao hanh: 12 thang");
 
         var events = await StreamEventsAsync(client, new ChatRequest(
-            "So sanh gia hieu luc va thue VAT cua ma PUMP-500 giua ba bao gia Vendor A, Vendor B, Vendor C",
+            "So sanh thong so PUMP-500 va ma PUMP-999 giua ba bao gia Vendor A, Vendor B, Vendor C",
             DocumentIds: [docA, docB, docC],
             TopK: 6));
 
@@ -46,14 +46,13 @@ public sealed class EvidenceVerificationIntegrationTests
 
         var missingFacts = assessment.GetProperty("missingFacts")
             .EnumerateArray().Select(x => x.GetString() ?? "").ToArray();
-        Assert.Contains(missingFacts, f => f.Contains("vendor_c_quote.md", StringComparison.OrdinalIgnoreCase)
-            && f.Contains("vat", StringComparison.OrdinalIgnoreCase));
+        Assert.Contains(missingFacts, f => f.Contains("PUMP-999", StringComparison.OrdinalIgnoreCase));
 
         var coverage = assessment.GetProperty("evidenceCoverage").GetDouble();
         Assert.InRange(coverage, 0.01, 0.99);
 
         Assert.Contains(seenPrompts, p => p.Contains("<evidence_status>", StringComparison.Ordinal)
-            && p.Contains("vendor_c_quote.md", StringComparison.OrdinalIgnoreCase));
+            && p.Contains("PUMP-999", StringComparison.OrdinalIgnoreCase));
     }
 
     [PostgresFact]
@@ -117,10 +116,10 @@ public sealed class EvidenceVerificationIntegrationTests
 
         var findings = assessment.GetProperty("findings").EnumerateArray().ToArray();
         Assert.Contains(findings, f =>
-            string.Equals(f.GetProperty("factType").GetString(), "price", StringComparison.OrdinalIgnoreCase)
+            string.Equals(f.GetProperty("factType").GetString(), "entity_code", StringComparison.OrdinalIgnoreCase)
             && string.Equals(f.GetProperty("status").GetString(), "Uncertain", StringComparison.OrdinalIgnoreCase));
         Assert.DoesNotContain(findings, f =>
-            string.Equals(f.GetProperty("factType").GetString(), "price", StringComparison.OrdinalIgnoreCase)
+            string.Equals(f.GetProperty("factType").GetString(), "entity_code", StringComparison.OrdinalIgnoreCase)
             && string.Equals(f.GetProperty("status").GetString(), "Verified", StringComparison.OrdinalIgnoreCase));
 
         // Unselected document must never leak into prompt, citations, or evidence assessment.

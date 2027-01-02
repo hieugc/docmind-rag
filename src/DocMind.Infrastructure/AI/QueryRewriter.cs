@@ -57,11 +57,12 @@ public sealed partial class QueryRewriter(
                 ct.ThrowIfCancellationRequested();
                 try
                 {
+                    using var stepScope = AiStepTelemetryScope.Push("query.rewrite");
                     var response = await chat.GetResponseAsync(
                     [
                         new ChatMessage(ChatRole.System, policy.Body),
                         new ChatMessage(ChatRole.User, prompt)
-                    ], new ChatOptions { MaxOutputTokens = Math.Clamp(ragPolicy?.QueryRewriteMaxOutputTokens ?? 250, 32, 4096), ResponseFormat = ChatResponseFormat.Json }, deadline.Token);
+                    ], new ChatOptions { MaxOutputTokens = Math.Clamp(ragPolicy?.QueryRewriteMaxOutputTokens ?? 512, 32, 4096), ResponseFormat = ChatResponseFormat.Json }, deadline.Token);
                     ct.ThrowIfCancellationRequested();
                     if (LlmJsonExtractor.TryExtractObject(response.Text) is { } json)
                     {

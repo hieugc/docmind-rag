@@ -7,6 +7,7 @@ using Microsoft.Extensions.AI;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 
 namespace DocMind.Infrastructure.Persistence;
@@ -23,7 +24,8 @@ public sealed class PostgresSystemSettingsProvider(
     IOptions<ChatModelOptions>? chatOptions = null,
     IOptions<ProvidersOptions>? providersOptions = null,
     IOptions<RagOptions>? ragOptions = null,
-    IAiProviderCatalog? providerCatalog = null) : ISystemSettingsProvider
+    IAiProviderCatalog? providerCatalog = null,
+    ILogger<PostgresSystemSettingsProvider>? logger = null) : ISystemSettingsProvider
 {
     private static readonly TimeSpan CacheTtl = TimeSpan.FromSeconds(5);
 
@@ -272,6 +274,15 @@ public sealed class PostgresSystemSettingsProvider(
 
     public void Invalidate() => Volatile.Write(ref _cache, null);
 
+    private string? RemapWithWarning(string field, string? model, string? provider)
+    {
+        if (!DeprecatedModelRemapper.IsDeprecated(model))
+            return model;
+        var remapped = DeprecatedModelRemapper.Remap(model, provider);
+        logger?.LogWarning("Deprecated {Field} '{OldModel}' remapped to '{NewModel}'.", field, model, remapped);
+        return remapped;
+    }
+
     private async Task<CachedOverrides> LoadCachedAsync(CancellationToken ct)
     {
         var existing = Volatile.Read(ref _cache);
@@ -298,6 +309,8 @@ public sealed class PostgresSystemSettingsProvider(
 
             var row = await db.SystemSettings.AsNoTracking()
                 .FirstOrDefaultAsync(x => x.Id == SystemSettings.SingletonId, ct);
+            var remappedOcrModel = RemapWithWarning("OcrModel", row?.OcrModel, row?.OcrProvider);
+            var remappedChatModel = RemapWithWarning("ChatModel", row?.ChatModel, row?.ChatProvider);
             var overrides = row is null
                 ? new SystemSettingsOverrides()
                 : new SystemSettingsOverrides(
@@ -316,9 +329,9 @@ public sealed class PostgresSystemSettingsProvider(
                     row.MaxDiagnosticsBytes,
                     row.DefaultMaxDocumentsPerAccount,
                     row.OcrProvider,
-                    row.OcrModel,
+                    remappedOcrModel,
                     row.ChatProvider,
-                    row.ChatModel,
+                    remappedChatModel,
                     row.ChatContextWindowTokens,
                     row.ChatMaxOutputTokens,
                     row.FullContextMaxTokens,

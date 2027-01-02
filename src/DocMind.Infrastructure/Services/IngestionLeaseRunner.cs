@@ -14,7 +14,7 @@ internal sealed class IngestionLeaseRunner(
     public async Task RunAsync(IngestionLease lease, CancellationToken ct)
     {
         using var processing = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        using var context = CreateTenantScope(lease.TenantId);
+        using var context = CreateTenantScope(lease.TenantId, lease.OwnerUserId);
         var renewal = RenewWhileRunningAsync(lease, processing);
         try
         {
@@ -42,7 +42,7 @@ internal sealed class IngestionLeaseRunner(
             try
             {
                 await Task.Delay(interval, processing.Token);
-                using var scope = CreateTenantScope(lease.TenantId);
+                using var scope = CreateTenantScope(lease.TenantId, lease.OwnerUserId);
                 var store = scope.ServiceProvider.GetRequiredService<IDurableIngestionStore>();
                 if (await store.RenewAsync(lease, lifetime, processing.Token))
                 {
@@ -71,10 +71,11 @@ internal sealed class IngestionLeaseRunner(
         }
     }
 
-    private IServiceScope CreateTenantScope(Guid tenant)
+    private IServiceScope CreateTenantScope(Guid tenant, string ownerUserId)
     {
         var scope = scopes.CreateScope();
-        scope.ServiceProvider.GetRequiredService<MutableTenantContext>().Set(tenant, null, "System", true);
+        scope.ServiceProvider.GetRequiredService<MutableTenantContext>()
+            .Set(tenant, null, "System", true, ownerUserId: ownerUserId);
         return scope;
     }
 }

@@ -109,6 +109,11 @@ public sealed partial class PostgresDocumentStore
                   AND "DeletedFromWorkspaceAtUtc" IS NULL
                   AND "SummaryAttempts" < {maxSummaryAttempts}
                   AND ("SummaryLockedUntilUtc" IS NULL OR "SummaryLockedUntilUtc" <= clock_timestamp())
+                  AND NOT EXISTS (
+                      SELECT 1 FROM ingestion_jobs j
+                      WHERE j."TenantId" = documents."TenantId"
+                        AND j."Status" IN ({(int)IngestionJobStatus.Queued}, {(int)IngestionJobStatus.Processing})
+                  )
                 ORDER BY "CreatedAtUtc", "Id"
                 LIMIT 16
                 FOR UPDATE SKIP LOCKED
@@ -118,7 +123,7 @@ public sealed partial class PostgresDocumentStore
                 "SummaryLockedUntilUtc" = clock_timestamp() + interval '5 minutes'
             FROM candidate
             WHERE d."Id" = candidate."Id"
-            RETURNING d."TenantId", d."Id" AS "DocumentId"
+            RETURNING d."TenantId", d."Id" AS "DocumentId", d."OwnerUserId"
             """).ToListAsync(ct);
         return claimed;
     }
@@ -328,7 +333,13 @@ public sealed partial class PostgresDocumentStore
 
     private IQueryable<KnowledgeDocument> ScopedDocuments(RetrievalScope scope)
     {
-        var query = db.Documents.AsNoTracking().Where(doc => doc.Status == DocumentStatus.Indexed && doc.IsActive && doc.DeletedFromWorkspaceAtUtc == null);
+        var query = db.Documents.AsNoTracking().Where(doc =>
+            doc.Status == DocumentStatus.Indexed
+            && doc.IsActive
+            && doc.DeletedFromWorkspaceAtUtc == null
+            && doc.OcrQualityStatus != OcrQualityStatus.Rejected
+            && (doc.OcrQualityStatus != OcrQualityStatus.NeedsReview
+                || !db.Tenants.Any(t => t.Id == doc.TenantId && t.LowOcrQualityAction == LowOcrQualityAction.HoldForAdminReview)));
         if (scope.Filter is { } filter) query = FilterDocuments(query, filter);
         if (scope.NotebookId is Guid notebookId) query = query.Where(doc => doc.NotebookId == notebookId);
         if (scope.DocumentIds is { Count: > 0 } documents) return query.Where(doc => documents.Contains(doc.Id));
@@ -368,6 +379,7 @@ public sealed partial class PostgresDocumentStore
         IsOcr = chunk.IsOcr,
         OcrConfidence = chunk.OcrConfidence,
         NeedsReview = chunk.NeedsReview,
+        RowVersion = chunk.RowVersion,
         Embedding = chunk.Embedding?.ToArray()
     };
 

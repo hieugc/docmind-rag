@@ -11,7 +11,8 @@ public sealed partial class PostgresDocumentStore
         Guid? tenantId,
         Guid? notebookId,
         string? status,
-        CancellationToken ct = default)
+        CancellationToken ct = default,
+        bool? needsReview = null)
     {
         var notebooks = await db.Notebooks.IgnoreQueryFilters().AsNoTracking()
             .OrderByDescending(n => n.CreatedAtUtc)
@@ -23,6 +24,13 @@ public sealed partial class PostgresDocumentStore
         var docsQuery = db.Documents.IgnoreQueryFilters().AsNoTracking();
         if (tenantId.HasValue) docsQuery = docsQuery.Where(d => d.TenantId == tenantId.Value);
         if (notebookId.HasValue) docsQuery = docsQuery.Where(d => d.NotebookId == notebookId.Value);
+        if (needsReview == true)
+        {
+            docsQuery = docsQuery.Where(d =>
+                d.OcrQualityStatus == OcrQualityStatus.NeedsReview
+                || d.NeedsReviewPageCount > 0
+                || db.Chunks.IgnoreQueryFilters().Any(c => c.DocumentId == d.Id && c.NeedsReview));
+        }
         if (!string.IsNullOrWhiteSpace(status))
         {
             var trimmedStatus = status.Trim();
@@ -47,8 +55,10 @@ public sealed partial class PostgresDocumentStore
         var limit = settingsProvider is not null
             ? Math.Clamp((await settingsProvider.GetCurrentAsync(ct)).InspectorListLimit, 1, 1000)
             : 200;
-        var docs = await docsQuery
-            .OrderByDescending(d => d.CreatedAtUtc)
+        var orderedQuery = needsReview == true
+            ? docsQuery.OrderByDescending(d => d.NeedsReviewPageCount).ThenByDescending(d => d.CreatedAtUtc)
+            : docsQuery.OrderByDescending(d => d.CreatedAtUtc);
+        var docs = await orderedQuery
             .Take(limit)
             .ToListAsync(ct);
 
@@ -111,7 +121,12 @@ public sealed partial class PostgresDocumentStore
                 job?.CurrentStage,
                 job?.StageProgressJson,
                 d.DeletedFromWorkspaceAtUtc.HasValue,
-                d.DeletedFromWorkspaceAtUtc));
+                d.DeletedFromWorkspaceAtUtc,
+                d.OwnerUserId,
+                d.OcrQualityStatus.ToString(),
+                d.NeedsReviewPageCount,
+                d.OcrPipelineMode,
+                d.RowVersion));
         }
 
         return new AdminInspectorFilterData(tenantIds, notebookOptions, summaries);
@@ -150,7 +165,8 @@ public sealed partial class PostgresDocumentStore
                 TokenEstimate = c.TokenEstimate,
                 IsOcr = c.IsOcr,
                 OcrConfidence = c.OcrConfidence,
-                NeedsReview = c.NeedsReview
+                NeedsReview = c.NeedsReview,
+                RowVersion = c.RowVersion
             })
             .ToListAsync(ct);
 

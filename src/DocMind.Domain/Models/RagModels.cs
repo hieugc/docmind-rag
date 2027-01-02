@@ -49,7 +49,31 @@ public sealed record Citation(
     double? LexicalScore = null,
     double? RerankScore = null);
 
-public sealed record UpdateChunkRequest(string Content, bool MarkReviewed = true);
+public sealed record UpdateChunkRequest(
+    string Content,
+    bool MarkReviewed = true,
+    string? ErrorCategory = null,
+    string? Reason = null);
+
+public sealed record UpdateNotebookAgentPromptRequest(string? AgentPrompt);
+
+public sealed record UpdateTenantPolicyRequest(
+    string? Name = null,
+    string? DefaultAgentPrompt = null,
+    LowOcrQualityAction? LowOcrQualityAction = null,
+    bool? RequireExplicitDocuments = null,
+    decimal? MaxDailySpendUsd = null,
+    int? MaxOcrCallsPerDay = null,
+    string? SigningKeyRef = null);
+
+public sealed record AdminDocumentQualityActionRequest(string? Reason = null);
+
+public sealed record DocumentDiagnostic(
+    Guid DocumentId,
+    string FileName,
+    string LifecycleStatus,
+    string OcrQualityStatus,
+    string? Reason = null);
 
 public sealed record ChatTurn(string Role, string Content);
 
@@ -62,7 +86,8 @@ public sealed record ChatRequest(
     IReadOnlyList<Guid>? DocumentIds = null,
     Guid? SessionId = null,
     IReadOnlyList<Guid>? SelectedNodeIds = null,
-    RetrievalMode? RetrievalMode = null);
+    RetrievalMode? RetrievalMode = null,
+    string? Scope = null);
 
 public sealed record TruncatedSourceNotice(
     Guid DocumentId,
@@ -94,7 +119,14 @@ public sealed record RetrievalMetrics(
     string? RetrievalMode = null,
     int RetrievalRounds = 1,
     int ToolCallsExecuted = 0,
-    string? SupplementaryStopReason = null);
+    string? SupplementaryStopReason = null,
+    long? PlannerMs = null,
+    long? RewriteMs = null,
+    long? TableQueryMs = null,
+    long? RerankQueueMs = null,
+    long? InputTokens = null,
+    long? OutputTokens = null,
+    string? AgentPromptHash = null);
 
 public sealed record ChatStreamEvent(
     string Type,
@@ -103,7 +135,8 @@ public sealed record ChatStreamEvent(
     RetrievalMetrics? Metrics = null,
     string? Error = null,
     Guid? SessionId = null,
-    Guid? MessageId = null);
+    Guid? MessageId = null,
+    IReadOnlyList<DocumentDiagnostic>? DocumentDiagnostics = null);
 
 public sealed record StudioGenerateRequest(
     StudioArtifactType Type,
@@ -139,7 +172,9 @@ public sealed record CreateAccountRequest(
     int? MaxOcrPagesPerDay = null,
     string? Email = null,
     string? Password = null,
-    int? MaxTotalOcrPages = null);
+    int? MaxTotalOcrPages = null,
+    AccountRole Role = AccountRole.Recruiter,
+    Guid? TenantId = null);
 
 public sealed record UpdateAccountRequest(
     bool? IsRevoked = null,

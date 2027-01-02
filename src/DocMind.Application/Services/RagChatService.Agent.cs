@@ -41,7 +41,8 @@ public sealed partial class RagChatService
     }
 
     private sealed record Collected(IReadOnlyList<RetrievalResult> Hits, RetrievalMetrics Metrics,
-        StructuredTableAnswer? Exact, IReadOnlyList<string> Missing, string? TableCalculation, bool SummaryOnly = false);
+        StructuredTableAnswer? Exact, IReadOnlyList<string> Missing, string? TableCalculation,
+        bool SummaryOnly = false, string? CorpusOverview = null);
 
     private async Task<Collected> CollectAsync(string query, RetrievalScope scope, int topK, int fullBudget, CancellationToken ct,
         RetrievalTrace? trace = null,
@@ -86,8 +87,20 @@ public sealed partial class RagChatService
 
         var plannerEnabled = agentPlanner is not null && await agentPlanner.IsEnabledAsync(ct);
         var plannerSources = catalog is null ? [] : await catalog.PlannerSourcesAsync(scope, ct);
-        var planned = !plannerEnabled ? new AgentPlan([])
-            : await agentPlanner!.PlanAsync(query, plannerSources, ct);
+        long? plannerMs = null;
+        AgentPlan planned;
+        if (!plannerEnabled)
+        {
+            planned = new AgentPlan([]);
+        }
+        else
+        {
+            var plannerSw = Stopwatch.StartNew();
+            planned = await agentPlanner!.PlanAsync(query, plannerSources, ct);
+            plannerSw.Stop();
+            plannerMs = plannerSw.ElapsedMilliseconds;
+        }
+        long? tableQueryMs = null;
         var automatic = planned.Steps.Count == 0;
         var plan = NormalizeSteps(planned.Steps, intent);
         var hits = new List<RetrievalResult>();
@@ -98,6 +111,7 @@ public sealed partial class RagChatService
         var usedOverview = false;
         var usedSearch = false;
         string? tableCalculation = null;
+        string? corpusOverview = null;
 
         // When the scope has spreadsheets/tables and the planner omitted query_tables (on non-overview
         // queries), probe table calculation outside the 3-step search cap so planner steps are never dropped.
@@ -110,7 +124,10 @@ public sealed partial class RagChatService
         {
             using var autoTable = DocMindTelemetry.ActivitySource.StartActivity("retrieval.query_tables.auto");
             toolCallsExecuted++;
+            var autoTableSw = Stopwatch.StartNew();
             var autoExact = await tableQuery.TryAnswerAsync(query, scope, ct);
+            autoTableSw.Stop();
+            tableQueryMs = (tableQueryMs ?? 0) + autoTableSw.ElapsedMilliseconds;
             if (autoExact is not null)
             {
                 exact = autoExact;
@@ -119,14 +136,13 @@ public sealed partial class RagChatService
             }
         }
 
-        var entityStore = store as IEntityIndexStore;
         // Keep table citations first, because the deterministic calculator has already numbered them.
         foreach (var step in plan.OrderByDescending(s => s.Tool == "query_tables").Take(3))
         {
             ct.ThrowIfCancellationRequested();
             if (toolCallsExecuted >= maxToolCalls) break;
             using var tool = DocMindTelemetry.ActivitySource.StartActivity("retrieval." + step.Tool);
-            var target = catalog is null ? scope : await ResolveToolScopeAsync(query, step, scope, catalog, entityStore, expected, ct);
+            var target = catalog is null ? scope : await ResolveToolScopeAsync(query, step, scope, catalog, expected, ct);
             if (target is null) continue;
 
             if (step.Tool == "query_tables")
@@ -137,7 +153,10 @@ public sealed partial class RagChatService
                 if (step.Query is not null && !string.Equals(step.Query, query, StringComparison.Ordinal)
                     && QuoteCurrencyConversion.ParseInstruction(step.Query) is not null)
                     tableInput = query;
+                var tableSw = Stopwatch.StartNew();
                 exact = await tableQuery.TryAnswerAsync(tableInput, target, ct);
+                tableSw.Stop();
+                tableQueryMs = (tableQueryMs ?? 0) + tableSw.ElapsedMilliseconds;
                 if (exact is null) continue;
                 hits.AddRange(exact.Evidence);
                 trace?.Record(step.Tool, exact.Evidence);
@@ -230,7 +249,7 @@ public sealed partial class RagChatService
             var docsForCheck = scopedDocs ?? await ListScopedDocumentsSafeAsync(scope, ct);
             var truncForCheck = TruncatedSources(docsForCheck, scope, hits);
             var round1Assessment = EvidenceCompletenessVerifier.Assess(query, hits, docsForCheck, truncForCheck, tableCalculation);
-            var unresolvedRefs = ExtractUnresolvedCrossReferences(hits);
+            var unresolvedRefs = ExtractUnresolvedCrossReferences(query, hits);
             var hasFactGaps = round1Assessment is { MissingFacts.Count: > 0 } || unresolvedRefs.Count > 0;
 
             if (round2Used)
@@ -268,11 +287,13 @@ public sealed partial class RagChatService
                 {
                     var beforeIds = hits.Select(h => h.ChunkId).ToHashSet();
                     var beforeSnapshot = hits.ToArray();
-                    var recovered = await RetrieveAsync(suppQuery, scope, topK, ct);
+                    // Fetch enough candidates to look past already-retrieved chunks mentioning the cross-reference.
+                    var suppTopK = Math.Clamp(topK + beforeIds.Count, topK, 10);
+                    var recovered = await RetrieveAsync(suppQuery, scope, suppTopK, ct);
                     round2Used = true;
                     roundsExecuted = 2;
                     toolCallsExecuted++;
-                    var newHits = recovered.Hits.Where(h => !beforeIds.Contains(h.ChunkId)).ToArray();
+                    var newHits = recovered.Hits.Where(h => !beforeIds.Contains(h.ChunkId)).Take(topK).ToArray();
                     metrics = MergeMetrics(metrics, recovered.Metrics);
                     // Record every executed Round-2 Auto attempt in evaluation trace, including empty no_new_evidence runs.
                     trace?.Recover(beforeSnapshot, newHits, "supplementary_retrieval");
@@ -307,20 +328,30 @@ public sealed partial class RagChatService
             RetrievalMode = effectiveMode.ToString(),
             RetrievalRounds = roundsExecuted,
             ToolCallsExecuted = toolCallsExecuted,
-            SupplementaryStopReason = supplementaryStopReason
+            SupplementaryStopReason = supplementaryStopReason,
+            PlannerMs = plannerMs,
+            TableQueryMs = tableQueryMs
         };
         RecordCoverage(activity, metrics, hits.Select(h => h.DocumentId).Distinct().Count(), missing.Length);
-        return new(hits, metrics, exact, missing.Select(id => expected[id]).ToArray(), tableCalculation);
+        return new(hits, metrics, exact, missing.Select(id => expected[id]).ToArray(), tableCalculation,
+            CorpusOverview: corpusOverview);
 
         async Task SearchAsync(AgentStep step, RetrievalScope target)
         {
             searched = true;
-            if (fullBudget > 0 && await store.TryGetScopedFullContextAsync(target, fullBudget, ct) is { } full)
+            var exceededFullContext = false;
+            if (fullBudget > 0)
             {
-                trace?.Record("full_context", full);
-                AddUnique(full);
-                metrics = metrics with { FullContextUsed = true };
-                return;
+                if (await store.TryGetScopedFullContextAsync(target, fullBudget, ct) is { } full)
+                {
+                    trace?.Record("full_context", full);
+                    AddUnique(full);
+                    metrics = metrics with { FullContextUsed = true };
+                    return;
+                }
+                exceededFullContext = true;
+                if (corpusOverview is null && catalog is not null)
+                    corpusOverview = await BuildBoundedCorpusOverviewAsync(catalog, target, ct);
             }
             var queries = step.Queries is { Length: > 0 } ? step.Queries.Distinct().ToArray() : [step.Query ?? query];
             if (queries.Length == 1)
@@ -329,9 +360,13 @@ public sealed partial class RagChatService
                 if (splitCodes.Length >= 2)
                     queries = splitCodes;
             }
+            // Scale topK above real FullContext budgets for single-query search; keep caller topK for multi-branch queries.
+            var searchTopK = exceededFullContext && queries.Length == 1 && fullBudget >= 100
+                ? Math.Min(topK * 2, 12)
+                : topK;
             if (queries.Length == 1)
             {
-                var found = await RetrieveAsync(queries[0], target, topK, ct);
+                var found = await RetrieveAsync(queries[0], target, searchTopK, ct);
                 trace?.Record(step.Tool, found.Hits, found.Ranked);
                 AddUnique(found.Hits);
                 metrics = MergeMetrics(metrics, found.Metrics);
@@ -340,17 +375,17 @@ public sealed partial class RagChatService
 
             var branches = new List<RetrievalBranch>(queries.Length);
             if (parallel is not null)
-                branches.AddRange(await Task.WhenAll(queries.Select(q => parallel.SearchAsync(q, target, topK, ct))));
+                branches.AddRange(await Task.WhenAll(queries.Select(q => parallel.SearchAsync(q, target, searchTopK, ct))));
             else
                 foreach (var q in queries)
-                    branches.Add(await RetrieveAsync(q, target, topK, ct));
+                    branches.Add(await RetrieveAsync(q, target, searchTopK, ct));
 
             foreach (var branch in branches)
                 metrics = MergeMetrics(metrics, branch.Metrics);
-            var fused = MultiBranchFusion.Fuse(branches.Select(b => b.Hits).ToArray(), topK);
-            var expanded = await ExpandFusedTablesAsync(fused, hits, target, topK, fullBudget, ct);
+            var fused = MultiBranchFusion.Fuse(branches.Select(b => b.Hits).ToArray(), searchTopK);
+            var expanded = await ExpandFusedTablesAsync(fused, hits, target, searchTopK, fullBudget, ct);
             // Fuse direct ranks separately. The evidence list can contain reordered table rows and summaries.
-            trace?.Record(step.Tool, expanded, MultiBranchFusion.Fuse(branches.Select(b => b.Ranked).ToArray(), topK));
+            trace?.Record(step.Tool, expanded, MultiBranchFusion.Fuse(branches.Select(b => b.Ranked).ToArray(), searchTopK));
             AddUnique(expanded);
         }
 
@@ -384,50 +419,41 @@ public sealed partial class RagChatService
 
     private static async Task<RetrievalScope?> ResolveToolScopeAsync(
         string query, AgentStep step, RetrievalScope scope, IAgentDocumentStore catalog,
-        IEntityIndexStore? entityStore, Dictionary<Guid, string> expected, CancellationToken ct)
+        Dictionary<Guid, string> expected, CancellationToken ct)
     {
-        var filter = new EvidenceFilter(step.FileName, step.Page, step.Year, step.Quarter, step.Category, step.Tags);
-        var target = filter is (null, null, null, null, null, null) ? scope : scope with { Filter = filter };
+        // Poka-Yoke Convention 3 (docs/RAG-CONVENTIONS.md): planner-inferred fileName is a SOFT boost
+        // in search_documents, never a hard SQL exclusion, unless the user explicitly named that file.
+        var explicitFileMention = !string.IsNullOrWhiteSpace(step.FileName)
+            && QueryMentionsFileName(query, step.FileName);
+        var hardFileName = step.Tool == "query_tables" || explicitFileMention ? step.FileName : null;
+
+        IReadOnlyDictionary<Guid, double>? softBoosts = scope.SoftDocumentBoosts;
+        if (!string.IsNullOrWhiteSpace(step.FileName) && hardFileName is null)
+        {
+            var hinted = await catalog.SourcesAsync(
+                scope with { Filter = new EvidenceFilter(step.FileName, null, null, null, null, null) }, ct);
+            if (hinted.Count > 0)
+            {
+                var merged = scope.SoftDocumentBoosts is null
+                    ? new Dictionary<Guid, double>(hinted.Count)
+                    : new Dictionary<Guid, double>(scope.SoftDocumentBoosts);
+                foreach (var source in hinted)
+                    merged[source.Id] = Math.Max(merged.GetValueOrDefault(source.Id), 0.008);
+                softBoosts = merged;
+            }
+        }
+
+        var filter = new EvidenceFilter(hardFileName, step.Page, step.Year, step.Quarter, step.Category, step.Tags);
+        var target = filter is (null, null, null, null, null, null)
+            ? scope with { SoftDocumentBoosts = softBoosts }
+            : scope with { Filter = filter, SoftDocumentBoosts = softBoosts };
+
         var sources = await catalog.SourcesAsync(target, ct);
         if (sources.Count == 0 && target.Filter is not null)
         {
             if (step.Tool == "query_tables") return null;
-            target = scope;
-            sources = await catalog.SourcesAsync(scope, ct);
-        }
-
-        // Prevent single-file planner narrowing from hiding sibling price-list/addendum or multi-doc SKU matches
-        // when the user did not explicitly name that single file (Live V4 Q2.3 & Q5.1).
-        if (step.Tool == "search_documents"
-            && entityStore is not null
-            && !string.IsNullOrWhiteSpace(step.FileName)
-            && !QueryMentionsFileName(query, step.FileName))
-        {
-            var explicitCodes = EvidenceCompletenessVerifier.ExtractExplicitQueryCodes(query);
-            if (explicitCodes.Length > 0)
-            {
-                var matchedDocIds = new HashSet<Guid>();
-                foreach (var code in explicitCodes)
-                {
-                    var hits = await entityStore.LookupEntitiesAsync(new EntityLookupQuery(
-                        NotebookId: scope.NotebookId,
-                        DocumentIds: scope.DocumentIds,
-                        SelectedNodeIds: scope.NodeIds,
-                        EntityType: DocumentEntityType.Sku,
-                        Key: code,
-                        Limit: 20), ct);
-                    foreach (var hit in hits)
-                        matchedDocIds.Add(hit.DocumentId);
-                }
-
-                var currentIds = sources.Select(s => s.Id).ToHashSet();
-                if (matchedDocIds.Count >= 2 && matchedDocIds.Any(id => !currentIds.Contains(id)))
-                {
-                    var expandedIds = matchedDocIds.Union(currentIds).ToArray();
-                    target = scope with { DocumentIds = expandedIds, DocumentId = null, Filter = null };
-                    sources = await catalog.SourcesAsync(target, ct);
-                }
-            }
+            target = scope with { SoftDocumentBoosts = softBoosts };
+            sources = await catalog.SourcesAsync(target, ct);
         }
 
         if (step.Tool != "query_tables")
@@ -435,6 +461,29 @@ public sealed partial class RagChatService
             foreach (var source in sources) expected[source.Id] = source.FileName;
         }
         return target;
+    }
+
+    private static async Task<string?> BuildBoundedCorpusOverviewAsync(
+        IAgentDocumentStore catalog, RetrievalScope target, CancellationToken ct)
+    {
+        const int maxOverviewTokens = 2_000;
+        var summaries = await catalog.OverviewAsync(target, ct);
+        if (summaries.Count == 0) return null;
+
+        var lines = new List<string>(summaries.Count);
+        var usedTokens = 0;
+        foreach (var item in summaries.OrderBy(s => s.DocumentId))
+        {
+            var excerpt = string.IsNullOrWhiteSpace(item.ContextExcerpt) ? item.Content : item.ContextExcerpt;
+            if (string.IsNullOrWhiteSpace(excerpt)) continue;
+            var compact = excerpt.Length > 280 ? excerpt[..280].TrimEnd() + "..." : excerpt.Trim();
+            var line = $"- {item.FileName}: {compact.Replace('\n', ' ')}";
+            var est = EstimateTokens(line);
+            if (usedTokens + est > maxOverviewTokens) break;
+            lines.Add(line);
+            usedTokens += est;
+        }
+        return lines.Count > 0 ? string.Join('\n', lines) : null;
     }
 
     private static bool QueryMentionsFileName(string query, string fileName)
@@ -531,16 +580,18 @@ public sealed partial class RagChatService
     internal static string[] ExtractDistinctIdentifierQueries(string query)
         => NotebookOverviewPolicy.ExtractDistinctIdentifierQueries(query);
 
-    private static IReadOnlyList<string> ExtractUnresolvedCrossReferences(IReadOnlyList<RetrievalResult> hits)
+    private static IReadOnlyList<string> ExtractUnresolvedCrossReferences(string query, IReadOnlyList<RetrievalResult> hits)
     {
         var retrievedFileNames = hits.Select(h => h.FileName).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var queryCodes = EvidenceCompletenessVerifier.ExtractExplicitQueryCodes(query)
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
         var found = new List<string>();
         foreach (var hit in hits)
         {
-            foreach (Match m in CrossReferenceCodeRegex().Matches(hit.Content))
+            foreach (Match m in FormalCrossReferenceCodeRegex().Matches(hit.Content))
             {
-                var code = m.Groups[1].Value.Trim();
-                if (code.Length < 4) continue;
+                var code = m.Value.Trim();
+                if (code.Length < 4 || queryCodes.Contains(code)) continue;
                 var normalizedCode = code.Replace('-', '_');
                 var alreadyLoaded = retrievedFileNames.Any(f =>
                     f.Contains(code, StringComparison.OrdinalIgnoreCase)
@@ -555,8 +606,9 @@ public sealed partial class RagChatService
     private static string BuildDeterministicSupplementaryQuery(string originalQuery, string[] gapHints)
         => gapHints.Length == 0 ? originalQuery : $"{string.Join(' ', gapHints.Take(4))} {originalQuery}".Trim();
 
-    [GeneratedRegex(@"(?:ph[uụ]\s*l[uụ]c|addendum|appendix|amendment|h[oợ]p\s*[dđ][oồ]ng)\s+([A-Z]{1,6}[-_]\d{2,4}(?:[-_][A-Z0-9]{1,8})?)", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
-    private static partial Regex CrossReferenceCodeRegex();
+    // Pure Tier-4 formal document/reference code pattern (e.g., PL-2027-09, DOC-42, ISO-27001); no EN/VI keywords.
+    [GeneratedRegex(@"\b(?!(?:19|20)\d{2}-\d{2}-\d{2}\b)[A-Z]{2,8}[-_]\d{2,6}(?:[-_][A-Z0-9]{1,8})?\b", RegexOptions.CultureInvariant)]
+    private static partial Regex FormalCrossReferenceCodeRegex();
 
     private static RetrievalMetrics MergeMetrics(RetrievalMetrics a, RetrievalMetrics b) => a with
     {

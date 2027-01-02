@@ -63,9 +63,15 @@ internal sealed class ExternalSyncWorker(
             try
             {
                 using var tenantScope = scopes.CreateScope();
-                tenantScope.ServiceProvider.GetRequiredService<MutableTenantContext>()
-                    .Set(source.TenantId, null, "System", true);
                 var db = tenantScope.ServiceProvider.GetService<DocMindDbContext>();
+                var nbOwner = db is not null
+                    ? await db.Notebooks.IgnoreQueryFilters().AsNoTracking()
+                        .Where(n => n.Id == source.NotebookId)
+                        .Select(n => n.OwnerUserId)
+                        .FirstOrDefaultAsync(ct)
+                    : null;
+                tenantScope.ServiceProvider.GetRequiredService<MutableTenantContext>()
+                    .Set(source.TenantId, null, "System", true, ownerUserId: nbOwner);
                 int? accountMaxDocs = null;
                 if (db is not null)
                 {

@@ -1,11 +1,12 @@
 using System.Text.Json;
+using System.Text.RegularExpressions;
 using DocMind.Application.Abstractions;
 using DocMind.Domain.Entities;
 using DocMind.Domain.Models;
 
 namespace DocMind.Application.Services;
 
-public static class SpreadsheetProfiles
+public static partial class SpreadsheetProfiles
 {
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web);
 
@@ -77,12 +78,16 @@ public static class SpreadsheetProfiles
             {
                 var name = col < header.Cells.Count ? header.Cells[col].Trim() : "";
                 return new SpreadsheetColumn($"c{col + 1}", name.Length == 0 ? $"Column {col + 1}" : name, columns[col]);
-            });
+            }).ToArray();
+            var (detectedScale, detectedCurrency) = DetectUnitScaleAndCurrency(sheetName, schema.Select(c => c.Name).ToArray());
             profiles.Add(new SpreadsheetSheet
             {
                 Id = sheetId, TenantId = document.TenantId, NotebookId = document.NotebookId, DocumentId = document.Id,
                 Name = sheetName, HeaderRow = header.RowNumber,
-                ColumnsJson = JsonSerializer.Serialize(schema, JsonOptions), Rows = rows
+                ColumnsJson = JsonSerializer.Serialize(schema, JsonOptions),
+                UnitScale = sheet.UnitScale ?? detectedScale,
+                Currency = sheet.Currency ?? detectedCurrency,
+                Rows = rows
             });
         }
         return profiles;
@@ -98,4 +103,59 @@ public static class SpreadsheetProfiles
         => SpreadsheetValueParser.ParseCell(TextNormalizer.StripNul(value), dotIsThousands: false);
 
     public static bool IsSpreadsheet(string fileName) => Path.GetExtension(fileName).ToLowerInvariant() is ".csv" or ".xlsx";
+
+    /// <summary>
+    /// Tier-1 Shift-Left extractor that reads explicit table/sheet-scoped unit scale and ISO currency
+    /// from sheet titles and column headers at ingest time, returning <c>(null, null)</c> when undeclared.
+    /// </summary>
+    public static (decimal? UnitScale, string? Currency) DetectUnitScaleAndCurrency(
+        string sheetName, IReadOnlyList<string> headerNames)
+    {
+        var combined = string.Join(" | ", headerNames.Prepend(sheetName));
+        if (string.IsNullOrWhiteSpace(combined))
+            return (null, null);
+
+        decimal? scale = null;
+        if (BillionUnitRegex().IsMatch(combined)) scale = 1_000_000_000m;
+        else if (combined.Contains("億円", StringComparison.Ordinal)) scale = 100_000_000m;
+        else if (MillionUnitRegex().IsMatch(combined)) scale = 1_000_000m;
+        else if (ThousandUnitRegex().IsMatch(combined)) scale = 1_000m;
+
+        string? currency = null;
+        var isoMatch = IsoCurrencyHeaderRegex().Match(combined);
+        if (isoMatch.Success)
+        {
+            currency = isoMatch.Groups[1].Value.ToUpperInvariant() switch
+            {
+                "VNĐ" or "ĐỒNG" or "DONG" => "VND",
+                var code => code
+            };
+        }
+        else if (combined.Contains("đồng", StringComparison.OrdinalIgnoreCase)
+            || combined.Contains("vnđ", StringComparison.OrdinalIgnoreCase)
+            || combined.Contains('₫'))
+            currency = "VND";
+        else if (combined.Contains("円", StringComparison.Ordinal) || combined.Contains('¥'))
+            currency = "JPY";
+        else if (combined.Contains('$'))
+            currency = "USD";
+        else if (combined.Contains('€'))
+            currency = "EUR";
+        else if (combined.Contains('£'))
+            currency = "GBP";
+
+        return (scale, currency);
+    }
+
+    [GeneratedRegex(@"\b(?:billions?|tỷ|ty\s+dong)\b", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex BillionUnitRegex();
+
+    [GeneratedRegex(@"\b(?:millions?|triệu|trieu)\b|百万円", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex MillionUnitRegex();
+
+    [GeneratedRegex(@"\b(?:thousands?|nghìn|ngàn|nghin|ngan)\b|'000|千円", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex ThousandUnitRegex();
+
+    [GeneratedRegex(@"\b(VND|VNĐ|USD|EUR|JPY|CHF|GBP|KRW|AUD|CAD)\b", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex IsoCurrencyHeaderRegex();
 }

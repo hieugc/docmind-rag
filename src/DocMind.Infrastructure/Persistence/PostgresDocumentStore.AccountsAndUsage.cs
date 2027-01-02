@@ -346,9 +346,17 @@ public sealed partial class PostgresDocumentStore
 
     public async Task CompletePurgeStorageAsync(AccountDataPurgeResult purge, CancellationToken ct = default)
     {
-        var ids = purge.PurgedDocumentIds.Append(Guid.Empty).ToArray();
+        if (purge.SoleTenantOwner)
+        {
+            await db.Set<ObjectDeletionIntent>().IgnoreQueryFilters()
+                .Where(i => i.TenantId == purge.TenantId)
+                .ExecuteDeleteAsync(ct);
+            return;
+        }
+
+        if (purge.PurgedDocumentIds.Count == 0) return;
         await db.Set<ObjectDeletionIntent>().IgnoreQueryFilters()
-            .Where(i => i.TenantId == purge.TenantId && ids.Contains(i.DocumentId))
+            .Where(i => i.TenantId == purge.TenantId && purge.PurgedDocumentIds.Contains(i.DocumentId))
             .ExecuteDeleteAsync(ct);
     }
 
@@ -371,63 +379,145 @@ public sealed partial class PostgresDocumentStore
             throw new ProtectedAccountPurgeException(accountId);
 
         var tenantId = account.TenantId;
-        // Persist retry work in the same transaction as the rows it protects.
-        await db.Database.ExecuteSqlInterpolatedAsync($"""
-            INSERT INTO object_deletion_intents ("TenantId", "DocumentId", "CreatedAtUtc")
-            SELECT "TenantId", "Id", clock_timestamp() FROM documents WHERE "TenantId" = {tenantId}
-            ON CONFLICT ("TenantId", "DocumentId") DO NOTHING
-            """, ct);
-        if (expiredBeforeUtc.HasValue)
+        var ownerKey = account.Id.ToString("D");
+        var hasSiblingAccounts = await db.ProvisionedAccounts.AsNoTracking()
+            .AnyAsync(a => a.TenantId == tenantId && a.Id != account.Id, ct);
+        var hasSharedCatalog = await db.Documents.IgnoreQueryFilters().AsNoTracking()
+            .AnyAsync(d => d.TenantId == tenantId && d.Visibility == DocumentVisibility.TenantShared, ct);
+        var soleTenantOwner = !hasSiblingAccounts && !hasSharedCatalog;
+
+        // Scope purge to (TenantId, OwnerUserId, PrivateOwnerOnly) when multiple accounts or TenantShared catalogs
+        // share TenantId, so expiring one user never wipes out sibling users or shared host catalogs.
+        var targetDocIds = soleTenantOwner
+            ? await db.Documents.IgnoreQueryFilters()
+                .Where(d => d.TenantId == tenantId)
+                .Select(d => d.Id)
+                .ToListAsync(ct)
+            : await db.Documents.IgnoreQueryFilters()
+                .Where(d => d.TenantId == tenantId
+                    && d.OwnerUserId == ownerKey
+                    && d.Visibility == DocumentVisibility.PrivateOwnerOnly)
+                .Select(d => d.Id)
+                .ToListAsync(ct);
+
+        foreach (var docId in targetDocIds)
         {
-            // Only an expired account may retry a tenant-wide delete (including PDF stages).
+            await db.Database.ExecuteSqlInterpolatedAsync($"""
+                INSERT INTO object_deletion_intents ("TenantId", "DocumentId", "CreatedAtUtc")
+                VALUES ({tenantId}, {docId}, clock_timestamp())
+                ON CONFLICT ("TenantId", "DocumentId") DO NOTHING
+                """, ct);
+        }
+        if (expiredBeforeUtc.HasValue && soleTenantOwner)
+        {
+            // Only an expired account that is the sole owner of its tenant may retry a tenant-wide object delete.
             await db.Database.ExecuteSqlInterpolatedAsync($"""
                 INSERT INTO object_deletion_intents ("TenantId", "DocumentId", "CreatedAtUtc")
                 VALUES ({tenantId}, {Guid.Empty}, clock_timestamp())
                 ON CONFLICT ("TenantId", "DocumentId") DO NOTHING
                 """, ct);
         }
-        var purgedDocumentIds = await db.Set<ObjectDeletionIntent>().IgnoreQueryFilters()
-            .Where(i => i.TenantId == tenantId && i.DocumentId != Guid.Empty)
-            .Select(i => i.DocumentId)
-            .ToListAsync(ct);
+        var purgedDocumentIds = targetDocIds.Count > 0
+            ? targetDocIds
+            : (soleTenantOwner
+                ? await db.Set<ObjectDeletionIntent>().IgnoreQueryFilters()
+                    .Where(i => i.TenantId == tenantId && i.DocumentId != Guid.Empty)
+                    .Select(i => i.DocumentId)
+                    .ToListAsync(ct)
+                : []);
 
-        // Delete child/FK-constrained rows in deterministic bottom-up order while keeping
-        // the ProvisionedAccount row and numeric daily usage counters for Admin spend tracking.
-        await db.Chunks.IgnoreQueryFilters()
-            .Where(c => c.TenantId == tenantId)
-            .ExecuteDeleteAsync(ct);
+        // Delete child/FK-constrained rows for the target documents in bottom-up order while keeping
+        // the ProvisionedAccount row, sibling users, TenantShared catalogs, and numeric usage counters intact.
+        if (targetDocIds.Count > 0)
+        {
+            await db.Chunks.IgnoreQueryFilters()
+                .Where(c => c.TenantId == tenantId && targetDocIds.Contains(c.DocumentId))
+                .ExecuteDeleteAsync(ct);
 
-        await db.Nodes.IgnoreQueryFilters()
-            .Where(n => n.TenantId == tenantId && n.ParentId != null)
-            .ExecuteUpdateAsync(s => s.SetProperty(n => n.ParentId, (Guid?)null), ct);
-        await db.Nodes.IgnoreQueryFilters()
-            .Where(n => n.TenantId == tenantId)
-            .ExecuteDeleteAsync(ct);
+            await db.Nodes.IgnoreQueryFilters()
+                .Where(n => n.TenantId == tenantId && targetDocIds.Contains(n.DocumentId) && n.ParentId != null)
+                .ExecuteUpdateAsync(s => s.SetProperty(n => n.ParentId, (Guid?)null), ct);
+            await db.Nodes.IgnoreQueryFilters()
+                .Where(n => n.TenantId == tenantId && targetDocIds.Contains(n.DocumentId))
+                .ExecuteDeleteAsync(ct);
 
-        await db.SheetRows.IgnoreQueryFilters()
-            .Where(r => r.TenantId == tenantId)
-            .ExecuteDeleteAsync(ct);
-        await db.Sheets.IgnoreQueryFilters()
-            .Where(sh => sh.TenantId == tenantId)
-            .ExecuteDeleteAsync(ct);
+            var targetSheetIds = await db.Sheets.IgnoreQueryFilters()
+                .Where(sh => sh.TenantId == tenantId && targetDocIds.Contains(sh.DocumentId))
+                .Select(sh => sh.Id)
+                .ToListAsync(ct);
+            if (targetSheetIds.Count > 0)
+            {
+                await db.SheetRows.IgnoreQueryFilters()
+                    .Where(r => r.TenantId == tenantId && targetSheetIds.Contains(r.SheetId))
+                    .ExecuteDeleteAsync(ct);
+                await db.Sheets.IgnoreQueryFilters()
+                    .Where(sh => sh.TenantId == tenantId && targetSheetIds.Contains(sh.Id))
+                    .ExecuteDeleteAsync(ct);
+            }
+        }
 
-        var deletedDocuments = await db.Documents.IgnoreQueryFilters()
-            .Where(d => d.TenantId == tenantId)
-            .ExecuteDeleteAsync(ct);
-        var deletedNotebooks = await db.Notebooks.IgnoreQueryFilters()
-            .Where(n => n.TenantId == tenantId)
-            .ExecuteDeleteAsync(ct);
+        var deletedDocuments = targetDocIds.Count == 0
+            ? 0
+            : await db.Documents.IgnoreQueryFilters()
+                .Where(d => d.TenantId == tenantId && targetDocIds.Contains(d.Id))
+                .ExecuteDeleteAsync(ct);
 
-        await db.StudioArtifacts.IgnoreQueryFilters().Where(x => x.TenantId == tenantId).ExecuteDeleteAsync(ct);
-        await db.Notes.IgnoreQueryFilters().Where(x => x.TenantId == tenantId).ExecuteDeleteAsync(ct);
-        await db.IngestionJobs.IgnoreQueryFilters().Where(x => x.TenantId == tenantId).ExecuteDeleteAsync(ct);
-        await db.ChatMessages.IgnoreQueryFilters().Where(x => x.TenantId == tenantId).ExecuteDeleteAsync(ct);
-        var deletedSessions = await db.ChatSessions.IgnoreQueryFilters()
-            .Where(x => x.TenantId == tenantId)
-            .ExecuteDeleteAsync(ct);
-        await db.EvalRuns.IgnoreQueryFilters().Where(x => x.TenantId == tenantId).ExecuteDeleteAsync(ct);
-        await db.OcrCacheEntries.IgnoreQueryFilters().Where(x => x.TenantId == tenantId).ExecuteDeleteAsync(ct);
-        await db.EmbeddingCacheEntries.IgnoreQueryFilters().Where(x => x.TenantId == tenantId).ExecuteDeleteAsync(ct);
+        var deletedNotebooks = soleTenantOwner
+            ? await db.Notebooks.IgnoreQueryFilters().Where(n => n.TenantId == tenantId).ExecuteDeleteAsync(ct)
+            : await db.Notebooks.IgnoreQueryFilters()
+                .Where(n => n.TenantId == tenantId && n.OwnerUserId == ownerKey && n.Visibility == DocumentVisibility.PrivateOwnerOnly)
+                .ExecuteDeleteAsync(ct);
+
+        var targetSessionIds = soleTenantOwner
+            ? await db.ChatSessions.IgnoreQueryFilters().Where(s => s.TenantId == tenantId).Select(s => s.Id).ToListAsync(ct)
+            : await db.ChatSessions.IgnoreQueryFilters()
+                .Where(s => s.TenantId == tenantId && s.OwnerUserId == ownerKey && s.Visibility == DocumentVisibility.PrivateOwnerOnly)
+                .Select(s => s.Id).ToListAsync(ct);
+
+        if (soleTenantOwner)
+        {
+            await db.StudioArtifacts.IgnoreQueryFilters().Where(x => x.TenantId == tenantId).ExecuteDeleteAsync(ct);
+            await db.Notes.IgnoreQueryFilters().Where(x => x.TenantId == tenantId).ExecuteDeleteAsync(ct);
+            await db.IngestionJobs.IgnoreQueryFilters().Where(x => x.TenantId == tenantId).ExecuteDeleteAsync(ct);
+            await db.ChatMessages.IgnoreQueryFilters().Where(x => x.TenantId == tenantId).ExecuteDeleteAsync(ct);
+            await db.EvalRuns.IgnoreQueryFilters().Where(x => x.TenantId == tenantId).ExecuteDeleteAsync(ct);
+            await db.OcrCacheEntries.IgnoreQueryFilters().Where(x => x.TenantId == tenantId).ExecuteDeleteAsync(ct);
+            await db.EmbeddingCacheEntries.IgnoreQueryFilters().Where(x => x.TenantId == tenantId).ExecuteDeleteAsync(ct);
+        }
+        else
+        {
+            await db.StudioArtifacts.IgnoreQueryFilters()
+                .Where(x => x.TenantId == tenantId && x.OwnerUserId == ownerKey && x.Visibility == DocumentVisibility.PrivateOwnerOnly)
+                .ExecuteDeleteAsync(ct);
+            await db.Notes.IgnoreQueryFilters()
+                .Where(x => x.TenantId == tenantId && x.OwnerUserId == ownerKey && x.Visibility == DocumentVisibility.PrivateOwnerOnly)
+                .ExecuteDeleteAsync(ct);
+            await db.IngestionJobs.IgnoreQueryFilters()
+                .Where(x => x.TenantId == tenantId && x.OwnerUserId == ownerKey && x.Visibility == DocumentVisibility.PrivateOwnerOnly)
+                .ExecuteDeleteAsync(ct);
+            if (targetSessionIds.Count > 0)
+            {
+                await db.ChatMessages.IgnoreQueryFilters()
+                    .Where(x => x.TenantId == tenantId && targetSessionIds.Contains(x.SessionId))
+                    .ExecuteDeleteAsync(ct);
+            }
+            await db.OcrCacheEntries.IgnoreQueryFilters()
+                .Where(x => x.TenantId == tenantId && x.CacheOwnerKey == ownerKey)
+                .ExecuteDeleteAsync(ct);
+        }
+
+        // Erase raw customer text from ocr_corrections while preserving anonymized defect metrics.
+        await db.OcrCorrections.IgnoreQueryFilters()
+            .Where(c => c.TenantId == tenantId && (soleTenantOwner || c.OwnerUserId == ownerKey))
+            .ExecuteUpdateAsync(s => s
+                .SetProperty(c => c.OriginalText, (string?)null)
+                .SetProperty(c => c.CorrectedText, (string?)null), ct);
+
+        var deletedSessions = targetSessionIds.Count == 0
+            ? 0
+            : await db.ChatSessions.IgnoreQueryFilters()
+                .Where(x => x.TenantId == tenantId && targetSessionIds.Contains(x.Id))
+                .ExecuteDeleteAsync(ct);
 
         var revokedNow = account.IsRevoked;
         if (revokeAccount && !account.IsRevoked)
@@ -439,7 +529,8 @@ public sealed partial class PostgresDocumentStore
         }
 
         await tx.CommitAsync(ct);
-        audioCache?.EvictTenant(tenantId);
+        if (soleTenantOwner) audioCache?.EvictTenant(tenantId);
+        else audioCache?.EvictOwner(tenantId, ownerKey);
 
         return new AccountDataPurgeResult(
             account.Id,
@@ -448,6 +539,7 @@ public sealed partial class PostgresDocumentStore
             deletedNotebooks,
             deletedSessions,
             purgedDocumentIds,
-            revokedNow);
+            revokedNow,
+            soleTenantOwner);
     }
 }

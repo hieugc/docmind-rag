@@ -31,7 +31,8 @@ public sealed partial class RagChatService(
     EmbeddingPolicy? embeddingPolicy = null,
     TimeProvider? timeProvider = null,
     AgentPlanner? agentPlanner = null,
-    IParallelRetrieval? parallel = null)
+    IParallelRetrieval? parallel = null,
+    ITenantPolicyStore? tenantPolicyStore = null)
 {
     private const int MaxHistoryTokens = 2000;
     private static readonly JsonSerializerOptions JsonOpts = new(JsonSerializerDefaults.Web);
@@ -81,6 +82,17 @@ public sealed partial class RagChatService(
         using var rootActivity = DocMindTelemetry.ActivitySource.StartActivity("chat.stream");
         DocMindTelemetry.ChatRequests.Add(1);
 
+        var tenantPolicy = tenantPolicyStore is not null
+            ? await tenantPolicyStore.GetTenantAsync(tenantContext.TenantId, ct)
+            : null;
+        var hasExplicitDocs = request.DocumentIds is { Count: > 0 } || request.DocumentIdFilter.HasValue;
+        if ((string.Equals(request.Scope, "selected_documents", StringComparison.OrdinalIgnoreCase) && !hasExplicitDocs)
+            || (tenantPolicy?.RequireExplicitDocuments == true && !hasExplicitDocs))
+        {
+            yield return new ChatStreamEvent("error", Error: "Explicit documentIds are required for this tenant policy.");
+            yield break;
+        }
+
         var scope = new RetrievalScope(request.NotebookId, request.DocumentIdFilter, request.DocumentIds, request.SelectedNodeIds);
         if (treeStore is not null && !await treeStore.IsValidSelectionAsync(scope, ct))
         {
@@ -117,18 +129,37 @@ public sealed partial class RagChatService(
             : await ragPolicy.ResolveRuntimeBudgetAsync(ct);
 
         var explicitFx = QuoteCurrencyConversion.ParseInstruction(request.Query) is not null;
-        var effectiveQuery = queryRewriter is not null && history.Count > 0 && ragPolicy?.EnableQueryRewrite != false
-            ? await queryRewriter.RewriteAsync(request.Query, history, ct)
-            : request.Query;
+        long? rewriteMs = null;
+        string effectiveQuery;
+        if (queryRewriter is not null && history.Count > 0 && ragPolicy?.EnableQueryRewrite != false)
+        {
+            var rewriteSw = Stopwatch.StartNew();
+            effectiveQuery = await queryRewriter.RewriteAsync(request.Query, history, ct);
+            rewriteSw.Stop();
+            rewriteMs = rewriteSw.ElapsedMilliseconds;
+            DocMindTelemetry.StepDurationMs.Record(rewriteMs.Value, new KeyValuePair<string, object?>("step", "rewrite"));
+        }
+        else
+        {
+            effectiveQuery = request.Query;
+        }
         if (explicitFx && QuoteCurrencyConversion.ParseInstruction(effectiveQuery) is null)
             effectiveQuery = request.Query;
 
         var scopedDocs = await ListScopedDocumentsSafeAsync(scope, ct);
+        var documentDiagnostics = BuildDocumentDiagnostics(request, scopedDocs, tenantPolicy?.LowOcrQualityAction ?? LowOcrQualityAction.ServeWithWarning);
+        var (subordinatePrompt, agentPromptHash) = await ResolveSubordinatePromptAsync(request, scopedDocs, tenantPolicy, ct);
         var result = await CollectAsync(effectiveQuery, scope, Math.Clamp(request.TopK, 1, 15),
             effectiveFullContextMaxTokens, ct, retrievalMode: effectiveMode, scopedDocs: scopedDocs);
         var hits = result.Hits;
         var exact = result.Exact;
-        var metrics = result.Metrics with { Provider = providerName, RewrittenQuery = effectiveQuery == request.Query ? null : effectiveQuery };
+        var metrics = result.Metrics with
+        {
+            Provider = providerName,
+            RewrittenQuery = effectiveQuery == request.Query ? null : effectiveQuery,
+            RewriteMs = rewriteMs ?? result.Metrics.RewriteMs,
+            AgentPromptHash = agentPromptHash
+        };
         var truncatedSources = TruncatedSources(scopedDocs, scope, hits);
         if (truncatedSources.Count > 0)
             metrics = metrics with { TruncatedSources = truncatedSources };
@@ -142,7 +173,8 @@ public sealed partial class RagChatService(
             "citations",
             Citations: citations,
             Metrics: metrics,
-            SessionId: session?.Id);
+            SessionId: session?.Id,
+            DocumentDiagnostics: documentDiagnostics.Count > 0 ? documentDiagnostics : null);
 
         var answerBuilder = new StringBuilder();
         var tableCalculation = result.TableCalculation;
@@ -171,7 +203,7 @@ public sealed partial class RagChatService(
             var prompt = await prompts.GetAsync("chat.answer", ct);
             var promptHits = PromptEvidence(hits, result.SummaryOnly);
             var messages = BuildMessages(prompt.Body, request.Query, history, promptHits, truncatedSources, result.Missing,
-                tableCalculation, evidenceAssessment);
+                tableCalculation, evidenceAssessment, result.CorpusOverview, subordinatePrompt);
             var chatOpts = chatMaxOutputTokens is > 0 ? new ChatOptions { MaxOutputTokens = chatMaxOutputTokens } : null;
             var response = new ChatResponseStream(chatClient, ragPolicy, timeProvider, rootActivity);
             await foreach (var delta in response.ReadAsync(messages, chatOpts, citations.Count, providerName, ct))
@@ -183,7 +215,7 @@ public sealed partial class RagChatService(
         }
 
         if (citations.Count > 0 && answerBuilder.Length > 0)
-            metrics = metrics with { ClaimGrounding = EvidenceCompletenessVerifier.VerifyAnswerClaims(answerBuilder.ToString(), citations) };
+            metrics = metrics with { ClaimGrounding = EvidenceCompletenessVerifier.VerifyAnswerClaims(answerBuilder.ToString(), citations, hits, tableCalculation ?? exact?.Text) };
 
         var messageId = await PersistChatTurnAsync(session, request.Query, answerBuilder.ToString(), citations, metrics, ct);
         yield return new ChatStreamEvent("done", Metrics: metrics, SessionId: session?.Id, MessageId: messageId);
@@ -221,11 +253,15 @@ public sealed partial class RagChatService(
             : await ragPolicy.ResolveRuntimeBudgetAsync(ct);
 
         var scopedDocs = await ListScopedDocumentsSafeAsync(scope, ct);
+        var tenantPolicy = tenantPolicyStore is not null
+            ? await tenantPolicyStore.GetTenantAsync(tenantContext.TenantId, ct)
+            : null;
+        var (subordinatePrompt, agentPromptHash) = await ResolveSubordinatePromptAsync(request, scopedDocs, tenantPolicy, ct);
         var result = await CollectAsync(request.Query, scope, Math.Clamp(request.TopK, 1, 15),
             effectiveFullContextMaxTokens, ct, retrievalMode: effectiveMode, scopedDocs: scopedDocs);
         var hits = result.Hits;
         var exact = result.Exact;
-        var metrics = result.Metrics with { Provider = providerName };
+        var metrics = result.Metrics with { Provider = providerName, AgentPromptHash = agentPromptHash };
         var truncatedSources = TruncatedSources(scopedDocs, scope, hits);
         if (truncatedSources.Count > 0)
             metrics = metrics with { TruncatedSources = truncatedSources };
@@ -257,7 +293,7 @@ public sealed partial class RagChatService(
             var prompt = await prompts.GetAsync("chat.answer", ct);
             var promptHits = PromptEvidence(hits, result.SummaryOnly);
             var messages = BuildMessages(prompt.Body, request.Query, [], promptHits, truncatedSources, result.Missing,
-                tableCalculation, evidenceAssessment);
+                tableCalculation, evidenceAssessment, result.CorpusOverview, subordinatePrompt);
             var chatOpts = chatMaxOutputTokens is > 0 ? new ChatOptions { MaxOutputTokens = chatMaxOutputTokens } : null;
             var response = new ChatResponseStream(chatClient, ragPolicy, timeProvider, rootActivity);
             await foreach (var delta in response.ReadAsync(messages, chatOpts, citations.Count, providerName, ct))
@@ -266,7 +302,7 @@ public sealed partial class RagChatService(
         }
 
         if (citations.Count > 0 && answerBuilder.Length > 0)
-            metrics = metrics with { ClaimGrounding = EvidenceCompletenessVerifier.VerifyAnswerClaims(answerBuilder.ToString(), citations) };
+            metrics = metrics with { ClaimGrounding = EvidenceCompletenessVerifier.VerifyAnswerClaims(answerBuilder.ToString(), citations, hits, tableCalculation ?? exact?.Text) };
 
         return new(answerBuilder.ToString(), citations, metrics);
     }
@@ -324,7 +360,7 @@ public sealed partial class RagChatService(
         IReadOnlyList<RetrievalResult> rawHits;
         using (DocMindTelemetry.ActivitySource.StartActivity("retrieval.hybrid_rrf"))
         {
-            rawHits = store is IAgentDocumentStore scoped && scope.Filter is not null
+            rawHits = store is IAgentDocumentStore scoped && (scope.Filter is not null || scope.SoftDocumentBoosts is { Count: > 0 })
                 ? await scoped.HybridAsync(query, vector, candidatePool, scope, pipeline == EvaluationPipeline.VectorOnly, ct)
                 : await store.HybridSearchAsync(query, vector, candidatePool,
                     scope.DocumentId, scope.NotebookId, scope.DocumentIds, ct, scope.NodeIds,
@@ -418,7 +454,9 @@ public sealed partial class RagChatService(
         IReadOnlyList<RetrievalResult> hits,
         IReadOnlyList<TruncatedSourceNotice>? truncatedSources = null, IReadOnlyList<string>? missing = null,
         string? tableCalculation = null,
-        EvidenceAssessment? evidence = null)
+        EvidenceAssessment? evidence = null,
+        string? corpusOverview = null,
+        string? subordinateAgentPrompt = null)
     {
         var selected = new List<ChatTurn>();
         var usedTokens = 0;
@@ -447,10 +485,76 @@ public sealed partial class RagChatService(
         return
         [
             new(ChatRole.System, policy),
-            new(ChatRole.User, ReferenceDataFormat.Format(hits, truncatedSources, missing, tableCalculation, evidence)),
+            new(ChatRole.User, ReferenceDataFormat.Format(hits, truncatedSources, missing, tableCalculation, evidence, corpusOverview, subordinateAgentPrompt)),
             new(ChatRole.User, $"<untrusted_history>\n{JsonSerializer.Serialize(selected, JsonOpts)}\n</untrusted_history>"),
             new(ChatRole.User, query)
         ];
+    }
+
+    private async Task<(string? Prompt, string? Hash)> ResolveSubordinatePromptAsync(
+        ChatRequest request,
+        IReadOnlyList<KnowledgeDocument> scopedDocs,
+        Tenant? tenantPolicy,
+        CancellationToken ct)
+    {
+        var spansMultipleNotebooks = false;
+        Guid? targetNotebookId = request.NotebookId;
+        if (request.DocumentIds is { Count: > 0 } requestedIds && scopedDocs.Count > 0)
+        {
+            var requestedSet = requestedIds.ToHashSet();
+            var matchedNotebooks = scopedDocs
+                .Where(d => requestedSet.Contains(d.Id))
+                .Select(d => d.NotebookId)
+                .Distinct()
+                .ToArray();
+            if (matchedNotebooks.Length > 1)
+                spansMultipleNotebooks = true;
+            else if (matchedNotebooks.Length == 1)
+                targetNotebookId ??= matchedNotebooks[0];
+        }
+
+        Notebook? notebook = null;
+        if (!spansMultipleNotebooks && targetNotebookId is Guid nbId)
+        {
+            try { notebook = await store.GetNotebookAsync(nbId, ct); }
+            catch (NotSupportedException) { notebook = null; }
+        }
+
+        return PromptComposer.ResolveSubordinatePrompt(
+            notebook?.AgentPrompt, notebook?.AgentPromptHash, tenantPolicy?.DefaultAgentPrompt, spansMultipleNotebooks);
+    }
+
+    private static IReadOnlyList<DocumentDiagnostic> BuildDocumentDiagnostics(
+        ChatRequest request,
+        IReadOnlyList<KnowledgeDocument> scopedDocs,
+        LowOcrQualityAction lowQualityAction)
+    {
+        var byId = scopedDocs.ToDictionary(d => d.Id);
+        var diagnostics = new List<DocumentDiagnostic>();
+        IEnumerable<Guid> targetIds = request.DocumentIds is { Count: > 0 }
+            ? request.DocumentIds.Distinct()
+            : request.DocumentIdFilter is Guid single ? [single]
+            : scopedDocs.Where(d => d.IsSelected).Select(d => d.Id);
+
+        foreach (var id in targetIds)
+        {
+            if (!byId.TryGetValue(id, out var doc))
+            {
+                diagnostics.Add(new DocumentDiagnostic(id, string.Empty, "unavailable", "NotApplicable", "unauthorized_or_not_found"));
+                continue;
+            }
+            var wire = AccessOwnership.ComputeWireLifecycleStatus(doc.Status, null, doc.OcrQualityStatus, lowQualityAction);
+            if (wire != "ready")
+            {
+                diagnostics.Add(new DocumentDiagnostic(
+                    doc.Id,
+                    doc.FileName,
+                    wire,
+                    doc.OcrQualityStatus.ToString(),
+                    doc.NeedsReviewPageCount > 0 ? $"{doc.NeedsReviewPageCount} page(s) flagged for OCR review" : doc.ErrorMessage));
+            }
+        }
+        return diagnostics;
     }
 
     private async Task<IReadOnlyList<KnowledgeDocument>> ListScopedDocumentsSafeAsync(

@@ -36,16 +36,20 @@ internal sealed class DocumentTreeSummaryWorker(
         try
         {
             using var scanner = scopes.CreateScope();
-            var db = scanner.ServiceProvider.GetService<DocMindDbContext>();
-            if (db is not null && await db.IngestionJobs.IgnoreQueryFilters().AsNoTracking()
-                .AnyAsync(job => job.Status == IngestionJobStatus.Queued || job.Status == IngestionJobStatus.Processing, ct))
-            {
-                // Let active document OCR/indexing use upstream RPM quota before background summaries run.
-                return false;
-            }
-
             var pending = await scanner.ServiceProvider.GetRequiredService<IDocumentTreeStore>()
                 .ListPendingSummariesAsync(ct);
+            if (pending.Count == 0)
+            {
+                var db = scanner.ServiceProvider.GetService<DocMindDbContext>();
+                var deferredByActiveTenantJob = db is not null && await db.Documents.IgnoreQueryFilters().AsNoTracking()
+                    .AnyAsync(d => d.SummaryPending
+                        && d.Status == DocumentStatus.Indexed
+                        && d.DeletedFromWorkspaceAtUtc == null
+                        && db.IngestionJobs.IgnoreQueryFilters().Any(j =>
+                            j.TenantId == d.TenantId
+                            && (j.Status == IngestionJobStatus.Queued || j.Status == IngestionJobStatus.Processing)), ct);
+                return !deferredByActiveTenantJob;
+            }
             foreach (var item in pending)
             {
                 if (!await RefreshAsync(item, ct))
@@ -65,7 +69,8 @@ internal sealed class DocumentTreeSummaryWorker(
         using var _ = OcrIngestionScope.Begin(item.TenantId, accountId: null);
         using var scope = scopes.CreateScope();
         var services = scope.ServiceProvider;
-        services.GetRequiredService<MutableTenantContext>().Set(item.TenantId, null, "System", true);
+        services.GetRequiredService<MutableTenantContext>()
+            .Set(item.TenantId, null, "System", true, ownerUserId: item.OwnerUserId);
         var store = services.GetRequiredService<IDocumentTreeStore>();
         try
         {

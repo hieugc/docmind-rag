@@ -27,7 +27,8 @@ public sealed partial class GroundingJudge(
     public async Task<GroundingEvaluation> JudgeDetailedAsync(
         string query, string answer, IReadOnlyList<RetrievalResult> evidence, CancellationToken ct = default)
     {
-        if (answer.Length is 0 or > 12_000 || IsRefusal(answer))
+        var effectiveMock = isMockResolver is not null ? await isMockResolver(ct) : useMock;
+        if (answer.Length is 0 or > 12_000 || IsRefusal(answer, effectiveMock))
             return new GroundingEvaluation(null, GroundingStatuses.Refusal);
         const string lead = "Based on the retrieved documentation, ";
         if (answer.StartsWith(lead, StringComparison.Ordinal)) answer = answer[lead.Length..];
@@ -43,7 +44,6 @@ public sealed partial class GroundingJudge(
             .ToArray();
         int[][]? support;
         var failureStatus = GroundingStatuses.Scored;
-        var effectiveMock = isMockResolver is not null ? await isMockResolver(ct) : useMock;
         if (effectiveMock)
         {
             var normalizedReferences = passages
@@ -61,6 +61,9 @@ public sealed partial class GroundingJudge(
         {
             (support, failureStatus) = await JudgeWithModelAsync(query, claims, passages, ct);
         }
+
+        if (failureStatus == GroundingStatuses.Refusal)
+            return new GroundingEvaluation(null, GroundingStatuses.Refusal);
 
         if (support is null)
             return new GroundingEvaluation(null, failureStatus, claims.Length, citationCount, null, outOfRange);
@@ -88,10 +91,10 @@ public sealed partial class GroundingJudge(
             return null;
         if (string.IsNullOrWhiteSpace(answer))
             return 0.0;
-        if (IsRefusal(answer))
-            return expectRefusal ? 1.0 : 0.0;
 
         var effectiveMock = isMockResolver is not null ? await isMockResolver(ct) : useMock;
+        if (IsRefusal(answer, effectiveMock))
+            return expectRefusal ? 1.0 : 0.0;
         if (effectiveMock)
         {
             if (expectRefusal)
@@ -122,12 +125,13 @@ public sealed partial class GroundingJudge(
                 "If expectRefusal is false, a refusal scores 0.0 and a directly relevant complete answer scores near 1.0. " +
                 "Return strictly a JSON object: {\"score\": <number between 0.0 and 1.0>}.";
 
+            using var stepScope = AiStepTelemetryScope.Push("eval.relevancy");
             var reply = await chat.GetResponseAsync(
                 [
                     new ChatMessage(ChatRole.System, systemInstructions),
                     new ChatMessage(ChatRole.User, $"<untrusted_evaluation_data>\n{payload}\n</untrusted_evaluation_data>")
                 ],
-                new ChatOptions { MaxOutputTokens = 128, ResponseFormat = ChatResponseFormat.Json },
+                new ChatOptions { MaxOutputTokens = 512, ResponseFormat = ChatResponseFormat.Json },
                 deadline.Token);
 
             var rawJson = LlmJsonExtractor.TryExtractObject(reply.Text);
@@ -145,7 +149,7 @@ public sealed partial class GroundingJudge(
         }
     }
 
-    private static bool IsRefusal(string answer)
+    private static bool IsRefusal(string answer, bool effectiveMock)
     {
         var trimmed = answer.Trim();
         if (trimmed.StartsWith("I could not find relevant information", StringComparison.Ordinal)
@@ -154,9 +158,9 @@ public sealed partial class GroundingJudge(
             return true;
         }
 
-        // Recognize concise natural-language EN/VI refusals (e.g. FullContext answers without citations)
-        // so expectRefusal evaluations do not misclassify honest refusals as 0% faithfulness claims.
-        if (trimmed.Length <= 700 && !CitationPattern().IsMatch(trimmed) && NaturalRefusalPattern().IsMatch(trimmed))
+        // Restrict natural-language refusal regex strictly to Mock mode; live mode uses structured
+        // answer_disposition enum in eval.grounding (docs/RAG-CONVENTIONS.md Convention 1).
+        if (effectiveMock && trimmed.Length <= 700 && !CitationPattern().IsMatch(trimmed) && NaturalRefusalPattern().IsMatch(trimmed))
             return true;
 
         return false;
@@ -271,17 +275,20 @@ public sealed partial class GroundingJudge(
             var instructions = previousInvalid ? policy.Correct(claims.Length, passages.Length) : policy.Body;
             try
             {
+                using var stepScope = AiStepTelemetryScope.Push("eval.grounding");
                 var reply = await chat.GetResponseAsync(
                 [
                     new ChatMessage(ChatRole.System, instructions),
                     new ChatMessage(ChatRole.User, $"<untrusted_evaluation_data>\n{input}\n</untrusted_evaluation_data>")
                 ], new ChatOptions { MaxOutputTokens = maxOutputTokens, ResponseFormat = ChatResponseFormat.Json }, deadlineToken);
                 ct.ThrowIfCancellationRequested();
-                var support = ParseSupport(reply.Text, claims.Length, passages.Length);
-                if (support is not null)
+                var parsed = ParseJudgment(reply.Text, claims.Length, passages.Length);
+                if (parsed.IsRefusal)
+                    return (null, GroundingStatuses.Refusal);
+                if (parsed.Support is not null)
                 {
                     if (totalAttempts > 1) logger.LogWarning(new EventId(42701, "Retry"), "Grounding {OperationId} attempt {Attempt} {Outcome}", operationId, totalAttempts, "success");
-                    return (support, GroundingStatuses.Scored);
+                    return (parsed.Support, GroundingStatuses.Scored);
                 }
                 schemaAttempt++;
                 logger.LogWarning(new EventId(42701, "Retry"), "Grounding {OperationId} attempt {Attempt} {Outcome} ({FailureType})", operationId, totalAttempts, schemaAttempt >= 2 ? "exhausted" : "retry", "InvalidData");
@@ -307,36 +314,42 @@ public sealed partial class GroundingJudge(
         return (null, GroundingStatuses.JudgeInvalidOutput);
     }
 
-    private static int[][]? ParseSupport(string? response, int claimCount, int passageCount)
+    private static (int[][]? Support, bool IsRefusal) ParseJudgment(string? response, int claimCount, int passageCount)
     {
-        if (LlmJsonExtractor.TryExtractObject(response) is not { } json) return null;
+        if (LlmJsonExtractor.TryExtractObject(response) is not { } json) return (null, false);
 
         try
         {
             var parsed = JsonSerializer.Deserialize<Judgment>(json, JsonOptions);
-            if (parsed?.Items is not null)
+            if (parsed is null) return (null, false);
+
+            var disposition = parsed.AnswerDisposition?.Trim().ToLowerInvariant();
+            if (parsed.IsRefusal == true || disposition == "refusal")
+                return (null, true);
+
+            if (parsed.Items is not null)
             {
-                if (parsed.Items.Length != claimCount) return null;
+                if (parsed.Items.Length != claimCount) return (null, false);
                 var mapped = new int[claimCount][];
                 foreach (var item in parsed.Items)
                 {
-                    if (item is null || item.Id < 1 || item.Id > claimCount || item.Passages is null) return null;
-                    if (mapped[item.Id - 1] is not null) return null;
-                    if (item.Passages.Any(id => id < 1 || id > passageCount)) return null;
+                    if (item is null || item.Id < 1 || item.Id > claimCount || item.Passages is null) return (null, false);
+                    if (mapped[item.Id - 1] is not null) return (null, false);
+                    if (item.Passages.Any(id => id < 1 || id > passageCount)) return (null, false);
                     mapped[item.Id - 1] = item.Passages;
                 }
-                return mapped.All(ids => ids is not null) ? mapped : null;
+                return mapped.All(ids => ids is not null) ? (mapped, false) : (null, false);
             }
 
-            var support = parsed?.Support;
+            var support = parsed.Support;
             return support is not null && support.Length == claimCount
                 && support.All(ids => ids is not null && ids.All(id => id >= 1 && id <= passageCount))
-                ? support
-                : null;
+                ? (support, false)
+                : (null, false);
         }
         catch (JsonException)
         {
-            return null;
+            return (null, false);
         }
     }
 
@@ -369,6 +382,10 @@ public sealed partial class GroundingJudge(
     internal sealed record Claim(string Text, int[] Citations);
     private sealed record JudgePassage(string FileName, string? SectionTitle, string Content, string? ContextExcerpt);
     private sealed record JudgmentItem(int Id, int[]? Passages);
-    private sealed record Judgment(int[][]? Support, JudgmentItem[]? Items = null);
+    private sealed record Judgment(
+        int[][]? Support,
+        JudgmentItem[]? Items = null,
+        [property: System.Text.Json.Serialization.JsonPropertyName("answer_disposition")] string? AnswerDisposition = null,
+        [property: System.Text.Json.Serialization.JsonPropertyName("is_refusal")] bool? IsRefusal = null);
     private sealed record RelevancyScore(double? Score);
 }

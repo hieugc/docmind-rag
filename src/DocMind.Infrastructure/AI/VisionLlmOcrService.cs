@@ -46,9 +46,11 @@ public sealed class VisionLlmOcrService(
 
         var tenantId = OcrIngestionScope.CurrentTenantId ?? authOptions.Value.DemoTenantId;
         var accountId = OcrIngestionScope.CurrentAccountId;
+        var cacheOwnerKey = OcrIngestionScope.CurrentCacheOwnerKey ?? AccessOwnership.NormalizeOwner(accountId?.ToString("D"));
+        var contentHash = OcrIngestionScope.CurrentContentHash;
         using var scope = scopeFactory.CreateScope();
         var services = scope.ServiceProvider;
-        services.GetRequiredService<MutableTenantContext>().Set(tenantId, accountId, "System", true);
+        services.GetRequiredService<MutableTenantContext>().Set(tenantId, accountId, "System", true, cacheOwnerKey, AccessScopeMode.SelfOnly);
         var now = timeProvider.GetUtcNow();
         var options = ingestionOptions.Value;
         var effective = settingsProvider is not null ? await settingsProvider.GetCurrentAsync(ct) : null;
@@ -185,13 +187,14 @@ public sealed class VisionLlmOcrService(
                                 : $"OCR daily limit of {limit} pages exceeded.",
                             reset);
                     }
-                    var hasTableRegion = slice.Any(p =>
-                        string.Equals(p.Image.SourceMeta?.RegionType, "table", StringComparison.OrdinalIgnoreCase));
-                    // Dense table/form pages (e.g. price catalogs, IRS Form 1040) need higher latency & output budgets.
-                    var effectiveTimeoutSec = hasTableRegion && visionTimeoutSec >= 15
+                    var needsExpandedBudget = slice.Any(p =>
+                        string.Equals(p.Image.SourceMeta?.RegionType, "table", StringComparison.OrdinalIgnoreCase)
+                        || string.Equals(p.Image.SourceMeta?.RegionType, "full_page", StringComparison.OrdinalIgnoreCase));
+                    // Dense tables and uncropped full-page Vision OCR need higher latency & 8192 output token budgets.
+                    var effectiveTimeoutSec = needsExpandedBudget && visionTimeoutSec >= 15
                         ? Math.Clamp(Math.Max(visionTimeoutSec, 90), 1, 300)
                         : Math.Clamp(visionTimeoutSec, 1, 300);
-                    var callOptions = hasTableRegion ? new ChatOptions { MaxOutputTokens = 8192 } : null;
+                    var callOptions = needsExpandedBudget ? new ChatOptions { MaxOutputTokens = 8192 } : null;
                     using var callTimeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
                     callTimeout.CancelAfter(TimeSpan.FromSeconds(effectiveTimeoutSec));
                     var response = await chatClient.GetResponseAsync(messages, callOptions, cancellationToken: callTimeout.Token);
@@ -202,7 +205,10 @@ public sealed class VisionLlmOcrService(
                             tenantId, accountId, today, AiUsageCategory.Ocr,
                             response.Usage?.InputTokenCount ?? 0, response.Usage?.OutputTokenCount ?? 0, ct);
                     }
+                    var truncated = response.FinishReason == ChatFinishReason.Length;
                     extracted = ParseResponse(response.Text ?? string.Empty, slice.Count);
+                    if (truncated)
+                        extracted = extracted.Select(r => r with { IsTruncated = true }).ToArray();
                     if (!extracted.Any(result => result.Warning == "Unstructured Vision OCR response"))
                     {
                         if (totalAttempts > 1)
@@ -289,7 +295,14 @@ public sealed class VisionLlmOcrService(
                 var item = slice[i];
                 var raw = extracted[i];
                 var regionType = item.Image.SourceMeta?.RegionType;
-                var validation = OcrQualityValidator.Validate(raw.MarkdownText, regionType, raw.Confidence, needsReviewThreshold);
+                var isFullPage = string.Equals(regionType, "full_page", StringComparison.OrdinalIgnoreCase);
+                var validation = OcrQualityValidator.Validate(
+                    raw.MarkdownText, regionType, raw.Confidence, needsReviewThreshold,
+                    ignoreScalarConfidence: isFullPage, isTruncated: raw.IsTruncated);
+                if (!validation.IsValid)
+                    DocMindTelemetry.OcrValidationFailure.Add(1,
+                        new KeyValuePair<string, object?>("region_type", regionType ?? "unknown"),
+                        new KeyValuePair<string, object?>("reason", validation.FailureReason ?? "unknown"));
                 var result = validation.IsValid
                     ? raw
                     : raw with { Confidence = validation.AdjustedConfidence, Warning = raw.Warning ?? validation.FailureReason };
@@ -298,6 +311,7 @@ public sealed class VisionLlmOcrService(
                 var escalated = false;
                 string? escalationReason = null;
                 string? escalatedModel = null;
+                var pageNumber = item.Image.SourceMeta?.Page ?? OcrIngestionScope.CurrentPageNumber;
                 if (validation.FailureReason == OcrAmountReview.Unverified)
                 {
                     escalationReason = OcrAmountReview.Unverified;
@@ -313,6 +327,8 @@ public sealed class VisionLlmOcrService(
                             itemAttempts++;
                             escalated = escalationTarget is not null;
                             escalatedModel = $"{verifier.Provider}:{verifier.Model}";
+                            if (escalated)
+                                DocMindTelemetry.OcrEscalation.Add(1, new KeyValuePair<string, object?>("reason", OcrAmountReview.Unverified));
                         }
                         result = attempted
                             ? VerifyAmount(result, second, regionType, needsReviewThreshold)
@@ -323,11 +339,13 @@ public sealed class VisionLlmOcrService(
                         result = result with { ValidationWarning = "AmountVerificationLimit" };
                     }
                 }
-                else if (validation.ForceNeedsReview || raw.Warning == "Unstructured Vision OCR response")
+                // Never route escalation/retry on scalar VLM confidence — escalate only on deterministic
+                // structural defects, truncation, or unstructured output.
+                else if (!validation.IsValid || raw.Warning == "Unstructured Vision OCR response")
                 {
                     var triggerReason = !validation.IsValid
                         ? validation.FailureReason!
-                        : (raw.Warning == "Unstructured Vision OCR response" ? "UnstructuredResponse" : "LowConfidence");
+                        : "UnstructuredResponse";
 
                     if (escalationTarget is { } esc && OcrIngestionScope.TryReserveEscalation(maxEscalationsPerPage, maxEscalationsPerDoc))
                     {
@@ -337,7 +355,9 @@ public sealed class VisionLlmOcrService(
                         if (escAttempted) itemAttempts++;
                         if (escRaw is not null)
                         {
-                            var escVal = OcrQualityValidator.Validate(escRaw.MarkdownText, regionType, escRaw.Confidence, needsReviewThreshold);
+                            var escVal = OcrQualityValidator.Validate(
+                                escRaw.MarkdownText, regionType, escRaw.Confidence, needsReviewThreshold,
+                                ignoreScalarConfidence: isFullPage, isTruncated: escRaw.IsTruncated);
                             var escResult = escVal.IsValid
                                 ? escRaw
                                 : escRaw with { Confidence = escVal.AdjustedConfidence, Warning = escRaw.Warning ?? escVal.FailureReason };
@@ -348,6 +368,7 @@ public sealed class VisionLlmOcrService(
                                 escalated = true;
                                 escalationReason = triggerReason;
                                 escalatedModel = $"{esc.Provider}:{esc.Model}";
+                                DocMindTelemetry.OcrEscalation.Add(1, new KeyValuePair<string, object?>("reason", triggerReason));
                                 if (!escRaw.CacheHit && escVal.IsValid && !escVal.ForceNeedsReview
                                     && !string.IsNullOrWhiteSpace(escResult.MarkdownText)
                                     && escResult.Warning != "Unstructured Vision OCR response")
@@ -355,6 +376,9 @@ public sealed class VisionLlmOcrService(
                                     await TryWriteCacheAsync(cache, new OcrCacheEntry
                                     {
                                         TenantId = tenantId,
+                                        CacheOwnerKey = cacheOwnerKey,
+                                        ContentHash = contentHash,
+                                        PageNumber = pageNumber,
                                         ImageHash = item.Hash,
                                         Provider = esc.Provider,
                                         Model = esc.Model,
@@ -374,7 +398,9 @@ public sealed class VisionLlmOcrService(
                         if (isoAttempted) itemAttempts++;
                         if (isoRaw is not null)
                         {
-                            var isoVal = OcrQualityValidator.Validate(isoRaw.MarkdownText, regionType, isoRaw.Confidence, needsReviewThreshold);
+                            var isoVal = OcrQualityValidator.Validate(
+                                isoRaw.MarkdownText, regionType, isoRaw.Confidence, needsReviewThreshold,
+                                ignoreScalarConfidence: isFullPage, isTruncated: isoRaw.IsTruncated);
                             var isoResult = isoVal.IsValid
                                 ? isoRaw
                                 : isoRaw with { Confidence = isoVal.AdjustedConfidence, Warning = isoRaw.Warning ?? isoVal.FailureReason };
@@ -387,7 +413,7 @@ public sealed class VisionLlmOcrService(
                     }
                 }
 
-                result = OcrQualityValidator.Apply(result, validation, needsReviewThreshold);
+                result = OcrQualityValidator.Apply(result, validation, needsReviewThreshold, ignoreScalarConfidence: isFullPage);
                 results[item.Index] = result;
                 if (telemetry is not null && item.Index < telemetry.Regions.Length)
                 {
@@ -411,6 +437,9 @@ public sealed class VisionLlmOcrService(
                     await TryWriteCacheAsync(cache, new OcrCacheEntry
                     {
                         TenantId = tenantId,
+                        CacheOwnerKey = cacheOwnerKey,
+                        ContentHash = contentHash,
+                        PageNumber = pageNumber,
                         ImageHash = item.Hash,
                         Provider = provider,
                         Model = model,
@@ -478,11 +507,12 @@ public sealed class VisionLlmOcrService(
                     messages[1].Contents.Insert(1, new TextContent(
                         "Read each monetary amount digit by digit from the image. Mark crossed-out amounts with ~~...~~, " +
                         "preserve cancellation stamps and separate any active amount. Never guess obscured digits."));
-                var isTableRegion = string.Equals(item.Image.SourceMeta?.RegionType, "table", StringComparison.OrdinalIgnoreCase);
-                var effectiveTimeoutSec = isTableRegion && visionTimeoutSec >= 15
+                var needsExpandedBudget = string.Equals(item.Image.SourceMeta?.RegionType, "table", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(item.Image.SourceMeta?.RegionType, "full_page", StringComparison.OrdinalIgnoreCase);
+                var effectiveTimeoutSec = needsExpandedBudget && visionTimeoutSec >= 15
                     ? Math.Clamp(Math.Max(visionTimeoutSec, 90), 1, 300)
                     : Math.Clamp(visionTimeoutSec, 1, 300);
-                var callOptions = isTableRegion ? new ChatOptions { MaxOutputTokens = 8192 } : null;
+                var callOptions = needsExpandedBudget ? new ChatOptions { MaxOutputTokens = 8192 } : null;
                 using var callTimeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
                 callTimeout.CancelAfter(TimeSpan.FromSeconds(effectiveTimeoutSec));
                 var response = await client.GetResponseAsync(messages, callOptions, cancellationToken: callTimeout.Token);
@@ -493,7 +523,10 @@ public sealed class VisionLlmOcrService(
                         tenantId, accountId, today, AiUsageCategory.Ocr,
                         response.Usage?.InputTokenCount ?? 0, response.Usage?.OutputTokenCount ?? 0, ct);
                 }
-                return (ParseResponse(response.Text ?? string.Empty, 1)[0], true);
+                var parsedSingle = ParseResponse(response.Text ?? string.Empty, 1)[0];
+                if (response.FinishReason == ChatFinishReason.Length)
+                    parsedSingle = parsedSingle with { IsTruncated = true };
+                return (parsedSingle, true);
             }
             catch (Exception ex) when (!ct.IsCancellationRequested && attempt < maxAttempts && RetryPolicy.IsRateLimitedOrOverloaded(ex))
             {
@@ -513,8 +546,8 @@ public sealed class VisionLlmOcrService(
     private static OcrResult VerifyAmount(OcrResult first, OcrResult? second, string? regionType, double threshold)
     {
         if (second is null || first.Warning is not null || second.Warning is not null
-            || Math.Min(first.Confidence, second.Confidence) < threshold
-            || !OcrQualityValidator.Validate(second.MarkdownText, regionType, second.Confidence, threshold).IsValid)
+            || !OcrQualityValidator.Validate(second.MarkdownText, regionType, second.Confidence, threshold,
+                ignoreScalarConfidence: true, isTruncated: second.IsTruncated).IsValid)
             return first with { ValidationWarning = "AmountVerificationUnavailable" };
 
         if (!OcrAmountReview.Agree(first.MarkdownText, second.MarkdownText))
@@ -534,10 +567,11 @@ public sealed class VisionLlmOcrService(
     private static OcrResult? ReadCache(OcrCacheEntry entry, string? regionType, double threshold,
         string? verifierProvider = null, string? verifierModel = null)
     {
-        var validation = OcrQualityValidator.Validate(entry.MarkdownText, regionType, entry.Confidence, threshold);
+        var isFullPage = string.Equals(regionType, "full_page", StringComparison.OrdinalIgnoreCase);
+        var validation = OcrQualityValidator.Validate(entry.MarkdownText, regionType, entry.Confidence, threshold, ignoreScalarConfidence: isFullPage);
         if (!validation.IsValid || entry.Warning == "Unstructured Vision OCR response") return null;
         var sensitive = validation.FailureReason == OcrAmountReview.Unverified;
-        if (sensitive && (verifierProvider is null || verifierModel is null || entry.Confidence < threshold ||
+        if (sensitive && (verifierProvider is null || verifierModel is null ||
             entry.Warning != VerificationStamp(verifierProvider, verifierModel, threshold, entry.MarkdownText)))
             return null;
 
@@ -556,8 +590,8 @@ public sealed class VisionLlmOcrService(
     {
         if (!nextVal.IsValid) return false;
         if (nextResult.Warning == "Unstructured Vision OCR response") return false;
-        if (!priorVal.IsValid || priorResult.Warning == "Unstructured Vision OCR response") return true;
-        return nextResult.Confidence > priorResult.Confidence;
+        // Deterministic improvement only: never swap valid OCR output solely on higher scalar self-confidence.
+        return !priorVal.IsValid || priorResult.Warning == "Unstructured Vision OCR response";
     }
 
     private sealed record PendingOcrItem(int Index, string Hash, OcrPageImageData Image, string TaskName, PromptVersion Policy);
@@ -609,6 +643,7 @@ public sealed class VisionLlmOcrService(
         {
             var instruction = images[i].SourceMeta?.RegionType switch
             {
+                "full_page" => "Transcribe the entire page verbatim in reading order without omitting headers, footers, margin notes, footnotes, stamps, or barcodes. Use HTML <table>...</table> for tables, $$...$$ for display math, ~~...~~ for crossed-out text, and preserve all numbers and units.",
                 "table" => "Output a clean HTML table preserving all numbers, units and headers.",
                 "isolate_formula" => "Output display math wrapped in $$ with accurate LaTeX.",
                 "figure" => "Identify the visual element accurately: for stamps or seals, transcribe all text verbatim and note ink color/status (e.g. RED VERIFIED, CANCELLED); for handwritten signatures, note the signature and any legible signer name without inventing a chart; for barcodes or QR codes, transcribe every printed digit and code verbatim; for diagrams or charts, describe structure and extract every label, axis, and numeric value.",

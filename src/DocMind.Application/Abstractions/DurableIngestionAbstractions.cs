@@ -16,7 +16,7 @@ public sealed record PageProgress(
     string? LayoutStatsJson = null,
     string? CurrentStage = null,
     string? StageProgressJson = null);
-public sealed record IngestionLease(Guid JobId, Guid TenantId, Guid LeaseId);
+public sealed record IngestionLease(Guid JobId, Guid TenantId, Guid LeaseId, string OwnerUserId = AccessOwnership.SystemOwner);
 public sealed record UploadReservation(KnowledgeDocument Document, IngestionJob? Job, bool Deduplicated);
 
 public interface IIngestionLeaseRunner
@@ -30,7 +30,7 @@ public interface IDurableIngestionStore
         int? maxLogicalDocuments, CancellationToken ct = default, bool reprocess = false);
     Task<bool> SaveProgressAsync(IngestionLease lease, PageProgress progress, string checkpoint, CancellationToken ct = default);
     Task<bool> SaveStageProgressAsync(IngestionLease lease, string currentStage, string stageProgressJson, CancellationToken ct = default);
-    Task<bool> HasContentHashReferenceAsync(Guid tenantId, string contentHash, CancellationToken ct = default);
+    Task<bool> HasContentHashReferenceAsync(Guid tenantId, string contentHash, CancellationToken ct = default, string? cacheOwnerKey = null);
     Task<bool> PublishUploadAsync(Guid jobId, CancellationToken ct = default);
     Task<IReadOnlyList<IngestionJob>> ListUnfinishedUploadsAsync(DateTimeOffset before, CancellationToken ct = default);
     Task AbandonUploadAsync(Guid jobId, string error, CancellationToken ct = default);

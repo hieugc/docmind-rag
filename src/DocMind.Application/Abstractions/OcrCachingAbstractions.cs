@@ -91,6 +91,8 @@ public interface IOcrCacheStore
 {
     Task<OcrCacheEntry?> GetAsync(Guid tenantId, string imageHash, string provider, string model, CancellationToken ct = default);
     Task SetAsync(OcrCacheEntry entry, CancellationToken ct = default);
+    Task<int> InvalidatePageAsync(Guid tenantId, string cacheOwnerKey, string contentHash, int? pageNumber, CancellationToken ct = default)
+        => Task.FromResult(0);
     Task<int> PruneExpiredBatchAsync(DateTimeOffset expiredBeforeUtc, int batchSize, CancellationToken ct = default)
         => Task.FromResult(0);
 }

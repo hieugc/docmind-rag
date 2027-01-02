@@ -16,9 +16,11 @@ public sealed class DocumentTreeSummaryService(
     RagContextPolicy? ragPolicy = null,
     Func<CancellationToken, ValueTask<bool>>? isMockResolver = null,
     TimeProvider? timeProvider = null,
-    TimeSpan? callTimeout = null)
+    TimeSpan? callTimeout = null,
+    int maxSiblingConcurrency = 2)
 {
     private readonly TimeSpan _callTimeout = callTimeout ?? TimeSpan.FromSeconds(30);
+    private readonly int _maxSiblingConcurrency = Math.Clamp(maxSiblingConcurrency, 1, 4);
     private const int MaxInputChars = 6000;
     private const int MaxOutputChars = 1000;
     private const int MaxRateLimitAttempts = 6;
@@ -63,22 +65,62 @@ public sealed class DocumentTreeSummaryService(
         var evidenceByNode = new Dictionary<Guid, string>();
         var pendingEmbeddings = new List<(DocumentNode Node, string EmbedText)>();
 
-        foreach (var node in nodes.OrderByDescending(node => node.Depth).ThenBy(node => node.OrderIndex))
+        foreach (var depthGroup in nodes
+            .GroupBy(node => node.Depth)
+            .OrderByDescending(group => group.Key))
         {
             ct.ThrowIfCancellationRequested();
-            var evidence = CollectEvidence(directEvidence[node.Id], children[node.Id], evidenceByNode);
-            var preparedNode = node;
-            var isRoot = node.NodeType == DocumentNodeType.Document;
-            if ((!rootOnly || isRoot) && IsSummaryNode(node) && evidence.Length > 0
-                && (node.SummaryText is null || node.SummaryEmbedding is null))
+            var levelNodes = depthGroup.OrderBy(node => node.OrderIndex).ToArray();
+            var levelEvidence = new string[levelNodes.Length];
+            var levelResults = new (DocumentNode Node, string? EmbedText)[levelNodes.Length];
+            var toSummarize = new List<int>(levelNodes.Length);
+
+            for (var i = 0; i < levelNodes.Length; i++)
             {
-                var summary = await PrepareSummaryAsync(node, evidence, isRoot, ct);
-                preparedNode = summary.Node;
-                pendingEmbeddings.Add(summary);
+                var node = levelNodes[i];
+                var evidence = CollectEvidence(directEvidence[node.Id], children[node.Id], evidenceByNode);
+                levelEvidence[i] = evidence;
+                var isRoot = node.NodeType == DocumentNodeType.Document;
+                if ((!rootOnly || isRoot) && IsSummaryNode(node) && evidence.Length > 0
+                    && (node.SummaryText is null || node.SummaryEmbedding is null))
+                {
+                    toSummarize.Add(i);
+                }
+                else
+                {
+                    levelResults[i] = (node, null);
+                }
             }
 
-            prepared[node.Id] = preparedNode;
-            evidenceByNode[node.Id] = preparedNode.SummaryText ?? evidence;
+            // Same-depth siblings are independent and write into disjoint array slots for deterministic ordering.
+            if (toSummarize.Count == 1)
+            {
+                var idx = toSummarize[0];
+                var node = levelNodes[idx];
+                var summary = await PrepareSummaryAsync(node, levelEvidence[idx], node.NodeType == DocumentNodeType.Document, ct);
+                levelResults[idx] = (summary.Node, summary.EmbedText);
+            }
+            else if (toSummarize.Count > 1)
+            {
+                await Parallel.ForEachAsync(
+                    toSummarize,
+                    new ParallelOptions { MaxDegreeOfParallelism = _maxSiblingConcurrency, CancellationToken = ct },
+                    async (idx, token) =>
+                    {
+                        var node = levelNodes[idx];
+                        var summary = await PrepareSummaryAsync(node, levelEvidence[idx], node.NodeType == DocumentNodeType.Document, token);
+                        levelResults[idx] = (summary.Node, summary.EmbedText);
+                    });
+            }
+
+            for (var i = 0; i < levelNodes.Length; i++)
+            {
+                var (preparedNode, embedText) = levelResults[i];
+                prepared[preparedNode.Id] = preparedNode;
+                evidenceByNode[preparedNode.Id] = preparedNode.SummaryText ?? levelEvidence[i];
+                if (embedText is not null)
+                    pendingEmbeddings.Add((preparedNode, embedText));
+            }
         }
 
         // Parent summaries depend on child text only, so all vectors can be generated after the traversal.

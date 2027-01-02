@@ -9,12 +9,17 @@ public sealed partial class PostgresDocumentStore : IChatFeedbackStore
     public async Task<Guid?> SaveVoteAsync(
         Guid messageId, bool positive, string? comment, DateTimeOffset now, CancellationToken ct)
     {
-        // Check ownership and upsert together so concurrent first votes keep a single stable ID.
+        var owner = tenantContext.GetOwnerUserId();
+        // Check tenant + session ownership and upsert together so concurrent first votes keep a single stable ID.
         var result = await db.Database.SqlQuery<Guid>($"""
             INSERT INTO chat_feedback ("Id", "TenantId", "MessageId", "IsPositive", "Comment", "UpdatedAtUtc")
             SELECT {Guid.NewGuid()}, m."TenantId", m."Id", {positive}, {comment}, {now}
             FROM chat_messages AS m
-            WHERE m."Id" = {messageId} AND m."TenantId" = {tenantContext.TenantId} AND m."Role" = 'assistant'
+            INNER JOIN chat_sessions AS s ON s."Id" = m."SessionId" AND s."TenantId" = m."TenantId"
+            WHERE m."Id" = {messageId}
+              AND m."TenantId" = {tenantContext.TenantId}
+              AND (s."OwnerUserId" = {owner} OR s."Visibility" = {(int)DocumentVisibility.TenantShared})
+              AND m."Role" = 'assistant'
             ON CONFLICT ("TenantId", "MessageId") DO UPDATE SET
                 "IsPositive" = EXCLUDED."IsPositive", "Comment" = EXCLUDED."Comment",
                 "UpdatedAtUtc" = EXCLUDED."UpdatedAtUtc"
@@ -40,6 +45,26 @@ public sealed partial class PostgresDocumentStore : IChatFeedbackStore
                 db.ChatMessages.Where(q => q.Id == answer.InReplyToId && q.Role == "user" && q.SessionId == session.Id)
                     .Select(q => q.Content).FirstOrDefault());
         return await samples.Take(Math.Clamp(limit, 1, 100)).ToListAsync(ct);
+    }
+
+    public async Task<IReadOnlyList<FeedbackSample>> ListAdminFeedbackAsync(
+        Guid? tenantId, Guid? notebookId, bool? positive, int limit, CancellationToken ct)
+    {
+        var votes = db.ChatFeedbacks.IgnoreQueryFilters().AsNoTracking();
+        if (tenantId.HasValue) votes = votes.Where(f => f.TenantId == tenantId.Value);
+        if (positive is bool isPositive) votes = votes.Where(f => f.IsPositive == isPositive);
+        var samples =
+            from vote in votes
+            join answer in db.ChatMessages.IgnoreQueryFilters() on vote.MessageId equals answer.Id
+            join session in db.ChatSessions.IgnoreQueryFilters() on answer.SessionId equals session.Id
+            where answer.Role == "assistant" && (!notebookId.HasValue || session.NotebookId == notebookId.Value)
+            orderby vote.UpdatedAtUtc descending, vote.Id
+            select new FeedbackSample(vote.Id, answer.Id, session.Id, session.NotebookId,
+                vote.IsPositive ? "up" : "down", vote.Comment, vote.UpdatedAtUtc,
+                db.ChatMessages.IgnoreQueryFilters()
+                    .Where(q => q.Id == answer.InReplyToId && q.Role == "user" && q.SessionId == session.Id)
+                    .Select(q => q.Content).FirstOrDefault());
+        return await samples.Take(Math.Clamp(limit, 1, 200)).ToListAsync(ct);
     }
 
     public async Task<IReadOnlyDictionary<Guid, MessageFeedback>> ListMessageFeedbackAsync(

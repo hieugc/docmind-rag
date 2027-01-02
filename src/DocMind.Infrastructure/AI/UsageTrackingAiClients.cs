@@ -21,6 +21,8 @@ internal sealed class UsageTrackingChatClient(
         CancellationToken cancellationToken = default)
     {
         var response = await base.GetResponseAsync(messages, options, cancellationToken);
+        var step = AiStepTelemetryScope.CurrentStep ?? "chat";
+        RecordTokenCounters(step, response.ModelId, response.Usage);
         await UsageTelemetryRecorder.RecordAsync(
             scopes, httpContextAccessor, clock, AiUsageCategory.Chat,
             response.Usage?.InputTokenCount ?? 0,
@@ -36,17 +38,24 @@ internal sealed class UsageTrackingChatClient(
     {
         long inputTokens = 0;
         long outputTokens = 0;
+        long cachedTokens = 0;
+        long reasoningTokens = 0;
+        string? modelId = null;
         var emittedAnyDelta = false;
         try
         {
             await foreach (var update in base.GetStreamingResponseAsync(messages, options, cancellationToken))
             {
+                if (!string.IsNullOrEmpty(update.ModelId))
+                    modelId = update.ModelId;
                 if (!string.IsNullOrEmpty(update.Text))
                     emittedAnyDelta = true;
                 foreach (var usage in update.Contents.OfType<UsageContent>())
                 {
                     if (usage.Details.InputTokenCount is long i && i > 0) inputTokens = Math.Max(inputTokens, i);
                     if (usage.Details.OutputTokenCount is long o && o > 0) outputTokens = Math.Max(outputTokens, o);
+                    if (usage.Details.CachedInputTokenCount is long c && c > 0) cachedTokens = Math.Max(cachedTokens, c);
+                    if (usage.Details.ReasoningTokenCount is long r && r > 0) reasoningTokens = Math.Max(reasoningTokens, r);
                 }
                 yield return update;
             }
@@ -56,12 +65,44 @@ internal sealed class UsageTrackingChatClient(
             // Do not count 0-token failed or immediately aborted streams as completed chat calls.
             if (emittedAnyDelta || inputTokens > 0 || outputTokens > 0)
             {
+                var step = AiStepTelemetryScope.CurrentStep ?? "chat.stream";
+                RecordTokenValues(step, modelId, inputTokens, outputTokens, cachedTokens, reasoningTokens);
                 using var flushTimeout = new CancellationTokenSource(TimeSpan.FromSeconds(2));
                 await UsageTelemetryRecorder.RecordAsync(
                     scopes, httpContextAccessor, clock, AiUsageCategory.Chat,
                     inputTokens, outputTokens, flushTimeout.Token);
             }
         }
+    }
+
+    private static void RecordTokenCounters(string step, string? modelId, UsageDetails? usage)
+    {
+        if (usage is null) return;
+        RecordTokenValues(
+            step,
+            modelId,
+            usage.InputTokenCount ?? 0,
+            usage.OutputTokenCount ?? 0,
+            usage.CachedInputTokenCount ?? 0,
+            usage.ReasoningTokenCount ?? 0);
+    }
+
+    private static void RecordTokenValues(
+        string step, string? modelId, long input, long output, long cached, long reasoning)
+    {
+        var model = string.IsNullOrWhiteSpace(modelId) ? "unknown" : modelId;
+        if (input > 0)
+            DocMindTelemetry.AiTokens.Add(input, new KeyValuePair<string, object?>("step", step),
+                new KeyValuePair<string, object?>("model", model), new KeyValuePair<string, object?>("token_type", "input"));
+        if (output > 0)
+            DocMindTelemetry.AiTokens.Add(output, new KeyValuePair<string, object?>("step", step),
+                new KeyValuePair<string, object?>("model", model), new KeyValuePair<string, object?>("token_type", "output"));
+        if (cached > 0)
+            DocMindTelemetry.AiTokens.Add(cached, new KeyValuePair<string, object?>("step", step),
+                new KeyValuePair<string, object?>("model", model), new KeyValuePair<string, object?>("token_type", "cached_input"));
+        if (reasoning > 0)
+            DocMindTelemetry.AiTokens.Add(reasoning, new KeyValuePair<string, object?>("step", step),
+                new KeyValuePair<string, object?>("model", model), new KeyValuePair<string, object?>("token_type", "reasoning"));
     }
 }
 

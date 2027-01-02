@@ -1,5 +1,7 @@
+using System.Diagnostics;
 using System.Text.Json;
 using Microsoft.Extensions.AI;
+using Microsoft.Extensions.Logging;
 using DocMind.Application.Abstractions;
 
 namespace DocMind.Application.Services;
@@ -11,7 +13,8 @@ public sealed record AgentStep(string Tool, string? Query = null, string[]? Quer
 public sealed record AgentPlan(IReadOnlyList<AgentStep> Steps, bool RequireCoverage = false);
 
 public sealed class AgentPlanner(IChatClient client, PromptSession prompts,
-    Func<CancellationToken, ValueTask<bool>>? enabled = null)
+    Func<CancellationToken, ValueTask<bool>>? enabled = null,
+    ILogger<AgentPlanner>? logger = null)
 {
     private const int MaxSearchQueriesPerStep = 6;
     private static readonly JsonSerializerOptions Json = JsonSerializerOptions.Web;
@@ -115,6 +118,8 @@ public sealed class AgentPlanner(IChatClient client, PromptSession prompts,
         if (enabled is not null && !await enabled(ct)) return null;
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
         timeout.CancelAfter(TimeSpan.FromSeconds(8));
+        var sw = Stopwatch.StartNew();
+        using var stepScope = AiStepTelemetryScope.Push(task);
         try
         {
             var prompt = await prompts.GetAsync(task, timeout.Token);
@@ -124,15 +129,27 @@ public sealed class AgentPlanner(IChatClient client, PromptSession prompts,
             var chatOptions = new ChatOptions
             {
                 Tools = tools ? [.. Tools] : null,
-                MaxOutputTokens = tools ? 800 : (jsonRetryHint ? 800 : 200),
+                MaxOutputTokens = tools ? 1024 : (jsonRetryHint ? 1024 : 512),
                 ResponseFormat = jsonRetryHint ? ChatResponseFormat.Json : null
             };
-            return await client.GetResponseAsync([
+            var response = await client.GetResponseAsync([
                 new ChatMessage(ChatRole.System, systemBody),
                 new ChatMessage(ChatRole.User, JsonSerializer.Serialize(input, Json))
             ], chatOptions, timeout.Token);
+            DocMindTelemetry.StepDurationMs.Record(sw.ElapsedMilliseconds, new KeyValuePair<string, object?>("step", task));
+            return response;
         }
-        catch (Exception) when (!ct.IsCancellationRequested) { return null; }
+        catch (Exception ex) when (!ct.IsCancellationRequested)
+        {
+            var reason = ex is OperationCanceledException or TimeoutException ? "timeout" : ex.GetType().Name;
+            DocMindTelemetry.PlannerFallback.Add(
+                1,
+                new KeyValuePair<string, object?>("reason", reason),
+                new KeyValuePair<string, object?>("task", task));
+            logger?.LogWarning("AgentPlanner {Task} fallback triggered (reason={Reason}, elapsedMs={ElapsedMs})",
+                task, reason, sw.ElapsedMilliseconds);
+            return null;
+        }
     }
 
     private sealed record Plan(AgentStep[]? Steps, bool RequireCoverage = false);

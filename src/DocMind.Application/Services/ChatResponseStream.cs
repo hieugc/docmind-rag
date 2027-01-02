@@ -9,12 +9,16 @@ internal sealed class ChatResponseStream(
     IChatClient chatClient, RagContextPolicy? ragPolicy, TimeProvider? timeProvider, Activity? activity)
 {
     private const int MaxStreamStartRateLimitAttempts = 4;
+    private long? _inputTokens;
+    private long? _outputTokens;
     private long? _cachedInputTokens;
     private long? _ttftMs;
     private long? _generationMs;
 
     internal RetrievalMetrics ApplyMetrics(RetrievalMetrics metrics) => metrics with
     {
+        InputTokens = _inputTokens ?? metrics.InputTokens,
+        OutputTokens = _outputTokens ?? metrics.OutputTokens,
         CachedInputTokens = _cachedInputTokens ?? metrics.CachedInputTokens,
         TtftMs = _ttftMs,
         GenerationMs = _generationMs
@@ -27,6 +31,7 @@ internal sealed class ChatResponseStream(
         var filter = new StreamingCitationFilter(citationCount);
         var timeout = ResolveFirstTokenTimeoutSec(providerName);
         var elapsed = Stopwatch.StartNew();
+        using var stepScope = AiStepTelemetryScope.Push("chat.answer");
         await using var stream = await OpenStreamWithRateLimitRetryAsync(messages, options, timeout, ct);
         var hasNext = stream.HasFirst;
         while (hasNext)
@@ -34,6 +39,10 @@ internal sealed class ChatResponseStream(
             var update = stream.Enumerator.Current;
             foreach (var usage in update.Contents.OfType<UsageContent>())
             {
+                if (usage.Details.InputTokenCount is long inp && inp > 0)
+                    _inputTokens = Math.Max(_inputTokens ?? 0, inp);
+                if (usage.Details.OutputTokenCount is long outp && outp > 0)
+                    _outputTokens = Math.Max(_outputTokens ?? 0, outp);
                 if (usage.Details.CachedInputTokenCount is long cached && cached > 0)
                 {
                     _cachedInputTokens = (_cachedInputTokens ?? 0) + cached;

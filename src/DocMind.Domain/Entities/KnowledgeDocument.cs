@@ -12,6 +12,9 @@ public sealed class KnowledgeDocument
     public Guid Id { get; init; } = Guid.NewGuid();
     public Guid TenantId { get; set; }
     public Guid NotebookId { get; set; }
+    public string OwnerUserId { get; set; } = AccessOwnership.SystemOwner;
+    public DocumentVisibility Visibility { get; set; } = DocumentVisibility.PrivateOwnerOnly;
+    public string CacheOwnerKey { get; set; } = AccessOwnership.SystemOwner;
     public required string FileName { get; init; }
     public required string ContentType { get; init; }
     public required string ContentHash { get; init; }
@@ -40,4 +43,9 @@ public sealed class KnowledgeDocument
     public Guid? SummaryLeaseId { get; set; }
     public DateTimeOffset? SummaryLockedUntilUtc { get; set; }
     public int SummaryAttempts { get; set; }
+    public OcrQualityStatus OcrQualityStatus { get; set; } = OcrQualityStatus.NotApplicable;
+    public string OcrPipelineMode { get; set; } = "layout_v1";
+    public int NeedsReviewPageCount { get; set; }
+    public string? OcrQualityIssuesJson { get; set; }
+    public long RowVersion { get; set; }
 }

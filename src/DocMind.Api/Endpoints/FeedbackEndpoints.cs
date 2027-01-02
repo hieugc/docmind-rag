@@ -33,6 +33,16 @@ internal static class FeedbackEndpoints
             return Results.Ok(await feedback.ListFeedbackAsync(null, limit, ct, notebookId, positive));
         }).RequireRateLimiting("rag-api");
 
+        app.MapGet("/api/admin/feedback", async (IChatFeedbackStore feedback, CancellationToken ct,
+            Guid? tenantId = null, Guid? notebookId = null, string? vote = null, int limit = 50) =>
+        {
+            var normalizedVote = vote?.Trim().ToLowerInvariant();
+            if (!string.IsNullOrEmpty(normalizedVote) && normalizedVote is not ("up" or "down"))
+                return Results.BadRequest(new { error = "Choose up or down." });
+            bool? positive = normalizedVote switch { "up" => true, "down" => false, _ => null };
+            return Results.Ok(await feedback.ListAdminFeedbackAsync(tenantId, notebookId, positive, limit, ct));
+        }).RequireRateLimiting("rag-api");
+
         app.MapPost("/api/eval/feedback/run", RunReviewedAsync).RequireRateLimiting("rag-api");
     }
 

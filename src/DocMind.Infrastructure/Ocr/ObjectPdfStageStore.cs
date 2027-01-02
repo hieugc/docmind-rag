@@ -18,7 +18,7 @@ public sealed class ObjectPdfStageStore(IObjectStorage objects) : IPdfStageStore
         var artifact = await ReadJsonAsync<Stage1PageArtifact>(metaKey, ct);
         if (artifact is null || artifact.PageNumber != pageNumber || string.IsNullOrWhiteSpace(artifact.PngObjectKey))
             return null;
-        if (!artifact.PngObjectKey.StartsWith(DocumentObjectKeys.PdfStages(tenantId, contentHash), StringComparison.Ordinal))
+        if (!artifact.PngObjectKey.StartsWith(StageRoot(tenantId, contentHash), StringComparison.Ordinal))
             return null;
 
         var info = await objects.GetInfoAsync(artifact.PngObjectKey, ct);
@@ -59,7 +59,7 @@ public sealed class ObjectPdfStageStore(IObjectStorage objects) : IPdfStageStore
         if (artifact is null || artifact.PageNumber != pageNumber)
             return null;
 
-        var tenantPrefix = DocumentObjectKeys.PdfStages(tenantId, contentHash);
+        var tenantPrefix = StageRoot(tenantId, contentHash);
         if (!artifact.PreviewObjectKey.StartsWith(tenantPrefix, StringComparison.Ordinal))
             return null;
         var previewInfo = await objects.GetInfoAsync(artifact.PreviewObjectKey, ct);
@@ -199,10 +199,10 @@ public sealed class ObjectPdfStageStore(IObjectStorage objects) : IPdfStageStore
     }
 
     public async Task InvalidateFromStageAsync(
-        Guid tenantId, string contentHash, IngestionStage fromStage, CancellationToken ct = default)
+        Guid tenantId, string contentHash, IngestionStage fromStage, CancellationToken ct = default, string? cacheOwnerKey = null)
     {
         ValidateScope(tenantId, contentHash);
-        var root = DocumentObjectKeys.PdfStages(tenantId, contentHash);
+        var root = StageRoot(tenantId, contentHash, cacheOwnerKey);
         if (fromStage == IngestionStage.Render)
         {
             await objects.DeletePrefixAsync(root, ct);
@@ -216,10 +216,10 @@ public sealed class ObjectPdfStageStore(IObjectStorage objects) : IPdfStageStore
             await objects.DeletePrefixAsync(root + "embed/", ct);
     }
 
-    public Task DeleteContentStagesAsync(Guid tenantId, string contentHash, CancellationToken ct = default)
+    public Task DeleteContentStagesAsync(Guid tenantId, string contentHash, CancellationToken ct = default, string? cacheOwnerKey = null)
     {
         ValidateScope(tenantId, contentHash);
-        return objects.DeletePrefixAsync(DocumentObjectKeys.PdfStages(tenantId, contentHash), ct);
+        return objects.DeletePrefixAsync(StageRoot(tenantId, contentHash, cacheOwnerKey), ct);
     }
 
     private async Task<T?> ReadJsonAsync<T>(string key, CancellationToken ct)
@@ -252,32 +252,35 @@ public sealed class ObjectPdfStageStore(IObjectStorage objects) : IPdfStageStore
         await objects.PutAsync(key, stream, contentType, sha256, ct);
     }
 
+    private static string StageRoot(Guid tenantId, string contentHash, string? cacheOwnerKey = null)
+        => DocumentObjectKeys.PdfStages(tenantId, contentHash, cacheOwnerKey ?? OcrIngestionScope.CurrentCacheOwnerKey);
+
     private static string Stage1PngKey(Guid tenantId, string contentHash, int scalePx, int page)
-        => DocumentObjectKeys.PdfStages(tenantId, contentHash) + FormattableString.Invariant($"render/{scalePx}/page-{page}.png");
+        => StageRoot(tenantId, contentHash) + FormattableString.Invariant($"render/{scalePx}/page-{page}.png");
 
     private static string Stage1MetaKey(Guid tenantId, string contentHash, int scalePx, int page)
-        => DocumentObjectKeys.PdfStages(tenantId, contentHash) + FormattableString.Invariant($"render/{scalePx}/page-{page}.meta.json");
+        => StageRoot(tenantId, contentHash) + FormattableString.Invariant($"render/{scalePx}/page-{page}.meta.json");
 
     private static string Stage2PreviewKey(Guid tenantId, string contentHash, string configHash, int page)
-        => DocumentObjectKeys.PdfStages(tenantId, contentHash) + FormattableString.Invariant($"layout/{configHash}/page-{page}/preview.png");
+        => StageRoot(tenantId, contentHash) + FormattableString.Invariant($"layout/{configHash}/page-{page}/preview.png");
 
     private static string Stage2CropKey(Guid tenantId, string contentHash, string configHash, int page, string assetName)
-        => DocumentObjectKeys.PdfStages(tenantId, contentHash) + FormattableString.Invariant($"layout/{configHash}/page-{page}/{assetName}");
+        => StageRoot(tenantId, contentHash) + FormattableString.Invariant($"layout/{configHash}/page-{page}/{assetName}");
 
     private static string Stage2MetaKey(Guid tenantId, string contentHash, string configHash, int page)
-        => DocumentObjectKeys.PdfStages(tenantId, contentHash) + FormattableString.Invariant($"layout/{configHash}/page-{page}.layout.json");
+        => StageRoot(tenantId, contentHash) + FormattableString.Invariant($"layout/{configHash}/page-{page}.layout.json");
 
     private static string Stage3PageKey(Guid tenantId, string contentHash, string configHash, int page)
-        => DocumentObjectKeys.PdfStages(tenantId, contentHash) + FormattableString.Invariant($"ocr/{configHash}/page-{page}.ocr.json");
+        => StageRoot(tenantId, contentHash) + FormattableString.Invariant($"ocr/{configHash}/page-{page}.ocr.json");
 
     private static string Stage3ManifestKey(Guid tenantId, string contentHash, string configHash)
-        => DocumentObjectKeys.PdfStages(tenantId, contentHash) + FormattableString.Invariant($"ocr/{configHash}/segments.json");
+        => StageRoot(tenantId, contentHash) + FormattableString.Invariant($"ocr/{configHash}/segments.json");
 
     private static string Stage3LatestKey(Guid tenantId, string contentHash)
-        => DocumentObjectKeys.PdfStages(tenantId, contentHash) + "ocr/latest.json";
+        => StageRoot(tenantId, contentHash) + "ocr/latest.json";
 
     private static string Stage4Key(Guid tenantId, string contentHash, string configHash)
-        => DocumentObjectKeys.PdfStages(tenantId, contentHash) + FormattableString.Invariant($"embed/{configHash}/chunks.json");
+        => StageRoot(tenantId, contentHash) + FormattableString.Invariant($"embed/{configHash}/chunks.json");
 
     private static void ValidateScope(Guid tenantId, string contentHash)
     {

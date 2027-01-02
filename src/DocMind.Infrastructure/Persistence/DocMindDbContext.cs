@@ -10,6 +10,12 @@ public sealed class DocMindDbContext(
     DbContextOptions<DocMindDbContext> options,
     ITenantContext tenantContext) : DbContext(options)
 {
+    private Guid CurrentTenantId => tenantContext.TenantId;
+    private string CurrentOwnerUserId => tenantContext.GetOwnerUserId();
+
+    public DbSet<Tenant> Tenants => Set<Tenant>();
+    public DbSet<AdminAuditEvent> AdminAuditEvents => Set<AdminAuditEvent>();
+    public DbSet<OcrCorrection> OcrCorrections => Set<OcrCorrection>();
     public DbSet<Notebook> Notebooks => Set<Notebook>();
     public DbSet<KnowledgeDocument> Documents => Set<KnowledgeDocument>();
     public DbSet<DocumentChunkEntity> Chunks => Set<DocumentChunkEntity>();
@@ -73,14 +79,57 @@ public sealed class DocMindDbContext(
             entity.HasQueryFilter(x => x.TenantId == tenantContext.TenantId);
         });
 
+        modelBuilder.Entity<Tenant>(entity =>
+        {
+            entity.ToTable("tenants");
+            entity.HasKey(x => x.Id);
+            entity.Property(x => x.Name).HasMaxLength(256).IsRequired();
+            entity.Property(x => x.DefaultAgentPrompt).HasMaxLength(4000);
+            entity.Property(x => x.MaxDailySpendUsd).HasPrecision(18, 4);
+            entity.Property(x => x.SigningKeyRef).HasMaxLength(128);
+        });
+
+        modelBuilder.Entity<AdminAuditEvent>(entity =>
+        {
+            entity.ToTable("admin_audit_events");
+            entity.HasKey(x => x.Id);
+            entity.Property(x => x.ActorLabel).HasMaxLength(256).IsRequired();
+            entity.Property(x => x.TargetOwnerUserId).HasMaxLength(128).IsRequired();
+            entity.Property(x => x.Action).HasMaxLength(128).IsRequired();
+            entity.Property(x => x.BeforeHash).HasMaxLength(128);
+            entity.Property(x => x.AfterHash).HasMaxLength(128);
+            entity.Property(x => x.Reason).HasMaxLength(1000);
+            entity.HasIndex(x => new { x.TargetTenantId, x.CreatedAtUtc });
+            entity.HasIndex(x => new { x.DocumentId, x.CreatedAtUtc });
+        });
+
+        modelBuilder.Entity<OcrCorrection>(entity =>
+        {
+            entity.ToTable("ocr_corrections");
+            entity.HasKey(x => x.Id);
+            entity.Property(x => x.OwnerUserId).HasMaxLength(128).IsRequired();
+            entity.Property(x => x.ErrorCategory).HasMaxLength(64).IsRequired();
+            entity.Property(x => x.OcrProvider).HasMaxLength(64);
+            entity.Property(x => x.OcrModel).HasMaxLength(128);
+            entity.Property(x => x.PromptHash).HasMaxLength(128);
+            entity.HasIndex(x => new { x.TenantId, x.OwnerUserId, x.CreatedAtUtc });
+            entity.HasIndex(x => new { x.DocumentId, x.PageNumber });
+            entity.HasQueryFilter(x => x.TenantId == CurrentTenantId);
+        });
+
         modelBuilder.Entity<Notebook>(entity =>
         {
             entity.ToTable("notebooks");
             entity.HasKey(x => x.Id);
+            entity.Property(x => x.OwnerUserId).HasMaxLength(128).HasDefaultValue(AccessOwnership.SystemOwner).IsRequired();
+            entity.Property(x => x.Visibility).HasDefaultValue(DocumentVisibility.PrivateOwnerOnly);
             entity.Property(x => x.Title).HasMaxLength(256).IsRequired();
             entity.Property(x => x.Description).HasMaxLength(1000);
-            entity.HasIndex(x => x.TenantId);
-            entity.HasQueryFilter(x => x.TenantId == tenantContext.TenantId);
+            entity.Property(x => x.AgentPrompt).HasMaxLength(4000);
+            entity.Property(x => x.AgentPromptHash).HasMaxLength(128);
+            entity.HasIndex(x => new { x.TenantId, x.OwnerUserId });
+            entity.HasQueryFilter(x => x.TenantId == CurrentTenantId
+                && (x.OwnerUserId == CurrentOwnerUserId || x.Visibility == DocumentVisibility.TenantShared));
         });
 
         modelBuilder.Entity<KnowledgeDocument>(entity =>
@@ -88,6 +137,9 @@ public sealed class DocMindDbContext(
             entity.ToTable("documents");
             entity.HasKey(x => x.Id);
             entity.HasAlternateKey(x => new { x.TenantId, x.Id });
+            entity.Property(x => x.OwnerUserId).HasMaxLength(128).HasDefaultValue(AccessOwnership.SystemOwner).IsRequired();
+            entity.Property(x => x.Visibility).HasDefaultValue(DocumentVisibility.PrivateOwnerOnly);
+            entity.Property(x => x.CacheOwnerKey).HasMaxLength(128).HasDefaultValue(AccessOwnership.SystemOwner).IsRequired();
             entity.Property(x => x.FileName).HasMaxLength(512).IsRequired();
             entity.Property(x => x.ContentType).HasMaxLength(128).IsRequired();
             entity.Property(x => x.ContentHash).HasMaxLength(128).IsRequired();
@@ -96,18 +148,24 @@ public sealed class DocMindDbContext(
             entity.Property(x => x.IsActive).HasDefaultValue(true).HasSentinel(true);
             entity.Property(x => x.OriginalObjectKey).HasMaxLength(512);
             entity.Property(x => x.EmbeddingSignature).HasMaxLength(192);
-            entity.HasIndex(x => new { x.TenantId, x.NotebookId, x.LogicalDocKey, x.Version }).IsUnique();
-            entity.HasIndex(x => new { x.TenantId, x.NotebookId, x.LogicalDocKey }).IsUnique().HasFilter("\"IsActive\"");
+            entity.Property(x => x.OcrQualityStatus).HasDefaultValue(OcrQualityStatus.NotApplicable);
+            entity.Property(x => x.OcrPipelineMode).HasMaxLength(32).HasDefaultValue("layout_v1").IsRequired();
+            entity.Property(x => x.OcrQualityIssuesJson).HasColumnType("jsonb");
+            entity.Property(x => x.RowVersion).IsConcurrencyToken();
+            entity.HasIndex(x => new { x.TenantId, x.NotebookId, x.CacheOwnerKey, x.LogicalDocKey, x.Version }).IsUnique();
+            entity.HasIndex(x => new { x.TenantId, x.NotebookId, x.CacheOwnerKey, x.LogicalDocKey }).IsUnique().HasFilter("\"IsActive\"");
             entity.HasIndex(x => new { x.TenantId, x.NotebookId, x.LogicalDocKey, x.ContentHash });
             entity.HasIndex(x => new { x.TenantId, x.NotebookId, x.DeletedFromWorkspaceAtUtc });
             entity.HasIndex(x => new { x.TenantId, x.ContentHash });
+            entity.HasIndex(x => new { x.TenantId, x.OwnerUserId, x.NeedsReviewPageCount });
             entity.HasIndex(x => x.SummaryPending).HasFilter("\"SummaryPending\" = true");
             entity.Ignore(x => x.Chunks);
             entity.Ignore(x => x.Nodes);
             entity.Ignore(x => x.Sheets);
             entity.Ignore(x => x.EntityLinks);
             entity.Property(x => x.TreeRevision).IsConcurrencyToken();
-            entity.HasQueryFilter(x => x.TenantId == tenantContext.TenantId);
+            entity.HasQueryFilter(x => x.TenantId == CurrentTenantId
+                && (x.OwnerUserId == CurrentOwnerUserId || x.Visibility == DocumentVisibility.TenantShared));
         });
 
         modelBuilder.Entity<DocumentNodeEntity>(entity =>
@@ -183,6 +241,8 @@ public sealed class DocMindDbContext(
             entity.HasKey(sheet => sheet.Id);
             entity.HasAlternateKey(sheet => new { sheet.TenantId, sheet.Id });
             entity.Property(sheet => sheet.ColumnsJson).HasColumnType("jsonb");
+            entity.Property(sheet => sheet.UnitScale).HasPrecision(18, 4);
+            entity.Property(sheet => sheet.Currency).HasMaxLength(8);
             entity.HasIndex(sheet => new { sheet.DocumentId, sheet.Name }).IsUnique();
             entity.HasOne<KnowledgeDocument>().WithMany()
                 .HasForeignKey(sheet => new { sheet.TenantId, sheet.NotebookId, sheet.DocumentId })
@@ -211,6 +271,7 @@ public sealed class DocMindDbContext(
             entity.Property(x => x.SectionTitle).HasMaxLength(512);
             entity.Property(x => x.Embedding).HasColumnType("vector(1536)");
             entity.Property(x => x.SourceMetaJson).HasColumnType("jsonb");
+            entity.Property(x => x.RowVersion).IsConcurrencyToken();
             entity.HasIndex(x => x.DocumentId);
             entity.HasIndex(x => new { x.TenantId, x.DocumentId });
             entity.HasIndex(x => new { x.DocumentId, x.ChunkIndex });
@@ -231,37 +292,47 @@ public sealed class DocMindDbContext(
         {
             entity.ToTable("studio_artifacts");
             entity.HasKey(x => x.Id);
+            entity.Property(x => x.OwnerUserId).HasMaxLength(128).HasDefaultValue(AccessOwnership.SystemOwner).IsRequired();
+            entity.Property(x => x.Visibility).HasDefaultValue(DocumentVisibility.PrivateOwnerOnly);
             entity.Property(x => x.Title).HasMaxLength(256).IsRequired();
             entity.Property(x => x.Content).IsRequired();
             entity.HasIndex(x => new { x.TenantId, x.NotebookId });
-            entity.HasQueryFilter(x => x.TenantId == tenantContext.TenantId);
+            entity.HasQueryFilter(x => x.TenantId == CurrentTenantId
+                && (x.OwnerUserId == CurrentOwnerUserId || x.Visibility == DocumentVisibility.TenantShared));
         });
 
         modelBuilder.Entity<Note>(entity =>
         {
             entity.ToTable("notes");
             entity.HasKey(x => x.Id);
+            entity.Property(x => x.OwnerUserId).HasMaxLength(128).HasDefaultValue(AccessOwnership.SystemOwner).IsRequired();
+            entity.Property(x => x.Visibility).HasDefaultValue(DocumentVisibility.PrivateOwnerOnly);
             entity.Property(x => x.Title).HasMaxLength(256).IsRequired();
             entity.Property(x => x.Content).IsRequired();
             entity.HasIndex(x => new { x.TenantId, x.NotebookId });
-            entity.HasQueryFilter(x => x.TenantId == tenantContext.TenantId);
+            entity.HasQueryFilter(x => x.TenantId == CurrentTenantId
+                && (x.OwnerUserId == CurrentOwnerUserId || x.Visibility == DocumentVisibility.TenantShared));
         });
 
         modelBuilder.Entity<IngestionJob>(entity =>
         {
             entity.ToTable("ingestion_jobs");
             entity.HasKey(x => x.Id);
+            entity.Property(x => x.OwnerUserId).HasMaxLength(128).HasDefaultValue(AccessOwnership.SystemOwner).IsRequired();
+            entity.Property(x => x.Visibility).HasDefaultValue(DocumentVisibility.PrivateOwnerOnly);
             entity.Property(x => x.FileName).HasMaxLength(512).IsRequired();
             entity.Property(x => x.ContentType).HasMaxLength(128).IsRequired();
             entity.Property(x => x.ContentHash).HasMaxLength(128).IsRequired();
             entity.Property(x => x.StagingPath).HasMaxLength(1024).IsRequired();
             entity.Property(x => x.StartStage).HasMaxLength(16);
             entity.Property(x => x.CurrentStage).HasMaxLength(16);
+            entity.Property(x => x.TraceParent).HasMaxLength(128);
             entity.HasIndex(x => new { x.TenantId, x.Status });
             entity.HasIndex(x => new { x.Status, x.LockedUntilUtc, x.CreatedAtUtc });
             entity.HasIndex(x => new { x.DocumentId, x.CreatedAtUtc }).IsDescending(false, true);
             entity.HasIndex(x => x.NotebookId);
-            entity.HasQueryFilter(x => x.TenantId == tenantContext.TenantId);
+            entity.HasQueryFilter(x => x.TenantId == CurrentTenantId
+                && (x.OwnerUserId == CurrentOwnerUserId || x.Visibility == DocumentVisibility.TenantShared));
         });
 
         modelBuilder.Entity<ObjectDeletionIntent>(entity =>
@@ -281,16 +352,19 @@ public sealed class DocMindDbContext(
             entity.Property(x => x.InviteTokenHash).HasMaxLength(128).IsRequired();
             entity.HasIndex(x => x.Email).IsUnique().HasFilter("\"Email\" IS NOT NULL");
             entity.HasIndex(x => x.InviteTokenHash).IsUnique();
-            entity.HasIndex(x => x.TenantId).IsUnique();
+            entity.HasIndex(x => x.TenantId);
         });
 
         modelBuilder.Entity<ChatSession>(entity =>
         {
             entity.ToTable("chat_sessions");
             entity.HasKey(x => x.Id);
+            entity.Property(x => x.OwnerUserId).HasMaxLength(128).HasDefaultValue(AccessOwnership.SystemOwner).IsRequired();
+            entity.Property(x => x.Visibility).HasDefaultValue(DocumentVisibility.PrivateOwnerOnly);
             entity.Property(x => x.Title).HasMaxLength(256).IsRequired();
             entity.HasIndex(x => new { x.TenantId, x.NotebookId, x.UpdatedAtUtc });
-            entity.HasQueryFilter(x => x.TenantId == tenantContext.TenantId);
+            entity.HasQueryFilter(x => x.TenantId == CurrentTenantId
+                && (x.OwnerUserId == CurrentOwnerUserId || x.Visibility == DocumentVisibility.TenantShared));
         });
 
         modelBuilder.Entity<StoredChatMessage>(entity =>
@@ -333,14 +407,18 @@ public sealed class DocMindDbContext(
         {
             entity.ToTable("ocr_cache_entries");
             entity.HasKey(x => x.Id);
+            entity.Property(x => x.CacheOwnerKey).HasMaxLength(128).HasDefaultValue(AccessOwnership.SystemOwner).IsRequired();
+            entity.Property(x => x.ContentHash).HasMaxLength(128);
             entity.Property(x => x.ImageHash).HasMaxLength(128).IsRequired();
             entity.Property(x => x.Provider).HasMaxLength(64).IsRequired();
             entity.Property(x => x.Model).HasMaxLength(128).IsRequired();
             entity.Property(x => x.MarkdownText).IsRequired();
             entity.Property(x => x.Warning).HasMaxLength(512);
-            entity.HasIndex(x => new { x.TenantId, x.ImageHash, x.Provider, x.Model }).IsUnique();
+            entity.HasIndex(x => new { x.TenantId, x.CacheOwnerKey, x.ImageHash, x.Provider, x.Model }).IsUnique();
+            entity.HasIndex(x => new { x.TenantId, x.CacheOwnerKey, x.ContentHash, x.PageNumber });
             entity.HasIndex(x => x.CreatedAtUtc);
-            entity.HasQueryFilter(x => x.TenantId == tenantContext.TenantId);
+            entity.HasQueryFilter(x => x.TenantId == CurrentTenantId
+                && (x.CacheOwnerKey == CurrentOwnerUserId || x.CacheOwnerKey == AccessOwnership.SharedCacheOwnerKey));
         });
 
         modelBuilder.Entity<EmbeddingCacheEntry>(entity =>

@@ -9,6 +9,8 @@ public sealed class SpreadsheetSheet
     public required string Name { get; init; }
     public int HeaderRow { get; init; }
     public required string ColumnsJson { get; init; }
+    public decimal? UnitScale { get; set; }
+    public string? Currency { get; set; }
     public List<SpreadsheetRow> Rows { get; init; } = [];
 }
 

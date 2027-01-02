@@ -106,7 +106,12 @@ public sealed record AdminInspectedDocumentSummary(
     string? CurrentStage = null,
     string? StageProgressJson = null,
     bool IsWorkspaceDeleted = false,
-    DateTimeOffset? DeletedFromWorkspaceAtUtc = null);
+    DateTimeOffset? DeletedFromWorkspaceAtUtc = null,
+    string? OwnerUserId = null,
+    string? OcrQualityStatus = null,
+    int NeedsReviewPageCount = 0,
+    string? OcrPipelineMode = null,
+    long RowVersion = 0);
 
 public sealed record AdminInspectorNotebookOption(Guid Id, Guid TenantId, string Title);
 
@@ -155,7 +160,8 @@ public interface IAdminOcrInspectorStore
         Guid? tenantId,
         Guid? notebookId,
         string? status,
-        CancellationToken ct = default);
+        CancellationToken ct = default,
+        bool? needsReview = null);
 
     Task<(KnowledgeDocument Document, Notebook Notebook, IngestionJob? LatestJob, IReadOnlyList<DocumentChunk> Chunks)?> GetInspectorDocumentAsync(
         Guid documentId,

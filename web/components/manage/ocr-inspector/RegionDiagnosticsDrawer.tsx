@@ -2,13 +2,14 @@
 
 import { AlertTriangle, CheckCircle2, RefreshCw } from "lucide-react";
 import { buildOverlayBoxes } from "./adminApi";
-import type {
-  AdminInspectorChunk,
-  OcrBatchDiagnostic,
-  OcrInspectedRegion,
-  OcrPageDiagnostics,
-  OcrRawDetection,
-  OverlayBox,
+import {
+  OCR_ERROR_CATEGORIES,
+  type AdminInspectorChunk,
+  type OcrBatchDiagnostic,
+  type OcrInspectedRegion,
+  type OcrPageDiagnostics,
+  type OcrRawDetection,
+  type OverlayBox,
 } from "./types";
 
 interface RegionDiagnosticsDrawerProps {
@@ -20,6 +21,8 @@ interface RegionDiagnosticsDrawerProps {
   orderMode: "xycut" | "onnx";
   draftMarkdown: string;
   onDraftChange: (value: string) => void;
+  errorCategory: string;
+  onErrorCategoryChange: (value: string) => void;
   matchedChunk: AdminInspectorChunk | null;
   onReOcrPage: () => void;
   onSaveChunk: () => void;
@@ -36,6 +39,8 @@ export function RegionDiagnosticsDrawer({
   orderMode,
   draftMarkdown,
   onDraftChange,
+  errorCategory,
+  onErrorCategoryChange,
   matchedChunk,
   onReOcrPage,
   onSaveChunk,
@@ -215,6 +220,17 @@ export function RegionDiagnosticsDrawer({
             )}
 
             <div className="flex flex-wrap items-center justify-end gap-2">
+              <select
+                aria-label="OCR correction error category"
+                value={errorCategory}
+                onChange={(e) => onErrorCategoryChange(e.target.value)}
+                disabled={workingAction !== null || !matchedChunk}
+                className="dm-field h-8 !py-0 text-xs disabled:opacity-45"
+              >
+                {OCR_ERROR_CATEGORIES.map((cat) => (
+                  <option key={cat.value} value={cat.value}>{cat.label}</option>
+                ))}
+              </select>
               <button type="button" disabled={workingAction !== null} onClick={onReOcrPage} className="dm-button">
                 <RefreshCw className={`size-3.5 ${workingAction === "reocr" ? "animate-spin" : ""}`} />
                 {workingAction === "reocr" ? "Re-OCR…" : "Re-OCR"}

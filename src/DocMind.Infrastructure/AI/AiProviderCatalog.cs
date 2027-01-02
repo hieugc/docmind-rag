@@ -34,7 +34,7 @@ public sealed class AiProviderCatalog(
         var geminiKeyConfigured = geminiAllowed && HasChatKey("Gemini", ai, chat, providers);
         var geminiEmbConfigured = geminiAllowed && (geminiKeyConfigured || HasEmbeddingKey("Gemini", emb, providers));
 
-        var openAiChatPresets = MergeModels(providers.OpenAI.PresetModels, "gpt-6-luna", "gpt-4.1-mini");
+        var openAiChatPresets = MergeModels(providers.OpenAI.PresetModels, "gpt-6-luna");
         var openAiEmbPresets = MergeModels(providers.OpenAI.EmbeddingModels, EmbeddingOptions.CheapestOpenAiModel, "text-embedding-3-large");
         var geminiChatPresets = MergeModels(providers.Gemini.PresetModels, "gemini-3.5-flash-lite", "gemini-3.5-flash", "gemini-3-flash-preview");
         var geminiEmbPresets = MergeModels(providers.Gemini.EmbeddingModels, "gemini-embedding-001", "text-embedding-004");

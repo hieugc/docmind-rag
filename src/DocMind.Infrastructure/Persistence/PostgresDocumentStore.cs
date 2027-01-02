@@ -13,7 +13,7 @@ public sealed partial class PostgresDocumentStore(
     ISystemSettingsProvider? settingsProvider = null,
     Microsoft.Extensions.Options.IOptions<DocMind.Infrastructure.Options.IngestionOptions>? ingestionOptions = null,
     StudioAudioCache? audioCache = null,
-    TimeProvider? timeProvider = null) : IDocumentStore, IOcrCacheStore, IEmbeddingCacheStore, IPageChunkStore, IOcrUsageStore, IAccountUsageStore, IAccountLifecycleStore, IDocumentTreeStore, IStructuredTableStore, IAdminOcrInspectorStore, IEntityIndexStore, IExternalSyncStore
+    TimeProvider? timeProvider = null) : IDocumentStore, IOcrCacheStore, IEmbeddingCacheStore, IPageChunkStore, IOcrUsageStore, IAccountUsageStore, IAccountLifecycleStore, IDocumentTreeStore, IStructuredTableStore, IAdminOcrInspectorStore, IEntityIndexStore, IExternalSyncStore, ITenantPolicyStore, IAdminAuditStore, IOcrCorrectionStore
 {
     private const int MaxListResults = 500;
 
@@ -25,6 +25,8 @@ public sealed partial class PostgresDocumentStore(
         var notebook = new Notebook
         {
             TenantId = tenantContext.TenantId,
+            OwnerUserId = tenantContext.GetOwnerUserId(),
+            Visibility = DocumentVisibility.PrivateOwnerOnly,
             Title = "General Knowledge Base",
             Description = "Default enterprise notebook"
         };
@@ -42,6 +44,8 @@ public sealed partial class PostgresDocumentStore(
     public async Task SaveNotebookAsync(Notebook notebook, CancellationToken ct = default)
     {
         notebook.TenantId = tenantContext.TenantId;
+        if (string.IsNullOrWhiteSpace(notebook.OwnerUserId) || notebook.OwnerUserId == AccessOwnership.SystemOwner)
+            notebook.OwnerUserId = tenantContext.GetOwnerUserId();
         db.Notebooks.Add(notebook);
         await db.SaveChangesAsync(ct);
     }
@@ -55,13 +59,18 @@ public sealed partial class PostgresDocumentStore(
         }
 
         await using var tx = await db.Database.BeginTransactionAsync(ct);
-        var lockKey = $"nb:{tenantContext.TenantId:N}";
+        var owner = tenantContext.GetOwnerUserId();
+        var lockKey = $"nb:{tenantContext.TenantId:N}:{owner}";
         await db.Database.ExecuteSqlInterpolatedAsync($"SELECT pg_advisory_xact_lock(hashtext({lockKey}))", ct);
-        var existingCount = await db.Notebooks.CountAsync(ct);
+        var existingCount = await db.Notebooks
+            .Where(n => n.OwnerUserId == owner && n.Visibility == DocumentVisibility.PrivateOwnerOnly)
+            .CountAsync(ct);
         if (existingCount >= limit)
             return false;
 
         notebook.TenantId = tenantContext.TenantId;
+        if (string.IsNullOrWhiteSpace(notebook.OwnerUserId) || notebook.OwnerUserId == AccessOwnership.SystemOwner)
+            notebook.OwnerUserId = owner;
         db.Notebooks.Add(notebook);
         await db.SaveChangesAsync(ct);
         await tx.CommitAsync(ct);
@@ -71,15 +80,15 @@ public sealed partial class PostgresDocumentStore(
     public async Task<bool> DeleteNotebookAsync(Guid id, CancellationToken ct = default)
     {
         await using var transaction = await db.Database.BeginTransactionAsync(ct);
-        if (!await db.Notebooks.AnyAsync(notebook => notebook.Id == id, ct)) return false;
+        if (!await OwnedMutableNotebooks().AnyAsync(notebook => notebook.Id == id, ct)) return false;
         await LockNotebookAsync(id, ct);
-        var docs = await db.Documents.Where(doc => doc.NotebookId == id).Select(doc => doc.Id).ToArrayAsync(ct);
+        var docs = await OwnedMutableDocuments().Where(doc => doc.NotebookId == id).Select(doc => doc.Id).ToArrayAsync(ct);
         foreach (var documentId in docs)
             await AddObjectDeletionAsync(documentId, ct);
-        await db.IngestionJobs.Where(job => job.NotebookId == id).ExecuteDeleteAsync(ct);
-        await db.Documents.Where(doc => doc.NotebookId == id).ExecuteDeleteAsync(ct);
+        await db.IngestionJobs.Where(job => job.NotebookId == id && docs.Contains(job.DocumentId)).ExecuteDeleteAsync(ct);
+        await OwnedMutableDocuments().Where(doc => doc.NotebookId == id).ExecuteDeleteAsync(ct);
         await CleanupNotebookWorkspaceEntitiesAsync(id, ct);
-        var deleted = await db.Notebooks.Where(notebook => notebook.Id == id).ExecuteDeleteAsync(ct);
+        var deleted = await OwnedMutableNotebooks().Where(notebook => notebook.Id == id).ExecuteDeleteAsync(ct);
         await transaction.CommitAsync(ct);
         return deleted > 0;
     }
@@ -87,12 +96,12 @@ public sealed partial class PostgresDocumentStore(
     public async Task<bool> DismissNotebookFromWorkspaceAsync(Guid id, CancellationToken ct = default)
     {
         await using var transaction = await db.Database.BeginTransactionAsync(ct);
-        if (!await db.Notebooks.AnyAsync(notebook => notebook.Id == id, ct)) return false;
+        if (!await OwnedMutableNotebooks().AnyAsync(notebook => notebook.Id == id, ct)) return false;
         await LockNotebookAsync(id, ct);
         var now = DateTimeOffset.UtcNow;
 
-        // Soft-dismiss all documents inside the notebook and preserve completed/failed job logs for Admin OCR Inspector.
-        await db.Documents
+        // Soft-dismiss owned documents inside the notebook and preserve completed/failed job logs for Admin OCR Inspector.
+        await OwnedMutableDocuments()
             .Where(doc => doc.NotebookId == id && doc.DeletedFromWorkspaceAtUtc == null)
             .ExecuteUpdateAsync(s => s
                 .SetProperty(d => d.DeletedFromWorkspaceAtUtc, now)
@@ -113,7 +122,7 @@ public sealed partial class PostgresDocumentStore(
                 .SetProperty(j => j.LockedUntilUtc, (DateTimeOffset?)null), ct);
 
         await CleanupNotebookWorkspaceEntitiesAsync(id, ct);
-        var deleted = await db.Notebooks.Where(notebook => notebook.Id == id).ExecuteDeleteAsync(ct);
+        var deleted = await OwnedMutableNotebooks().Where(notebook => notebook.Id == id).ExecuteDeleteAsync(ct);
         await transaction.CommitAsync(ct);
         return deleted > 0;
     }
@@ -158,16 +167,21 @@ public sealed partial class PostgresDocumentStore(
     }
 
     public Task<int> CountLogicalDocumentsAsync(CancellationToken ct = default)
-        => db.Documents.AsNoTracking()
-            .Where(d => d.DeletedFromWorkspaceAtUtc == null)
-            .Select(d => new { d.NotebookId, d.LogicalDocKey })
-            .Distinct()
-            .CountAsync(ct);
+    {
+        var owner = tenantContext.GetOwnerUserId();
+        var docs = db.Documents.AsNoTracking().Where(d => d.DeletedFromWorkspaceAtUtc == null);
+        if (!CanMutateSharedOrForeign)
+            docs = docs.Where(d => d.OwnerUserId == owner && d.Visibility == DocumentVisibility.PrivateOwnerOnly);
+        return docs.Select(d => new { d.NotebookId, d.LogicalDocKey }).Distinct().CountAsync(ct);
+    }
 
     public async Task SaveAsync(KnowledgeDocument document, CancellationToken ct = default)
     {
         if (document.TenantId == Guid.Empty)
             document.TenantId = tenantContext.TenantId;
+        if (string.IsNullOrWhiteSpace(document.OwnerUserId) || document.OwnerUserId == AccessOwnership.SystemOwner)
+            document.OwnerUserId = tenantContext.GetOwnerUserId();
+        document.CacheOwnerKey = AccessOwnership.ComputeCacheOwnerKey(document.OwnerUserId, document.Visibility);
 
         await using var tx = await db.Database.BeginTransactionAsync(ct);
 
@@ -199,6 +213,11 @@ public sealed partial class PostgresDocumentStore(
             existing.IsActive = document.IsActive;
             existing.OriginalObjectKey = document.OriginalObjectKey ?? existing.OriginalObjectKey;
             existing.AssetAttemptId = document.AssetAttemptId ?? existing.AssetAttemptId;
+            existing.OcrQualityStatus = document.OcrQualityStatus;
+            existing.OcrPipelineMode = document.OcrPipelineMode;
+            existing.NeedsReviewPageCount = document.NeedsReviewPageCount;
+            existing.OcrQualityIssuesJson = document.OcrQualityIssuesJson;
+            existing.RowVersion = document.RowVersion;
             await db.Chunks.Where(c => c.DocumentId == document.Id).ExecuteDeleteAsync(ct);
             await db.Nodes.Where(node => node.DocumentId == document.Id).ExecuteDeleteAsync(ct);
             await db.Sheets.Where(sheet => sheet.DocumentId == document.Id).ExecuteDeleteAsync(ct);
@@ -259,19 +278,19 @@ public sealed partial class PostgresDocumentStore(
     }
 
     public async Task<bool> SetSelectedAsync(Guid id, bool isSelected, CancellationToken ct = default)
-        => await db.Documents.Where(d => d.Id == id)
+        => await OwnedMutableDocuments().Where(d => d.Id == id)
             .ExecuteUpdateAsync(s => s.SetProperty(d => d.IsSelected, isSelected), ct) > 0;
 
     public async Task<bool> DismissFromWorkspaceAsync(Guid id, CancellationToken ct = default)
     {
         await using var transaction = await db.Database.BeginTransactionAsync(ct);
-        var doc = await db.Documents.AsNoTracking()
+        var doc = await OwnedMutableDocuments().AsNoTracking()
             .FirstOrDefaultAsync(item => item.Id == id && item.DeletedFromWorkspaceAtUtc == null, ct);
         if (doc is null) return false;
 
         await LockNotebookAsync(doc.NotebookId, ct);
         var now = DateTimeOffset.UtcNow;
-        var dismissed = await db.Documents
+        var dismissed = await OwnedMutableDocuments()
             .Where(item => item.Id == id && item.DeletedFromWorkspaceAtUtc == null)
             .ExecuteUpdateAsync(s => s
                 .SetProperty(d => d.DeletedFromWorkspaceAtUtc, now)
@@ -304,7 +323,7 @@ public sealed partial class PostgresDocumentStore(
     public async Task<bool> DeleteAsync(Guid id, CancellationToken ct = default)
     {
         await using var transaction = await db.Database.BeginTransactionAsync(ct);
-        var doc = await db.Documents.AsNoTracking().FirstOrDefaultAsync(item => item.Id == id, ct);
+        var doc = await OwnedMutableDocuments().AsNoTracking().FirstOrDefaultAsync(item => item.Id == id, ct);
         if (doc is null) return false;
 
         // Lock parent notebook row if still present; orphaned soft-deleted docs from deleted notebooks remain purgeable.
@@ -313,7 +332,7 @@ public sealed partial class PostgresDocumentStore(
             """).AsNoTracking().SingleOrDefaultAsync(ct);
 
         await db.IngestionJobs.Where(job => job.DocumentId == id).ExecuteDeleteAsync(ct);
-        var deleted = await db.Documents.Where(item => item.Id == id).ExecuteDeleteAsync(ct);
+        var deleted = await OwnedMutableDocuments().Where(item => item.Id == id).ExecuteDeleteAsync(ct);
         if (deleted > 0) await AddObjectDeletionAsync(id, ct);
         await transaction.CommitAsync(ct);
         return deleted > 0;
@@ -346,7 +365,8 @@ public sealed partial class PostgresDocumentStore(
                 TokenEstimate = c.TokenEstimate,
                 IsOcr = c.IsOcr,
                 OcrConfidence = c.OcrConfidence,
-                NeedsReview = c.NeedsReview
+                NeedsReview = c.NeedsReview,
+                RowVersion = c.RowVersion
             })
             .ToListAsync(ct);
 
@@ -384,7 +404,8 @@ public sealed partial class PostgresDocumentStore(
                 TokenEstimate = c.TokenEstimate,
                 IsOcr = c.IsOcr,
                 OcrConfidence = c.OcrConfidence,
-                NeedsReview = c.NeedsReview
+                NeedsReview = c.NeedsReview,
+                RowVersion = c.RowVersion
             })
             .ToListAsync(ct);
 
@@ -455,65 +476,16 @@ public sealed partial class PostgresDocumentStore(
         return new EmbeddingContext(row.FileName, row.PageNumber, row.SectionTitle, rootMeta?.Category, rootMeta?.Tags, row.EmbeddingSignature);
     }
 
-    public async Task<DocumentChunk?> UpdateChunkAsync(
+    public Task<DocumentChunk?> UpdateChunkAsync(
         Guid chunkId,
         string content,
         float[] embedding,
         int tokenEstimate,
         bool needsReview,
         CancellationToken ct = default)
-    {
-        await using var tx = await db.Database.BeginTransactionAsync(ct);
-        var entity = await db.Chunks
-            .Include(c => c.Document)
-            .FirstOrDefaultAsync(c => c.Document != null && c.Document.DeletedFromWorkspaceAtUtc == null && c.Id == chunkId, ct);
-        if (entity is null) return null;
-
-        var doc = entity.Document!;
-        // Serialize chunk edits and OCR structured table re-syncs per document.
-        await db.Database.ExecuteSqlInterpolatedAsync(
-            $"""SELECT 1 FROM documents WHERE "Id" = {doc.Id} AND "TenantId" = {doc.TenantId} FOR UPDATE""", ct);
-
-        var prevHadSheet = DocumentSourceMeta.Deserialize(entity.SourceMetaJson)?.Sheet is not null;
-        entity.Content = content;
-        entity.Embedding = new Vector(embedding);
-        entity.TokenEstimate = tokenEstimate;
-        entity.NeedsReview = needsReview;
-        await InvalidateSummariesAsync(doc, [entity.NodeId], ct);
-
-        var allChunks = await db.Chunks
-            .Where(c => c.DocumentId == doc.Id)
-            .OrderBy(c => c.ChunkIndex)
-            .ToListAsync(ct);
-
-        if (!SpreadsheetProfiles.IsSpreadsheet(doc.FileName)
-            && (prevHadSheet || LooksLikeTableContent(content)
-                || await db.Sheets.AnyAsync(s => s.DocumentId == doc.Id, ct)))
-        {
-            await ResyncOcrSheetsForDocumentAsync(doc, allChunks, ct);
-        }
-
-        await ResyncEntityLinksForDocumentAsync(doc, allChunks, ct);
-
-        await db.SaveChangesAsync(ct);
-        await tx.CommitAsync(ct);
-
-        return new DocumentChunk
-        {
-            Id = entity.Id,
-            DocumentId = entity.DocumentId,
-            ChunkIndex = entity.ChunkIndex,
-            NodeId = entity.NodeId,
-            Content = entity.Content,
-            SectionTitle = entity.SectionTitle,
-            PageNumber = entity.PageNumber,
-            SourceMetaJson = entity.SourceMetaJson,
-            TokenEstimate = entity.TokenEstimate,
-            IsOcr = entity.IsOcr,
-            OcrConfidence = entity.OcrConfidence,
-            NeedsReview = entity.NeedsReview
-        };
-    }
+        => UpdateChunkWithCorrectionAsync(
+            chunkId, content, embedding, tokenEstimate, needsReview,
+            expectedRowVersion: null, errorCategory: null, actorAccountId: tenantContext.AccountId, ct: ct);
 
     public async Task<IReadOnlyList<DocumentChunk>?> ReplacePageChunksAsync(
         Guid documentId,
@@ -611,23 +583,46 @@ public sealed partial class PostgresDocumentStore(
     }
 
     Task<OcrCacheEntry?> IOcrCacheStore.GetAsync(Guid tenantId, string imageHash, string provider, string model, CancellationToken ct)
-        => db.OcrCacheEntries.AsNoTracking()
-            .FirstOrDefaultAsync(x => x.TenantId == tenantId && x.ImageHash == imageHash && x.Provider == provider && x.Model == model, ct);
+    {
+        var cacheOwner = tenantContext.GetOwnerUserId();
+        return db.OcrCacheEntries.AsNoTracking()
+            .FirstOrDefaultAsync(x => x.TenantId == tenantId
+                && (x.CacheOwnerKey == cacheOwner || x.CacheOwnerKey == AccessOwnership.SharedCacheOwnerKey)
+                && x.ImageHash == imageHash && x.Provider == provider && x.Model == model, ct);
+    }
 
     async Task IOcrCacheStore.SetAsync(OcrCacheEntry entry, CancellationToken ct)
     {
         if (entry.TenantId == Guid.Empty)
             entry.TenantId = tenantContext.TenantId;
+        var cacheOwner = string.IsNullOrWhiteSpace(entry.CacheOwnerKey) || entry.CacheOwnerKey == AccessOwnership.SystemOwner
+            ? tenantContext.GetOwnerUserId()
+            : entry.CacheOwnerKey;
 
         var id = entry.Id == Guid.Empty ? Guid.NewGuid() : entry.Id;
         await db.Database.ExecuteSqlInterpolatedAsync($"""
-            INSERT INTO ocr_cache_entries ("Id", "TenantId", "ImageHash", "Provider", "Model", "MarkdownText", "Confidence", "Warning", "CreatedAtUtc")
-            VALUES ({id}, {entry.TenantId}, {entry.ImageHash}, {entry.Provider}, {entry.Model}, {entry.MarkdownText}, {entry.Confidence}, {entry.Warning}, {entry.CreatedAtUtc})
-            ON CONFLICT ("TenantId", "ImageHash", "Provider", "Model") DO UPDATE SET
+            INSERT INTO ocr_cache_entries ("Id", "TenantId", "CacheOwnerKey", "ContentHash", "PageNumber", "ImageHash", "Provider", "Model", "MarkdownText", "Confidence", "Warning", "CreatedAtUtc")
+            VALUES ({id}, {entry.TenantId}, {cacheOwner}, {entry.ContentHash}, {entry.PageNumber}, {entry.ImageHash}, {entry.Provider}, {entry.Model}, {entry.MarkdownText}, {entry.Confidence}, {entry.Warning}, {entry.CreatedAtUtc})
+            ON CONFLICT ("TenantId", "CacheOwnerKey", "ImageHash", "Provider", "Model") DO UPDATE SET
+                "ContentHash" = COALESCE(EXCLUDED."ContentHash", ocr_cache_entries."ContentHash"),
+                "PageNumber" = COALESCE(EXCLUDED."PageNumber", ocr_cache_entries."PageNumber"),
                 "MarkdownText" = EXCLUDED."MarkdownText",
                 "Confidence" = EXCLUDED."Confidence",
                 "Warning" = EXCLUDED."Warning"
             """, ct);
+    }
+
+    async Task<int> IOcrCacheStore.InvalidatePageAsync(
+        Guid tenantId, string cacheOwnerKey, string contentHash, int? pageNumber, CancellationToken ct)
+    {
+        if (string.IsNullOrWhiteSpace(contentHash)) return 0;
+        var owner = AccessOwnership.NormalizeOwner(cacheOwnerKey);
+        return await db.OcrCacheEntries.IgnoreQueryFilters()
+            .Where(x => x.TenantId == tenantId
+                && x.CacheOwnerKey == owner
+                && x.ContentHash == contentHash
+                && (!pageNumber.HasValue || x.PageNumber == pageNumber.Value))
+            .ExecuteDeleteAsync(ct);
     }
 
     async Task<int> IOcrCacheStore.PruneExpiredBatchAsync(DateTimeOffset expiredBeforeUtc, int batchSize, CancellationToken ct)
@@ -720,6 +715,8 @@ public sealed partial class PostgresDocumentStore(
     {
         if (job.TenantId == Guid.Empty)
             job.TenantId = tenantContext.TenantId;
+        if (string.IsNullOrWhiteSpace(job.OwnerUserId) || job.OwnerUserId == AccessOwnership.SystemOwner)
+            job.OwnerUserId = tenantContext.GetOwnerUserId();
 
         if (db.ChangeTracker.Entries<IngestionJob>().FirstOrDefault(e => e.Entity.Id == job.Id) is { } tracked)
             tracked.CurrentValues.SetValues(job);

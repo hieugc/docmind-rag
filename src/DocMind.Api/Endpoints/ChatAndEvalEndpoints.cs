@@ -85,35 +85,70 @@ public static class ChatAndEvalEndpoints
             response.Headers.Connection = "keep-alive";
 
             var jsonOptions = new JsonSerializerOptions(JsonSerializerDefaults.Web);
+            using var writeLock = new SemaphoreSlim(1, 1);
 
-            await using var events = stream!.GetAsyncEnumerator(ct);
-            while (true)
+            async Task WriteSseAsync(string payloadText, CancellationToken writeCt)
             {
-                bool hasNext;
-                try { hasNext = await events.MoveNextAsync(); }
-                catch (Exception ex) when (!ct.IsCancellationRequested)
+                await writeLock.WaitAsync(writeCt);
+                try
                 {
-                    response.HttpContext.RequestServices.GetRequiredService<ILoggerFactory>()
-                        .CreateLogger("DocMind.Api.ChatStream")
-                        .LogWarning(ex, "Chat stream failed ({FailureType})", ex.GetType().Name);
-                    var safeError = ex is System.ClientModel.ClientResultException { Status: var status } && status > 0
-                        ? status switch
-                        {
-                            429 => "AI provider rate limit exceeded (HTTP 429). Retry shortly or switch Chat model in Admin Settings.",
-                            401 or 403 => $"AI provider authentication failed (HTTP {status}). Check configured API key.",
-                            404 => "Configured AI model or endpoint returned HTTP 404. Switch Chat model in Admin Settings.",
-                            _ => $"AI provider request failed (HTTP {status})."
-                        }
-                        : "Answer generation failed. Please try again.";
-                    var error = JsonSerializer.Serialize(new ChatStreamEvent("error", Error: safeError), jsonOptions);
-                    await response.WriteAsync($"data: {error}\n\n", ct);
-                    await response.Body.FlushAsync(ct);
-                    break;
+                    await response.WriteAsync(payloadText, writeCt);
+                    await response.Body.FlushAsync(writeCt);
                 }
-                if (!hasNext) break;
-                var payload = JsonSerializer.Serialize(events.Current, jsonOptions);
-                await response.WriteAsync($"data: {payload}\n\n", ct);
-                await response.Body.FlushAsync(ct);
+                finally
+                {
+                    writeLock.Release();
+                }
+            }
+
+            // Emit periodic SSE keepalive comments during pre-token retrieval/planning so Cloudflare's
+            // 100s idle proxy timeout never drops slow requests.
+            using var keepaliveCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            var keepaliveTask = Task.Run(async () =>
+            {
+                using var timer = new PeriodicTimer(TimeSpan.FromSeconds(15));
+                try
+                {
+                    while (await timer.WaitForNextTickAsync(keepaliveCts.Token))
+                        await WriteSseAsync(": keepalive\n\n", keepaliveCts.Token);
+                }
+                catch (OperationCanceledException) { }
+            }, CancellationToken.None);
+
+            try
+            {
+                await using var events = stream!.GetAsyncEnumerator(ct);
+                while (true)
+                {
+                    bool hasNext;
+                    try { hasNext = await events.MoveNextAsync(); }
+                    catch (Exception ex) when (!ct.IsCancellationRequested)
+                    {
+                        response.HttpContext.RequestServices.GetRequiredService<ILoggerFactory>()
+                            .CreateLogger("DocMind.Api.ChatStream")
+                            .LogWarning(ex, "Chat stream failed ({FailureType})", ex.GetType().Name);
+                        var safeError = ex is System.ClientModel.ClientResultException { Status: var status } && status > 0
+                            ? status switch
+                            {
+                                429 => "AI provider rate limit exceeded (HTTP 429). Retry shortly or switch Chat model in Admin Settings.",
+                                401 or 403 => $"AI provider authentication failed (HTTP {status}). Check configured API key.",
+                                404 => "Configured AI model or endpoint returned HTTP 404. Switch Chat model in Admin Settings.",
+                                _ => $"AI provider request failed (HTTP {status})."
+                            }
+                            : "Answer generation failed. Please try again.";
+                        var error = JsonSerializer.Serialize(new ChatStreamEvent("error", Error: safeError), jsonOptions);
+                        await WriteSseAsync($"data: {error}\n\n", ct);
+                        break;
+                    }
+                    if (!hasNext) break;
+                    var payload = JsonSerializer.Serialize(events.Current, jsonOptions);
+                    await WriteSseAsync($"data: {payload}\n\n", ct);
+                }
+            }
+            finally
+            {
+                await keepaliveCts.CancelAsync();
+                try { await keepaliveTask; } catch { }
             }
         }).RequireRateLimiting("rag-api");
 

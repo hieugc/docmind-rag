@@ -210,10 +210,12 @@ public sealed partial class StructuredTableQueryService(
                 evidence.AddRange(ranges);
             }
 
+            var fileScale = ResolveUniformUnitMetadata(file);
             lines.Add(sheets.Count == 1 ? $"Sheet: {first.Profile.Name}" : $"{first.FileName} · {string.Join(", ", file.Select(s => s.Profile.Name))}");
             foreach (var (key, value) in groups)
             {
-                displayed.Add(FormatAggregate(key, value, request, request.GroupBy is not null, includeCellCount: true));
+                displayed.Add(FormatAggregate(key, value, request, request.GroupBy is not null, includeCellCount: true,
+                    unitScale: fileScale.UnitScale, currency: fileScale.Currency));
                 if (sheets.Count == 1) continue;
                 if (!totals.TryGetValue(key, out var total)) totals[key] = total = new Aggregate();
                 if (totals.Count > MaxResultRows) return Unavailable("More than 100 groups match. Narrow the selection.");
@@ -231,8 +233,10 @@ public sealed partial class StructuredTableQueryService(
         }
         if (totals.Count > 0)
         {
+            var combinedScale = ResolveUniformUnitMetadata(sheets);
             lines.Add("Combined:");
-            lines.AddRange(totals.Select(g => FormatAggregate(g.Key, g.Value, request, request.GroupBy is not null, includeCellCount: true)));
+            lines.AddRange(totals.Select(g => FormatAggregate(g.Key, g.Value, request, request.GroupBy is not null,
+                includeCellCount: true, unitScale: combinedScale.UnitScale, currency: combinedScale.Currency)));
         }
         return new StructuredTableAnswer(string.Join("\n", lines), evidence);
     }
@@ -331,8 +335,17 @@ public sealed partial class StructuredTableQueryService(
         return evidence;
     }
 
+    private static (decimal? UnitScale, string? Currency) ResolveUniformUnitMetadata(IEnumerable<TableSheetEvidence> sheets)
+    {
+        var arr = sheets.ToArray();
+        if (arr.Length == 0) return (null, null);
+        var scales = arr.Select(s => s.Profile.UnitScale).Distinct().ToArray();
+        var currencies = arr.Select(s => s.Profile.Currency).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+        return (scales.Length == 1 ? scales[0] : null, currencies.Length == 1 ? currencies[0] : null);
+    }
+
     private static string FormatAggregate(string group, Aggregate value, TableRequest request, bool grouped,
-        int? digits = null, bool includeCellCount = false)
+        int? digits = null, bool includeCellCount = false, decimal? unitScale = null, string? currency = null)
     {
         var number = request.Operation switch
         {
@@ -354,10 +367,20 @@ public sealed partial class StructuredTableQueryService(
         var primary = $"{(grouped ? group + ": " : "")}{label}({request.Column}) = {number}";
         if (includeCellCount && request.Operation is Operation.Sum or Operation.Average && value.Count > 0)
         {
-            var scaleHint = request.Operation == Operation.Sum && Math.Abs(value.Sum) >= 1_000_000_000m
-                ? $"; scale: {(value.Sum / 1_000_000_000m).ToString("0.##", CultureInfo.InvariantCulture)} billion / {(value.Sum / 1_000_000_000m).ToString("0.##", CultureInfo.InvariantCulture)} tỷ"
-                : "";
-            return $"{primary}\n  (non-empty numeric cells: {value.Count}{scaleHint})";
+            // Never infer Vietnamese "tỷ" or any currency solely from raw magnitude; emit persisted
+            // table-scoped UnitScale / Currency metadata when present, or omit gracefully for legacy null sheets.
+            var unitHint = string.Empty;
+            if (unitScale is decimal scale && scale > 0m)
+            {
+                var scaleStr = scale.ToString("N0", CultureInfo.InvariantCulture);
+                var ccySuffix = string.IsNullOrWhiteSpace(currency) ? string.Empty : $" {currency}";
+                unitHint = $"; unit scale: ×{scaleStr}{ccySuffix}";
+            }
+            else if (!string.IsNullOrWhiteSpace(currency))
+            {
+                unitHint = $"; currency: {currency}";
+            }
+            return $"{primary}\n  (non-empty numeric cells: {value.Count}{unitHint})";
         }
         return primary;
 

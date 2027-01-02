@@ -35,7 +35,7 @@ public sealed class BoundedSupplementaryRetrievalTests
         var events = await StreamEventsAsync(client, new ChatRequest(
             "Gia hieu luc va VAT theo hop dong HD-2027-01 la bao nhieu?",
             DocumentIds: [contractId, appendixId],
-            TopK: 3));
+            TopK: 1));
 
         var citationEvents = events.Where(e => e.GetProperty("type").GetString() == "citations").ToArray();
         Assert.Single(citationEvents);
@@ -129,7 +129,7 @@ public sealed class BoundedSupplementaryRetrievalTests
             "# Quote Sheet\nSKU: PUMP-882\nGia hieu luc: 9.000.000 VND");
 
         var events = await StreamEventsAsync(client, new ChatRequest(
-            "Gia va thue VAT cua PUMP-882 la bao nhieu?",
+            "So sanh thong so PUMP-882 va PUMP-999?",
             DocumentIds: [doc],
             TopK: 3));
 
@@ -179,7 +179,7 @@ public sealed class BoundedSupplementaryRetrievalTests
 
         await UploadMarkdownAsync(client, "missing_tax_only.md",
             "# Quote Sheet\nSKU: PUMP-882\nGia hieu luc: 9.000.000 VND");
-        const string question = "Gia va thue VAT cua PUMP-882 la bao nhieu?";
+        const string question = "So sanh thong so PUMP-882 va PUMP-999?";
         var events = await StreamEventsAsync(client, new ChatRequest(question, TopK: 3));
         var metrics = Assert.Single(events, e => e.GetProperty("type").GetString() == "citations").GetProperty("metrics");
         Assert.Equal(2, metrics.GetProperty("retrievalRounds").GetInt32());

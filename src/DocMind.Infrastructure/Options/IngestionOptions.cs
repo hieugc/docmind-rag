@@ -47,6 +47,12 @@ public sealed class IngestionOptions
     public int OcrCacheTtlDays { get; set; } = 30;
     public bool ExternalSyncWorkerEnabled { get; set; } = true;
     public int ExternalSyncPollIntervalMinutes { get; set; } = 15;
+    /// <summary>
+    /// Production PDF ingestion pipeline mode: "layout_v1" (default per BUSINESS-SPEC v3.1) or "fullpage_v2" (uncropped full-page OCR).
+    /// </summary>
+    public string OcrPipelineMode { get; set; } = "layout_v1";
+
+    internal bool IsFullPageMode => string.Equals(OcrPipelineMode?.Trim(), "fullpage_v2", StringComparison.OrdinalIgnoreCase);
 
     internal int OcrParallelism => Math.Clamp(MaxOcrParallelism, 1, 4);
 }

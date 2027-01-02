@@ -4,7 +4,11 @@ using DocMind.Domain.Models;
 namespace DocMind.Application.Abstractions;
 
 public sealed record ParsedTableRow(int RowNumber, IReadOnlyList<string> Cells);
-public sealed record ParsedSheet(string Name, IReadOnlyList<ParsedTableRow> Rows);
+public sealed record ParsedSheet(
+    string Name,
+    IReadOnlyList<ParsedTableRow> Rows,
+    decimal? UnitScale = null,
+    string? Currency = null);
 public sealed record ParsedSpreadsheet(IReadOnlyList<ParsedSegment> Segments, IReadOnlyList<ParsedSheet> Sheets);
 
 public interface ISpreadsheetParser : IDocumentParser

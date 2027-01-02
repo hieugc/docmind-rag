@@ -18,4 +18,8 @@ public sealed class AuthOptions
     /// when both Origin and Sec-Fetch-Site headers are absent.
     /// </summary>
     public bool? RequireStrictCsrfOrigin { get; set; }
+    /// <summary>
+    /// Host-signed JWT signing keys indexed by <c>Tenant.SigningKeyRef</c> (supports HS256 shared secrets or RS256 PEM public keys).
+    /// </summary>
+    public Dictionary<string, string> TenantSigningKeys { get; set; } = new(StringComparer.OrdinalIgnoreCase);
 }

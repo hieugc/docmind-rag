@@ -23,23 +23,23 @@ public sealed class EvidenceCompletenessTests
         };
         var truncated = new[] { new TruncatedSourceNotice(truncDocId, "truncated_quote.pdf", 3, 12) };
 
-        // Query asks page 9 VAT: truncated_quote.pdf gets OutsideIndexedPages, while full_quote.pdf gets Missing (never OutsideIndexedPages).
+        // Query asks page 9: truncated_quote.pdf gets OutsideIndexedPages, while full_quote.pdf gets Missing (never OutsideIndexedPages).
         var assessment = EvidenceCompletenessVerifier.Assess(
-            "Check VAT terms on page 9 for SKU-1 across quotes", hits, docs, truncated);
+            "Check terms on page 9 for SKU-1 across quotes", hits, docs, truncated);
 
         Assert.NotNull(assessment);
         Assert.True(assessment!.HasUnindexedGap);
         Assert.Contains(assessment.Findings, f =>
-            f.Subject == "truncated_quote.pdf" && f.FactType == "vat" && f.Status == EvidenceFactStatus.OutsideIndexedPages);
+            f.Subject == "truncated_quote.pdf" && f.FactType == "page_coverage" && f.Status == EvidenceFactStatus.OutsideIndexedPages);
         Assert.Contains(assessment.Findings, f =>
-            f.Subject == "full_quote.pdf" && f.FactType == "vat" && f.Status == EvidenceFactStatus.Missing);
+            f.Subject == "full_quote.pdf" && f.FactType == "page_coverage" && f.Status == EvidenceFactStatus.Missing);
 
-        // When no unindexed page is referenced, even truncated_quote.pdf is Missing rather than asserting OutsideIndexedPages.
+        // When no unindexed page is referenced, even truncated_quote.pdf is never flagged OutsideIndexedPages.
         var normalMiss = EvidenceCompletenessVerifier.Assess(
-            "Compare VAT for SKU-1 across quotes", hits, docs, truncated);
+            "Compare SKU-2 across quotes", hits, docs, truncated);
         Assert.NotNull(normalMiss);
         Assert.False(normalMiss!.HasUnindexedGap);
-        Assert.All(normalMiss.Findings.Where(f => f.FactType == "vat"), f => Assert.Equal(EvidenceFactStatus.Missing, f.Status));
+        Assert.All(normalMiss.Findings.Where(f => f.FactType == "entity_code"), f => Assert.Equal(EvidenceFactStatus.Missing, f.Status));
     }
 
     [Fact]
@@ -72,26 +72,26 @@ public sealed class EvidenceCompletenessTests
     }
 
     [Theory]
-    [InlineData("What is the price?", "Price USD 12500.", "12500")]
-    [InlineData("What is the price?", "Total cost: $12,500.50.", "12,500.50")]
-    [InlineData("What is the price?", "Unit rate: 12500 KRW.", "12500")]
-    [InlineData("What is the price of AVN-102?", "| AVN-102 | Pitot Probe | 1,450.00 | CHF |", "1,450.00")]
+    [InlineData("What is the value for ITEM-1?", "ITEM-1 Price USD 12500.", "12500")]
+    [InlineData("What is the value for ITEM-2?", "ITEM-2 Total cost: $12,500.50.", "12,500.50")]
+    [InlineData("What is the value for ITEM-3?", "ITEM-3 Unit rate: 12500 KRW.", "12500")]
+    [InlineData("What is the value for AVN-102?", "| AVN-102 | Pitot Probe | 1,450.00 | CHF |", "1,450.00")]
     public void V4Review_Assess_CapturesFullAmountsAndSplitCurrencyColumns(string query, string text, string expectedSubstring)
     {
         var hit = new RetrievalResult(Guid.NewGuid(), Guid.NewGuid(), "quote.pdf", 0, text, null, 1, 0.9, 0.8, 0.85);
         var assessment = EvidenceCompletenessVerifier.Assess(query, [hit]);
         Assert.NotNull(assessment);
-        var finding = Assert.Single(assessment!.Findings, f => f.FactType == "price");
+        var finding = Assert.Single(assessment!.Findings, f => f.FactType == "entity_code");
         Assert.Equal(EvidenceFactStatus.Verified, finding.Status);
         Assert.Contains(expectedSubstring, finding.Summary ?? "", StringComparison.Ordinal);
     }
 
     [Theory]
-    [InlineData("VAT on page 45?", "The VAT is 8% on this page.", EvidenceFactStatus.OutsideIndexedPages)]
-    [InlineData("What is the price of SKU-B?", "SKU-A costs 15.000.000 VND.", EvidenceFactStatus.Missing)]
-    [InlineData("What is the VAT rate?", "VAT is not yet available.", EvidenceFactStatus.Missing)]
+    [InlineData("Check details on page 45?", "The rate is 8% on this page.", EvidenceFactStatus.OutsideIndexedPages)]
+    [InlineData("What is the spec of SKU-B?", "SKU-A costs 15.000.000 VND.", EvidenceFactStatus.Missing)]
+    [InlineData("Check ISO date 2027-06-15?", "No date recorded on this page.", EvidenceFactStatus.Missing)]
     [InlineData("Tần số truyền tín hiệu telemetry ở trang 33 là bao nhiêu?", "Trang 1: áp suất danh định 40 bar.", EvidenceFactStatus.OutsideIndexedPages)]
-    public void V4Review_Assess_EnforcesPageScopeSkuScopeNonNegatedVatAndUnindexedPageNotice(
+    public void V4Review_Assess_EnforcesPageScopeSkuScopeIsoDateAndUnindexedPageNotice(
         string query, string text, EvidenceFactStatus expectedStatus)
     {
         var hit = new RetrievalResult(Guid.NewGuid(), Guid.NewGuid(), "quote.pdf", 0, text, null, 1, 0.9, 0.8, 0.85);
@@ -135,7 +135,7 @@ public sealed class EvidenceCompletenessTests
             tableCalculation: "SUM(UnitPrice) in VND as of 2027-02-01 = 41,905,000 VND (FX rate CHF/VND=28900)");
 
         Assert.NotNull(assessment);
-        Assert.Contains(assessment!.Findings, f => f.FactType == "fx_date" && f.Status == EvidenceFactStatus.Verified);
-        Assert.Contains(assessment.Findings, f => f.FactType == "price" && f.Status == EvidenceFactStatus.Verified);
+        Assert.Contains(assessment!.Findings, f => f.FactType == "iso_date" && f.Status == EvidenceFactStatus.Verified);
+        Assert.Contains(assessment.Findings, f => f.FactType == "entity_code" && f.Status == EvidenceFactStatus.Verified);
     }
 }

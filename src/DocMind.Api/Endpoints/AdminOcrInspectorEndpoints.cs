@@ -19,10 +19,11 @@ public static class AdminOcrInspectorEndpoints
             Guid? tenantId,
             Guid? notebookId,
             string? status,
+            bool? needsReview,
             IAdminOcrInspectorStore inspector,
             CancellationToken ct) =>
         {
-            var data = await inspector.ListInspectorDocumentsAsync(tenantId, notebookId, status, ct);
+            var data = await inspector.ListInspectorDocumentsAsync(tenantId, notebookId, status, ct, needsReview);
             return Results.Ok(new
             {
                 tenantIds = data.TenantIds,
@@ -33,10 +34,15 @@ public static class AdminOcrInspectorEndpoints
                     d.TenantId,
                     d.NotebookId,
                     d.NotebookTitle,
+                    d.OwnerUserId,
                     d.FileName,
                     d.ContentType,
                     d.FileSizeBytes,
                     d.DocumentStatus,
+                    d.OcrQualityStatus,
+                    d.NeedsReviewPageCount,
+                    d.OcrPipelineMode,
+                    d.RowVersion,
                     d.Version,
                     d.IsActive,
                     d.ChunkCount,
@@ -118,11 +124,16 @@ public static class AdminOcrInspectorEndpoints
                     documentId = doc.Id,
                     doc.TenantId,
                     doc.NotebookId,
+                    doc.OwnerUserId,
                     notebookTitle = notebook.Title,
                     doc.FileName,
                     doc.ContentType,
                     doc.FileSizeBytes,
                     documentStatus = doc.Status.ToString(),
+                    ocrQualityStatus = doc.OcrQualityStatus.ToString(),
+                    doc.NeedsReviewPageCount,
+                    doc.OcrPipelineMode,
+                    doc.RowVersion,
                     doc.Version,
                     doc.IsActive,
                     doc.ChunkCount,
@@ -160,6 +171,7 @@ public static class AdminOcrInspectorEndpoints
                     c.IsOcr,
                     c.OcrConfidence,
                     c.NeedsReview,
+                    c.RowVersion,
                     sourceMeta = DocumentSourceMeta.Deserialize(c.SourceMetaJson)
                 })
             });
@@ -206,8 +218,7 @@ public static class AdminOcrInspectorEndpoints
             int pageNumber,
             HttpContext httpContext,
             IAdminOcrInspectorStore inspector,
-            MutableTenantContext mutableTenant,
-            DocumentIngestionService ingestion,
+            IAdminDocumentAccess adminAccess,
             CancellationToken ct) =>
         {
             if (pageNumber < 1)
@@ -218,10 +229,13 @@ public static class AdminOcrInspectorEndpoints
                 return Results.NotFound();
 
             var doc = found.Value.Document;
-            using var _ = BeginAdminTenantScope(httpContext, mutableTenant, doc.TenantId);
+            var actor = ResolveActor(httpContext);
             try
             {
-                var result = await ingestion.ReOcrPageAsync(doc.Id, pageNumber, ct);
+                var result = await adminAccess.RunInTargetScopeAsync(
+                    new AdminRepairTarget(doc.TenantId, doc.OwnerUserId, doc.Id, actor.AccountId, actor.Label, "admin_re_ocr_page", $"page={pageNumber}"),
+                    (sp, innerCt) => sp.GetRequiredService<DocumentIngestionService>().ReOcrPageAsync(doc.Id, pageNumber, innerCt),
+                    ct);
                 if (result is null)
                     return Results.NotFound(new { error = $"No stored OCR images found for document {doc.Id} page {pageNumber}." });
 
@@ -243,6 +257,7 @@ public static class AdminOcrInspectorEndpoints
                         c.IsOcr,
                         c.OcrConfidence,
                         c.NeedsReview,
+                        c.RowVersion,
                         sourceMeta = DocumentSourceMeta.Deserialize(c.SourceMetaJson)
                     })
                 });
@@ -258,8 +273,7 @@ public static class AdminOcrInspectorEndpoints
             string? fromStage,
             HttpContext httpContext,
             IAdminOcrInspectorStore inspector,
-            MutableTenantContext mutableTenant,
-            DocumentIngestionService ingestion,
+            IAdminDocumentAccess adminAccess,
             IOptions<IngestionOptions> limits,
             CancellationToken ct) =>
         {
@@ -274,10 +288,13 @@ public static class AdminOcrInspectorEndpoints
             if (doc.FileSizeBytes > limits.Value.MaxFileSizeBytes)
                 return Results.BadRequest(new { error = "File exceeds current size limit.", code = "file_too_large" });
 
-            using var _ = BeginAdminTenantScope(httpContext, mutableTenant, doc.TenantId);
+            var actor = ResolveActor(httpContext);
             try
             {
-                var outcome = await ingestion.AdminReprocessAsync(doc, stage, ct);
+                var outcome = await adminAccess.RunInTargetScopeAsync(
+                    new AdminRepairTarget(doc.TenantId, doc.OwnerUserId, doc.Id, actor.AccountId, actor.Label, "admin_reprocess", $"stage={stage.ToWireName()}"),
+                    (sp, innerCt) => sp.GetRequiredService<DocumentIngestionService>().AdminReprocessAsync(doc, stage, innerCt),
+                    ct);
                 var job = outcome.Job!;
                 return Results.Accepted($"/api/jobs/{job.Id}", new
                 {
@@ -303,24 +320,56 @@ public static class AdminOcrInspectorEndpoints
             UpdateChunkRequest req,
             HttpContext httpContext,
             DocMindDbContext db,
-            MutableTenantContext mutableTenant,
-            DocumentIngestionService ingestion,
+            IAdminDocumentAccess adminAccess,
+            IPdfStageStore stageStore,
             CancellationToken ct) =>
         {
             var owner = await db.Chunks.IgnoreQueryFilters().AsNoTracking()
                 .Include(c => c.Document)
                 .Where(c => c.Id == chunkId && c.Document != null)
-                .Select(c => new { c.Document!.TenantId })
+                .Select(c => new
+                {
+                    c.Document!.TenantId,
+                    c.Document.OwnerUserId,
+                    c.Document.CacheOwnerKey,
+                    c.Document.Id,
+                    c.Document.ContentHash,
+                    c.Content
+                })
                 .FirstOrDefaultAsync(ct);
             if (owner is null)
                 return Results.NotFound();
 
-            using var _ = BeginAdminTenantScope(httpContext, mutableTenant, owner.TenantId);
+            long? expectedRowVersion = null;
+            if (httpContext.Request.Headers.TryGetValue("If-Match", out var ifMatchHeader)
+                && !string.IsNullOrWhiteSpace(ifMatchHeader))
+            {
+                var rawEtag = ifMatchHeader.ToString().Trim().Trim('"');
+                if (rawEtag.StartsWith("W/", StringComparison.OrdinalIgnoreCase))
+                    rawEtag = rawEtag[2..].Trim().Trim('"');
+                if (!long.TryParse(rawEtag, out var parsedVersion))
+                    return Results.BadRequest(new { error = "Invalid If-Match version token.", code = "invalid_if_match" });
+                expectedRowVersion = parsedVersion;
+            }
+
+            var actor = ResolveActor(httpContext);
+            var beforeHash = AuthTokenService.HashToken(owner.Content);
             try
             {
-                var updated = await ingestion.ReindexChunkAsync(chunkId, req.Content, req.MarkReviewed, ct);
+                var updated = await adminAccess.RunInTargetScopeAsync(
+                    new AdminRepairTarget(owner.TenantId, owner.OwnerUserId, owner.Id, actor.AccountId, actor.Label, "admin_edit_chunk", req.Reason ?? req.ErrorCategory),
+                    (sp, innerCt) => sp.GetRequiredService<DocumentIngestionService>()
+                        .ReindexChunkAsync(chunkId, req.Content, req.MarkReviewed, expectedRowVersion, req.ErrorCategory, actor.AccountId, innerCt),
+                    ct,
+                    beforeHash: beforeHash,
+                    afterHashSelector: chunk => chunk is null ? null : AuthTokenService.HashToken(chunk.Content));
                 if (updated is null) return Results.NotFound();
 
+                // Best-effort post-commit Stage-3 object cache invalidation (never holds PostgreSQL transaction locks).
+                try { await stageStore.InvalidateFromStageAsync(owner.TenantId, owner.ContentHash, IngestionStage.Ocr, ct, owner.CacheOwnerKey); }
+                catch { /* Best-effort stage cache eviction; OCR DB cache already invalidated inside transaction. */ }
+
+                httpContext.Response.Headers.ETag = $"\"{updated.RowVersion}\"";
                 return Results.Ok(new
                 {
                     updated.Id,
@@ -333,8 +382,13 @@ public static class AdminOcrInspectorEndpoints
                     updated.IsOcr,
                     updated.OcrConfidence,
                     updated.NeedsReview,
+                    updated.RowVersion,
                     sourceMeta = DocumentSourceMeta.Deserialize(updated.SourceMetaJson)
                 });
+            }
+            catch (ConcurrencyConflictException ex)
+            {
+                return Results.Json(new { error = ex.Message, code = "concurrency_conflict" }, statusCode: StatusCodes.Status412PreconditionFailed);
             }
             catch (InvalidOperationException ex)
             {
@@ -342,13 +396,83 @@ public static class AdminOcrInspectorEndpoints
             }
         });
 
+        app.MapPost("/api/admin/ocr-inspector/documents/{documentId:guid}/approve", async (
+            Guid documentId,
+            AdminDocumentQualityActionRequest? req,
+            HttpContext httpContext,
+            IAdminOcrInspectorStore inspector,
+            IAdminDocumentAccess adminAccess,
+            CancellationToken ct) =>
+        {
+            var found = await inspector.GetInspectorDocumentAsync(documentId, ct);
+            if (found is null) return Results.NotFound();
+            var doc = found.Value.Document;
+            var actor = ResolveActor(httpContext);
+            var updated = await adminAccess.RunInTargetScopeAsync(
+                new AdminRepairTarget(doc.TenantId, doc.OwnerUserId, doc.Id, actor.AccountId, actor.Label, "admin_approve_ocr", req?.Reason),
+                (sp, innerCt) => sp.GetRequiredService<IDocumentStore>()
+                    .UpdateDocumentQualityStatusAsync(doc.Id, OcrQualityStatus.Verified, 0, null, innerCt),
+                ct);
+            return updated is null
+                ? Results.NotFound()
+                : Results.Ok(new { updated.Id, ocrQualityStatus = updated.OcrQualityStatus.ToString(), updated.NeedsReviewPageCount, updated.RowVersion });
+        }).RequireRateLimiting("rag-api");
+
+        app.MapPost("/api/admin/ocr-inspector/documents/{documentId:guid}/reject", async (
+            Guid documentId,
+            AdminDocumentQualityActionRequest? req,
+            HttpContext httpContext,
+            IAdminOcrInspectorStore inspector,
+            IAdminDocumentAccess adminAccess,
+            CancellationToken ct) =>
+        {
+            var found = await inspector.GetInspectorDocumentAsync(documentId, ct);
+            if (found is null) return Results.NotFound();
+            var doc = found.Value.Document;
+            var actor = ResolveActor(httpContext);
+            var issuesJson = string.IsNullOrWhiteSpace(req?.Reason)
+                ? doc.OcrQualityIssuesJson
+                : JsonSerializer.Serialize(new[] { req.Reason.Trim() });
+            var updated = await adminAccess.RunInTargetScopeAsync(
+                new AdminRepairTarget(doc.TenantId, doc.OwnerUserId, doc.Id, actor.AccountId, actor.Label, "admin_reject_ocr", req?.Reason),
+                (sp, innerCt) => sp.GetRequiredService<IDocumentStore>()
+                    .UpdateDocumentQualityStatusAsync(doc.Id, OcrQualityStatus.Rejected, null, issuesJson, innerCt),
+                ct);
+            return updated is null
+                ? Results.NotFound()
+                : Results.Ok(new { updated.Id, ocrQualityStatus = updated.OcrQualityStatus.ToString(), updated.RowVersion });
+        }).RequireRateLimiting("rag-api");
+
+        app.MapGet("/api/admin/ocr-inspector/corrections", async (
+            Guid? tenantId,
+            Guid? documentId,
+            int? limit,
+            bool anonymized,
+            IOcrCorrectionStore correctionStore,
+            CancellationToken ct) =>
+        {
+            var rows = await correctionStore.ListCorrectionsAsync(tenantId, documentId, limit ?? 100, ct);
+            if (anonymized)
+            {
+                return Results.Ok(rows.Select(r => new
+                {
+                    r.Id,
+                    r.ErrorCategory,
+                    r.OcrProvider,
+                    r.OcrModel,
+                    r.PromptHash,
+                    r.PageNumber,
+                    r.CreatedAtUtc
+                }));
+            }
+            return Results.Ok(rows);
+        });
+
         app.MapDelete("/api/admin/ocr-inspector/documents/{documentId:guid}", async (
             Guid documentId,
             HttpContext httpContext,
             IAdminOcrInspectorStore inspector,
-            MutableTenantContext mutableTenant,
-            IDocumentStore store,
-            IDurableIngestionStore durableStore,
+            IAdminDocumentAccess adminAccess,
             IOcrPageStorage pageStorage,
             IPdfStageStore stageStore,
             CancellationToken ct) =>
@@ -358,37 +482,32 @@ public static class AdminOcrInspectorEndpoints
                 return Results.NotFound();
 
             var doc = found.Value.Document;
-            using var _ = BeginAdminTenantScope(httpContext, mutableTenant, doc.TenantId);
-            var removed = await store.DeleteAsync(documentId, ct);
+            var actor = ResolveActor(httpContext);
+            var (removed, hasRef) = await adminAccess.RunInTargetScopeAsync(
+                new AdminRepairTarget(doc.TenantId, doc.OwnerUserId, doc.Id, actor.AccountId, actor.Label, "admin_delete_document"),
+                async (sp, innerCt) =>
+                {
+                    var deleted = await sp.GetRequiredService<IDocumentStore>().DeleteAsync(documentId, innerCt);
+                    if (!deleted) return (false, true);
+                    var stillReferenced = await sp.GetRequiredService<IDurableIngestionStore>()
+                        .HasContentHashReferenceAsync(doc.TenantId, doc.ContentHash, innerCt, doc.CacheOwnerKey);
+                    return (true, stillReferenced);
+                },
+                ct);
             if (!removed) return Results.NotFound();
 
             await pageStorage.DeleteDocumentPagesAsync(documentId, ct);
-            if (!await durableStore.HasContentHashReferenceAsync(doc.TenantId, doc.ContentHash, ct))
-                await stageStore.DeleteContentStagesAsync(doc.TenantId, doc.ContentHash, ct);
+            if (!hasRef)
+                await stageStore.DeleteContentStagesAsync(doc.TenantId, doc.ContentHash, ct, doc.CacheOwnerKey);
             return Results.NoContent();
         });
     }
 
-    private static IDisposable BeginAdminTenantScope(HttpContext httpContext, MutableTenantContext mutableTenant, Guid tenantId)
+    private static (Guid? AccountId, string Label) ResolveActor(HttpContext httpContext)
     {
-        var hadClaims = httpContext.Items.TryGetValue(AuthItemKeys.Claims, out var originalClaims);
-        var origTenantId = mutableTenant.TenantId;
-        var origAccountId = mutableTenant.AccountId;
-        var origRole = mutableTenant.Role;
-        var origAuth = mutableTenant.IsAuthenticated;
-        httpContext.Items[AuthItemKeys.Claims] = new AuthClaimPayload(null, tenantId, "Admin", "Admin", DateTimeOffset.UtcNow.AddDays(1));
-        mutableTenant.Set(tenantId, null, "Admin", isAuthenticated: true);
-        return new ScopeRestore(() =>
-        {
-            if (hadClaims) httpContext.Items[AuthItemKeys.Claims] = originalClaims;
-            else httpContext.Items.Remove(AuthItemKeys.Claims);
-            mutableTenant.Set(origTenantId, origAccountId, origRole, origAuth);
-        });
-    }
-
-    private sealed class ScopeRestore(Action restore) : IDisposable
-    {
-        public void Dispose() => restore();
+        if (httpContext.Items.TryGetValue(AuthItemKeys.Claims, out var raw) && raw is AuthClaimPayload payload)
+            return (payload.AccountId, string.IsNullOrWhiteSpace(payload.Label) ? payload.Role : payload.Label);
+        return (null, "Admin");
     }
 
     private static OcrPageDiagnostics SynthesizeFromChunks(

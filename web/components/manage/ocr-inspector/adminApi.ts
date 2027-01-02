@@ -64,13 +64,14 @@ export interface ProvisionAccountPayload {
 export { ADMIN_API_URL, AdminApiError, adminJson, adminRequest };
 
 export async function fetchInspectorDocuments(
-  filters: { tenantId?: string; notebookId?: string; status?: string },
+  filters: { tenantId?: string; notebookId?: string; status?: string; needsReview?: boolean },
   signal?: AbortSignal,
 ): Promise<AdminInspectorListResponse> {
   const params = new URLSearchParams();
   if (filters.tenantId) params.set("tenantId", filters.tenantId);
   if (filters.notebookId) params.set("notebookId", filters.notebookId);
   if (filters.status) params.set("status", filters.status);
+  if (filters.needsReview) params.set("needsReview", "true");
   const query = params.toString();
   const res = await adminRequest(`/api/admin/ocr-inspector/documents${query ? `?${query}` : ""}`, { signal });
   return res.json();
@@ -125,11 +126,45 @@ export async function adminReprocessDocument(
 export async function adminSaveChunk(
   chunkId: string,
   content: string,
+  options?: { rowVersion?: number; errorCategory?: string; reason?: string },
 ): Promise<AdminInspectorChunk> {
+  const headers: Record<string, string> = { "Content-Type": "application/json" };
+  if (options?.rowVersion != null) {
+    headers["If-Match"] = `"${options.rowVersion}"`;
+  }
   const res = await adminRequest(`/api/admin/ocr-inspector/chunks/${chunkId}`, {
     method: "PATCH",
+    headers,
+    body: JSON.stringify({
+      content,
+      markReviewed: true,
+      errorCategory: options?.errorCategory || null,
+      reason: options?.reason || null,
+    }),
+  });
+  return res.json();
+}
+
+export async function adminApproveDocument(
+  documentId: string,
+  reason?: string,
+): Promise<{ id: string; ocrQualityStatus: string; needsReviewPageCount: number; rowVersion: number }> {
+  const res = await adminRequest(`/api/admin/ocr-inspector/documents/${documentId}/approve`, {
+    method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ content, markReviewed: true }),
+    body: JSON.stringify({ reason: reason || null }),
+  });
+  return res.json();
+}
+
+export async function adminRejectDocument(
+  documentId: string,
+  reason?: string,
+): Promise<{ id: string; ocrQualityStatus: string; rowVersion: number }> {
+  const res = await adminRequest(`/api/admin/ocr-inspector/documents/${documentId}/reject`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ reason: reason || null }),
   });
   return res.json();
 }
@@ -313,6 +348,7 @@ export function buildPipelineStages(
   isSynthesized: boolean,
 ): PipelineStageCard[] {
   const hasRaster = pageDiag.imageWidth > 0 && pageDiag.imageHeight > 0;
+  const isFullPage = pageDiag.extractionMethod === "FullPageVision";
   const ocrFailed = pageDiag.pageOutcome === "Failed" || pageDiag.batches.some((b) => b.outcome === "Failed");
   const hasUnstructured = pageDiag.regions.some((r) => r.outcome === "Unstructured");
   const needsReviewCount = chunks.filter((c) => c.needsReview).length;
@@ -327,10 +363,10 @@ export function buildPipelineStages(
     },
     {
       id: "onnx",
-      title: "2. DocLayout-YOLO",
-      primary: `${pageDiag.totalDetected} det · ${pageDiag.discardedNoiseCount} noise`,
-      secondary: `${pageDiag.timings.onnxMs} ms · ${pageDiag.duplicateCount} dup`,
-      status: pageDiag.totalDetected > 0 ? "pass" : "idle",
+      title: "2. Layout Detection",
+      primary: isFullPage ? "Skipped (fullpage_v2)" : `${pageDiag.totalDetected} det · ${pageDiag.discardedNoiseCount} noise`,
+      secondary: isFullPage ? "Full-page uncropped" : `${pageDiag.timings.onnxMs} ms · ${pageDiag.duplicateCount} dup`,
+      status: isFullPage ? "idle" : pageDiag.totalDetected > 0 ? "pass" : "idle",
     },
     {
       id: "xycut",

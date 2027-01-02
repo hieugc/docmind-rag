@@ -2,6 +2,8 @@ export interface Notebook {
   id: string;
   title: string;
   description?: string | null;
+  agentPrompt?: string | null;
+  agentPromptHash?: string | null;
 }
 
 export type IngestionStageName = "auto" | "render" | "layout" | "ocr" | "embed";
@@ -25,10 +27,17 @@ export interface PdfStageSummary {
 export interface SourceDocument {
   id: string;
   notebookId: string;
+  ownerUserId?: string;
+  visibility?: string;
   fileName: string;
   fileSizeBytes: number;
   contentType: string;
   status: string;
+  lifecycleStatus?: string;
+  ocrQualityStatus?: string;
+  ocrPipelineMode?: string | null;
+  needsReviewPageCount?: number;
+  rowVersion?: number;
   isSelected: boolean;
   isActive: boolean;
   version: number;
@@ -197,6 +206,22 @@ export interface RetrievalMetrics {
   retrievalRounds?: number | null;
   toolCallsExecuted?: number | null;
   supplementaryStopReason?: string | null;
+  plannerMs?: number | null;
+  rewriteMs?: number | null;
+  tableQueryMs?: number | null;
+  rerankQueueMs?: number | null;
+  inputTokens?: number | null;
+  outputTokens?: number | null;
+  agentPromptHash?: string | null;
+}
+
+export interface DocumentDiagnostic {
+  documentId: string;
+  fileName: string;
+  lifecycleStatus: string;
+  ocrQualityStatus: string;
+  needsReviewPageCount: number;
+  message?: string | null;
 }
 
 export interface TruncatedSourceNotice {

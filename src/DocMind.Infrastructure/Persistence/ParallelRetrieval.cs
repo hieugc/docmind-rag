@@ -17,10 +17,11 @@ internal sealed class ParallelRetrieval(IServiceScopeFactory factory, ITenantCon
         await _branchGate.WaitAsync(ct);
         try
         {
-            // Parallel subqueries require independent DbContext instances with the same tenant.
+            // Parallel subqueries require independent DbContext instances with the same tenant and owner scope.
             await using var child = factory.CreateAsyncScope();
             child.ServiceProvider.GetRequiredService<MutableTenantContext>()
-                .Set(tenant.TenantId, tenant.AccountId, tenant.Role, tenant.IsAuthenticated);
+                .Set(tenant.TenantId, tenant.AccountId, tenant.Role, tenant.IsAuthenticated,
+                    tenant.GetOwnerUserId(), tenant.GetScopeMode());
             var service = child.ServiceProvider.GetRequiredService<RagChatService>();
             return await service.RetrieveAsync(query, scope, topK, ct);
         }

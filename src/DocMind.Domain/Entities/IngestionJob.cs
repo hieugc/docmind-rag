@@ -16,6 +16,8 @@ public sealed class IngestionJob
     public Guid NotebookId { get; set; }
     public Guid DocumentId { get; set; }
     public Guid? AccountId { get; init; }
+    public string OwnerUserId { get; set; } = AccessOwnership.SystemOwner;
+    public DocumentVisibility Visibility { get; set; } = DocumentVisibility.PrivateOwnerOnly;
     public required string FileName { get; init; }
     public required string ContentType { get; init; }
     public long FileSizeBytes { get; init; }
@@ -33,6 +35,7 @@ public sealed class IngestionJob
     public string? CheckpointJson { get; set; }
     public DateTimeOffset? LockedUntilUtc { get; set; }
     public Guid? LeaseId { get; set; }
+    public string? TraceParent { get; set; }
     public string? ErrorMessage { get; set; }
     public DateTimeOffset CreatedAtUtc { get; init; } = DateTimeOffset.UtcNow;
     public DateTimeOffset? CompletedAtUtc { get; set; }

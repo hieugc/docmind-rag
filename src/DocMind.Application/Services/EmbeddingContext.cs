@@ -40,8 +40,8 @@ public sealed record EmbeddingPolicy(
 public sealed record RagContextPolicy(
     int FullContextMaxTokens = 0,
     int? ChatMaxOutputTokens = null,
-    int QueryRewriteMaxOutputTokens = 250,
-    int TreeSummaryMaxOutputTokens = 300,
+    int QueryRewriteMaxOutputTokens = 512,
+    int TreeSummaryMaxOutputTokens = 800,
     int GroundingJudgeMaxOutputTokens = 2048,
     int EvaluationMaxOutputTokens = 1200,
     int QueryRewriteTimeoutMs = 8000,

@@ -1091,3 +1091,79 @@ test("Batch 3 UX fixes: Markdown hr/br/ol merge & start, Stop/Send keys, Admin r
   assert.match(chatPanel, /Show retrieved sources/);
   assert.match(loginPage, /window\.location\.assign\(sanitizeNextPath\(nextPath, "\/manage"\)\)/);
 });
+
+test("Phase 3 Admin OCR Inspector & Notebook Agent Prompt contracts", async (t) => {
+  const {
+    adminApproveDocument,
+    adminRejectDocument,
+    adminSaveChunk,
+    buildPipelineStages,
+    fetchInspectorDocuments,
+  } = await import("../components/manage/ocr-inspector/adminApi.ts");
+
+  const calls = [];
+  t.mock.method(globalThis, "fetch", async (url, init) => {
+    calls.push({ url, init });
+    return Response.json({
+      id: "chunk-1",
+      documentId: "doc-1",
+      chunkIndex: 0,
+      content: "Fixed",
+      tokenEstimate: 2,
+      isOcr: true,
+      needsReview: false,
+      rowVersion: 2,
+      ocrQualityStatus: "Verified",
+      needsReviewPageCount: 0,
+      tenantIds: [],
+      notebooks: [],
+      documents: [],
+    });
+  });
+
+  await fetchInspectorDocuments({ needsReview: true });
+  assert.equal(calls[0].url, `${origin}/api/admin/ocr-inspector/documents?needsReview=true`);
+
+  await adminSaveChunk("chunk-1", "Fixed text", { rowVersion: 1, errorCategory: "digit_strikethrough" });
+  assert.equal(calls[1].url, `${origin}/api/admin/ocr-inspector/chunks/chunk-1`);
+  assert.equal(new Headers(calls[1].init.headers).get("If-Match"), '"1"');
+  assert.deepEqual(JSON.parse(calls[1].init.body), {
+    content: "Fixed text",
+    markReviewed: true,
+    errorCategory: "digit_strikethrough",
+    reason: null,
+  });
+
+  await adminApproveDocument("doc-1", "Looks good");
+  assert.equal(calls[2].url, `${origin}/api/admin/ocr-inspector/documents/doc-1/approve`);
+
+  await adminRejectDocument("doc-1", "Blurry scan");
+  assert.equal(calls[3].url, `${origin}/api/admin/ocr-inspector/documents/doc-1/reject`);
+
+  const fullPageStages = buildPipelineStages(
+    {
+      pageNumber: 1,
+      imageWidth: 1600,
+      imageHeight: 2200,
+      extractionMethod: "FullPageVision",
+      layoutModelPath: "none (fullpage_v2)",
+      regionCropPaddingPx: 0,
+      maxRegionsPerBatch: 1,
+      totalDetected: 1,
+      discardedNoiseCount: 0,
+      duplicateCount: 0,
+      keptRegionCount: 1,
+      cacheHits: 0,
+      cacheMisses: 1,
+      pageOutcome: "Ready",
+      timings: { popplerMs: 40, onnxMs: 0, xyCutMs: 0, cropMs: 0, visionOcrMs: 900 },
+      rawDetections: [],
+      regions: [],
+      batches: [],
+      capturedAtUtc: "2027-01-01T00:00:00Z",
+    },
+    [],
+    false,
+  );
+  assert.equal(fullPageStages[1].primary, "Skipped (fullpage_v2)");
+});

@@ -1,3 +1,4 @@
+using DocMind.Application.Abstractions;
 using DocMind.Domain.Entities;
 using Microsoft.EntityFrameworkCore;
 
@@ -15,6 +16,8 @@ public sealed partial class PostgresDocumentStore
     public async Task SaveArtifactAsync(StudioArtifact artifact, CancellationToken ct = default)
     {
         artifact.TenantId = tenantContext.TenantId;
+        if (string.IsNullOrWhiteSpace(artifact.OwnerUserId) || artifact.OwnerUserId == AccessOwnership.SystemOwner)
+            artifact.OwnerUserId = tenantContext.GetOwnerUserId();
         db.StudioArtifacts.Add(artifact);
         await db.SaveChangesAsync(ct);
     }
@@ -32,6 +35,8 @@ public sealed partial class PostgresDocumentStore
     public async Task SaveNoteAsync(Note note, CancellationToken ct = default)
     {
         note.TenantId = tenantContext.TenantId;
+        if (string.IsNullOrWhiteSpace(note.OwnerUserId) || note.OwnerUserId == AccessOwnership.SystemOwner)
+            note.OwnerUserId = tenantContext.GetOwnerUserId();
         var exists = await db.Notes.AnyAsync(n => n.Id == note.Id, ct);
         if (!exists) db.Notes.Add(note);
         else db.Notes.Update(note);
@@ -39,7 +44,13 @@ public sealed partial class PostgresDocumentStore
     }
 
     public async Task<bool> DeleteNoteAsync(Guid noteId, CancellationToken ct = default)
-        => await db.Notes.Where(n => n.Id == noteId).ExecuteDeleteAsync(ct) > 0;
+    {
+        var owner = tenantContext.GetOwnerUserId();
+        var query = CanMutateSharedOrForeign
+            ? db.Notes
+            : db.Notes.Where(n => n.OwnerUserId == owner && n.Visibility == DocumentVisibility.PrivateOwnerOnly);
+        return await query.Where(n => n.Id == noteId).ExecuteDeleteAsync(ct) > 0;
+    }
 
     public async Task<IReadOnlyList<ChatSession>> ListChatSessionsAsync(Guid notebookId, CancellationToken ct = default)
         => await db.ChatSessions.AsNoTracking()
@@ -54,6 +65,8 @@ public sealed partial class PostgresDocumentStore
     public async Task SaveChatSessionAsync(ChatSession session, CancellationToken ct = default)
     {
         if (session.TenantId == Guid.Empty) session.TenantId = tenantContext.TenantId;
+        if (string.IsNullOrWhiteSpace(session.OwnerUserId) || session.OwnerUserId == AccessOwnership.SystemOwner)
+            session.OwnerUserId = tenantContext.GetOwnerUserId();
         var exists = await db.ChatSessions.AnyAsync(s => s.Id == session.Id, ct);
         if (!exists) db.ChatSessions.Add(session);
         else db.ChatSessions.Update(session);
@@ -62,8 +75,13 @@ public sealed partial class PostgresDocumentStore
 
     public async Task<bool> DeleteChatSessionAsync(Guid sessionId, CancellationToken ct = default)
     {
+        var owner = tenantContext.GetOwnerUserId();
+        var allowed = CanMutateSharedOrForeign
+            ? db.ChatSessions.Where(s => s.Id == sessionId)
+            : db.ChatSessions.Where(s => s.Id == sessionId && s.OwnerUserId == owner && s.Visibility == DocumentVisibility.PrivateOwnerOnly);
+        if (!await allowed.AnyAsync(ct)) return false;
         await db.ChatMessages.Where(m => m.SessionId == sessionId).ExecuteDeleteAsync(ct);
-        return await db.ChatSessions.Where(s => s.Id == sessionId).ExecuteDeleteAsync(ct) > 0;
+        return await allowed.ExecuteDeleteAsync(ct) > 0;
     }
 
     public async Task<IReadOnlyList<StoredChatMessage>> ListChatMessagesAsync(Guid sessionId, CancellationToken ct = default)

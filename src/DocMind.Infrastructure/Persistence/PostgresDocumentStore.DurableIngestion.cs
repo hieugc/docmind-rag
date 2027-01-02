@@ -13,21 +13,31 @@ public sealed partial class PostgresDocumentStore : IDurableIngestionStore
         if (document.TenantId != tenantContext.TenantId || job.TenantId != document.TenantId || job.DocumentId != document.Id)
             throw new InvalidOperationException("The ingestion reservation does not match the tenant document.");
 
+        var owner = string.IsNullOrWhiteSpace(document.OwnerUserId) || document.OwnerUserId == AccessOwnership.SystemOwner
+            ? tenantContext.GetOwnerUserId()
+            : document.OwnerUserId;
+        document.OwnerUserId = owner;
+        document.CacheOwnerKey = AccessOwnership.ComputeCacheOwnerKey(owner, document.Visibility);
+        job.OwnerUserId = owner;
+        job.Visibility = document.Visibility;
+
         await using var transaction = await db.Database.BeginTransactionAsync(ct);
         await db.Database.ExecuteSqlInterpolatedAsync(
-            $"SELECT pg_advisory_xact_lock(hashtextextended({tenantContext.TenantId.ToString("D")}, 77699))", ct);
+            $"SELECT pg_advisory_xact_lock(hashtextextended({tenantContext.TenantId.ToString("D") + ":" + document.CacheOwnerKey}, 77699))", ct);
         await LockNotebookAsync(document.NotebookId, ct);
         if (replacesDocumentId is Guid replace)
         {
-            var target = await db.Documents.AsNoTracking()
+            var target = await OwnedMutableDocuments().AsNoTracking()
                 .FirstOrDefaultAsync(doc => doc.Id == replace && doc.NotebookId == document.NotebookId && doc.DeletedFromWorkspaceAtUtc == null, ct)
                 ?? throw new DocumentVersionConflictException("The replacement document is unavailable.");
             document.LogicalDocKey = target.LogicalDocKey;
         }
 
+        // Scope deduplication and version chains by CacheOwnerKey so sibling users in a shared TenantId never collide.
         var familyAll = db.Documents.IgnoreQueryFilters().AsNoTracking()
             .Where(doc => doc.TenantId == tenantContext.TenantId
                 && doc.NotebookId == document.NotebookId
+                && doc.CacheOwnerKey == document.CacheOwnerKey
                 && doc.LogicalDocKey == document.LogicalDocKey);
         var familyVisible = familyAll.Where(doc => doc.DeletedFromWorkspaceAtUtc == null);
         var latestAll = await familyAll.OrderByDescending(doc => doc.Version).FirstOrDefaultAsync(ct);
@@ -54,8 +64,10 @@ public sealed partial class PostgresDocumentStore : IDurableIngestionStore
 
         if (latestVisible is null && maxLogicalDocuments is int limit)
         {
-            var count = await db.Documents
-                .Where(doc => doc.DeletedFromWorkspaceAtUtc == null)
+            var ownedDocs = db.Documents.Where(doc => doc.DeletedFromWorkspaceAtUtc == null);
+            if (!CanMutateSharedOrForeign)
+                ownedDocs = ownedDocs.Where(doc => doc.OwnerUserId == owner && doc.Visibility == DocumentVisibility.PrivateOwnerOnly);
+            var count = await ownedDocs
                 .Select(doc => new { doc.NotebookId, doc.LogicalDocKey }).Distinct().CountAsync(ct);
             if (count >= limit) throw new LogicalDocumentQuotaException(limit);
         }
@@ -141,7 +153,7 @@ public sealed partial class PostgresDocumentStore : IDurableIngestionStore
                 "LeaseId" = {leaseId}
             FROM candidate
             WHERE job."Id" = candidate."Id"
-            RETURNING job."Id" AS "JobId", job."TenantId", job."LeaseId"
+            RETURNING job."Id" AS "JobId", job."TenantId", job."LeaseId", job."OwnerUserId"
             """).ToListAsync(ct);
         return jobs.SingleOrDefault();
     }
@@ -176,12 +188,26 @@ public sealed partial class PostgresDocumentStore : IDurableIngestionStore
                 AND "LockedUntilUtc" > clock_timestamp()
             """, ct) == 1;
 
-    public async Task<bool> HasContentHashReferenceAsync(Guid tenantId, string contentHash, CancellationToken ct = default)
-        => await db.Documents.IgnoreQueryFilters()
-               .AnyAsync(d => d.TenantId == tenantId && d.ContentHash == contentHash && d.DeletedFromWorkspaceAtUtc == null, ct)
-           || await db.IngestionJobs.IgnoreQueryFilters()
-               .AnyAsync(j => j.TenantId == tenantId && j.ContentHash == contentHash
-                   && (j.Status == IngestionJobStatus.Queued || j.Status == IngestionJobStatus.Processing || j.Status == IngestionJobStatus.Uploading), ct);
+    public async Task<bool> HasContentHashReferenceAsync(Guid tenantId, string contentHash, CancellationToken ct = default, string? cacheOwnerKey = null)
+    {
+        var hasDoc = string.IsNullOrWhiteSpace(cacheOwnerKey)
+            ? await db.Documents.IgnoreQueryFilters()
+                .AnyAsync(d => d.TenantId == tenantId && d.ContentHash == contentHash && d.DeletedFromWorkspaceAtUtc == null, ct)
+            : await db.Documents.IgnoreQueryFilters()
+                .AnyAsync(d => d.TenantId == tenantId && d.CacheOwnerKey == cacheOwnerKey && d.ContentHash == contentHash && d.DeletedFromWorkspaceAtUtc == null, ct);
+        if (hasDoc) return true;
+
+        var activeJobs = db.IngestionJobs.IgnoreQueryFilters()
+            .Where(j => j.TenantId == tenantId && j.ContentHash == contentHash
+                && (j.Status == IngestionJobStatus.Queued || j.Status == IngestionJobStatus.Processing || j.Status == IngestionJobStatus.Uploading));
+        if (!string.IsNullOrWhiteSpace(cacheOwnerKey))
+        {
+            activeJobs = cacheOwnerKey == AccessOwnership.SharedCacheOwnerKey
+                ? activeJobs.Where(j => j.Visibility == DocumentVisibility.TenantShared)
+                : activeJobs.Where(j => j.Visibility == DocumentVisibility.PrivateOwnerOnly && j.OwnerUserId == cacheOwnerKey);
+        }
+        return await activeJobs.AnyAsync(ct);
+    }
 
     public async Task<bool> FinalizeAsync(IngestionLease lease, KnowledgeDocument document, CancellationToken ct = default)
     {
@@ -194,17 +220,25 @@ public sealed partial class PostgresDocumentStore : IDurableIngestionStore
 
         var reserved = await db.Documents.FirstOrDefaultAsync(doc => doc.Id == job.DocumentId, ct);
         if (reserved is null || reserved.DeletedFromWorkspaceAtUtc is not null) return false;
-        var active = await db.Documents.AsNoTracking().FirstOrDefaultAsync(doc => doc.NotebookId == reserved.NotebookId
-            && doc.LogicalDocKey == reserved.LogicalDocKey && doc.IsActive && doc.DeletedFromWorkspaceAtUtc == null, ct);
+        var active = await db.Documents.IgnoreQueryFilters().AsNoTracking().FirstOrDefaultAsync(doc =>
+            doc.TenantId == reserved.TenantId
+            && doc.NotebookId == reserved.NotebookId
+            && doc.CacheOwnerKey == reserved.CacheOwnerKey
+            && doc.LogicalDocKey == reserved.LogicalDocKey
+            && doc.IsActive
+            && doc.DeletedFromWorkspaceAtUtc == null, ct);
         var activate = active is null || active.Id == reserved.Id || active.Version < reserved.Version;
         if (activate && active is not null && active.Id != reserved.Id)
         {
-            await db.Documents.Where(doc => doc.Id == active.Id)
+            await db.Documents.IgnoreQueryFilters().Where(doc => doc.Id == active.Id)
                 .ExecuteUpdateAsync(set => set.SetProperty(doc => doc.IsActive, false), ct);
             await NullStaleVectorsForDocumentAsync(active.Id, ct);
         }
 
         document.Status = DocumentStatus.Indexed;
+        document.OwnerUserId = reserved.OwnerUserId;
+        document.Visibility = reserved.Visibility;
+        document.CacheOwnerKey = reserved.CacheOwnerKey;
         document.Version = reserved.Version;
         document.LogicalDocKey = reserved.LogicalDocKey;
         document.ReplacesDocumentId = reserved.ReplacesDocumentId;

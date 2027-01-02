@@ -25,6 +25,60 @@ namespace DocMind.Infrastructure.Persistence.Migrations
             NpgsqlModelBuilderExtensions.HasPostgresExtension(modelBuilder, "vector");
             NpgsqlModelBuilderExtensions.UseIdentityByDefaultColumns(modelBuilder);
 
+            modelBuilder.Entity("DocMind.Domain.Entities.AdminAuditEvent", b =>
+                {
+                    b.Property<Guid>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("uuid");
+
+                    b.Property<string>("Action")
+                        .IsRequired()
+                        .HasMaxLength(128)
+                        .HasColumnType("character varying(128)");
+
+                    b.Property<Guid?>("ActorAccountId")
+                        .HasColumnType("uuid");
+
+                    b.Property<string>("ActorLabel")
+                        .IsRequired()
+                        .HasMaxLength(256)
+                        .HasColumnType("character varying(256)");
+
+                    b.Property<string>("AfterHash")
+                        .HasMaxLength(128)
+                        .HasColumnType("character varying(128)");
+
+                    b.Property<string>("BeforeHash")
+                        .HasMaxLength(128)
+                        .HasColumnType("character varying(128)");
+
+                    b.Property<DateTimeOffset>("CreatedAtUtc")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<Guid?>("DocumentId")
+                        .HasColumnType("uuid");
+
+                    b.Property<string>("Reason")
+                        .HasMaxLength(1000)
+                        .HasColumnType("character varying(1000)");
+
+                    b.Property<string>("TargetOwnerUserId")
+                        .IsRequired()
+                        .HasMaxLength(128)
+                        .HasColumnType("character varying(128)");
+
+                    b.Property<Guid>("TargetTenantId")
+                        .HasColumnType("uuid");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("DocumentId", "CreatedAtUtc");
+
+                    b.HasIndex("TargetTenantId", "CreatedAtUtc");
+
+                    b.ToTable("admin_audit_events", (string)null);
+                });
+
             modelBuilder.Entity("DocMind.Domain.Entities.ChatFeedback", b =>
                 {
                     b.Property<Guid>("Id")
@@ -69,6 +123,13 @@ namespace DocMind.Infrastructure.Persistence.Migrations
                     b.Property<Guid>("NotebookId")
                         .HasColumnType("uuid");
 
+                    b.Property<string>("OwnerUserId")
+                        .IsRequired()
+                        .ValueGeneratedOnAdd()
+                        .HasMaxLength(128)
+                        .HasColumnType("character varying(128)")
+                        .HasDefaultValue("system");
+
                     b.Property<Guid>("TenantId")
                         .HasColumnType("uuid");
 
@@ -79,6 +140,11 @@ namespace DocMind.Infrastructure.Persistence.Migrations
 
                     b.Property<DateTimeOffset>("UpdatedAtUtc")
                         .HasColumnType("timestamp with time zone");
+
+                    b.Property<int>("Visibility")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("integer")
+                        .HasDefaultValue(0);
 
                     b.HasKey("Id");
 
@@ -462,6 +528,13 @@ namespace DocMind.Infrastructure.Persistence.Migrations
                     b.Property<Guid>("NotebookId")
                         .HasColumnType("uuid");
 
+                    b.Property<string>("OwnerUserId")
+                        .IsRequired()
+                        .ValueGeneratedOnAdd()
+                        .HasMaxLength(128)
+                        .HasColumnType("character varying(128)")
+                        .HasDefaultValue("system");
+
                     b.Property<int?>("ProcessedPages")
                         .HasColumnType("integer");
 
@@ -489,6 +562,15 @@ namespace DocMind.Infrastructure.Persistence.Migrations
                     b.Property<int?>("TotalPages")
                         .HasColumnType("integer");
 
+                    b.Property<string>("TraceParent")
+                        .HasMaxLength(128)
+                        .HasColumnType("character varying(128)");
+
+                    b.Property<int>("Visibility")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("integer")
+                        .HasDefaultValue(0);
+
                     b.HasKey("Id");
 
                     b.HasIndex("NotebookId");
@@ -511,6 +593,13 @@ namespace DocMind.Infrastructure.Persistence.Migrations
 
                     b.Property<Guid?>("AssetAttemptId")
                         .HasColumnType("uuid");
+
+                    b.Property<string>("CacheOwnerKey")
+                        .IsRequired()
+                        .ValueGeneratedOnAdd()
+                        .HasMaxLength(128)
+                        .HasColumnType("character varying(128)")
+                        .HasDefaultValue("system");
 
                     b.Property<int>("ChunkCount")
                         .HasColumnType("integer");
@@ -561,8 +650,26 @@ namespace DocMind.Infrastructure.Persistence.Migrations
                         .IsRequired()
                         .HasColumnType("text");
 
+                    b.Property<int>("NeedsReviewPageCount")
+                        .HasColumnType("integer");
+
                     b.Property<Guid>("NotebookId")
                         .HasColumnType("uuid");
+
+                    b.Property<string>("OcrPipelineMode")
+                        .IsRequired()
+                        .ValueGeneratedOnAdd()
+                        .HasMaxLength(32)
+                        .HasColumnType("character varying(32)")
+                        .HasDefaultValue("layout_v1");
+
+                    b.Property<string>("OcrQualityIssuesJson")
+                        .HasColumnType("jsonb");
+
+                    b.Property<int>("OcrQualityStatus")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("integer")
+                        .HasDefaultValue(0);
 
                     b.Property<string>("OriginalObjectKey")
                         .HasMaxLength(512)
@@ -571,8 +678,19 @@ namespace DocMind.Infrastructure.Persistence.Migrations
                     b.Property<int?>("OriginalPageCount")
                         .HasColumnType("integer");
 
+                    b.Property<string>("OwnerUserId")
+                        .IsRequired()
+                        .ValueGeneratedOnAdd()
+                        .HasMaxLength(128)
+                        .HasColumnType("character varying(128)")
+                        .HasDefaultValue("system");
+
                     b.Property<Guid?>("ReplacesDocumentId")
                         .HasColumnType("uuid");
+
+                    b.Property<long>("RowVersion")
+                        .IsConcurrencyToken()
+                        .HasColumnType("bigint");
 
                     b.Property<int>("Status")
                         .HasColumnType("integer");
@@ -601,6 +719,11 @@ namespace DocMind.Infrastructure.Persistence.Migrations
                         .HasColumnType("integer")
                         .HasDefaultValue(1);
 
+                    b.Property<int>("Visibility")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("integer")
+                        .HasDefaultValue(0);
+
                     b.HasKey("Id");
 
                     b.HasIndex("SummaryPending")
@@ -610,13 +733,15 @@ namespace DocMind.Infrastructure.Persistence.Migrations
 
                     b.HasIndex("TenantId", "NotebookId", "DeletedFromWorkspaceAtUtc");
 
-                    b.HasIndex("TenantId", "NotebookId", "LogicalDocKey")
+                    b.HasIndex("TenantId", "OwnerUserId", "NeedsReviewPageCount");
+
+                    b.HasIndex("TenantId", "NotebookId", "CacheOwnerKey", "LogicalDocKey")
                         .IsUnique()
                         .HasFilter("\"IsActive\"");
 
                     b.HasIndex("TenantId", "NotebookId", "LogicalDocKey", "ContentHash");
 
-                    b.HasIndex("TenantId", "NotebookId", "LogicalDocKey", "Version")
+                    b.HasIndex("TenantId", "NotebookId", "CacheOwnerKey", "LogicalDocKey", "Version")
                         .IsUnique();
 
                     b.ToTable("documents", (string)null);
@@ -641,6 +766,13 @@ namespace DocMind.Infrastructure.Persistence.Migrations
                     b.Property<Guid>("NotebookId")
                         .HasColumnType("uuid");
 
+                    b.Property<string>("OwnerUserId")
+                        .IsRequired()
+                        .ValueGeneratedOnAdd()
+                        .HasMaxLength(128)
+                        .HasColumnType("character varying(128)")
+                        .HasDefaultValue("system");
+
                     b.Property<Guid?>("SourceDocumentId")
                         .HasColumnType("uuid");
 
@@ -651,6 +783,11 @@ namespace DocMind.Infrastructure.Persistence.Migrations
                         .IsRequired()
                         .HasMaxLength(256)
                         .HasColumnType("character varying(256)");
+
+                    b.Property<int>("Visibility")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("integer")
+                        .HasDefaultValue(0);
 
                     b.HasKey("Id");
 
@@ -665,12 +802,27 @@ namespace DocMind.Infrastructure.Persistence.Migrations
                         .ValueGeneratedOnAdd()
                         .HasColumnType("uuid");
 
+                    b.Property<string>("AgentPrompt")
+                        .HasMaxLength(4000)
+                        .HasColumnType("character varying(4000)");
+
+                    b.Property<string>("AgentPromptHash")
+                        .HasMaxLength(128)
+                        .HasColumnType("character varying(128)");
+
                     b.Property<DateTimeOffset>("CreatedAtUtc")
                         .HasColumnType("timestamp with time zone");
 
                     b.Property<string>("Description")
                         .HasMaxLength(1000)
                         .HasColumnType("character varying(1000)");
+
+                    b.Property<string>("OwnerUserId")
+                        .IsRequired()
+                        .ValueGeneratedOnAdd()
+                        .HasMaxLength(128)
+                        .HasColumnType("character varying(128)")
+                        .HasDefaultValue("system");
 
                     b.Property<Guid>("TenantId")
                         .HasColumnType("uuid");
@@ -680,9 +832,14 @@ namespace DocMind.Infrastructure.Persistence.Migrations
                         .HasMaxLength(256)
                         .HasColumnType("character varying(256)");
 
+                    b.Property<int>("Visibility")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("integer")
+                        .HasDefaultValue(0);
+
                     b.HasKey("Id");
 
-                    b.HasIndex("TenantId");
+                    b.HasIndex("TenantId", "OwnerUserId");
 
                     b.ToTable("notebooks", (string)null);
                 });
@@ -709,8 +866,19 @@ namespace DocMind.Infrastructure.Persistence.Migrations
                         .ValueGeneratedOnAdd()
                         .HasColumnType("uuid");
 
+                    b.Property<string>("CacheOwnerKey")
+                        .IsRequired()
+                        .ValueGeneratedOnAdd()
+                        .HasMaxLength(128)
+                        .HasColumnType("character varying(128)")
+                        .HasDefaultValue("system");
+
                     b.Property<double>("Confidence")
                         .HasColumnType("double precision");
+
+                    b.Property<string>("ContentHash")
+                        .HasMaxLength(128)
+                        .HasColumnType("character varying(128)");
 
                     b.Property<DateTimeOffset>("CreatedAtUtc")
                         .HasColumnType("timestamp with time zone");
@@ -729,6 +897,9 @@ namespace DocMind.Infrastructure.Persistence.Migrations
                         .HasMaxLength(128)
                         .HasColumnType("character varying(128)");
 
+                    b.Property<int?>("PageNumber")
+                        .HasColumnType("integer");
+
                     b.Property<string>("Provider")
                         .IsRequired()
                         .HasMaxLength(64)
@@ -745,10 +916,73 @@ namespace DocMind.Infrastructure.Persistence.Migrations
 
                     b.HasIndex("CreatedAtUtc");
 
-                    b.HasIndex("TenantId", "ImageHash", "Provider", "Model")
+                    b.HasIndex("TenantId", "CacheOwnerKey", "ContentHash", "PageNumber");
+
+                    b.HasIndex("TenantId", "CacheOwnerKey", "ImageHash", "Provider", "Model")
                         .IsUnique();
 
                     b.ToTable("ocr_cache_entries", (string)null);
+                });
+
+            modelBuilder.Entity("DocMind.Domain.Entities.OcrCorrection", b =>
+                {
+                    b.Property<Guid>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("uuid");
+
+                    b.Property<Guid?>("ActorAccountId")
+                        .HasColumnType("uuid");
+
+                    b.Property<Guid>("ChunkId")
+                        .HasColumnType("uuid");
+
+                    b.Property<string>("CorrectedText")
+                        .HasColumnType("text");
+
+                    b.Property<DateTimeOffset>("CreatedAtUtc")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<Guid>("DocumentId")
+                        .HasColumnType("uuid");
+
+                    b.Property<string>("ErrorCategory")
+                        .IsRequired()
+                        .HasMaxLength(64)
+                        .HasColumnType("character varying(64)");
+
+                    b.Property<string>("OcrModel")
+                        .HasMaxLength(128)
+                        .HasColumnType("character varying(128)");
+
+                    b.Property<string>("OcrProvider")
+                        .HasMaxLength(64)
+                        .HasColumnType("character varying(64)");
+
+                    b.Property<string>("OriginalText")
+                        .HasColumnType("text");
+
+                    b.Property<string>("OwnerUserId")
+                        .IsRequired()
+                        .HasMaxLength(128)
+                        .HasColumnType("character varying(128)");
+
+                    b.Property<int?>("PageNumber")
+                        .HasColumnType("integer");
+
+                    b.Property<string>("PromptHash")
+                        .HasMaxLength(128)
+                        .HasColumnType("character varying(128)");
+
+                    b.Property<Guid>("TenantId")
+                        .HasColumnType("uuid");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("DocumentId", "PageNumber");
+
+                    b.HasIndex("TenantId", "OwnerUserId", "CreatedAtUtc");
+
+                    b.ToTable("ocr_corrections", (string)null);
                 });
 
             modelBuilder.Entity("DocMind.Domain.Entities.ProvisionedAccount", b =>
@@ -835,8 +1069,7 @@ namespace DocMind.Infrastructure.Persistence.Migrations
                     b.HasIndex("InviteTokenHash")
                         .IsUnique();
 
-                    b.HasIndex("TenantId")
-                        .IsUnique();
+                    b.HasIndex("TenantId");
 
                     b.ToTable("provisioned_accounts", (string)null);
                 });
@@ -878,6 +1111,10 @@ namespace DocMind.Infrastructure.Persistence.Migrations
                         .IsRequired()
                         .HasColumnType("jsonb");
 
+                    b.Property<string>("Currency")
+                        .HasMaxLength(8)
+                        .HasColumnType("character varying(8)");
+
                     b.Property<Guid>("DocumentId")
                         .HasColumnType("uuid");
 
@@ -893,6 +1130,10 @@ namespace DocMind.Infrastructure.Persistence.Migrations
 
                     b.Property<Guid>("TenantId")
                         .HasColumnType("uuid");
+
+                    b.Property<decimal?>("UnitScale")
+                        .HasPrecision(18, 4)
+                        .HasColumnType("numeric(18,4)");
 
                     b.HasKey("Id");
 
@@ -963,6 +1204,13 @@ namespace DocMind.Infrastructure.Persistence.Migrations
                     b.Property<Guid>("NotebookId")
                         .HasColumnType("uuid");
 
+                    b.Property<string>("OwnerUserId")
+                        .IsRequired()
+                        .ValueGeneratedOnAdd()
+                        .HasMaxLength(128)
+                        .HasColumnType("character varying(128)")
+                        .HasDefaultValue("system");
+
                     b.Property<Guid>("TenantId")
                         .HasColumnType("uuid");
 
@@ -973,6 +1221,11 @@ namespace DocMind.Infrastructure.Persistence.Migrations
 
                     b.Property<int>("Type")
                         .HasColumnType("integer");
+
+                    b.Property<int>("Visibility")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("integer")
+                        .HasDefaultValue(0);
 
                     b.HasKey("Id");
 
@@ -1079,6 +1332,49 @@ namespace DocMind.Infrastructure.Persistence.Migrations
                         });
                 });
 
+            modelBuilder.Entity("DocMind.Domain.Entities.Tenant", b =>
+                {
+                    b.Property<Guid>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("uuid");
+
+                    b.Property<DateTimeOffset>("CreatedAtUtc")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<string>("DefaultAgentPrompt")
+                        .HasMaxLength(4000)
+                        .HasColumnType("character varying(4000)");
+
+                    b.Property<int>("LowOcrQualityAction")
+                        .HasColumnType("integer");
+
+                    b.Property<decimal?>("MaxDailySpendUsd")
+                        .HasPrecision(18, 4)
+                        .HasColumnType("numeric(18,4)");
+
+                    b.Property<int?>("MaxOcrCallsPerDay")
+                        .HasColumnType("integer");
+
+                    b.Property<string>("Name")
+                        .IsRequired()
+                        .HasMaxLength(256)
+                        .HasColumnType("character varying(256)");
+
+                    b.Property<bool>("RequireExplicitDocuments")
+                        .HasColumnType("boolean");
+
+                    b.Property<string>("SigningKeyRef")
+                        .HasMaxLength(128)
+                        .HasColumnType("character varying(128)");
+
+                    b.Property<DateTimeOffset>("UpdatedAtUtc")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.HasKey("Id");
+
+                    b.ToTable("tenants", (string)null);
+                });
+
             modelBuilder.Entity("DocMind.Infrastructure.Persistence.AccountDailyUsage", b =>
                 {
                     b.Property<Guid>("ScopeId")
@@ -1166,6 +1462,10 @@ namespace DocMind.Infrastructure.Persistence.Migrations
 
                     b.Property<int?>("PageNumber")
                         .HasColumnType("integer");
+
+                    b.Property<long>("RowVersion")
+                        .IsConcurrencyToken()
+                        .HasColumnType("bigint");
 
                     b.Property<string>("SectionTitle")
                         .HasMaxLength(512)

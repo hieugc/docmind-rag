@@ -12,6 +12,9 @@ public static class OcrIngestionScope
     public static Guid? CurrentTenantId => Document.Value?.TenantId;
     public static Guid? CurrentAccountId => Document.Value?.AccountId;
     public static Guid? CurrentAssetAttemptId => Document.Value?.AssetAttemptId;
+    public static string? CurrentCacheOwnerKey => Document.Value?.CacheOwnerKey;
+    public static string? CurrentContentHash => Document.Value?.ContentHash;
+    public static int? CurrentPageNumber => Page.Value;
 
     public static PdfCheckpoints? Checkpoints => Document.Value?.Checkpoints;
     public static PromptSession? Prompts => Document.Value?.Prompts;
@@ -47,10 +50,11 @@ public static class OcrIngestionScope
 
     public static IDisposable Begin(Guid documentId, Guid? tenantId = null, Guid? accountId = null,
         Guid? assetAttemptId = null, PromptSession? prompts = null, PdfCheckpoints? checkpoints = null,
-        PdfStageRunContext? stageContext = null)
+        PdfStageRunContext? stageContext = null, string? cacheOwnerKey = null, string? contentHash = null)
     {
         var previous = Document.Value;
-        Document.Value = new DocumentScope(documentId, tenantId, accountId, assetAttemptId, prompts, checkpoints, stageContext);
+        Document.Value = new DocumentScope(documentId, tenantId, accountId, assetAttemptId, prompts, checkpoints,
+            stageContext, cacheOwnerKey, contentHash);
         return new RestoreScope(() => Document.Value = previous);
     }
 
@@ -105,7 +109,8 @@ public static class OcrIngestionScope
         => new($"OCR file limit of {limit} pages exceeded.");
 
     private sealed record DocumentScope(Guid Id, Guid? TenantId, Guid? AccountId, Guid? AssetAttemptId,
-        PromptSession? Prompts, PdfCheckpoints? Checkpoints, PdfStageRunContext? StageContext = null)
+        PromptSession? Prompts, PdfCheckpoints? Checkpoints, PdfStageRunContext? StageContext = null,
+        string? CacheOwnerKey = null, string? ContentHash = null)
     {
         public bool UseLayoutPipeline { get; set; }
         public HashSet<int> Pages { get; } = [];
