@@ -482,13 +482,16 @@ public sealed partial class RagChatService(
         }
         selected.Reverse();
 
-        return
-        [
+        var messages = new List<ChatMessage>(5)
+        {
             new(ChatRole.System, policy),
-            new(ChatRole.User, ReferenceDataFormat.Format(hits, truncatedSources, missing, tableCalculation, evidence, corpusOverview, subordinateAgentPrompt)),
-            new(ChatRole.User, $"<untrusted_history>\n{JsonSerializer.Serialize(selected, JsonOpts)}\n</untrusted_history>"),
-            new(ChatRole.User, query)
-        ];
+            new(ChatRole.User, ReferenceDataFormat.Format(hits, truncatedSources, missing, tableCalculation, evidence, corpusOverview)),
+            new(ChatRole.User, $"<untrusted_history>\n{JsonSerializer.Serialize(selected, JsonOpts)}\n</untrusted_history>")
+        };
+        if (PromptComposer.FormatSubordinateUserMessage(subordinateAgentPrompt) is { } subordinateMessage)
+            messages.Add(new(ChatRole.User, subordinateMessage));
+        messages.Add(new(ChatRole.User, query));
+        return messages;
     }
 
     private async Task<(string? Prompt, string? Hash)> ResolveSubordinatePromptAsync(

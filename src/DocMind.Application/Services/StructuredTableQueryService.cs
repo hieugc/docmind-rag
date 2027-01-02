@@ -374,13 +374,13 @@ public sealed partial class StructuredTableQueryService(
             {
                 var scaleStr = scale.ToString("N0", CultureInfo.InvariantCulture);
                 var ccySuffix = string.IsNullOrWhiteSpace(currency) ? string.Empty : $" {currency}";
-                unitHint = $"; unit scale: ×{scaleStr}{ccySuffix}";
+                unitHint = $" [unit scale: ×{scaleStr}{ccySuffix}]";
             }
             else if (!string.IsNullOrWhiteSpace(currency))
             {
-                unitHint = $"; currency: {currency}";
+                unitHint = $" [currency: {currency}]";
             }
-            return $"{primary}\n  (non-empty numeric cells: {value.Count}{unitHint})";
+            return $"{primary}\n  (non-empty numeric cells: {value.Count}){unitHint}";
         }
         return primary;
 

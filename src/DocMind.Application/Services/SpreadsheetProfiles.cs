@@ -147,15 +147,15 @@ public static partial class SpreadsheetProfiles
         return (scale, currency);
     }
 
-    [GeneratedRegex(@"\b(?:billions?|tỷ|ty\s+dong)\b", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    [GeneratedRegex(@"(?<![\p{L}\p{N}])(?:billions?|tỷ|ty[\s_]+dong)(?![\p{L}\p{N}])", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
     private static partial Regex BillionUnitRegex();
 
-    [GeneratedRegex(@"\b(?:millions?|triệu|trieu)\b|百万円", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    [GeneratedRegex(@"(?<![\p{L}\p{N}])(?:millions?|triệu|trieu)(?![\p{L}\p{N}])|百万円", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
     private static partial Regex MillionUnitRegex();
 
-    [GeneratedRegex(@"\b(?:thousands?|nghìn|ngàn|nghin|ngan)\b|'000|千円", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    [GeneratedRegex(@"(?<![\p{L}\p{N}])(?:thousands?|nghìn|ngàn|nghin|ngan)(?![\p{L}\p{N}])|'000|千円", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
     private static partial Regex ThousandUnitRegex();
 
-    [GeneratedRegex(@"\b(VND|VNĐ|USD|EUR|JPY|CHF|GBP|KRW|AUD|CAD)\b", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    [GeneratedRegex(@"(?<![\p{L}\p{N}])(VND|VNĐ|USD|EUR|JPY|CHF|GBP|KRW|AUD|CAD)(?![\p{L}\p{N}])", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
     private static partial Regex IsoCurrencyHeaderRegex();
 }

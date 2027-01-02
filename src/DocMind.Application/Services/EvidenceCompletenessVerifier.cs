@@ -157,6 +157,17 @@ public static partial class EvidenceCompletenessVerifier
             foreach (var part in SentenceSplitRegex().Split(line))
             {
                 var trimmed = part.Trim();
+                if (trimmed.Length == 0) continue;
+
+                // Models frequently place inline citations immediately after sentence-ending punctuation
+                // (e.g. "92.400.000 VND. [7][8]"); re-attach those leading markers to the preceding claim.
+                var leadingCitations = LeadingCitationGroupRegex().Match(trimmed);
+                if (leadingCitations.Success && claims.Count > 0)
+                {
+                    claims[^1] = $"{claims[^1]} {leadingCitations.Value.Trim()}";
+                    trimmed = trimmed[leadingCitations.Length..].Trim();
+                }
+
                 if (trimmed.Length >= 12)
                     claims.Add(trimmed);
             }
@@ -166,4 +177,7 @@ public static partial class EvidenceCompletenessVerifier
 
     [GeneratedRegex(@"(?<=[.!?。！？])\s+", RegexOptions.CultureInvariant)]
     private static partial Regex SentenceSplitRegex();
+
+    [GeneratedRegex(@"^(?:\[\d+\]\s*)+", RegexOptions.CultureInvariant)]
+    private static partial Regex LeadingCitationGroupRegex();
 }

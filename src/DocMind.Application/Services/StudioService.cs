@@ -363,10 +363,10 @@ public sealed partial class StudioService(
             chunk.Content
         });
         var data = JsonSerializer.Serialize(passages, JsonSerializerOptions.Web);
-        var agentBlock = PromptComposer.FormatSubordinateBlock(subordinateAgentPrompt);
-        var body = agentBlock is null
+        var subordinateMsg = PromptComposer.FormatSubordinateUserMessage(subordinateAgentPrompt);
+        var body = subordinateMsg is null
             ? $"<reference_data>\n{data}\n</reference_data>"
-            : $"<reference_data>\n{data}\n{agentBlock}\n</reference_data>";
+            : $"<reference_data>\n{data}\n</reference_data>\n\n{subordinateMsg}";
         return new ChatMessage(ChatRole.User, body);
     }
 
